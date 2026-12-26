@@ -61,6 +61,11 @@ const MAX_TOOL_NAME_CHARS: usize = 40;
 const HEADER_TITLE_MAX_CHARS: usize = 80;
 const CONTINUATION_PROMPT_MAX_CHARS: usize = 16_000;
 
+const CHAT_SCRATCH_COPY_MAX_DEPTH: usize = 6;
+const CHAT_SCRATCH_COPY_MAX_FILES: usize = 256;
+const CHAT_SCRATCH_COPY_MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const CHAT_SCRATCH_COPY_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
 pub const DEFAULT_CONTINUATION_PROMPT: &str =
     "Continue working on this task based on the handoff context above. Inspect any modified files in the workspace before making edits.";
 
@@ -160,45 +165,86 @@ fn cut_middle(s: &str, cap: usize) -> String {
     format!("{}{marker}{}", head.trim_end(), tail.trim_start())
 }
 
-/// Unwrap a previous portable handoff envelope if session B is itself handed off
-/// to session C: extracts the original goal section (if present) and the user's
-/// continuation instruction so `<codeg-portable-handoff>` wrappers never nest.
-fn unwrap_user_turn_text(raw: &str) -> (Option<String>, String) {
+#[derive(Debug, Default)]
+struct PriorHandoffPacket {
+    original_request: Option<String>,
+    touched_files: Vec<String>,
+    inherited_sections: Vec<String>,
+    continuation: String,
+}
+
+fn parse_prior_handoff_packet(raw: &str, folder_path: Option<&str>) -> Option<PriorHandoffPacket> {
     let normalized = raw.replace("\r\n", "\n");
     let trimmed = normalized.trim();
     if !trimmed.starts_with(PORTABLE_HANDOFF_HEADER_PREFIX) {
-        return (None, trimmed.to_string());
+        return None;
     }
 
-    let mut prior_original: Option<String> = None;
-    if let (Some(open_idx), Some(close_idx)) = (
-        trimmed.find(PORTABLE_HANDOFF_OPEN_TAG_PREFIX),
-        trimmed.find(PORTABLE_HANDOFF_CLOSE_TAG),
-    ) {
-        if open_idx < close_idx {
-            let inner_start = trimmed[open_idx..]
-                .find('>')
-                .map(|i| open_idx + i + 1)
-                .unwrap_or(open_idx);
-            if inner_start < close_idx {
-                let packet_inner = trimmed[inner_start..close_idx].trim();
-                if let Some(orig_pos) = packet_inner.find("## Original Request\n") {
-                    let after = &packet_inner[orig_pos + "## Original Request\n".len()..];
-                    let section_end = after.find("\n## ").unwrap_or(after.len());
-                    let extracted = after[..section_end].trim();
-                    if !extracted.is_empty() {
-                        prior_original = Some(extracted.to_string());
+    let open_idx = trimmed.find(PORTABLE_HANDOFF_OPEN_TAG_PREFIX)?;
+    let close_idx = trimmed.find(PORTABLE_HANDOFF_CLOSE_TAG)?;
+    if open_idx >= close_idx {
+        return None;
+    }
+    let inner_start = trimmed[open_idx..].find('>').map(|i| open_idx + i + 1)?;
+    if inner_start >= close_idx {
+        return None;
+    }
+
+    let packet_inner = trimmed[inner_start..close_idx].trim();
+    let continuation = trimmed[close_idx + PORTABLE_HANDOFF_CLOSE_TAG.len()..]
+        .trim()
+        .to_string();
+
+    let mut parsed = PriorHandoffPacket {
+        continuation,
+        ..PriorHandoffPacket::default()
+    };
+
+    let first_heading_idx = if packet_inner.starts_with("## ") {
+        Some(0)
+    } else {
+        packet_inner.find("\n## ").map(|i| i + 1)
+    };
+
+    if let Some(start) = first_heading_idx {
+        let body_from_headings = &packet_inner[start..];
+        for chunk in body_from_headings.split("\n## ") {
+            let section = chunk.strip_prefix("## ").unwrap_or(chunk).trim();
+            let Some((heading_raw, content_raw)) = section.split_once('\n') else {
+                continue;
+            };
+            let heading = heading_raw.trim();
+            let content = content_raw.trim();
+            if content.is_empty() {
+                continue;
+            }
+            match heading {
+                "Original Request" => {
+                    parsed.original_request = Some(content.to_string());
+                }
+                "Modified & Touched Files" => {
+                    for line in content.lines() {
+                        let item = line.trim().strip_prefix('-').map(str::trim).unwrap_or("");
+                        let unquoted = item.trim_matches('`').trim();
+                        if let Some(norm) = normalize_display_path(unquoted, folder_path)
+                            .filter(|n| !parsed.touched_files.contains(n))
+                        {
+                            parsed.touched_files.push(norm);
+                        }
                     }
                 }
+                "Recent Errors & Interruptions" | "Recent Conversation Progress" => {
+                    let flat_content = content.replace("\n### ", "\n#### ");
+                    parsed
+                        .inherited_sections
+                        .push(format!("**{heading}**\n{flat_content}"));
+                }
+                _ => {}
             }
-            let continuation = trimmed[close_idx + PORTABLE_HANDOFF_CLOSE_TAG.len()..]
-                .trim()
-                .to_string();
-            return (prior_original, continuation);
         }
     }
 
-    (None, trimmed.to_string())
+    Some(parsed)
 }
 
 fn is_file_mutating_tool(tool_name: &str) -> bool {
@@ -328,6 +374,17 @@ fn collect_paths_from_apply_patch(raw: &str, folder_path: Option<&str>, out: &mu
 fn extract_touched_files(turns: &[MessageTurn], folder_path: Option<&str>) -> Vec<String> {
     let mut recent_last: Vec<String> = Vec::new();
     for turn in turns {
+        if matches!(turn.role, TurnRole::User) {
+            for prior in turn.blocks.iter().filter_map(|b| match b {
+                ContentBlock::Text { text } => parse_prior_handoff_packet(text, folder_path),
+                _ => None,
+            }) {
+                for path in prior.touched_files {
+                    recent_last.retain(|existing| existing != &path);
+                    recent_last.push(path);
+                }
+            }
+        }
         for block in &turn.blocks {
             let ContentBlock::ToolUse {
                 tool_name,
@@ -426,6 +483,7 @@ fn extract_notable_failures(turns: &[MessageTurn]) -> Vec<String> {
 struct RenderedTurnEntry {
     heading: &'static str,
     body: String,
+    trimmed: bool,
 }
 
 fn compact_turn_for_handoff(turn: &MessageTurn, per_turn_cap: usize) -> Option<RenderedTurnEntry> {
@@ -442,8 +500,21 @@ fn compact_turn_for_handoff(turn: &MessageTurn, per_turn_cap: usize) -> Option<R
         match block {
             ContentBlock::Text { text } => {
                 let cleaned = if matches!(turn.role, TurnRole::User) {
-                    let (_, cont) = unwrap_user_turn_text(text);
-                    cont
+                    if let Some(prior) = parse_prior_handoff_packet(text, None) {
+                        let mut pieces = Vec::new();
+                        if !prior.inherited_sections.is_empty() {
+                            pieces.push(format!(
+                                "[Inherited handoff context]\n{}",
+                                prior.inherited_sections.join("\n\n")
+                            ));
+                        }
+                        if !prior.continuation.is_empty() {
+                            pieces.push(prior.continuation);
+                        }
+                        pieces.join("\n\n")
+                    } else {
+                        text.trim().to_string()
+                    }
                 } else {
                     text.trim().to_string()
                 };
@@ -476,21 +547,35 @@ fn compact_turn_for_handoff(turn: &MessageTurn, per_turn_cap: usize) -> Option<R
         return None;
     }
 
-    let mut body = cut_middle(&prose_parts.join("\n\n"), per_turn_cap);
-    if !tools.is_empty() {
-        let tools_line = format!("_Tools used: {}_", tools.join(", "));
+    let joined_prose = prose_parts.join("\n\n");
+    let tools_line = (!tools.is_empty()).then(|| format!("_Tools used: {}_", tools.join(", ")));
+    let tools_cost = tools_line
+        .as_ref()
+        .map(|l| l.chars().count() + 2)
+        .unwrap_or(0);
+    let prose_cap = per_turn_cap.saturating_sub(tools_cost).max(48);
+    let trimmed = joined_prose.chars().count() > prose_cap;
+    let mut body = cut_middle(&joined_prose, prose_cap);
+    if let Some(t_line) = tools_line {
         if body.is_empty() {
-            body = tools_line;
+            body = t_line;
         } else {
             body.push_str("\n\n");
-            body.push_str(&tools_line);
+            body.push_str(&t_line);
         }
     }
+    if body.chars().count() > per_turn_cap {
+        body = cut_middle(&body, per_turn_cap);
+    }
 
-    Some(RenderedTurnEntry { heading, body })
+    Some(RenderedTurnEntry {
+        heading,
+        body,
+        trimmed,
+    })
 }
 
-fn extract_original_request(turns: &[MessageTurn]) -> Option<String> {
+fn extract_original_request(turns: &[MessageTurn], max_chars: usize) -> Option<String> {
     for turn in turns {
         if !matches!(turn.role, TurnRole::User) {
             continue;
@@ -499,12 +584,18 @@ fn extract_original_request(turns: &[MessageTurn]) -> Option<String> {
         let mut inherited_original: Option<String> = None;
         for block in &turn.blocks {
             if let ContentBlock::Text { text } = block {
-                let (prior, cont) = unwrap_user_turn_text(text);
-                if inherited_original.is_none() {
-                    inherited_original = prior;
-                }
-                if !cont.is_empty() {
-                    parts.push(cont);
+                if let Some(prior) = parse_prior_handoff_packet(text, None) {
+                    if inherited_original.is_none() {
+                        inherited_original = prior.original_request;
+                    }
+                    if !prior.continuation.is_empty() {
+                        parts.push(prior.continuation);
+                    }
+                } else {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed.to_string());
+                    }
                 }
             }
         }
@@ -514,17 +605,18 @@ fn extract_original_request(turns: &[MessageTurn]) -> Option<String> {
             } else {
                 format!("{prior}\n\nFollow-up instruction: {}", parts.join("\n"))
             };
-            return Some(cut_middle(&combined, ORIGINAL_REQUEST_MAX_CHARS));
+            return Some(cut_middle(&combined, max_chars));
         }
         if !parts.is_empty() {
-            return Some(cut_middle(&parts.join("\n\n"), ORIGINAL_REQUEST_MAX_CHARS));
+            return Some(cut_middle(&parts.join("\n\n"), max_chars));
         }
     }
     None
 }
 
 /// Pure compaction builder: turns a conversation summary + parsed turns into a
-/// budgeted [`PortableHandoffPreview`].
+/// budgeted [`PortableHandoffPreview`] whose `char_count` never exceeds the
+/// clamped `budget_chars`.
 pub fn build_portable_handoff_preview(
     summary: &DbConversationSummary,
     turns: &[MessageTurn],
@@ -534,56 +626,119 @@ pub fn build_portable_handoff_preview(
     budget_chars: Option<usize>,
 ) -> PortableHandoffPreview {
     let total_budget = clamp_budget(budget_chars);
+    // Reserve at least 35% of the total budget for recent turns so fixed
+    // header sections cannot starve or overflow the caller's budget.
+    let min_turns_reserve = (total_budget * 7) / 20;
+    let fixed_budget = total_budget.saturating_sub(min_turns_reserve);
+    let mut fixed_used = 0usize;
     let mut sections: Vec<String> = Vec::new();
 
-    sections.push(format!(
+    let mut preamble = format!(
         "This session continues work handed off from session #{} ({}). Review the context below and inspect workspace files directly when exact code details are needed.",
         summary.id,
         summary.agent_type.as_wire()
-    ));
+    );
+    if let Some(src_dir) = folder_path
+        .map(str::trim)
+        .filter(|p| is_chat && !p.is_empty())
+    {
+        preamble.push_str(&format!(
+            "\nSource chat workspace files were copied from `{src_dir}` into this continuation session's working directory."
+        ));
+    }
+    fixed_used += preamble.chars().count();
+    sections.push(preamble);
 
-    if let Some(original) = extract_original_request(turns) {
-        sections.push(format!("## Original Request\n{original}"));
+    let original_cap = ORIGINAL_REQUEST_MAX_CHARS
+        .min(fixed_budget.saturating_sub(fixed_used) / 2)
+        .max(320);
+    if let Some(original) = extract_original_request(turns, original_cap) {
+        let sec = format!("## Original Request\n{original}");
+        if fixed_used + sec.chars().count() + 2 <= fixed_budget {
+            fixed_used += sec.chars().count() + 2;
+            sections.push(sec);
+        }
     }
 
     let touched_files = extract_touched_files(turns, folder_path);
     if !touched_files.is_empty() {
-        let list = touched_files
-            .iter()
-            .map(|p| format!("- `{p}`"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        sections.push(format!("## Modified & Touched Files\n{list}"));
+        let mut kept_lines = Vec::new();
+        let mut running = "## Modified & Touched Files\n".chars().count();
+        let avail = fixed_budget.saturating_sub(fixed_used + 2);
+        for p in &touched_files {
+            let line = format!("- `{p}`");
+            if running + line.chars().count() + 1 > avail {
+                break;
+            }
+            running += line.chars().count() + 1;
+            kept_lines.push(line);
+        }
+        if !kept_lines.is_empty() {
+            let sec = format!("## Modified & Touched Files\n{}", kept_lines.join("\n"));
+            fixed_used += sec.chars().count() + 2;
+            sections.push(sec);
+        }
     }
 
     let failures = extract_notable_failures(turns);
     if !failures.is_empty() {
-        let list = failures
-            .iter()
-            .map(|f| format!("- {f}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        sections.push(format!("## Recent Errors & Interruptions\n{list}"));
+        let mut kept_lines = Vec::new();
+        let mut running = "## Recent Errors & Interruptions\n".chars().count();
+        let avail = fixed_budget.saturating_sub(fixed_used + 2);
+        for f in &failures {
+            let line = format!("- {f}");
+            if running + line.chars().count() + 1 > avail {
+                break;
+            }
+            running += line.chars().count() + 1;
+            kept_lines.push(line);
+        }
+        if !kept_lines.is_empty() {
+            let sec = format!(
+                "## Recent Errors & Interruptions\n{}",
+                kept_lines.join("\n")
+            );
+            fixed_used += sec.chars().count() + 2;
+            sections.push(sec);
+        }
     }
 
-    let fixed_overhead: usize = sections.iter().map(|s| s.chars().count() + 2).sum();
-    let mut remaining_budget = total_budget.saturating_sub(fixed_overhead + 64);
+    // Reserve space for `## Recent Conversation Progress` heading + optional
+    // truncation notice + section separators.
+    let progress_header_overhead = 140usize;
+    let mut remaining_budget = total_budget.saturating_sub(fixed_used + progress_header_overhead);
 
     let total_turns = turns.len();
     let mut selected_turns: Vec<(usize, RenderedTurnEntry)> = Vec::new();
+    let mut any_turn_trimmed = false;
 
     for (rev_idx, (turn_idx, turn)) in turns.iter().enumerate().rev().enumerate() {
-        let cap = if rev_idx < RECENT_TURN_WINDOW {
+        let base_cap = if rev_idx < RECENT_TURN_WINDOW {
             RECENT_TURN_MAX_CHARS
         } else {
             OLDER_TURN_MAX_CHARS
         };
-        let Some(rendered) = compact_turn_for_handoff(turn, cap) else {
+        let turn_heading_overhead = 28usize;
+        if !selected_turns.is_empty() && remaining_budget <= turn_heading_overhead + 48 {
+            break;
+        }
+        let max_body_for_budget = remaining_budget
+            .saturating_sub(turn_heading_overhead)
+            .max(64);
+        let effective_cap = if selected_turns.is_empty() {
+            base_cap.min(max_body_for_budget)
+        } else {
+            base_cap
+        };
+        let Some(rendered) = compact_turn_for_handoff(turn, effective_cap) else {
             continue;
         };
-        let entry_cost = rendered.heading.len() + rendered.body.chars().count() + 16;
+        let entry_cost = rendered.body.chars().count() + turn_heading_overhead;
         if !selected_turns.is_empty() && entry_cost > remaining_budget {
             break;
+        }
+        if rendered.trimmed {
+            any_turn_trimmed = true;
         }
         remaining_budget = remaining_budget.saturating_sub(entry_cost);
         selected_turns.push((turn_idx, rendered));
@@ -591,11 +746,11 @@ pub fn build_portable_handoff_preview(
     selected_turns.reverse();
 
     let included_turns = selected_turns.len();
-    let truncated = included_turns < total_turns;
+    let mut truncated = included_turns < total_turns || any_turn_trimmed;
 
     if !selected_turns.is_empty() {
         let mut log = String::from("## Recent Conversation Progress\n");
-        if truncated {
+        if included_turns < total_turns {
             log.push_str(&format!(
                 "_(Showing the most recent {included_turns} of {total_turns} turns within the handoff budget.)_\n\n"
             ));
@@ -604,12 +759,21 @@ pub fn build_portable_handoff_preview(
             if idx > 0 {
                 log.push_str("\n\n");
             }
-            log.push_str(&format!("### Turn {} ({})\n{}", turn_idx + 1, entry.heading, entry.body));
+            log.push_str(&format!(
+                "### Turn {} ({})\n{}",
+                turn_idx + 1,
+                entry.heading,
+                entry.body
+            ));
         }
         sections.push(log);
     }
 
-    let context_markdown = sections.join("\n\n");
+    let mut context_markdown = sections.join("\n\n");
+    if context_markdown.chars().count() > total_budget {
+        context_markdown = cut_middle(&context_markdown, total_budget);
+        truncated = true;
+    }
     let char_count = context_markdown.chars().count();
     let estimated_tokens = estimate_tokens(&context_markdown);
 
@@ -669,6 +833,80 @@ pub fn format_portable_handoff_envelope(
         "{header}\n<codeg-portable-handoff source_session=\"{source_id}\" source_agent=\"{safe_agent_attr}\">\n{}\n{PORTABLE_HANDOFF_CLOSE_TAG}\n\n{instruction}",
         context_markdown.trim()
     )
+}
+
+#[derive(Default)]
+struct ScratchCopyStats {
+    files_copied: usize,
+    bytes_copied: u64,
+}
+
+fn copy_chat_scratch_dir_bounded(src_root: &Path, dst_root: &Path) -> ScratchCopyStats {
+    let mut stats = ScratchCopyStats::default();
+    if !src_root.is_dir() || !dst_root.is_dir() || src_root == dst_root {
+        return stats;
+    }
+    copy_chat_scratch_step(src_root, dst_root, 0, &mut stats);
+    stats
+}
+
+fn copy_chat_scratch_step(
+    src_dir: &Path,
+    dst_dir: &Path,
+    depth: usize,
+    stats: &mut ScratchCopyStats,
+) {
+    if depth > CHAT_SCRATCH_COPY_MAX_DEPTH
+        || stats.files_copied >= CHAT_SCRATCH_COPY_MAX_FILES
+        || stats.bytes_copied >= CHAT_SCRATCH_COPY_MAX_TOTAL_BYTES
+    {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(src_dir) else {
+        return;
+    };
+    for entry_res in entries {
+        if stats.files_copied >= CHAT_SCRATCH_COPY_MAX_FILES
+            || stats.bytes_copied >= CHAT_SCRATCH_COPY_MAX_TOTAL_BYTES
+        {
+            break;
+        }
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(name_str.as_ref(), ".git" | "node_modules" | "target") {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst_dir.join(&name);
+        if ft.is_dir() {
+            if std::fs::create_dir_all(&dst_path).is_ok() {
+                copy_chat_scratch_step(&src_path, &dst_path, depth + 1, stats);
+            }
+        } else if ft.is_file() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let len = meta.len();
+            if len > CHAT_SCRATCH_COPY_MAX_FILE_BYTES
+                || stats.bytes_copied.saturating_add(len) > CHAT_SCRATCH_COPY_MAX_TOTAL_BYTES
+            {
+                continue;
+            }
+            if let Ok(copied) = std::fs::copy(&src_path, &dst_path) {
+                stats.files_copied += 1;
+                stats.bytes_copied = stats.bytes_copied.saturating_add(copied);
+            }
+        }
+    }
 }
 
 async fn is_source_conversation_busy(
@@ -800,6 +1038,7 @@ pub async fn create_conversation_handoff_core(
         });
 
     let (new_conversation_id, new_folder_id, created_chat_folder) = if is_chat {
+        let source_scratch = folder_path.map(std::path::PathBuf::from);
         let created = create_chat_conversation_core(
             conn,
             data_dir,
@@ -808,6 +1047,13 @@ pub async fn create_conversation_handoff_core(
             None,
         )
         .await?;
+        if let Some(src_dir) = source_scratch {
+            let dst_dir = std::path::PathBuf::from(&created.folder.path);
+            let _ = tokio::task::spawn_blocking(move || {
+                copy_chat_scratch_dir_bounded(&src_dir, &dst_dir)
+            })
+            .await;
+        }
         (
             created.conversation_id,
             created.folder_id,
@@ -1070,17 +1316,41 @@ mod tests {
     }
 
     #[test]
-    fn chained_handoff_unwraps_prior_envelope_without_nesting_tags() {
+    fn chained_handoff_preserves_inherited_progress_and_files_without_nesting_tags() {
         let first_summary = sample_summary(10, AgentType::ClaudeCode, Some("Build API"));
-        let first_turns = vec![make_turn(
-            "t1",
-            TurnRole::User,
-            vec![ContentBlock::Text {
-                text: "Original user goal from session #10".to_string(),
-            }],
-        )];
-        let first_preview =
-            build_portable_handoff_preview(&first_summary, &first_turns, None, false, false, None);
+        let first_turns = vec![
+            make_turn(
+                "t1",
+                TurnRole::User,
+                vec![ContentBlock::Text {
+                    text: "Original user goal from session #10".to_string(),
+                }],
+            ),
+            make_turn(
+                "t2",
+                TurnRole::Assistant,
+                vec![
+                    ContentBlock::Text {
+                        text: "Decided on SQLite app_metadata schema in session #10.".to_string(),
+                    },
+                    ContentBlock::ToolUse {
+                        tool_use_id: Some("c1".to_string()),
+                        tool_name: "write_file".to_string(),
+                        input_preview: Some(r#"{"path":"/repo/src/schema.rs"}"#.to_string()),
+                        status: Some("completed".to_string()),
+                        meta: None,
+                    },
+                ],
+            ),
+        ];
+        let first_preview = build_portable_handoff_preview(
+            &first_summary,
+            &first_turns,
+            Some("/repo"),
+            false,
+            false,
+            None,
+        );
         let first_envelope = format_portable_handoff_envelope(
             10,
             AgentType::ClaudeCode,
@@ -1101,15 +1371,24 @@ mod tests {
             make_turn(
                 "t2",
                 TurnRole::Assistant,
-                vec![ContentBlock::Text {
-                    text: "Handlers implemented and verified.".to_string(),
-                }],
+                vec![
+                    ContentBlock::Text {
+                        text: "Handlers implemented and verified.".to_string(),
+                    },
+                    ContentBlock::ToolUse {
+                        tool_use_id: Some("c2".to_string()),
+                        tool_name: "edit_file".to_string(),
+                        input_preview: Some(r#"{"path":"/repo/src/handlers.rs"}"#.to_string()),
+                        status: Some("completed".to_string()),
+                        meta: None,
+                    },
+                ],
             ),
         ];
         let second_preview = build_portable_handoff_preview(
             &second_summary,
             &second_turns,
-            None,
+            Some("/repo"),
             false,
             false,
             None,
@@ -1123,11 +1402,18 @@ mod tests {
             .contains("Original user goal from session #10"));
         assert!(second_preview
             .context_markdown
+            .contains("Decided on SQLite app_metadata schema in session #10."));
+        assert!(second_preview
+            .context_markdown
             .contains("Finish the handlers in Codex"));
+        assert_eq!(
+            second_preview.touched_files,
+            vec!["src/schema.rs".to_string(), "src/handlers.rs".to_string()]
+        );
     }
 
     #[test]
-    fn enforces_character_budget_and_marks_truncation_on_long_histories() {
+    fn enforces_strict_character_budget_on_long_histories_and_oversized_single_turns() {
         let summary = sample_summary(99, AgentType::Gemini, Some("Long session"));
         let mut turns = Vec::new();
         for idx in 0..30 {
@@ -1158,8 +1444,62 @@ mod tests {
 
         assert!(preview.truncated);
         assert!(preview.included_turns < preview.total_turns);
-        assert!(preview.char_count <= MIN_HANDOFF_BUDGET_CHARS + 512);
+        assert!(preview.char_count <= MIN_HANDOFF_BUDGET_CHARS);
         // Newest turn must always be retained.
         assert!(preview.context_markdown.contains("Assistant answer 29:"));
+
+        // Also verify a huge original request + huge latest reply never exceeds MIN_HANDOFF_BUDGET_CHARS.
+        let two_huge_turns = vec![
+            make_turn(
+                "u-big",
+                TurnRole::User,
+                vec![ContentBlock::Text {
+                    text: format!("BIG_GOAL {}", "g".repeat(5_000)),
+                }],
+            ),
+            make_turn(
+                "a-big",
+                TurnRole::Assistant,
+                vec![ContentBlock::Text {
+                    text: format!("BIG_REPLY_HEAD {} BIG_REPLY_TAIL", "r".repeat(5_000)),
+                }],
+            ),
+        ];
+        let tight = build_portable_handoff_preview(
+            &summary,
+            &two_huge_turns,
+            None,
+            false,
+            false,
+            Some(MIN_HANDOFF_BUDGET_CHARS),
+        );
+        assert!(tight.char_count <= MIN_HANDOFF_BUDGET_CHARS);
+        assert!(tight.truncated);
+        assert!(tight.context_markdown.contains("BIG_REPLY_TAIL"));
+    }
+
+    #[test]
+    fn copies_chat_scratch_files_into_continuation_directory() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src = tmp.path().join("chat-a");
+        let dst = tmp.path().join("chat-b");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::create_dir_all(src.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("draft.md"), b"hello handoff").unwrap();
+        std::fs::write(src.join("sub/script.py"), b"print(42)").unwrap();
+        std::fs::write(src.join("node_modules/pkg/index.js"), b"skip me").unwrap();
+
+        let stats = copy_chat_scratch_dir_bounded(&src, &dst);
+        assert_eq!(stats.files_copied, 2);
+        assert_eq!(
+            std::fs::read_to_string(dst.join("draft.md")).unwrap(),
+            "hello handoff"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dst.join("sub/script.py")).unwrap(),
+            "print(42)"
+        );
+        assert!(!dst.join("node_modules").exists());
     }
 }
