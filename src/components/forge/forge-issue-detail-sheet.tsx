@@ -3775,7 +3775,12 @@ export function ForgeIssueDetailSheet({
   return (
     <Drawer open onOpenChange={onOpenChange} swipeDirection="right">
       <DrawerContent className={SIDE_PANEL_CONTENT_CLASS}>
-        <DrawerHeader className="shrink-0 gap-0 border-b border-border px-5 py-4">
+        <DrawerHeader
+          className={cn(
+            "shrink-0 gap-0 px-5 pt-4",
+            change != null ? "pb-2.5" : "border-b border-border pb-4"
+          )}
+        >
           {/* `pr-8` clears the close button in the corner. */}
           <div className="flex items-start gap-3 pr-8">
             {/* The list's own state glyph, given the framed tile the task
@@ -3853,26 +3858,36 @@ export function ForgeIssueDetailSheet({
             // the root's own gap would leave a bare stripe under it.
             className="min-h-0 flex-1 gap-0"
           >
-            {/* The same segmented control the list above the panel uses to
-                switch issues and changes — one switcher shape for the whole
-                surface, rather than a second idiom four inches away. */}
-            <div className="shrink-0 border-b border-border px-5 py-2">
-              {/* Height left alone deliberately. `TabsList` sets its own
-                  through `group-data-horizontal/tabs:h-9`, and a variant-gated
-                  rule outranks a bare `h-8` however late it is passed — the
-                  override would read as applied and render as ignored. */}
-              <TabsList aria-label={t("detailTabs")} className="w-full">
-                <TabsTrigger value="conversation" className="text-[0.8125rem]">
+            {/* Left-aligned underline tabs seated directly on the header's
+                bottom rule — matching extension detail and desktop drawer
+                surfaces instead of trapping a full-width pill capsule between
+                two horizontal borders. */}
+            <div className="shrink-0 border-b border-border px-5">
+              <TabsList
+                variant="line"
+                aria-label={t("detailTabs")}
+                className="-mb-px flex h-auto w-full max-w-full justify-start gap-5 overflow-x-auto p-0 pb-px [scrollbar-width:none] group-data-horizontal/tabs:h-auto"
+              >
+                <TabsTrigger
+                  value="conversation"
+                  className="h-auto flex-none px-0 pt-1 pb-2.5 text-[0.8125rem] focus-visible:ring-inset group-data-horizontal/tabs:after:-bottom-px"
+                >
                   {t("tabConversation")}
                 </TabsTrigger>
-                <TabsTrigger value="checks" className="text-[0.8125rem]">
+                <TabsTrigger
+                  value="checks"
+                  className="h-auto flex-none px-0 pt-1 pb-2.5 text-[0.8125rem] focus-visible:ring-inset group-data-horizontal/tabs:after:-bottom-px"
+                >
                   {t("checks")}
                   <ChecksBadge
                     checks={detail.detail?.checks ?? null}
                     held={detail.detail?.workflow_approval?.runs.length ?? 0}
                   />
                 </TabsTrigger>
-                <TabsTrigger value="files" className="text-[0.8125rem]">
+                <TabsTrigger
+                  value="files"
+                  className="h-auto flex-none px-0 pt-1 pb-2.5 text-[0.8125rem] focus-visible:ring-inset group-data-horizontal/tabs:after:-bottom-px"
+                >
                   {t("filesTitle")}
                   <CountBadge value={detail.detail?.changed_files ?? null} />
                 </TabsTrigger>

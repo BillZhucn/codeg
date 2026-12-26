@@ -70,7 +70,7 @@ export function WorkSkeleton() {
 export function TabBody({ children }: { children: ReactNode }) {
   return (
     <ScrollArea className="h-full">
-      <div className="flex min-w-0 flex-col gap-4 px-4 pt-1 pb-6">
+      <div className="flex min-w-0 flex-col gap-4 px-4 pt-4 pb-6">
         {children}
       </div>
     </ScrollArea>
