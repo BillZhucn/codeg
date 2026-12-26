@@ -32,9 +32,10 @@ import { useAcpAgents } from "@/hooks/use-acp-agents"
 import { seedRetainedMessageQueue } from "@/hooks/use-message-queue"
 import {
   createConversationHandoff,
+  makeConversationTabId,
   previewConversationHandoff,
   type PortableHandoffPreview,
-} from "@/lib/api"
+} from "@/lib/portable-handoff-api"
 import { toErrorMessage } from "@/lib/app-error"
 import { formatConversationTitle } from "@/lib/conversation-title"
 import { getAgentLabel } from "@/lib/custom-agents"
@@ -47,7 +48,6 @@ import { TurnBusyError } from "@/lib/turn-busy"
 import type { AgentType, SessionConfigOptionInfo } from "@/lib/types"
 import { cn } from "@/lib/utils"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
-import { makeConversationTabId } from "@/stores/tab-store"
 
 export interface PortableHandoffDialogProps {
   open: boolean

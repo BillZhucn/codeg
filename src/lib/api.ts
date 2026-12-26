@@ -5092,92 +5092,16 @@ export async function createConversation(
   })
 }
 
-export interface ConversationHandoffLinkInfo {
-  conversationId: number
-  folderId: number | null
-  agentType: AgentType
-  title: string | null
-  status: string | null
-  createdAt: string
-  available: boolean
-}
-
-export interface ConversationHandoffTrail {
-  incoming: ConversationHandoffLinkInfo | null
-  outgoing: ConversationHandoffLinkInfo[]
-}
-
-export interface PortableHandoffPreview {
-  sourceConversationId: number
-  sourceAgentType: AgentType
-  sourceTitle: string | null
-  folderId: number
-  isChat: boolean
-  totalTurns: number
-  includedTurns: number
-  truncated: boolean
-  touchedFiles: string[]
-  contextMarkdown: string
-  charCount: number
-  estimatedTokens: number
-  sourceBusy: boolean
-}
-
-export interface CreateConversationHandoffInput {
-  sourceConversationId: number
-  targetAgentType: AgentType
-  continuationPrompt?: string | null
-  modeId?: string | null
-  configValues?: Record<string, string> | null
-  budgetChars?: number | null
-}
-
-export interface CreateConversationHandoffResult {
-  conversationId: number
-  folderId: number
-  folder?: FolderDetail | null
-  agentType: AgentType
-  title: string | null
-  promptEnvelope: string
-}
-
-export async function previewConversationHandoff(
-  sourceConversationId: number,
-  budgetChars?: number | null
-): Promise<PortableHandoffPreview> {
-  return getTransport().call("preview_conversation_handoff", {
-    sourceConversationId,
-    budgetChars: budgetChars ?? null,
-  })
-}
-
-export async function createConversationHandoff(
-  input: CreateConversationHandoffInput
-): Promise<CreateConversationHandoffResult> {
-  try {
-    return await getTransport().call("create_conversation_handoff", {
-      input: {
-        sourceConversationId: input.sourceConversationId,
-        targetAgentType: input.targetAgentType,
-        continuationPrompt: input.continuationPrompt ?? null,
-        modeId: input.modeId ?? null,
-        configValues: input.configValues ?? null,
-        budgetChars: input.budgetChars ?? null,
-      },
-    })
-  } catch (e) {
-    if (isTurnInProgressRejection(e)) throw new TurnBusyError()
-    throw e
-  }
-}
-
-export async function getConversationHandoffs(
-  conversationId: number
-): Promise<ConversationHandoffTrail> {
-  return getTransport().call("get_conversation_handoffs", {
-    conversationId,
-  })
-}
+export {
+  createConversationHandoff,
+  getConversationHandoffs,
+  previewConversationHandoff,
+  type ConversationHandoffLinkInfo,
+  type ConversationHandoffTrail,
+  type CreateConversationHandoffInput,
+  type CreateConversationHandoffResult,
+  type PortableHandoffPreview,
+} from "@/lib/portable-handoff-api"
 
 /** What {@link createAskConversation} created, and where. */
 export interface CreateAskConversationResult {

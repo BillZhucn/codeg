@@ -936,8 +936,10 @@ mod tests {
             id,
             folder_id: 7,
             title: title.map(String::from),
+            title_locked: false,
             agent_type,
             status: "completed".to_string(),
+            kind: crate::db::entities::conversation::ConversationKind::Regular,
             model: Some("claude-opus-4-6".to_string()),
             git_branch: Some("fork/feat-portable-handoff".to_string()),
             external_id: Some("ext-123".to_string()),
@@ -953,13 +955,12 @@ mod tests {
             assistant_id: None,
             bot_uid: None,
             assistant_name: None,
-            assistant_avatar: None,
             child_count: 0,
             running_child_count: 0,
-            tree_updated_at: now,
+            tree_updated_at: Some(now),
             tag_ids: Vec::new(),
             turn_ended_at: None,
-            seen_turn_ended_at: None,
+            read_through_at: None,
         }
     }
 

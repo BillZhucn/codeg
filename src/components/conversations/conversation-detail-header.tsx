@@ -29,7 +29,6 @@ import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useConversationUncheckedStore } from "@/stores/conversation-unchecked-store"
 import { useTabActions } from "@/contexts/tab-context"
 import { getRuntimeSession } from "@/stores/conversation-runtime-store"
-import { useTabStore } from "@/stores/tab-store"
 import type { AgentType, ConversationStatus } from "@/lib/types"
 import { STATUS_ORDER } from "@/lib/types"
 import { ConversationStatusDot } from "@/components/conversations/conversation-status-dot"
@@ -212,13 +211,14 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
 
   const handleHandoffOpen = useCallback(() => {
     if (conversationId == null) return
-    const tabAgent = useTabStore
-      .getState()
-      .rawTabs.find((tab) => tab.id === tabId)?.agentType
+    const runtimeAgent =
+      runtimeId != null
+        ? getRuntimeSession(runtimeId)?.detail?.summary.agent_type
+        : undefined
     const rowAgent = useAppWorkspaceStore
       .getState()
       .conversations.find((c) => c.id === conversationId)?.agent_type
-    const resolvedAgent = tabAgent ?? rowAgent
+    const resolvedAgent = runtimeAgent ?? rowAgent
     if (!resolvedAgent) return
     setHandoffTarget({
       id: conversationId,
@@ -226,7 +226,7 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
       title: displayTitle,
       workingDir: folderPath ?? null,
     })
-  }, [conversationId, displayTitle, folderPath, tabId])
+  }, [conversationId, displayTitle, folderPath, runtimeId])
 
   const handleTogglePin = useCallback(() => {
     if (conversationId == null) return

@@ -6,16 +6,15 @@ import { useTranslations } from "next-intl"
 
 import { AgentIcon } from "@/components/agent-icon"
 import { SessionLinkOpenerContext } from "@/components/ai-elements/session-link-opener"
-import * as api from "@/lib/api"
-import type {
-  ConversationHandoffLinkInfo,
-  ConversationHandoffTrail,
-} from "@/lib/api"
+import {
+  getConversationHandoffs,
+  type ConversationHandoffLinkInfo,
+  type ConversationHandoffTrail,
+} from "@/lib/portable-handoff-api"
 import { formatConversationTitle } from "@/lib/conversation-title"
 import { getAgentLabel } from "@/lib/custom-agents"
 import { onTransportReconnect, subscribe } from "@/lib/platform"
 import { cn } from "@/lib/utils"
-import { useTabStore } from "@/stores/tab-store"
 
 export const CONVERSATION_HANDOFF_CHANGED_EVENT =
   "conversation-handoff://changed"
@@ -35,21 +34,14 @@ export function useConversationHandoffTrail(
   } | null>(null)
 
   useEffect(() => {
-    if (
-      !enabled ||
-      conversationId == null ||
-      conversationId <= 0 ||
-      typeof api.getConversationHandoffs !== "function"
-    ) {
+    if (!enabled || conversationId == null || conversationId <= 0) {
       return
     }
     let cancelled = false
     let unlisten: (() => void) | undefined
 
     const load = () => {
-      if (typeof api.getConversationHandoffs !== "function") return
-      api
-        .getConversationHandoffs(conversationId)
+      getConversationHandoffs(conversationId)
         .then((trail) => {
           if (!cancelled && trail) {
             setRecord({ id: conversationId, trail })
@@ -122,15 +114,22 @@ function HandoffJumpChip({
       return
     }
     if (link.folderId != null) {
-      useTabStore
-        .getState()
-        .openTab(
-          link.folderId,
-          link.conversationId,
-          link.agentType,
-          false,
-          link.title ?? undefined
-        )
+      const folderId = link.folderId
+      void import("@/stores/tab-store")
+        .then((m) => {
+          m.useTabStore
+            .getState()
+            .openTab(
+              folderId,
+              link.conversationId,
+              link.agentType,
+              false,
+              link.title ?? undefined
+            )
+        })
+        .catch(() => {
+          /* ignore */
+        })
       onActivated?.()
     }
   }, [link, onActivated, openSession])

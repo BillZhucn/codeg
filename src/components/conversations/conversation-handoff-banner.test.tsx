@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import { SessionLinkOpenerContext } from "@/components/ai-elements/session-link-opener"
 import enMessages from "@/i18n/messages/en.json"
-import type { ConversationHandoffTrail } from "@/lib/api"
+import type { ConversationHandoffTrail } from "@/lib/portable-handoff-api"
 
 import {
   ConversationHandoffBanner,
@@ -15,7 +15,7 @@ const getConversationHandoffsMock =
   vi.fn<(conversationId: number) => Promise<ConversationHandoffTrail>>()
 const openTabMock = vi.fn()
 
-vi.mock("@/lib/api", () => ({
+vi.mock("@/lib/portable-handoff-api", () => ({
   getConversationHandoffs: (id: number) => getConversationHandoffsMock(id),
 }))
 
@@ -114,13 +114,15 @@ describe("ConversationHandoffBanner & SessionDetailsHandoffSection", () => {
       name: /#599.*Initial design/i,
     })
     fireEvent.click(incomingBtn)
-    expect(openTabMock).toHaveBeenCalledWith(
-      3,
-      599,
-      "claude_code",
-      false,
-      "Initial design"
-    )
+    await waitFor(() => {
+      expect(openTabMock).toHaveBeenCalledWith(
+        3,
+        599,
+        "claude_code",
+        false,
+        "Initial design"
+      )
+    })
     expect(onNavigated).toHaveBeenCalledTimes(1)
   })
 })
