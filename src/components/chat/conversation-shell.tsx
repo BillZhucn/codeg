@@ -381,83 +381,77 @@ export const ConversationShell = memo(function ConversationShell({
           </BlockingPromptScrollArea>
         )}
 
-        {composerBanner && (
-          <div
-            className={cn(
-              "mx-auto w-full shrink-0 chat-content-w pb-2",
-              CHAT_DOCK_PX
-            )}
-          >
-            {composerBanner}
-          </div>
-        )}
+        <div className="shrink-0">
+          {composerBanner && (
+            <div
+              className={cn("mx-auto w-full chat-content-w pb-2", CHAT_DOCK_PX)}
+            >
+              {composerBanner}
+            </div>
+          )}
 
-        {!hideInput && feedbackList && (
-          <div
-            className={cn(
-              "mx-auto w-full shrink-0 chat-content-w",
-              CHAT_DOCK_PX
-            )}
-          >
-            {feedbackList}
-          </div>
-        )}
+          {!hideInput && feedbackList && (
+            <div className={cn("mx-auto w-full chat-content-w", CHAT_DOCK_PX)}>
+              {feedbackList}
+            </div>
+          )}
 
-        {!hideInput && (
-          <div className="mx-auto w-full shrink-0 chat-content-w">
-            <ChatInput
-              status={status}
-              firstSendState={firstSendState}
-              promptCapabilities={promptCapabilities}
-              defaultPath={defaultPath}
-              agentName={agentName}
-              onFocus={onFocus}
-              onUserInteraction={onUserInteraction}
-              onSend={onSend}
-              onCancel={onCancel}
-              admitting={admitting}
-              modes={modes}
-              configOptions={configOptions}
-              modeLoading={modeLoading}
-              configOptionsLoading={configOptionsLoading}
-              selectorsLoading={selectorsLoading}
-              selectedModeId={selectedModeId}
-              onModeChange={onModeChange}
-              onConfigOptionChange={onConfigOptionChange}
-              agentType={agentType}
-              agentPicker={agentPicker}
-              availableCommands={availableCommands}
-              promptSuggestion={promptSuggestion}
-              attachmentTabId={attachmentTabId}
-              folderPickerOverride={folderPickerOverride}
-              draftStorageKey={draftStorageKey}
-              getSentHistory={getSentHistory}
-              isActive={isActive}
-              showActiveFlow={showActiveFlow}
-              queue={queue}
-              onEnqueue={onEnqueue}
-              onQueueReorder={onQueueReorder}
-              onQueueEdit={onQueueEdit}
-              onQueueDelete={onQueueDelete}
-              onQueueSteer={onQueueSteer}
-              editingItemId={editingItemId}
-              editingDraftText={editingDraftText}
-              editingDraftBlocks={editingDraftBlocks}
-              isEditingQueueItem={isEditingQueueItem}
-              onSaveQueueEdit={onSaveQueueEdit}
-              onCancelQueueEdit={onCancelQueueEdit}
-              onSteer={onSteer}
-              steerChannel={steerChannel}
-              onAddFeedback={onAddFeedback}
-              feedbackAddDisabled={feedbackAddDisabled}
-              injectContent={injectContent}
-              onInjectConsumed={onInjectConsumed}
-              quoteComments={quoteComments}
-              conversationId={conversationId}
-              lazyMountComposer={lazyMountComposer}
-            />
-          </div>
-        )}
+          {!hideInput && (
+            <div className="mx-auto w-full chat-content-w">
+              <ChatInput
+                status={status}
+                firstSendState={firstSendState}
+                promptCapabilities={promptCapabilities}
+                defaultPath={defaultPath}
+                agentName={agentName}
+                onFocus={onFocus}
+                onUserInteraction={onUserInteraction}
+                onSend={onSend}
+                onCancel={onCancel}
+                admitting={admitting}
+                modes={modes}
+                configOptions={configOptions}
+                modeLoading={modeLoading}
+                configOptionsLoading={configOptionsLoading}
+                selectorsLoading={selectorsLoading}
+                selectedModeId={selectedModeId}
+                onModeChange={onModeChange}
+                onConfigOptionChange={onConfigOptionChange}
+                agentType={agentType}
+                agentPicker={agentPicker}
+                availableCommands={availableCommands}
+                promptSuggestion={promptSuggestion}
+                attachmentTabId={attachmentTabId}
+                folderPickerOverride={folderPickerOverride}
+                draftStorageKey={draftStorageKey}
+                getSentHistory={getSentHistory}
+                isActive={isActive}
+                showActiveFlow={showActiveFlow}
+                queue={queue}
+                onEnqueue={onEnqueue}
+                onQueueReorder={onQueueReorder}
+                onQueueEdit={onQueueEdit}
+                onQueueDelete={onQueueDelete}
+                onQueueSteer={onQueueSteer}
+                editingItemId={editingItemId}
+                editingDraftText={editingDraftText}
+                editingDraftBlocks={editingDraftBlocks}
+                isEditingQueueItem={isEditingQueueItem}
+                onSaveQueueEdit={onSaveQueueEdit}
+                onCancelQueueEdit={onCancelQueueEdit}
+                onSteer={onSteer}
+                steerChannel={steerChannel}
+                onAddFeedback={onAddFeedback}
+                feedbackAddDisabled={feedbackAddDisabled}
+                injectContent={injectContent}
+                onInjectConsumed={onInjectConsumed}
+                quoteComments={quoteComments}
+                conversationId={conversationId}
+                lazyMountComposer={lazyMountComposer}
+              />
+            </div>
+          )}
+        </div>
       </div>
 
       <ComposerStatusStrips
