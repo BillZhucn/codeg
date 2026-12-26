@@ -76,6 +76,7 @@ export const SidebarFolderGroupHeader = memo(function SidebarFolderGroupHeader({
   themeColor,
   appThemeColor,
   isDragging,
+  isDropTarget = false,
   onGripPointerDown,
   presentation = false,
 }: {
@@ -113,6 +114,8 @@ export const SidebarFolderGroupHeader = memo(function SidebarFolderGroupHeader({
   themeColor: FolderThemeColor
   appThemeColor: ThemeColor
   isDragging?: boolean
+  /** Highlighted when a dragged folder is aimed into this group container. */
+  isDropTarget?: boolean
   /**
    * Starts a reorder gesture from the row. Omitted on the drag surface (already
    * dragging), where headings are pure drop-target visuals.
@@ -167,16 +170,18 @@ export const SidebarFolderGroupHeader = memo(function SidebarFolderGroupHeader({
   )
 
   const row = (
-    <div className={cn("relative h-[2rem]", isDragging && "opacity-60")}>
+    <div className={cn("relative h-[2rem]", isDragging && "opacity-50")}>
       <div
         onPointerDown={(e) => onGripPointerDown?.(groupId, e)}
+        data-drop-over={isDropTarget || undefined}
         className={cn(
           "group flex h-[1.9375rem] w-full items-center",
           "rounded-4xl",
           "transition-colors duration-150",
           isDragging
             ? "cursor-grabbing"
-            : "cursor-grab hover:bg-[color-mix(in_oklab,var(--sidebar-accent),var(--sidebar-foreground)_2%)]"
+            : "cursor-grab hover:bg-[color-mix(in_oklab,var(--sidebar-accent),var(--sidebar-foreground)_2%)]",
+          isDropTarget && "bg-primary/10 ring-1 ring-inset ring-primary/45"
         )}
       >
         <button
@@ -312,7 +317,10 @@ export const SidebarFolderGroupHeader = memo(function SidebarFolderGroupHeader({
           // and the heading's `gap-px`, so both glyphs land on the heading's
           // to the pixel. Every button is a sibling of the toggle, so none of
           // them ever collapses or expands the group.
-          <div className="mr-[0.375rem] flex shrink-0 items-center gap-px">
+          <div
+            onPointerDown={(e) => e.stopPropagation()}
+            className="mr-[0.375rem] flex shrink-0 items-center gap-px"
+          >
             <button
               type="button"
               onClick={(e) => {
