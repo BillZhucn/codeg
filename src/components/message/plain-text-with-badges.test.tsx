@@ -270,6 +270,30 @@ describe("PlainTextWithBadges", () => {
         container.querySelectorAll("[data-testid=user-message-quote-toggle]")
       ).toHaveLength(1)
     })
+
+    it("renders each quote card paired directly above its bound optional comment, then trailing body prose", () => {
+      const text = [
+        "> 旧版 CST：主力已用 CST 2026 的话，卸载",
+        "↳ 卸载 [app.ts](file:///repo/app.ts)",
+        "",
+        "> 要保留里面的 Firedrake 环境",
+        "↳ 终端运行 Optimize-VHD 报错",
+        "",
+        "请按上面两点处理",
+      ].join("\n")
+
+      const { container } = render(<PlainTextWithBadges text={text} />)
+      const pairs = screen.getAllByTestId("user-message-quote-pair")
+      expect(pairs).toHaveLength(2)
+
+      const comments = screen.getAllByTestId("user-message-quote-comment")
+      expect(comments).toHaveLength(2)
+      expect(comments[0].textContent).toContain("卸载")
+      expect(badge(comments[0], "file")).not.toBeNull()
+      expect(comments[1].textContent).toBe("终端运行 Optimize-VHD 报错")
+      expect(container.textContent).not.toContain("↳")
+      expect(container.textContent).toContain("请按上面两点处理")
+    })
   })
 
   describe("session reference links", () => {

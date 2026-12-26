@@ -20,6 +20,10 @@ import {
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
+import {
+  captureQuoteSelectionAnchor,
+  type QuoteSelectionAnchor,
+} from "@/lib/selection-quote-anchor"
 import { extractSelectionText } from "@/lib/selection-text"
 import { cn, copyTextToClipboard } from "@/lib/utils"
 
@@ -131,11 +135,11 @@ interface SelectionActionBubbleProps {
   /** A transcript can stay mounted while its tab is hidden. */
   isVisible?: boolean
   /**
-   * Quote the selection into the conversation composer. Omitted on read-only
-   * surfaces (the sub-agent transcript dialog, task transcripts) — the quote
-   * action then simply isn't offered and only "copy" remains.
+   * Quote/annotate the selection into the conversation composer. Passes the
+   * serializable DOM `anchor` alongside `text` whenever the selection lies
+   * inside a `[data-quote-turn-id]` message turn.
    */
-  onQuote?: (text: string) => void
+  onQuote?: (text: string, anchor?: QuoteSelectionAnchor) => void
   /**
    * Ask a question ABOUT the selection: the "Ask" action swaps the buttons for
    * what this returns — the host's composer, holding the selection — inside
@@ -208,6 +212,9 @@ export function SelectionActionBubble({
   // last measure, since on touch the tap on "Check" drops the selection
   // before its click.
   const checkFromRef = useRef<Element | null>(null)
+  // Serializable turn text anchor for inline quote-comment pins/highlights,
+  // captured during measure() before touch/dismiss drops the DOM Range.
+  const quoteAnchorRef = useRef<QuoteSelectionAnchor | undefined>(undefined)
   // The "ask" composer is open. While it is, the toolbar FREEZES: the selection
   // text is already captured in `state`, and every tracker below stands down.
   // It has to — focusing the composer collapses the page selection, so a live
@@ -258,6 +265,7 @@ export function SelectionActionBubble({
     checkFromRef.current =
       from && from === to && container.contains(from) ? from : null
     const checkable = checkFromRef.current !== null
+    quoteAnchorRef.current = captureQuoteSelectionAnchor(range, container)
 
     const rect = range.getBoundingClientRect()
     const box = container.getBoundingClientRect()
@@ -592,7 +600,9 @@ export function SelectionActionBubble({
   const handleQuote = useCallback(() => {
     const current = stateRef.current
     if (current.kind === "none" || !onQuote) return
-    onQuote(current.text)
+    const anchor = quoteAnchorRef.current
+    if (anchor) onQuote(current.text, anchor)
+    else onQuote(current.text)
     dismiss()
   }, [onQuote, dismiss])
 

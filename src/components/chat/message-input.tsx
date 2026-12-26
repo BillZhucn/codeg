@@ -50,8 +50,10 @@ import {
   formatQuotedBlocksMarkdown,
   normalizeQuotedText,
   prependQuotesToText,
-  splitLeadingQuoteBlocks,
+  splitLeadingQuoteItems,
+  type ParsedLeadingQuoteItem,
 } from "@/lib/message-quote"
+import type { QuoteSelectionAnchor } from "@/lib/selection-quote-anchor"
 import { useWebLinkDown } from "@/hooks/use-web-link"
 import { useShortcutSettings } from "@/hooks/use-shortcut-settings"
 import { imageFilesFromClipboardApi } from "@/lib/clipboard-images"
@@ -115,9 +117,11 @@ import { useMobileUi } from "@/contexts/mobile-ui-context"
 import { useAgentVocabulary } from "@/hooks/use-agent-vocabulary"
 import {
   clearMessageInputDraftV2,
+  draftQuoteEntryToItem,
   loadMessageInputDraftV2,
   saveMessageInputDraftV2,
   setLiveComposerContent,
+  type DraftQuoteEntry,
 } from "@/lib/message-input-draft"
 import { rankByTextMatch } from "@/lib/fuzzy-text-match"
 import {
@@ -194,6 +198,7 @@ import type {
 import { ComposerImageThumbnails } from "@/components/chat/composer/composer-image-thumbnails"
 import {
   ComposerQuoteTiles,
+  type ComposerQuoteCommentsBinding,
   type ComposerQuoteItem,
 } from "@/components/chat/composer/composer-quote-tiles"
 import { useComposerAttachments } from "@/components/chat/composer/use-composer-attachments"
@@ -208,8 +213,41 @@ import { useComposerVoice } from "@/lib/voice/use-composer-voice"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useTabStore } from "@/stores/tab-store"
 
+function quoteItemFromParsed(item: ParsedLeadingQuoteItem): ComposerQuoteItem {
+  return {
+    id: randomUUID(),
+    text: item.text,
+    ...(item.comment ? { comment: item.comment } : {}),
+  }
+}
+
+function quoteItemFromDraftEntry(entry: DraftQuoteEntry): ComposerQuoteItem {
+  const normalized = draftQuoteEntryToItem(entry)
+  return {
+    id: randomUUID(),
+    text: normalized.text,
+    ...(normalized.comment ? { comment: normalized.comment } : {}),
+    ...(normalized.anchor ? { anchor: normalized.anchor } : {}),
+  }
+}
+
+function toDraftQuoteEntries(
+  items: readonly ComposerQuoteItem[]
+): DraftQuoteEntry[] {
+  return items.map((item) => {
+    const comment = item.comment?.trim() ? item.comment : undefined
+    const anchor = item.anchor
+    if (!comment && !anchor) return item.text
+    return {
+      text: item.text,
+      ...(comment ? { comment } : {}),
+      ...(anchor ? { anchor } : {}),
+    }
+  })
+}
+
 function extractQuotesFromBlocks(blocks: PromptInputBlock[]): {
-  quotes: string[]
+  quotes: ParsedLeadingQuoteItem[]
   blocks: PromptInputBlock[]
 } {
   const textIndex = blocks.findIndex((block) => block.type === "text")
@@ -218,15 +256,15 @@ function extractQuotesFromBlocks(blocks: PromptInputBlock[]): {
     PromptInputBlock,
     { type: "text" }
   >
-  const { quotes, body } = splitLeadingQuoteBlocks(firstText.text)
-  if (quotes.length === 0) return { quotes: [], blocks }
+  const { items, body } = splitLeadingQuoteItems(firstText.text)
+  if (items.length === 0) return { quotes: [], blocks }
   const nextBlocks = blocks.slice()
   if (body.trim().length > 0) {
     nextBlocks[textIndex] = { ...firstText, text: body }
   } else {
     nextBlocks.splice(textIndex, 1)
   }
-  return { quotes, blocks: nextBlocks }
+  return { quotes: items, blocks: nextBlocks }
 }
 
 /**
@@ -251,8 +289,12 @@ export type ComposerInjectContent =
       quoteMode?: "replace" | "append"
     }
   | {
-      /** Attach a single transcript selection as a detached Quote Tile. */
+      /** Attach a single transcript selection as a detached Quote Chip. */
       quote: string
+      id?: string
+      comment?: string
+      anchor?: QuoteSelectionAnchor
+      focusComposer?: boolean
     }
   | {
       /**
@@ -384,6 +426,7 @@ interface MessageInputProps {
   getSentHistory?: () => string[]
   injectContent?: ComposerInjectContent | null
   onInjectConsumed?: () => void
+  quoteComments?: ComposerQuoteCommentsBinding | null
   /**
    * The conversation this composer writes to (its database id; `null` for a
    * conversation without a row yet). Set only by the conversation view: it
@@ -630,6 +673,7 @@ export function MessageInput({
   feedbackAddDisabled,
   injectContent,
   onInjectConsumed,
+  quoteComments = null,
   conversationId,
   getSentHistory,
   lazyMountComposer = false,
@@ -725,12 +769,14 @@ export function MessageInput({
   // The editor owns the content now; this mirror of its empty state drives the
   // send button and `hasSendableContent`.
   const [composerEmpty, setComposerEmpty] = useState(true)
-  // Detached Quote Tiles rendered above the editor (serialized to `> ...` on send).
+  // Detached Quote Chips rendered above the editor (serialized to `> ...` + optional `↳ ...` on send).
   const [quotedItems, setQuotedItems] = useState<ComposerQuoteItem[]>([])
   const quotedItemsRef = useRef<ComposerQuoteItem[]>([])
+  const onQuotesChangeRef = useRef(quoteComments?.onQuotesChange)
   useLayoutEffect(() => {
     quotedItemsRef.current = quotedItems
-  }, [quotedItems])
+    onQuotesChangeRef.current = quoteComments?.onQuotesChange
+  }, [quotedItems, quoteComments?.onQuotesChange])
   const updateQuotedItems = useCallback(
     (
       next:
@@ -741,6 +787,7 @@ export function MessageInput({
         typeof next === "function" ? next(quotedItemsRef.current) : next
       quotedItemsRef.current = resolved
       setQuotedItems(resolved)
+      onQuotesChangeRef.current?.(resolved)
     },
     []
   )
@@ -1028,14 +1075,14 @@ export function MessageInput({
   const writeDraftNow = useCallback(() => {
     const ed = editorRef.current
     if (!ed || !effectiveDraftStorageKey || isEditingQueueItem) return
-    const quoteTexts = quotedItemsRef.current.map((item) => item.text)
-    if (ed.isEmpty() && quoteTexts.length === 0) {
+    const draftQuotes = toDraftQuoteEntries(quotedItemsRef.current)
+    if (ed.isEmpty() && draftQuotes.length === 0) {
       clearMessageInputDraftV2(effectiveDraftStorageKey)
     } else {
       saveMessageInputDraftV2(
         effectiveDraftStorageKey,
         stripEmbeddedReferences(ed.getJSON()),
-        quoteTexts
+        draftQuotes
       )
     }
   }, [effectiveDraftStorageKey, isEditingQueueItem])
@@ -1128,12 +1175,10 @@ export function MessageInput({
       ) {
         const editor = ed.getEditor()
         if (editingDraftBlocks && editingDraftBlocks.length > 0 && editor) {
-          // Full fidelity: restore leading quotes as Quote Tiles, then inline
+          // Full fidelity: restore leading quotes as Quote Chips, then inline
           // badges + images from the remaining blocks.
           const extracted = extractQuotesFromBlocks(editingDraftBlocks)
-          updateQuotedItems(
-            extracted.quotes.map((text) => ({ id: randomUUID(), text }))
-          )
+          updateQuotedItems(extracted.quotes.map(quoteItemFromParsed))
           if (extracted.blocks.length > 0) {
             hydrateFromBlocks(
               editor,
@@ -1145,19 +1190,15 @@ export function MessageInput({
             ed.clear()
           }
         } else if (editingDraftText != null) {
-          const extracted = splitLeadingQuoteBlocks(editingDraftText)
-          updateQuotedItems(
-            extracted.quotes.map((text) => ({ id: randomUUID(), text }))
-          )
+          const extracted = splitLeadingQuoteItems(editingDraftText)
+          updateQuotedItems(extracted.items.map(quoteItemFromParsed))
           ed.setText(extracted.body)
         }
       } else if (effectiveDraftStorageKey) {
         const loaded = loadMessageInputDraftV2(effectiveDraftStorageKey)
         if (loaded?.kind === "doc") {
           ed.setDoc(loaded.doc)
-          updateQuotedItems(
-            (loaded.quotes ?? []).map((text) => ({ id: randomUUID(), text }))
-          )
+          updateQuotedItems((loaded.quotes ?? []).map(quoteItemFromDraftEntry))
         } else if (loaded?.kind === "legacyMarkdown") {
           ed.setText(loaded.markdown)
           updateQuotedItems([])
@@ -1232,9 +1273,7 @@ export function MessageInput({
         const editor = handle?.getEditor()
         if (editingDraftBlocks && editingDraftBlocks.length > 0 && editor) {
           const extracted = extractQuotesFromBlocks(editingDraftBlocks)
-          updateQuotedItems(
-            extracted.quotes.map((text) => ({ id: randomUUID(), text }))
-          )
+          updateQuotedItems(extracted.quotes.map(quoteItemFromParsed))
           if (extracted.blocks.length > 0) {
             hydrateFromBlocks(
               editor,
@@ -1246,10 +1285,8 @@ export function MessageInput({
             handle?.clear()
           }
         } else if (editingDraftText != null) {
-          const extracted = splitLeadingQuoteBlocks(editingDraftText)
-          updateQuotedItems(
-            extracted.quotes.map((text) => ({ id: randomUUID(), text }))
-          )
+          const extracted = splitLeadingQuoteItems(editingDraftText)
+          updateQuotedItems(extracted.items.map(quoteItemFromParsed))
           handle?.setText(extracted.body)
         }
         setComposerEmpty(editor ? isComposerEmpty(editor) : true)
@@ -1292,12 +1329,22 @@ export function MessageInput({
       if ("quote" in payload) {
         const normalized = normalizeQuotedText(payload.quote)
         if (normalized) {
+          const comment = payload.comment
+            ? normalizeQuotedText(payload.comment)
+            : ""
           updateQuotedItems((prev) => [
             ...prev,
-            { id: randomUUID(), text: normalized },
+            {
+              id: payload.id ?? randomUUID(),
+              text: normalized,
+              ...(comment ? { comment } : {}),
+              ...(payload.anchor ? { anchor: payload.anchor } : {}),
+            },
           ])
           writeDraftNow()
-          handle?.focusProgrammatic("end")
+          if (payload.focusComposer !== false) {
+            handle?.focusProgrammatic("end")
+          }
         }
       } else if ("handBack" in payload) {
         // Added after whatever the composer holds, never in its place. If the
@@ -1310,7 +1357,7 @@ export function MessageInput({
         if (extracted.quotes.length > 0) {
           updateQuotedItems((prev) => [
             ...prev,
-            ...extracted.quotes.map((text) => ({ id: randomUUID(), text })),
+            ...extracted.quotes.map(quoteItemFromParsed),
           ])
         }
         if (extracted.blocks.length > 0) {
@@ -1470,11 +1517,84 @@ export function MessageInput({
         historyDraftRef.current = null
       }
       updateQuotedItems((prev) => prev.filter((item) => item.id !== id))
-      scheduleDraftSave()
+      writeDraftNow()
       editorRef.current?.focusProgrammatic("end")
     },
-    [updateQuotedItems, scheduleDraftSave]
+    [updateQuotedItems, writeDraftNow]
   )
+  const handleSaveQuoteComment = useCallback(
+    (id: string, rawComment: string, opts?: { focusComposer?: boolean }) => {
+      setFirstSend((prev) => (prev ? null : prev))
+      if (historyIndexRef.current !== null) {
+        historyIndexRef.current = null
+        historyDraftRef.current = null
+      }
+      const normalizedComment = normalizeQuotedText(rawComment)
+      updateQuotedItems((prev) =>
+        prev.map((item) => {
+          if (item.id !== id) return item
+          const next: ComposerQuoteItem = {
+            id: item.id,
+            text: item.text,
+            ...(normalizedComment ? { comment: normalizedComment } : {}),
+            ...(item.anchor ? { anchor: item.anchor } : {}),
+          }
+          return next
+        })
+      )
+      writeDraftNow()
+      if (opts?.focusComposer !== false) {
+        editorRef.current?.focusProgrammatic("end")
+      }
+    },
+    [updateQuotedItems, writeDraftNow]
+  )
+  const handleAddQuoteDirect = useCallback(
+    (item: ComposerQuoteItem, opts?: { focusComposer?: boolean }) => {
+      const normalized = normalizeQuotedText(item.text)
+      if (!normalized) return
+      dropSend()
+      setFirstSend((prev) => (prev ? null : prev))
+      if (historyIndexRef.current !== null) {
+        historyIndexRef.current = null
+        historyDraftRef.current = null
+      }
+      const normalizedComment = item.comment
+        ? normalizeQuotedText(item.comment)
+        : ""
+      updateQuotedItems((prev) => [
+        ...prev,
+        {
+          id: item.id,
+          text: normalized,
+          ...(normalizedComment ? { comment: normalizedComment } : {}),
+          ...(item.anchor ? { anchor: item.anchor } : {}),
+        },
+      ])
+      writeDraftNow()
+      if (opts?.focusComposer !== false) {
+        editorRef.current?.focusProgrammatic("end")
+      }
+    },
+    [dropSend, updateQuotedItems, writeDraftNow]
+  )
+  const onRegisterQuoteActions = quoteComments?.onRegisterActions
+  useLayoutEffect(() => {
+    if (!onRegisterQuoteActions) return
+    onRegisterQuoteActions({
+      addQuote: handleAddQuoteDirect,
+      saveComment: handleSaveQuoteComment,
+      removeQuote: handleRemoveQuote,
+    })
+    return () => {
+      onRegisterQuoteActions(null)
+    }
+  }, [
+    onRegisterQuoteActions,
+    handleAddQuoteDirect,
+    handleSaveQuoteComment,
+    handleRemoveQuote,
+  ])
   const handleComposerChange = useCallback(() => {
     if (firstSend) setFirstSend(null)
     // The history's own writes are not edits. They must not end navigation, and
@@ -1534,10 +1654,8 @@ export function MessageInput({
       }
       applyingHistoryRef.current = true
       if (step.action === "show") {
-        const extracted = splitLeadingQuoteBlocks(step.text ?? "")
-        updateQuotedItems(
-          extracted.quotes.map((text) => ({ id: randomUUID(), text }))
-        )
+        const extracted = splitLeadingQuoteItems(step.text ?? "")
+        updateQuotedItems(extracted.items.map(quoteItemFromParsed))
         editorRef.current?.setText(extracted.body)
       } else {
         const draft = historyDraftRef.current
@@ -2424,8 +2542,11 @@ export function MessageInput({
         return true
       })
     }
-    const quoteTexts = quotedItemsRef.current.map((item) => item.text)
-    if (quoteTexts.length > 0) {
+    const quoteEntries = quotedItemsRef.current.map((item) => ({
+      text: item.text,
+      comment: item.comment,
+    }))
+    if (quoteEntries.length > 0) {
       const firstTextIdx = blocks.findIndex((block) => block.type === "text")
       if (firstTextIdx >= 0) {
         const firstText = blocks[firstTextIdx] as Extract<
@@ -2434,16 +2555,16 @@ export function MessageInput({
         >
         blocks[firstTextIdx] = {
           ...firstText,
-          text: prependQuotesToText(quoteTexts, firstText.text),
+          text: prependQuotesToText(quoteEntries, firstText.text),
         }
       } else {
         blocks.unshift({
           type: "text",
-          text: formatQuotedBlocksMarkdown(quoteTexts),
+          text: formatQuotedBlocksMarkdown(quoteEntries),
         })
       }
     }
-    const displayProse = prependQuotesToText(quoteTexts, rawDisplayProse)
+    const displayProse = prependQuotesToText(quoteEntries, rawDisplayProse)
     if (blocks.length === 0 && attachments.length === 0) return null
 
     // `attachments` holds only images now — files live inline as badges above.
@@ -3312,9 +3433,7 @@ export function MessageInput({
                     !intakePending
                   }
                   onRestore={(editor, quotes) => {
-                    updateQuotedItems(
-                      quotes.map((text) => ({ id: randomUUID(), text }))
-                    )
+                    updateQuotedItems(quotes.map(quoteItemFromDraftEntry))
                     setComposerEmpty(editor.isEmpty())
                   }}
                 />
@@ -3343,10 +3462,22 @@ export function MessageInput({
                 className={COMPOSER_FRAME_PAD}
               >
                 {hasQuotes ? (
-                  <div className="min-w-0" style={{ gridArea: "quote" }}>
+                  <div
+                    className="-mx-2 -mt-2 min-w-0"
+                    style={{ gridArea: "quote" }}
+                  >
                     <ComposerQuoteTiles
                       quotes={quotedItems}
                       onRemove={handleRemoveQuote}
+                      onSaveComment={handleSaveQuoteComment}
+                      activeQuoteId={quoteComments?.activeQuoteId}
+                      hoveredQuoteId={quoteComments?.hoveredQuoteId}
+                      onActiveQuoteChange={quoteComments?.onActiveQuoteChange}
+                      onHoverQuoteChange={quoteComments?.onHoverQuoteChange}
+                      transcriptPopoverOpen={
+                        Boolean(quoteComments?.activeQuoteId) &&
+                        Boolean(quoteComments?.transcriptAnchorVisible)
+                      }
                       disabled={locked}
                     />
                   </div>

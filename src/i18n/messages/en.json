@@ -3982,7 +3982,11 @@
         "removeQuote": "Remove quote",
         "expandQuote": "Expand quote",
         "collapseQuote": "Collapse quote",
-        "quoteLines": "{count} lines"
+        "quoteLines": "{count} lines",
+        "commentPlaceholder": "Add optional comment...",
+        "saveQuoteComment": "Save",
+        "quotePinLabel": "Comment {index}",
+        "moreQuotes": "{count} more"
       },
       "messageQueue": {
         "addToQueue": "Queue message",

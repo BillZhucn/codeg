@@ -3982,7 +3982,11 @@
         "removeQuote": "移除引用",
         "expandQuote": "展開引用",
         "collapseQuote": "收起引用",
-        "quoteLines": "{count} 行"
+        "quoteLines": "{count} 行",
+        "commentPlaceholder": "新增選填評論...",
+        "saveQuoteComment": "儲存",
+        "quotePinLabel": "評論 {index}",
+        "moreQuotes": "另外 {count} 則引用"
       },
       "messageQueue": {
         "addToQueue": "加入佇列",

@@ -353,4 +353,26 @@ describe("per-draft-tab composer drafts", () => {
       doc: DOC,
     })
   })
+
+  it("round-trips structured quote comments and transcript anchors while compacting plain quotes to strings", () => {
+    const anchor = {
+      turnId: "turn-42",
+      startOffset: 5,
+      endOffset: 15,
+      exact: "0123456789",
+      prefix: "abcde",
+    }
+    saveMessageInputDraftV2("k-structured-quotes", DOC, [
+      { text: "plain quote", comment: "   " },
+      { text: "annotated quote", comment: "卸载", anchor },
+    ])
+    expect(loadMessageInputDraftV2("k-structured-quotes")).toEqual({
+      kind: "doc",
+      doc: DOC,
+      quotes: [
+        "plain quote",
+        { text: "annotated quote", comment: "卸载", anchor },
+      ],
+    })
+  })
 })

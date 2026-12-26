@@ -3982,7 +3982,11 @@
         "removeQuote": "引用を削除",
         "expandQuote": "引用を展開",
         "collapseQuote": "引用を折りたたむ",
-        "quoteLines": "{count} 行"
+        "quoteLines": "{count} 行",
+        "commentPlaceholder": "任意のコメントを追加...",
+        "saveQuoteComment": "保存",
+        "quotePinLabel": "コメント {index}",
+        "moreQuotes": "他 {count} 件"
       },
       "messageQueue": {
         "addToQueue": "キューに追加",

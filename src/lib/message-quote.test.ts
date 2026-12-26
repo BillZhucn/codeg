@@ -1,14 +1,17 @@
 import { describe, expect, it } from "vitest"
 
 import {
+  buildQuotedCommentMarkdown,
   buildQuotedMarkdown,
   extractPrimaryUserText,
   formatQuotedBlocksMarkdown,
   normalizeQuotedText,
   parseQuoteBlocks,
   prependQuotesToText,
+  quoteBlocksToPlainText,
   quoteMarkerLength,
   splitLeadingQuoteBlocks,
+  splitLeadingQuoteItems,
 } from "./message-quote"
 
 describe("buildQuotedMarkdown", () => {
@@ -238,6 +241,71 @@ describe("quote tile helpers", () => {
     expect(extractPrimaryUserText("> only quote\n> line 2")).toEqual({
       text: "only quote\nline 2",
       hasQuote: true,
+    })
+    expect(
+      extractPrimaryUserText(
+        "> quoted passage\n↳ 同意保留 fork\n\n> second passage\n↳ 这部分按模块拆"
+      )
+    ).toEqual({
+      text: "同意保留 fork · 这部分按模块拆",
+      hasQuote: true,
+    })
+  })
+
+  it("formats, parses, and round-trips per-quote optional comments cleanly", () => {
+    expect(buildQuotedCommentMarkdown("first line\nsecond line", "卸载")).toBe(
+      "> first line\n> second line\n↳ 卸载"
+    )
+
+    expect(buildQuotedCommentMarkdown("para", "line 1\n\nline 2")).toBe(
+      "> para\n↳ line 1\n↳\n↳ line 2"
+    )
+
+    const markdown = prependQuotesToText(
+      [
+        { text: "fork，也没有充分理由", comment: "同意保留 fork" },
+        { text: "纯引用无评论" },
+        { text: "剩余 86 个冲突", comment: "按模块拆\n\n先做 ACP" },
+      ],
+      "补充正文"
+    )
+
+    expect(markdown).toBe(
+      [
+        "> fork，也没有充分理由\n↳ 同意保留 fork",
+        "> 纯引用无评论",
+        "> 剩余 86 个冲突\n↳ 按模块拆\n↳\n↳ 先做 ACP",
+        "补充正文",
+      ].join("\n\n")
+    )
+
+    const blocks = parseQuoteBlocks(markdown)
+    expect(blocks).toEqual([
+      {
+        kind: "quote",
+        children: [{ kind: "text", text: "fork，也没有充分理由" }],
+        comment: "同意保留 fork",
+      },
+      {
+        kind: "quote",
+        children: [{ kind: "text", text: "纯引用无评论" }],
+      },
+      {
+        kind: "quote",
+        children: [{ kind: "text", text: "剩余 86 个冲突" }],
+        comment: "按模块拆\n\n先做 ACP",
+      },
+      { kind: "text", text: "补充正文" },
+    ])
+    expect(quoteBlocksToPlainText(blocks)).toBe(markdown)
+
+    expect(splitLeadingQuoteItems(markdown)).toEqual({
+      items: [
+        { text: "fork，也没有充分理由", comment: "同意保留 fork" },
+        { text: "纯引用无评论" },
+        { text: "剩余 86 个冲突", comment: "按模块拆\n\n先做 ACP" },
+      ],
+      body: "补充正文",
     })
   })
 })

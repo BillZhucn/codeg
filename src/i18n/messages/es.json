@@ -3982,7 +3982,11 @@
         "removeQuote": "Quitar cita",
         "expandQuote": "Expandir cita",
         "collapseQuote": "Contraer cita",
-        "quoteLines": "{count} líneas"
+        "quoteLines": "{count} líneas",
+        "commentPlaceholder": "Añadir comentario opcional...",
+        "saveQuoteComment": "Guardar",
+        "quotePinLabel": "Comentario {index}",
+        "moreQuotes": "{count} más"
       },
       "messageQueue": {
         "addToQueue": "Agregar a la cola",

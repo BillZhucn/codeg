@@ -1,28 +1,18 @@
 /**
- * Turn a transcript text selection into a Markdown blockquote for the composer.
+ * Turn a transcript text selection (plus an optional bound inline comment) into
+ * Markdown for the composer and sent user bubbles.
  *
  * The composer is a PLAIN-TEXT editor (no blockquote node — see
- * `buildComposerExtensions`), so the quote is literal `> ` markers: what the user
- * sees in the input is exactly what the agent receives, and the transcript
- * renders it back as a blockquote once sent.
- *
- * - CR / CRLF newlines normalize to `\n` (a selection copied out of a code block
- *   can carry either).
- * - Leading and trailing blank lines are dropped — a selection that runs past the
- *   end of a paragraph routinely picks them up, and they'd otherwise become empty
- *   `>` lines around the quote.
- * - Interior blank lines become a bare `>` so the whole selection stays inside
- *   ONE blockquote; a truly empty `` line would terminate it and leave the
- *   remainder as unquoted prose.
- * - Per-line trailing whitespace is dropped so a stray double space can't turn
- *   into a Markdown hard break.
- *
- * Returns "" when the selection has no visible content, so callers can skip the
- * insert entirely. The result carries no trailing newline — separating it from
- * whatever is already in the draft is the caller's decision.
+ * `buildComposerExtensions`), so quotes serialize to literal `> ` markers, and
+ * an optional per-selection comment serializes immediately underneath its
+ * blockquote as `↳ ` lines (`> quote\n↳ comment`). That keeps raw Markdown
+ * clean and unambiguous for both human readers and agents, while round-tripping
+ * losslessly back into paired Quote + Comment items on user bubbles, queue
+ * edits, failed-send hand-backs, and prompt history recall.
  */
+
 /**
- * Normalize a raw transcript text selection for quoting:
+ * Normalize a raw transcript text selection (or inline comment) for quoting:
  * - CR / CRLF newlines normalize to `\n`.
  * - Leading and trailing blank lines are dropped.
  * - Per-line trailing whitespace is dropped so a stray double space can't turn
@@ -55,17 +45,52 @@ export function buildQuotedMarkdown(text: string): string {
     .join("\n")
 }
 
-/** Format multiple quoted passages as consecutive Markdown blockquotes. */
-export function formatQuotedBlocksMarkdown(quotes: readonly string[]): string {
+export type QuoteEntryInput =
+  | string
+  | {
+      text: string
+      comment?: string | null
+    }
+
+/**
+ * Format a single quoted passage and its optional bound inline comment.
+ * When `comment` has visible text, it attaches immediately underneath the
+ * blockquote with `↳ ` prefixes (and bare `↳` on interior blank lines so
+ * multi-paragraph comments stay bound to their quote).
+ */
+export function buildQuotedCommentMarkdown(
+  text: string,
+  comment?: string | null
+): string {
+  const quoted = buildQuotedMarkdown(text)
+  if (!quoted) return ""
+  const normalizedComment = comment ? normalizeQuotedText(comment) : ""
+  if (!normalizedComment) return quoted
+
+  const commentLines = normalizedComment
+    .split("\n")
+    .map((line) => (line === "" ? "↳" : `↳ ${line}`))
+    .join("\n")
+  return `${quoted}\n${commentLines}`
+}
+
+/** Format multiple quoted passages (with optional per-quote comments) as consecutive Markdown blocks. */
+export function formatQuotedBlocksMarkdown(
+  quotes: readonly QuoteEntryInput[]
+): string {
   return quotes
-    .map((quote) => buildQuotedMarkdown(quote))
+    .map((entry) =>
+      typeof entry === "string"
+        ? buildQuotedMarkdown(entry)
+        : buildQuotedCommentMarkdown(entry.text, entry.comment)
+    )
     .filter((block) => block.length > 0)
     .join("\n\n")
 }
 
-/** Prepend quoted passages (as Markdown blockquotes) ahead of a message body. */
+/** Prepend quoted passages (and their optional inline comments) ahead of a message body. */
 export function prependQuotesToText(
-  quotes: readonly string[],
+  quotes: readonly QuoteEntryInput[],
   body: string
 ): string {
   const quoted = formatQuotedBlocksMarkdown(quotes)
@@ -83,6 +108,12 @@ export function prependQuotesToText(
 const QUOTE_MARKER_RE = /^ {0,3}> ?/
 
 /**
+ * Inline comment marker attached directly beneath a blockquote (`↳ ` or bare
+ * `↳` for an interior blank line inside a multi-paragraph comment).
+ */
+const COMMENT_MARKER_RE = /^ {0,3}↳ ?/
+
+/**
  * Length of the blockquote marker starting `line`, or 0 when the line isn't
  * quoted. This is the READ side of the `> ` contract {@link buildQuotedMarkdown}
  * writes, and the ONLY place the marker shape is defined — the composer's
@@ -97,22 +128,26 @@ export function quoteMarkerLength(line: string): number {
   return QUOTE_MARKER_RE.exec(line)?.[0].length ?? 0
 }
 
+export function commentMarkerLength(line: string): number {
+  return COMMENT_MARKER_RE.exec(line)?.[0].length ?? 0
+}
+
 /**
  * A run of a user message's text: literal prose, or a blockquote holding further
- * blocks (so `> > x` nests, which is exactly what quoting an agent message that
- * already contains a quote produces).
+ * blocks (plus an optional bound inline `comment` attached via `↳ `).
  */
 export type QuoteBlock =
   | { kind: "text"; text: string }
-  | { kind: "quote"; children: QuoteBlock[] }
+  | { kind: "quote"; children: QuoteBlock[]; comment?: string }
 
 /**
- * Split plain text into prose runs and blockquote runs.
+ * Split plain text into prose runs and blockquote runs (with optional bound
+ * comments).
  *
- * Deliberately NOT a Markdown parser: only a line-leading `>` means anything
- * here. `#`, `**`, `- `, code fences and everything else stay literal prose,
- * matching the plain-text composer — this exists purely so the `> ` markers the
- * quote action inserts can be painted as a quote rule instead of shown raw.
+ * Deliberately NOT a Markdown parser: only a line-leading `>` (and `↳`
+ * immediately beneath a `>` run) means anything here. `#`, `**`, `- `, code
+ * fences and everything else stay literal prose, matching the plain-text
+ * composer.
  *
  * Strictness beyond CommonMark, on purpose: lazy continuation is not
  * implemented, so an unmarked line always ends the quote. Being conservative
@@ -163,7 +198,30 @@ export function parseQuoteBlocks(text: string): QuoteBlock[] {
       index += 1
       width = index < lines.length ? quoteMarkerLength(lines[index]) : 0
     }
-    blocks.push({ kind: "quote", children: parseQuoteBlocks(inner.join("\n")) })
+
+    // Consume an optional `↳ ` inline comment attached directly underneath the
+    // blockquote (no blank line between `>` and `↳`).
+    const commentLines: string[] = []
+    let cWidth = index < lines.length ? commentMarkerLength(lines[index]) : 0
+    while (cWidth > 0) {
+      commentLines.push(lines[index].slice(cWidth))
+      index += 1
+      cWidth = index < lines.length ? commentMarkerLength(lines[index]) : 0
+    }
+    const comment =
+      commentLines.length > 0
+        ? normalizeQuotedText(commentLines.join("\n"))
+        : ""
+
+    blocks.push(
+      comment
+        ? {
+            kind: "quote",
+            children: parseQuoteBlocks(inner.join("\n")),
+            comment,
+          }
+        : { kind: "quote", children: parseQuoteBlocks(inner.join("\n")) }
+    )
     afterQuote = true
   }
   flushProse(false)
@@ -175,24 +233,33 @@ export function quoteBlocksToPlainText(blocks: readonly QuoteBlock[]): string {
   return blocks
     .map((block) =>
       block.kind === "quote"
-        ? buildQuotedMarkdown(quoteBlocksToPlainText(block.children))
+        ? buildQuotedCommentMarkdown(
+            quoteBlocksToPlainText(block.children),
+            block.comment
+          )
         : block.text
     )
     .join("\n\n")
 }
 
+export interface ParsedLeadingQuoteItem {
+  text: string
+  comment?: string
+}
+
 /**
- * Split consecutive leading Markdown quote blocks off a message so a composer
- * (queue-edit / hand-back) can restore them as Quote Tiles while leaving the
- * user's own reply in the editor. Quotes that appear after prose remain in
- * `body` verbatim.
+ * Split consecutive leading Markdown quote (+ optional `↳ ` comment) blocks off
+ * a message so a composer (queue-edit / hand-back / history recall) can restore
+ * them as quote chips with their bound comments intact, while leaving the
+ * user's supplementary reply in the editor. Quotes that appear after prose
+ * remain in `body` verbatim.
  */
-export function splitLeadingQuoteBlocks(text: string): {
-  quotes: string[]
+export function splitLeadingQuoteItems(text: string): {
+  items: ParsedLeadingQuoteItem[]
   body: string
 } {
   const lines = text.split("\n")
-  const quotes: string[] = []
+  const items: ParsedLeadingQuoteItem[] = []
   let index = 0
 
   while (index < lines.length && quoteMarkerLength(lines[index]) > 0) {
@@ -203,8 +270,27 @@ export function splitLeadingQuoteBlocks(text: string): {
       inner.push(lines[index].slice(marker))
       index += 1
     }
+
+    const commentLines: string[] = []
+    while (index < lines.length) {
+      const cMarker = commentMarkerLength(lines[index])
+      if (cMarker === 0) break
+      commentLines.push(lines[index].slice(cMarker))
+      index += 1
+    }
+
     const normalized = normalizeQuotedText(inner.join("\n"))
-    if (normalized) quotes.push(normalized)
+    const normalizedComment =
+      commentLines.length > 0
+        ? normalizeQuotedText(commentLines.join("\n"))
+        : ""
+    if (normalized) {
+      items.push(
+        normalizedComment
+          ? { text: normalized, comment: normalizedComment }
+          : { text: normalized }
+      )
+    }
 
     // Mirror `parseQuoteBlocks`: consume at most ONE structural blank line
     // after each leading quote block, keeping everything after it verbatim.
@@ -213,13 +299,25 @@ export function splitLeadingQuoteBlocks(text: string): {
     }
   }
 
-  if (quotes.length === 0) return { quotes: [], body: text }
-  return { quotes, body: lines.slice(index).join("\n") }
+  if (items.length === 0) return { items: [], body: text }
+  return { items, body: lines.slice(index).join("\n") }
+}
+
+/**
+ * Backwards-compatible wrapper returning plain quoted texts + trailing body.
+ */
+export function splitLeadingQuoteBlocks(text: string): {
+  quotes: string[]
+  body: string
+} {
+  const { items, body } = splitLeadingQuoteItems(text)
+  return { quotes: items.map((item) => item.text), body }
 }
 
 /**
  * Extract the user's primary reply prose when a message carries blockquote
- * lines, falling back to flattened quote text on quote-only messages.
+ * lines: prefers supplementary body prose first, then inline selection comments
+ * (`↳ ...`), falling back to flattened quote text on pure quote-only messages.
  * Unquoted messages return verbatim with `hasQuote: false`.
  */
 export function extractPrimaryUserText(text: string): {
@@ -239,6 +337,15 @@ export function extractPrimaryUserText(text: string): {
     .filter((part) => part.length > 0)
     .join(" ")
   if (prose) return { text: prose, hasQuote: true }
+
+  const comments = blocks
+    .filter(
+      (block): block is Extract<QuoteBlock, { kind: "quote" }> =>
+        block.kind === "quote" && Boolean(block.comment?.trim())
+    )
+    .map((block) => block.comment!.trim())
+    .join(" · ")
+  if (comments) return { text: comments, hasQuote: true }
 
   const fallback = blocks
     .map((block) =>

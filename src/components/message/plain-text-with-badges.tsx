@@ -113,12 +113,16 @@ function UserMessageQuoteTile({
   const children = block.children.map((child, idx) =>
     renderBlock(child, idx, 1, quoteLabels)
   )
+  const attachedComment = block.comment?.trim() ? block.comment : null
 
-  return (
+  const quoteCard = (
     <div
       data-testid="user-message-quote"
       data-quote-collapsed={collapsible && !expanded ? "true" : undefined}
-      className="my-1.5 rounded-md border-s-2 border-foreground/30 bg-foreground/[0.045] px-2.5 py-1.5 first:mt-0 last:mb-0"
+      className={cn(
+        "rounded-lg border border-foreground/10 border-s-2 border-s-foreground/35 bg-foreground/[0.045] px-2.5 py-1.5",
+        !attachedComment && "my-1.5 first:mt-0 last:mb-0"
+      )}
     >
       {collapsible ? (
         <>
@@ -147,6 +151,23 @@ function UserMessageQuoteTile({
       ) : (
         children
       )}
+    </div>
+  )
+
+  if (!attachedComment) return quoteCard
+
+  return (
+    <div
+      data-testid="user-message-quote-pair"
+      className="my-2 space-y-1.5 first:mt-0 last:mb-0"
+    >
+      {quoteCard}
+      <div
+        data-testid="user-message-quote-comment"
+        className="whitespace-pre-wrap ps-1 text-sm text-foreground"
+      >
+        <TextRun text={attachedComment} />
+      </div>
     </div>
   )
 }

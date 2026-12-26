@@ -34,6 +34,7 @@ import type {
   ComposerInjectContent,
   FirstSendGate,
 } from "@/components/chat/message-input"
+import type { ComposerQuoteCommentsBinding } from "@/components/chat/composer/composer-quote-tiles"
 import { PermissionDialog } from "@/components/chat/permission-dialog"
 import { QuestionDialog } from "@/components/chat/question-dialog"
 import { AskQuestionCard } from "@/components/chat/ask-question-card"
@@ -180,6 +181,7 @@ interface ConversationShellProps {
    *  once the composer has taken it. */
   injectContent?: ComposerInjectContent | null
   onInjectConsumed?: () => void
+  quoteComments?: ComposerQuoteCommentsBinding | null
   /** Pass-through: see `MessageInput.conversationId`. */
   conversationId?: number | null
   /** Live ACP connection id for session-scoped permission approvals. */
@@ -262,6 +264,7 @@ export const ConversationShell = memo(function ConversationShell({
   firstSendState,
   injectContent,
   onInjectConsumed,
+  quoteComments,
   conversationId,
   connectionId,
   resizableWidth = false,
@@ -418,6 +421,7 @@ export const ConversationShell = memo(function ConversationShell({
               feedbackAddDisabled={feedbackAddDisabled}
               injectContent={injectContent}
               onInjectConsumed={onInjectConsumed}
+              quoteComments={quoteComments}
               conversationId={conversationId}
               lazyMountComposer={lazyMountComposer}
             />

@@ -3982,7 +3982,11 @@
         "removeQuote": "Zitat entfernen",
         "expandQuote": "Zitat ausklappen",
         "collapseQuote": "Zitat einklappen",
-        "quoteLines": "{count} Zeilen"
+        "quoteLines": "{count} Zeilen",
+        "commentPlaceholder": "Optionalen Kommentar hinzufügen...",
+        "saveQuoteComment": "Speichern",
+        "quotePinLabel": "Kommentar {index}",
+        "moreQuotes": "{count} weitere"
       },
       "messageQueue": {
         "addToQueue": "Zur Warteschlange",

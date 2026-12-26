@@ -1075,4 +1075,53 @@ describe("checking a selected sentence (10.3)", () => {
     })
     expect(writeText).toHaveBeenCalledWith("全局复标量漂移（$\\alpha^*$ 拟合）")
   })
+
+  it("passes the captured turn selection anchor to onQuote when selecting inside a data-quote-turn-id turn", () => {
+    const onQuote = vi.fn()
+    function TurnHarness() {
+      const ref = useRef<HTMLDivElement>(null)
+      return (
+        <NextIntlClientProvider locale="en" messages={enMessages}>
+          <div ref={ref} data-testid="turn-box">
+            <div data-quote-turn-id="turn-99">
+              <p data-testid="turn-para">
+                Keep this fork and split 86 conflicts
+              </p>
+            </div>
+            <SelectionActionBubble containerRef={ref} onQuote={onQuote} />
+          </div>
+        </NextIntlClientProvider>
+      )
+    }
+
+    render(<TurnHarness />)
+    const paraText = screen.getByTestId("turn-para").firstChild as Text
+    const range = document.createRange()
+    range.setStart(paraText, 5)
+    range.setEnd(paraText, 14)
+    range.getBoundingClientRect = () => SELECTION_RECT
+    const selection = {
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => range,
+      toString: () => "this fork",
+      removeAllRanges,
+    } as unknown as Selection
+    vi.spyOn(window, "getSelection").mockReturnValue(selection)
+
+    selectionChanged()
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Quote" }))
+    })
+
+    expect(onQuote).toHaveBeenCalledWith(
+      "this fork",
+      expect.objectContaining({
+        turnId: "turn-99",
+        startOffset: 5,
+        endOffset: 14,
+        exact: "this fork",
+      })
+    )
+  })
 })

@@ -3982,7 +3982,11 @@
         "removeQuote": "إزالة الاقتباس",
         "expandQuote": "توسيع الاقتباس",
         "collapseQuote": "طي الاقتباس",
-        "quoteLines": "{count} أسطر"
+        "quoteLines": "{count} أسطر",
+        "commentPlaceholder": "إضافة تعليق اختياري...",
+        "saveQuoteComment": "حفظ",
+        "quotePinLabel": "تعليق {index}",
+        "moreQuotes": "{count} أخرى"
       },
       "messageQueue": {
         "addToQueue": "إضافة للقائمة",
