@@ -105,9 +105,14 @@ export function PersonalAgentAuxPanel({
         className="flex h-full min-h-0 flex-col gap-0"
       >
         <AuxHead snapshot={snapshot} inDrawer={inDrawer}>
-          {/* shadcn's own tabs, the width of the panel: a word too long
-              for a narrow one gives way at its end. */}
-          <TabsList aria-label={t("title")} className="w-full">
+          {/* Underline tabs seated on the head's bottom rule — same idiom as
+              the assistant's detail page and other side panels, centred under
+              the avatar when they fit and scrolling sideways if narrow. */}
+          <TabsList
+            variant="line"
+            aria-label={t("title")}
+            className="-mb-px flex h-auto w-fit max-w-full justify-start gap-5 overflow-x-auto p-0 pb-px [scrollbar-width:none] group-data-horizontal/tabs:h-auto @max-[19rem]/aux:gap-3.5"
+          >
             {TABS.map((value) => {
               const label = tabs(value)
               // What waits on the owner is in their activity: counted
@@ -124,13 +129,9 @@ export function PersonalAgentAuxPanel({
                   title={name}
                   aria-label={name}
                   data-pa-aux-tab={value}
-                  // Each as wide as its word, the rest shared: a longer
-                  // word is not cut while the panel has room for it — on
-                  // a narrow panel a size down, so two characters are not
-                  // cut to one.
-                  className="min-w-0 flex-auto px-1.5 @max-[18rem]/aux:px-1 @max-[18rem]/aux:text-[0.8125rem]"
+                  className="h-auto flex-none px-0 pt-1 pb-2.5 text-[0.8125rem] focus-visible:ring-inset group-data-horizontal/tabs:after:-bottom-px"
                 >
-                  <span className="min-w-0 truncate">{label}</span>
+                  <span>{label}</span>
                   {count > 0 ? (
                     <Badge
                       aria-hidden

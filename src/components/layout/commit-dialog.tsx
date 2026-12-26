@@ -204,6 +204,46 @@ function findFirstFile(nodes: TreeNode[]): string | undefined {
   return undefined
 }
 
+function splitRenameEntryPath(
+  entry: GitStatusEntry | undefined,
+  rawFile: string
+): { originalPath: string; modifiedPath: string } {
+  const code = entry?.status.trim().toUpperCase() ?? ""
+  if (code.startsWith("R") || code.startsWith("C")) {
+    const separator = " -> "
+    const sepIndex = rawFile.indexOf(separator)
+    if (sepIndex > 0) {
+      return {
+        originalPath: rawFile.slice(0, sepIndex),
+        modifiedPath: rawFile.slice(sepIndex + separator.length),
+      }
+    }
+  }
+  return { originalPath: rawFile, modifiedPath: rawFile }
+}
+
+async function loadRenamedImageDiffSides(
+  folderPath: string,
+  originalPath: string,
+  modifiedPath: string
+): Promise<ImageDiffSides> {
+  const [origSides, modSides] = await Promise.all([
+    loadImageDiffSides(
+      folderPath,
+      originalPath,
+      { kind: "ref", ref: "HEAD", missingRefIsAbsent: true },
+      { kind: "ref", ref: "HEAD", missingRefIsAbsent: true }
+    ),
+    loadImageDiffSides(
+      folderPath,
+      modifiedPath,
+      { kind: "worktree" },
+      { kind: "worktree" }
+    ),
+  ])
+  return { original: origSides.original, modified: modSides.modified }
+}
+
 function collectDirPaths(entries: GitStatusEntry[]) {
   const paths = new Set<string>()
 
@@ -335,27 +375,38 @@ export function CommitWorkspace({
     async (file: string, allEntries?: GitStatusEntry[]) => {
       if (!folderPath) return
       const requestId = ++diffRequestRef.current
+      const statusSource = allEntries ?? entriesRef.current
+      const statusEntry = statusSource.find((e) => e.file === file)
+      const { originalPath, modifiedPath } = splitRenameEntryPath(
+        statusEntry,
+        file
+      )
       setDiffFile(file)
-      setDiffLanguage(languageFromPath(file))
+      setDiffLanguage(languageFromPath(modifiedPath))
       setLoadingDiff(true)
       setDiffOriginal("")
       setDiffModified("")
       setDiffImage(null)
 
       try {
-        const statusSource = allEntries ?? entriesRef.current
-        const isUntracked =
-          statusSource.find((e) => e.file === file)?.status === UNTRACKED_STATUS
+        const isUntracked = statusEntry?.status === UNTRACKED_STATUS
 
-        if (isBinaryImageFile(file)) {
+        if (isBinaryImageFile(modifiedPath)) {
           // An untracked file has no blob at HEAD either way, so the ref read
           // resolves to "absent" on its own — no need to special-case it.
-          const sides = await loadImageDiffSides(
-            folderPath,
-            file,
-            { kind: "ref", ref: "HEAD", missingRefIsAbsent: true },
-            { kind: "worktree" }
-          )
+          const sides =
+            originalPath === modifiedPath
+              ? await loadImageDiffSides(
+                  folderPath,
+                  modifiedPath,
+                  { kind: "ref", ref: "HEAD", missingRefIsAbsent: true },
+                  { kind: "worktree" }
+                )
+              : await loadRenamedImageDiffSides(
+                  folderPath,
+                  originalPath,
+                  modifiedPath
+                )
           if (diffRequestRef.current !== requestId) return
           setDiffImage({ file, sides })
           return
@@ -364,8 +415,8 @@ export function CommitWorkspace({
         const [originalContent, modifiedContent] = await Promise.all([
           isUntracked
             ? Promise.resolve("")
-            : gitShowFile(folderPath, file).catch(() => ""),
-          readFilePreview(folderPath, file)
+            : gitShowFile(folderPath, originalPath).catch(() => ""),
+          readFilePreview(folderPath, modifiedPath)
             .then((r) => r.content)
             .catch(() => ""),
         ])

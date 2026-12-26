@@ -1,8 +1,10 @@
 import type { ContentBlock, MessageTurn } from "./types"
 import { normalizeToolName } from "./tool-call-normalization"
 import { estimateChangedLineStats } from "./line-change-stats"
+import { extractForgeWatchWakeSummaryLine } from "./forge-watch-wake-envelope"
 import { extractPrimaryUserText } from "./message-quote"
 import { foldReferenceLinks } from "./reference-link"
+import { extractSessionMessageDisplayText } from "./session-message-envelope"
 import { generateUnifiedDiff } from "./unified-diff-generator"
 
 export type FileOperation = "read" | "edit" | "write" | "apply_patch"
@@ -744,7 +746,12 @@ const MAX_USER_MESSAGE_LABEL_CHARS = 300
 function extractUserMessage(turn: MessageTurn): string {
   for (const block of turn.blocks) {
     if (block.type === "text" && block.text) {
-      const primary = extractPrimaryUserText(block.text).text
+      const watchSummary = extractForgeWatchWakeSummaryLine(block.text)
+      const unwrapped =
+        watchSummary ?? extractSessionMessageDisplayText(block.text)
+      const primary = watchSummary
+        ? unwrapped
+        : extractPrimaryUserText(unwrapped).text
       const text = foldReferenceLinks(primary).replace(/\s+/g, " ").trim()
       if (text.length > MAX_USER_MESSAGE_LABEL_CHARS) {
         return `${text.slice(0, MAX_USER_MESSAGE_LABEL_CHARS - 3).trimEnd()}...`

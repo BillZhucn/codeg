@@ -3099,98 +3099,38 @@ pub async fn git_commit_core(
     message: &str,
     files: &[String],
 ) -> Result<GitCommitResult, AppCommandError> {
-    // Find files already staged for deletion — git add would fail on these
-    // because they no longer exist in either the working tree or the index.
-    let staged_deletions: std::collections::HashSet<String> = crate::process::tokio_command("git")
-        .args(["diff", "--cached", "--name-only", "--diff-filter=D", "-z"])
-        .current_dir(path)
-        .output()
-        .await
-        .ok()
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .split('\0')
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .collect()
-        })
-        .unwrap_or_default();
+    let git_dir_path = crate::git_repo::git_dir(path).await?;
+    let commit_mutex = crate::git_repo::per_repo_commit_mutex(&git_dir_path);
+    let _commit_guard = commit_mutex.lock().await;
 
-    // Stage only files that aren't already staged deletions
-    let files_to_add: Vec<_> = files
-        .iter()
-        .filter(|f| !staged_deletions.contains(f.as_str()))
-        .collect();
-
-    let add_specs: Vec<String> = files_to_add
-        .iter()
-        .map(|file| to_git_literal_pathspec(file))
-        .collect();
-    // What the index holds for them before anything is staged here, so a
-    // refused commit can give back exactly what it staged itself.
-    let indexed_before = if add_specs.is_empty() {
-        None
-    } else {
-        index_entries(path, &add_specs).await
-    };
-
-    if !files_to_add.is_empty() {
-        let mut add_args = vec!["add".to_string(), "--".to_string()];
-        add_args.extend(add_specs.iter().cloned());
-
-        let add_output = crate::process::tokio_command("git")
-            .args(&add_args)
-            .current_dir(path)
-            .output()
-            .await
-            .map_err(AppCommandError::io)?;
-
-        if !add_output.status.success() {
-            return Err(git_command_error("add", &add_output.stderr));
-        }
-    }
-
-    // The files that add brought into the index, untracked until now, with
-    // what it staged for each.
-    let added: Option<HashMap<String, String>> = match indexed_before {
-        Some(before) => index_entries(path, &add_specs).await.map(|after| {
-            after
-                .into_iter()
-                .filter(|(file, _)| !before.contains_key(file))
-                .collect()
-        }),
-        None => None,
-    };
-
-    // Resolve commit author from matching account (e.g. GitHub username)
+    // Resolve commit author before snapshotting `HEAD` into the scratch index
+    // so the database lookup does not widen the baseline window.
     let author_override = crate::git_credential::resolve_commit_author(path, conn).await;
 
-    // Commit
-    let mut commit_cmd = crate::process::tokio_command("git");
-    if let Some((ref name, ref email)) = author_override {
-        commit_cmd.args([
-            "-c",
-            &format!("user.name={name}"),
-            "-c",
-            &format!("user.email={email}"),
-        ]);
-    }
-    commit_cmd.args(["commit", "-m", message]).current_dir(path);
-
-    let commit_output = commit_cmd.output().await.map_err(AppCommandError::io)?;
-
-    if !commit_output.status.success() {
-        match added {
-            Some(added) => unstage_added_files(path, &added).await,
-            None if !add_specs.is_empty() => tracing::warn!(target: "codeg_lib::commands::folders", 
-                "[folders] can't tell which new files a refused commit staged in {path}"
-            ),
-            None => {}
+    let mut prepared = crate::git_repo::prepare_selective_commit_index(path, files).await?;
+    if crate::git_repo::verify_selective_commit_baseline(&prepared)
+        .await
+        .is_err()
+    {
+        let rebuilt = crate::git_repo::prepare_selective_commit_index(path, files).await?;
+        if rebuilt.head_symref != prepared.head_symref {
+            return Err(AppCommandError::external_command(
+                "git commit aborted",
+                "Active Git branch changed concurrently while preparing selective commit; please retry",
+            ));
         }
-        return Err(git_command_error("commit", &commit_output.stderr));
+        prepared = rebuilt;
     }
 
-    let committed_files = count_files_in_commit(path, "HEAD")
+    let landed_oid = crate::git_repo::execute_selective_commit_plan(
+        &prepared,
+        path,
+        message,
+        author_override.as_ref(),
+    )
+    .await?;
+
+    let committed_files = count_files_in_commit(path, &landed_oid)
         .await
         .unwrap_or(files.len());
 
@@ -3216,134 +3156,6 @@ pub async fn git_commit_core(
     }
 
     Ok(GitCommitResult { committed_files })
-}
-
-/// The index entries `pathspecs` match, as repository-relative path → staged
-/// object id; `None` when git can't tell.
-async fn index_entries(path: &str, pathspecs: &[String]) -> Option<HashMap<String, String>> {
-    let output = crate::process::tokio_command("git")
-        .args(["ls-files", "--stage", "--full-name", "-z", "--"])
-        .args(pathspecs)
-        .current_dir(path)
-        .output()
-        .await
-        .ok()
-        .filter(|output| output.status.success())?;
-    Some(
-        String::from_utf8_lossy(&output.stdout)
-            .split('\0')
-            .filter_map(|record| {
-                // `<mode> <object> <stage>\t<path>`
-                let (meta, file) = record.split_once('\t')?;
-                let object = meta.split(' ').nth(1)?;
-                Some((file.to_string(), object.to_string()))
-            })
-            .collect(),
-    )
-}
-
-/// After a refused commit (a pre-commit hook, say), take the files its
-/// `git add` brought into the index back out: they were untracked, and left
-/// staged a later commit would take them whatever was picked for it. Only
-/// while the index still holds what that add staged (`added`) and the
-/// working copy still matches it — restaged since (by a hook or an agent) or
-/// edited since, its staged content would be lost, so it stays. `git reset`
-/// puts back what HEAD holds, so a file another commit has taken in since
-/// stays as committed. Best effort: on a failure the index keeps what the
-/// refused commit staged.
-async fn unstage_added_files(path: &str, added: &HashMap<String, String>) {
-    if added.is_empty() {
-        return;
-    }
-    let specs: Vec<String> = added
-        .keys()
-        .map(|file| format!(":(top,literal){file}"))
-        .collect();
-    let (Some(now), Some(edited)) = (
-        index_entries(path, &specs).await,
-        edited_since_staged(path, &specs).await,
-    ) else {
-        tracing::warn!(target: "codeg_lib::commands::folders", "[folders] can't tell what a refused commit left staged in {path}");
-        return;
-    };
-    let ours: Vec<String> = added
-        .iter()
-        .filter(|(file, object)| now.get(*file) == Some(*object) && !edited.contains(*file))
-        .map(|(file, _)| format!(":(top,literal){file}"))
-        .collect();
-    if ours.is_empty() {
-        return;
-    }
-    // `git reset` reads HEAD once: when a commit lands while it runs, reset
-    // again, so whatever that commit took in goes back as committed.
-    let mut head = head_commit(path).await;
-    let mut reset = reset_paths(path, &ours).await;
-    for _ in 0..3 {
-        let landed = head_commit(path).await;
-        if landed == head {
-            break;
-        }
-        head = landed;
-        reset = reset_paths(path, &ours).await;
-    }
-    if !reset {
-        tracing::warn!(target: "codeg_lib::commands::folders", 
-            "[folders] a refused commit left {} new file(s) staged in {path}",
-            ours.len()
-        );
-    }
-}
-
-/// The commit HEAD names; `None` on an unborn branch or when git can't tell.
-async fn head_commit(path: &str) -> Option<String> {
-    let output = crate::process::tokio_command("git")
-        .args(["rev-parse", "-q", "--verify", "HEAD"])
-        .current_dir(path)
-        .output()
-        .await
-        .ok()
-        .filter(|output| output.status.success())?;
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-/// Reset the index entries `pathspecs` match to HEAD's; whether git did.
-async fn reset_paths(path: &str, pathspecs: &[String]) -> bool {
-    crate::process::tokio_command("git")
-        .args(["reset", "-q", "--"])
-        .args(pathspecs)
-        .current_dir(path)
-        .output()
-        .await
-        .is_ok_and(|output| output.status.success())
-}
-
-/// Of the files `pathspecs` match, the ones whose working copy differs from
-/// what is staged, repository-relative; `None` when git can't tell.
-async fn edited_since_staged(path: &str, pathspecs: &[String]) -> Option<HashSet<String>> {
-    let output = crate::process::tokio_command("git")
-        .args([
-            "--no-optional-locks",
-            "-c",
-            "diff.relative=false",
-            "diff",
-            "--no-renames",
-            "--name-only",
-            "-z",
-            "--",
-        ])
-        .args(pathspecs)
-        .current_dir(path)
-        .output()
-        .await
-        .ok()
-        .filter(|output| output.status.success())?;
-    Some(
-        String::from_utf8_lossy(&output.stdout)
-            .split('\0')
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .collect(),
-    )
 }
 
 #[cfg(feature = "tauri-runtime")]
@@ -7537,15 +7349,18 @@ mod tests {
         }
     }
 
-    /// A commit refused after its `git add` gives back the files that add
-    /// brought into the index, so a later commit with another pick can't take
-    /// them. What the index held before stays; so does a new file restaged
-    /// (here by the hook) or edited since, whose staged content would be lost.
+    /// Because `git_commit_core` stages into an isolated `ScratchIndex` rather
+    /// than mutating `.git/index` beforehand, a commit refused by a hook leaves
+    /// the user's real index completely untouched — untracked picks stay
+    /// untracked, unstaged edits stay unstaged, and pre-existing staged files
+    /// stay staged.
     #[tokio::test]
     async fn a_refused_commit_gives_back_the_new_files_it_staged() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
         git_run(root, &["init", "-q", "-b", "main"]);
+        git_run(root, &["config", "core.autocrlf", "false"]);
+        git_run(root, &["config", "commit.gpgsign", "false"]);
         std::fs::write(root.join("tracked.txt"), "one\n").unwrap();
         git_run(root, &["add", "tracked.txt"]);
         git_run(root, &["commit", "-q", "-m", "base"]);
@@ -7569,36 +7384,367 @@ mod tests {
         let refusal = refused_commit(root, &files).await;
         assert!(refusal.contains(HOOK_REFUSAL), "{refusal}");
 
-        let status = git_capture(root, &["status", "--porcelain=v1", "-uall"]);
-        let lines: Vec<&str> = status.lines().collect();
-        assert!(lines.contains(&"?? picked.txt"), "{status}");
-        assert!(lines.contains(&"A  restaged.txt"), "{status}");
-        assert!(lines.contains(&"AM edited.txt"), "{status}");
-        assert!(lines.contains(&"A  staged.txt"), "{status}");
-        // A tracked file is never taken out of the index, only re-staged.
-        assert!(lines.contains(&"M  tracked.txt"), "{status}");
+        let staged_after = git_capture(root, &["diff", "--cached", "--name-only"]);
+        assert_eq!(
+            staged_after, "staged.txt",
+            "only pre-staged files remain staged in the real index"
+        );
+        let unstaged_after = git_capture(root, &["diff", "--name-only"]);
+        assert_eq!(
+            unstaged_after, "tracked.txt",
+            "unstaged tracked edit stays unstaged"
+        );
+        let untracked_after =
+            git_capture(root, &["ls-files", "--others", "--exclude-standard"]);
+        let untracked_set: HashSet<&str> = untracked_after.lines().collect();
+        assert_eq!(
+            untracked_set,
+            HashSet::from([
+                ".test-hooks/pre-commit",
+                "edited.txt",
+                "picked.txt",
+                "restaged.txt",
+            ])
+        );
     }
 
-    /// A file another process committed between the refusal and the clean-up
-    /// stays as committed: what goes back is HEAD's, never a deletion.
+    /// Committing a selected subset of files excludes pre-staged unselected
+    /// files (including partial hunk staging and staged renames/deletions) from
+    /// the commit while preserving their exact staged state in `.git/index`.
     #[tokio::test]
-    async fn giving_back_a_file_committed_meanwhile_leaves_it_committed() {
+    async fn git_commit_core_isolates_selected_files_and_preserves_unselected_staging() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
         git_run(root, &["init", "-q", "-b", "main"]);
-        git_run(root, &["commit", "-q", "--allow-empty", "-m", "base"]);
-        std::fs::write(root.join("f.txt"), "x\n").unwrap();
-        git_run(root, &["add", "f.txt"]);
-        let path = root.to_str().unwrap();
-        let added = index_entries(path, &[to_git_literal_pathspec("f.txt")])
-            .await
-            .expect("index entries");
-        git_run(root, &["commit", "-q", "-m", "another process"]);
+        git_run(root, &["config", "core.autocrlf", "false"]);
+        git_run(root, &["config", "user.name", "t"]);
+        git_run(root, &["config", "user.email", "t@example.com"]);
+        git_run(root, &["config", "commit.gpgsign", "false"]);
 
-        unstage_added_files(path, &added).await;
+        std::fs::write(root.join("picked.txt"), "base\n").unwrap();
+        std::fs::write(root.join("pre_staged.txt"), "base\n").unwrap();
+        std::fs::write(root.join("partial.txt"), "line1\nline2\n").unwrap();
+        std::fs::write(root.join("old_name.txt"), "move me\n").unwrap();
+        std::fs::write(root.join("keep_on_disk.env"), "secret\n").unwrap();
+        git_run(root, &["add", "-A"]);
+        git_run(root, &["commit", "-q", "-m", "base"]);
+
+        // 1. Pre-staged edit that the user unchecks
+        std::fs::write(root.join("pre_staged.txt"), "base\nstaged_only\n").unwrap();
+        git_run(root, &["add", "pre_staged.txt"]);
+
+        // 2. Partial staging (`MM`): v2 in `.git/index`, v3 on disk, unchecked
+        std::fs::write(root.join("partial.txt"), "line1_staged\nline2\n").unwrap();
+        git_run(root, &["add", "partial.txt"]);
+        std::fs::write(
+            root.join("partial.txt"),
+            "line1_staged\nline2_unstaged_worktree\n",
+        )
+        .unwrap();
+
+        // 3. Staged rename that the user unchecks
+        git_run(root, &["mv", "old_name.txt", "new_name.txt"]);
+
+        // 4. `git rm --cached` that the user DOES select (file must stay on disk)
+        git_run(root, &["rm", "--cached", "-q", "keep_on_disk.env"]);
+
+        // 5. Picked tracked edit + picked untracked file
+        std::fs::write(root.join("picked.txt"), "base\npicked_edit\n").unwrap();
+        std::fs::write(root.join("fresh.txt"), "brand_new\n").unwrap();
+
+        let partial_staged_blob_before =
+            git_capture(root, &["show", ":partial.txt"]);
+
+        let db = fresh_in_memory_db().await;
+        let path = root.to_str().unwrap();
+        let res = git_commit_core(
+            &EventEmitter::Noop,
+            None,
+            &db.conn,
+            path,
+            "feat: selective commit",
+            &[
+                "picked.txt".to_string(),
+                "fresh.txt".to_string(),
+                "keep_on_disk.env".to_string(),
+            ],
+        )
+        .await
+        .expect("selective commit");
+        assert_eq!(res.committed_files, 3);
+
+        // Verify HEAD commit contains ONLY the 3 selected paths
+        let committed = git_capture(
+            root,
+            &["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD~1", "HEAD"],
+        );
+        let committed_set: HashSet<&str> = committed.lines().collect();
         assert_eq!(
-            git_capture(root, &["status", "--porcelain=v1", "-uall"]),
-            ""
+            committed_set,
+            HashSet::from(["fresh.txt", "keep_on_disk.env", "picked.txt"])
+        );
+        assert!(
+            root.join("keep_on_disk.env").exists(),
+            "rm --cached file stays on disk"
+        );
+
+        // Verify unselected staged and partially-staged entries in `.git/index`
+        // remained completely intact!
+        let partial_staged_blob_after = git_capture(root, &["show", ":partial.txt"]);
+        assert_eq!(partial_staged_blob_after, partial_staged_blob_before);
+        assert_eq!(
+            std::fs::read_to_string(root.join("partial.txt")).unwrap(),
+            "line1_staged\nline2_unstaged_worktree\n"
+        );
+        let cached_names =
+            git_capture(root, &["diff", "--cached", "--find-renames", "--name-status"]);
+        assert!(cached_names.contains("M\tpre_staged.txt"), "{cached_names}");
+        assert!(cached_names.contains("M\tpartial.txt"), "{cached_names}");
+        assert!(
+            cached_names.contains("old_name.txt\tnew_name.txt"),
+            "{cached_names}"
+        );
+
+        // Now commit the staged rename using `commit-dialog`'s `"old -> new"` format
+        let res_rename = git_commit_core(
+            &EventEmitter::Noop,
+            None,
+            &db.conn,
+            path,
+            "refactor: move file",
+            &["old_name.txt -> new_name.txt".to_string()],
+        )
+        .await
+        .expect("rename commit");
+        assert!(res_rename.committed_files >= 1);
+        let rename_tree = git_capture(
+            root,
+            &[
+                "diff-tree",
+                "--no-commit-id",
+                "--find-renames",
+                "--name-status",
+                "-r",
+                "HEAD~1",
+                "HEAD",
+            ],
+        );
+        assert_eq!(rename_tree, "R100\told_name.txt\tnew_name.txt");
+        let cached_after_rename =
+            git_capture(root, &["diff", "--cached", "--find-renames", "--name-status"]);
+        assert!(
+            !cached_after_rename.contains("new_name.txt"),
+            "{cached_after_rename}"
+        );
+        assert!(
+            cached_after_rename.contains("M\tpre_staged.txt"),
+            "{cached_after_rename}"
+        );
+    }
+
+    /// A succeeding `pre-commit` hook (such as `lint-staged`) sees only the
+    /// selected files via `GIT_INDEX_FILE`, can reformat and `git add` them into
+    /// the commit, and leaves unselected staged files untouched in `.git/index`.
+    #[tokio::test]
+    async fn a_succeeding_pre_commit_hook_formats_selected_file_without_touching_unselected_staging()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        git_run(root, &["init", "-q", "-b", "main"]);
+        git_run(root, &["config", "core.autocrlf", "false"]);
+        git_run(root, &["config", "user.name", "t"]);
+        git_run(root, &["config", "user.email", "t@example.com"]);
+        git_run(root, &["config", "commit.gpgsign", "false"]);
+
+        std::fs::write(root.join("target.txt"), "raw\n").unwrap();
+        std::fs::write(root.join("unselected_staged.txt"), "base\n").unwrap();
+        git_run(root, &["add", "-A"]);
+        git_run(root, &["commit", "-q", "-m", "base"]);
+
+        std::fs::write(root.join("unselected_staged.txt"), "base\nkeep_staged\n").unwrap();
+        git_run(root, &["add", "unselected_staged.txt"]);
+        std::fs::write(root.join("target.txt"), "unformatted\n").unwrap();
+
+        let hooks = root.join(".test-hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-commit");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\nprintf 'formatted\\n' > target.txt\ngit add target.txt\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        git_run(root, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+
+        let db = fresh_in_memory_db().await;
+        git_commit_core(
+            &EventEmitter::Noop,
+            None,
+            &db.conn,
+            root.to_str().unwrap(),
+            "feat: formatted commit",
+            &["target.txt".to_string()],
+        )
+        .await
+        .expect("commit with formatting hook");
+
+        assert_eq!(git_capture(root, &["show", "HEAD:target.txt"]), "formatted");
+        assert_eq!(git_capture(root, &["diff", "--name-only"]), "");
+        assert_eq!(
+            git_capture(root, &["diff", "--cached", "--name-only"]),
+            "unselected_staged.txt"
+        );
+    }
+
+    /// If another process commits `b.txt` after a selective commit plan for
+    /// `a.txt` was prepared (or mid-flight while `pre-commit` runs), executing
+    /// the stale plan must abort rather than parenting the stale tree onto the
+    /// new `HEAD` and silently reverting `b.txt`.
+    #[tokio::test]
+    async fn selective_commit_guards_against_concurrent_head_changes_before_and_during_commit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let path = root.to_str().unwrap();
+        git_run(root, &["init", "-q", "-b", "main"]);
+        git_run(root, &["config", "core.autocrlf", "false"]);
+        git_run(root, &["config", "user.name", "t"]);
+        git_run(root, &["config", "user.email", "t@example.com"]);
+        git_run(root, &["config", "commit.gpgsign", "false"]);
+
+        std::fs::write(root.join("a.txt"), "a1\n").unwrap();
+        std::fs::write(root.join("b.txt"), "b1\n").unwrap();
+        git_run(root, &["add", "-A"]);
+        git_run(root, &["commit", "-q", "-m", "base"]);
+
+        // 1. Prepare a selective plan for `a.txt` at `base`, then advance `HEAD`
+        // externally by committing `b.txt = b2`.
+        std::fs::write(root.join("a.txt"), "a2\n").unwrap();
+        let stale_plan =
+            crate::git_repo::prepare_selective_commit_index(path, &["a.txt".to_string()])
+                .await
+                .expect("prepare plan");
+
+        std::fs::write(root.join("b.txt"), "b2\n").unwrap();
+        git_run(root, &["add", "b.txt"]);
+        git_run(root, &["commit", "-q", "-m", "external b2"]);
+        let b2_head = git_capture(root, &["rev-parse", "HEAD"]);
+
+        let stale_err = crate::git_repo::execute_selective_commit_plan(
+            &stale_plan,
+            path,
+            "feat: stale a",
+            None,
+        )
+        .await
+        .expect_err("stale baseline must be rejected");
+        assert!(
+            stale_err
+                .detail
+                .as_deref()
+                .unwrap_or(&stale_err.message)
+                .contains("HEAD changed concurrently"),
+            "{stale_err:?}"
+        );
+        assert_eq!(git_capture(root, &["rev-parse", "HEAD"]), b2_head);
+        assert_eq!(git_capture(root, &["show", "HEAD:b.txt"]), "b2");
+
+        // 2. Simulate an external commit landing *during* `pre-commit` hook
+        // execution: `git_commit_core` must detect the parent mismatch, CAS-roll
+        // `HEAD` back to the intervening commit `b3`, and preserve `b3`.
+        let hooks = root.join(".race-hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-commit");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\nunset GIT_INDEX_FILE\nprintf 'b3\\n' > b.txt\ngit add b.txt\ngit commit --no-verify -q -m 'concurrent b3'\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        git_run(root, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+
+        let db = fresh_in_memory_db().await;
+        let race_err = git_commit_core(
+            &EventEmitter::Noop,
+            None,
+            &db.conn,
+            path,
+            "feat: raced a2",
+            &["a.txt".to_string()],
+        )
+        .await
+        .expect_err("mid-hook concurrent commit must abort");
+        assert!(
+            race_err
+                .detail
+                .as_deref()
+                .unwrap_or(&race_err.message)
+                .contains("HEAD"),
+            "{race_err:?}"
+        );
+        assert_eq!(git_capture(root, &["show", "HEAD:b.txt"]), "b3");
+        assert_eq!(git_capture(root, &["show", "HEAD:a.txt"]), "a1");
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "a2\n");
+
+        // Remove the racing hook and retry: `a.txt = a2` now lands cleanly on
+        // top of `b3` without reverting `b.txt`.
+        std::fs::remove_file(&hook).unwrap();
+        git_commit_core(
+            &EventEmitter::Noop,
+            None,
+            &db.conn,
+            path,
+            "feat: retry a2",
+            &["a.txt".to_string()],
+        )
+        .await
+        .expect("retry succeeds cleanly on new baseline");
+        assert_eq!(git_capture(root, &["show", "HEAD:a.txt"]), "a2");
+        assert_eq!(git_capture(root, &["show", "HEAD:b.txt"]), "b3");
+
+        // 3. A `post-commit` hook (or external process) that creates another
+        // commit AFTER our selective commit landed must NOT be misidentified as
+        // a pre-commit race or rolled back.
+        std::fs::write(root.join("a.txt"), "a3\n").unwrap();
+        let post_hook = hooks.join("post-commit");
+        std::fs::write(
+            &post_hook,
+            "#!/bin/sh\nunset GIT_INDEX_FILE\ngit reset -q HEAD\nprintf 'b4_from_post_commit\\n' > b.txt\ngit add b.txt\ngit -c core.hooksPath=.no-hooks commit -q -m 'post-commit b4'\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&post_hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::create_dir_all(root.join(".no-hooks")).unwrap();
+
+        let post_res = git_commit_core(
+            &EventEmitter::Noop,
+            None,
+            &db.conn,
+            path,
+            "feat: a3 with post-commit hook",
+            &["a.txt".to_string()],
+        )
+        .await
+        .expect("post-commit follow-up commit must succeed without rollback");
+        assert_eq!(post_res.committed_files, 1);
+        assert_eq!(
+            git_capture(root, &["log", "-2", "--pretty=%s"]),
+            "post-commit b4\nfeat: a3 with post-commit hook"
+        );
+        assert_eq!(git_capture(root, &["show", "HEAD:a.txt"]), "a3");
+        assert_eq!(
+            git_capture(root, &["show", "HEAD:b.txt"]),
+            "b4_from_post_commit"
         );
     }
 
@@ -7610,6 +7756,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
         git_run(root, &["init", "-q", "-b", "main"]);
+        git_run(root, &["config", "commit.gpgsign", "false"]);
         git_run(root, &["commit", "-q", "--allow-empty", "-m", "base"]);
         let folder = root.join("pkg");
         std::fs::create_dir_all(folder.join("src")).unwrap();
