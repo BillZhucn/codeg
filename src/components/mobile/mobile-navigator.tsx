@@ -12,6 +12,7 @@ import {
   type ReactNode,
 } from "react"
 
+import { useOptionalWorkspaceActions } from "@/contexts/workspace-context"
 import {
   backDismissLayerOpen,
   leftoverBackDismissEntries,
@@ -161,13 +162,22 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
       lastViews.current.set(ownerTabOf(view), view)
   }, [location])
 
-  const push = useCallback((view: MobileView) => {
-    const now = currentLocation()
-    const next = { tab: now.tab, view }
-    // The row of what is shown, tapped again: no entry that shows the same.
-    if (sameMobileLocation(next, now)) return
-    go(next, "push")
-  }, [])
+  const activateConversationPane =
+    useOptionalWorkspaceActions()?.activateConversationPane
+  const push = useCallback(
+    (view: MobileView) => {
+      const now = currentLocation()
+      const next = { tab: now.tab, view }
+      // The row of what is shown, tapped again: no entry that shows the same,
+      // but a file viewer covering that screen gives way to what was tapped.
+      if (sameMobileLocation(next, now)) {
+        activateConversationPane?.()
+        return
+      }
+      go(next, "push")
+    },
+    [activateConversationPane]
+  )
   const replace = useCallback((view: MobileView | null) => {
     go({ tab: currentLocation().tab, view }, "replace")
   }, [])

@@ -2,6 +2,7 @@ import { act, renderHook } from "@testing-library/react"
 import type { ReactNode } from "react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
+import * as workspaceContext from "@/contexts/workspace-context"
 import { useHistoryBackDismiss } from "@/hooks/use-history-back-dismiss"
 import {
   resetAppWorkspaceStore,
@@ -295,5 +296,26 @@ describe("useMobileNavigator, side by side", () => {
     act(() => result.current.switchTab("settings"))
     act(() => result.current.switchTab("conversations"))
     expect(address()).toBe("/mobile?tab=conversations")
+  })
+
+  it("reveals the conversation pane when the row already shown is tapped again", () => {
+    const activateConversationPane = vi.fn()
+    const spy = vi
+      .spyOn(workspaceContext, "useOptionalWorkspaceActions")
+      .mockReturnValue({
+        activateConversationPane,
+      } as unknown as workspaceContext.WorkspaceActionsValue)
+    try {
+      const { result } = renderHook(useMobileNavigator, {
+        wrapper: laidOut("split"),
+      })
+      act(() => result.current.push({ v: "conv", id: 7 }))
+      expect(activateConversationPane).not.toHaveBeenCalled()
+      act(() => result.current.push({ v: "conv", id: 7 }))
+      expect(address()).toBe("/mobile?tab=conversations&v=conv&id=7")
+      expect(activateConversationPane).toHaveBeenCalledTimes(1)
+    } finally {
+      spy.mockRestore()
+    }
   })
 })

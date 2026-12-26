@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useRef } from "react"
+import { useEffect, useState } from "react"
 
 import { FileWorkspaceHeader } from "@/components/files/file-workspace-header"
 import { FileWorkspacePanel } from "@/components/files/file-workspace-panel"
@@ -27,19 +27,28 @@ export function useMobileFileViewerOpen(
 ): boolean {
   const { mode, activePane } = useWorkspaceView()
   const { activateConversationPane } = useWorkspaceActions()
-  const open = enabled && mode === "fusion" && activePane === "files"
+  const [settledPlace, setSettledPlace] = useState(place)
+  const open =
+    enabled &&
+    settledPlace === place &&
+    mode === "fusion" &&
+    activePane === "files"
   useHistoryBackDismiss(open, activateConversationPane)
+  // A tab root opens no files: disarm any background `activePane === "files"`
+  // (e.g. an office auto-preview while on the conversation list) at once so
+  // entering a conversation never inherits an armed file viewer.
+  useEffect(() => {
+    if (!enabled && activePane === "files") activateConversationPane()
+  }, [enabled, activePane, activateConversationPane])
   // Another place on the address (a row beside the list, a tab on the
   // rail) with a file up: the file goes — it was the last screen's. The
   // entry it held is left for back to step over.
-  const lastPlace = useRef(place)
   useEffect(() => {
-    if (lastPlace.current === place) return
-    lastPlace.current = place
+    if (settledPlace === place) return
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- holds open=false across the place transition render until activateConversationPane commits
+    setSettledPlace(place)
     if (activePane === "files") activateConversationPane()
-    // On a move of the address only.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [place])
+  }, [place, settledPlace, activePane, activateConversationPane])
   return open
 }
 
