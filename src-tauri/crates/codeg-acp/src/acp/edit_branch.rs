@@ -25,6 +25,8 @@ pub struct BranchEditTarget {
     #[serde(default)]
     pub user_index: Option<usize>,
     pub text: String,
+    #[serde(default)]
+    pub restore_files: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -259,6 +261,7 @@ mod tests {
                 agent_message_id: None,
                 user_index: None,
                 text: "hello   world\n".into(),
+                restore_files: false,
             },
             AgentType::ClaudeCode,
             None,
@@ -289,6 +292,7 @@ mod tests {
                 agent_message_id: None,
                 user_index: None,
                 text: "q2".into(),
+                restore_files: false,
             },
             AgentType::Antigravity,
             Some("1.5.32"),
@@ -320,6 +324,7 @@ mod tests {
                 agent_message_id: None,
                 user_index: None,
                 text: "q2".into(),
+                restore_files: false,
             },
             AgentType::Antigravity,
             Some("1.5.32"),
@@ -342,6 +347,7 @@ mod tests {
                 agent_message_id: Some("u1".into()),
                 user_index: None,
                 text: "different".into(),
+                restore_files: false,
             },
             AgentType::ClaudeCode,
             None,
@@ -367,6 +373,7 @@ mod tests {
                 agent_message_id: None,
                 user_index: Some(0),
                 text: "q1".into(),
+                restore_files: false,
             },
             AgentType::Antigravity,
             Some("1.5.32"),
@@ -388,6 +395,7 @@ mod tests {
                 agent_message_id: None,
                 user_index: Some(1),
                 text: "q2".into(),
+                restore_files: false,
             },
             AgentType::Antigravity,
             Some("1.5.32"),
@@ -414,6 +422,7 @@ mod tests {
                 agent_message_id: None,
                 user_index: Some(0),
                 text: "q2".into(),
+                restore_files: false,
             },
             AgentType::Antigravity,
             Some("1.5.32"),

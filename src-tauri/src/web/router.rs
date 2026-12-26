@@ -472,6 +472,10 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             "/get_conversation_handoffs",
             post(handlers::conversations::get_conversation_handoffs),
         )
+        .route(
+            "/preview_worktree_checkpoint_restore",
+            post(handlers::conversations::preview_worktree_checkpoint_restore),
+        )
         // ─── Folders ───
         .route(
             "/load_folder_history",

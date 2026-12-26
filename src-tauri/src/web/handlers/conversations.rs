@@ -741,3 +741,26 @@ pub async fn get_conversation_handoffs(
     .await?;
     Ok(Json(trail))
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewWorktreeCheckpointRestoreParams {
+    pub input: crate::commands::worktree_checkpoints::PreviewWorktreeCheckpointRestoreInput,
+}
+
+pub async fn preview_worktree_checkpoint_restore(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<PreviewWorktreeCheckpointRestoreParams>,
+) -> Result<
+    Json<crate::worktree_checkpoint::WorktreeCheckpointRestorePreview>,
+    AppCommandError,
+> {
+    let preview =
+        crate::commands::worktree_checkpoints::preview_worktree_checkpoint_restore_core(
+            &state.db.conn,
+            &state.connection_manager,
+            params.input,
+        )
+        .await?;
+    Ok(Json(preview))
+}

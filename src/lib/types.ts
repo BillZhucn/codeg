@@ -7573,6 +7573,7 @@ export interface PromptBranchEditTarget {
   agentMessageId?: string | null
   userIndex?: number | null
   text: string
+  restoreFiles?: boolean
 }
 
 export interface BranchVersionOption {

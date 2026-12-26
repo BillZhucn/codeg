@@ -2716,7 +2716,11 @@ export const ConversationTabView = memo(function ConversationTabView({
   )
 
   const handleEditUserTurn = useCallback(
-    async (turnId: string, text: string): Promise<boolean> => {
+    async (
+      turnId: string,
+      text: string,
+      options?: { restoreFiles?: boolean }
+    ): Promise<boolean> => {
       const connectionId = conn.connectionId
       if (!connectionId || connStatusRef.current !== "connected") return false
       // The same readiness the send itself gates on (a connection still in
@@ -2810,6 +2814,7 @@ export const ConversationTabView = memo(function ConversationTabView({
                 agentMessageId: target.agent_message_id ?? null,
                 userIndex: turnsOffset === 0 ? userIndex : null,
                 text: originalText,
+                ...(options?.restoreFiles ? { restoreFiles: true } : {}),
               },
               onRewindRefused: (reason) => {
                 result.outcome = "refused"
@@ -2900,7 +2905,11 @@ export const ConversationTabView = memo(function ConversationTabView({
               // Not behind anything typed while this was on its way.
               fromQueueFlush: true,
               clientMessageId,
-              rewind: { agentMessageId, text: originalText },
+              rewind: {
+                agentMessageId,
+                text: originalText,
+                ...(options?.restoreFiles ? { restoreFiles: true } : {}),
+              },
               onRewindRefused: (reason) => {
                 result.outcome = "refused"
                 result.reason = reason

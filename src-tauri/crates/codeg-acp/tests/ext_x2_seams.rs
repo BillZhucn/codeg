@@ -445,6 +445,7 @@ async fn admission_runs_before_any_state_change() {
             codeg_acp::acp::rewind::RewindTarget {
                 agent_message_id: "u1".into(),
                 text: "original".into(),
+                restore_files: false,
             },
         )
         .await
@@ -1616,6 +1617,7 @@ async fn admission_edited_resend_is_admitted_before_the_rewind() {
                 codeg_acp::acp::rewind::RewindTarget {
                     agent_message_id: "u1".into(),
                     text: "original".into(),
+                    restore_files: false,
                 },
             )
             .await

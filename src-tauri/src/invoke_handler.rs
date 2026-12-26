@@ -183,6 +183,7 @@ mod group_02 {
         crate::commands::portable_handoff::preview_conversation_handoff,
         crate::commands::portable_handoff::create_conversation_handoff,
         crate::commands::portable_handoff::get_conversation_handoffs,
+        crate::commands::worktree_checkpoints::preview_worktree_checkpoint_restore,
         crate::commands::assistants::assistant_list,
     }
 }

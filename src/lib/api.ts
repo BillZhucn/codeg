@@ -494,6 +494,7 @@ export type {
 export interface PromptRewindTarget {
   agentMessageId: string
   text: string
+  restoreFiles?: boolean
 }
 
 /**
@@ -5122,6 +5123,12 @@ export {
   type CreateConversationHandoffResult,
   type PortableHandoffPreview,
 } from "@/lib/portable-handoff-api"
+
+export {
+  previewWorktreeCheckpointRestore,
+  type PreviewWorktreeCheckpointRestoreInput,
+  type WorktreeCheckpointRestorePreview,
+} from "@/lib/worktree-checkpoints-api"
 
 /** What {@link createAskConversation} created, and where. */
 export interface CreateAskConversationResult {
