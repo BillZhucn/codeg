@@ -50,4 +50,23 @@ describe("Tabs", () => {
       expect(screen.getByRole("tab", { name: "Two" })).toHaveFocus()
     )
   })
+
+  it("pairs concentric capsule radius on triggers with line/vertical overrides", () => {
+    render(
+      <Tabs defaultValue="one">
+        <TabsList variant="line">
+          <TabsTrigger value="one">One</TabsTrigger>
+          <TabsTrigger value="two">Two</TabsTrigger>
+        </TabsList>
+      </Tabs>
+    )
+    const list = screen.getByRole("tablist")
+    const trigger = screen.getByRole("tab", { name: "One" })
+    expect(list).toHaveAttribute("data-variant", "line")
+    expect(trigger.className).toMatch(/\brounded-4xl\b/)
+    expect(trigger.className).toContain("group-data-vertical/tabs:rounded-xl")
+    expect(trigger.className).toContain(
+      "group-data-[variant=line]/tabs-list:rounded-none"
+    )
+  })
 })
