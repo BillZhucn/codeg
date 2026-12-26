@@ -242,10 +242,8 @@ fn has_intermediate_symlink_ancestor(wt_root: &Path, rel: &str) -> bool {
             return true;
         };
         cursor.push(seg);
-        if let Ok(meta) = fs::symlink_metadata(&cursor) {
-            if meta.file_type().is_symlink() {
-                return true;
-            }
+        if fs::symlink_metadata(&cursor).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return true;
         }
     }
     false
@@ -468,11 +466,7 @@ async fn refresh_capture_index_to_tree(
     let freshly_seeded = !index_path.exists();
     if freshly_seeded {
         let real_index = git_dir_path.join("index");
-        if real_index.exists() {
-            if copy_index_preserving_mtime(&real_index, index_path).is_err() {
-                seed_index_clean_from_head(wt_root, index_path, head_oid.as_deref()).await?;
-            }
-        } else {
+        if !real_index.exists() || copy_index_preserving_mtime(&real_index, index_path).is_err() {
             seed_index_clean_from_head(wt_root, index_path, head_oid.as_deref()).await?;
         }
     }
@@ -1135,20 +1129,20 @@ pub async fn cleanup_conversation_checkpoints(
     remove_index_and_lock(&capture_index_path(&git_dir_path, conversation_id));
 
     let prefix = checkpoint_ref_prefix(conversation_id);
-    if let Ok(out) = run_git_raw(
+    let listed = run_git_raw(
         &wt_root,
         &["for-each-ref", "--format=%(refname)", &prefix],
     )
     .await
-    {
-        if out.status.success() {
-            for ref_name in String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let _ = run_git_raw(&wt_root, &["update-ref", "-d", ref_name]).await;
-            }
+    .ok()
+    .filter(|out| out.status.success());
+    if let Some(out) = listed {
+        for ref_name in String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = run_git_raw(&wt_root, &["update-ref", "-d", ref_name]).await;
         }
     }
 }
@@ -1208,19 +1202,19 @@ mod tests {
         let (_tmp, main_dir, _wt_dir) = setup_main_and_linked_worktree().await;
         let db = fresh_in_memory_db().await;
         let main_str = main_dir.to_string_lossy().to_string();
-        let folder = seed_folder(&db, &main_str).await;
-        let conv = seed_conversation(&db, folder.id, AgentType::Codex).await;
+        let folder_id = seed_folder(&db, &main_str).await;
+        let conv_id = seed_conversation(&db, folder_id, AgentType::Codex).await;
 
         let captured =
-            capture_pre_turn_checkpoint(&db.conn, conv.id, Some("s1"), 0, &main_str)
+            capture_pre_turn_checkpoint(&db.conn, conv_id, Some("s1"), 0, &main_str)
                 .await
                 .expect("main repo no-op");
         assert!(captured.is_none());
 
         let preview = preview_checkpoint_restore(
             &db.conn,
-            conv.id,
-            folder.id,
+            conv_id,
+            folder_id,
             &main_str,
             Some("s1"),
             0,
@@ -1233,7 +1227,7 @@ mod tests {
         assert_eq!(preview.reason.as_deref(), Some("not_linked_worktree"));
         assert!(!main_dir
             .join(".git")
-            .join(format!("codeg-checkpoint-index-{}", conv.id))
+            .join(format!("codeg-checkpoint-index-{conv_id}"))
             .exists());
     }
 
@@ -1242,8 +1236,8 @@ mod tests {
         let (_tmp, _main_dir, wt_dir) = setup_main_and_linked_worktree().await;
         let db = fresh_in_memory_db().await;
         let wt_str = wt_dir.to_string_lossy().to_string();
-        let folder = seed_folder(&db, &wt_str).await;
-        let conv = seed_conversation(&db, folder.id, AgentType::Codex).await;
+        let folder_id = seed_folder(&db, &wt_str).await;
+        let conv_id = seed_conversation(&db, folder_id, AgentType::Codex).await;
 
         // Turn 0 modifies lib.rs and adds an untracked note (plus bracket path) before Turn 1 starts.
         fs::write(wt_dir.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").expect("turn 0 edit");
@@ -1262,7 +1256,7 @@ mod tests {
         .expect("write ignored cache");
 
         // Capture Turn 1 pre-turn baseline.
-        let t1_pre = capture_pre_turn_checkpoint(&db.conn, conv.id, Some("sess-a"), 1, &wt_str)
+        let t1_pre = capture_pre_turn_checkpoint(&db.conn, conv_id, Some("sess-a"), 1, &wt_str)
             .await
             .expect("capture t1")
             .expect("linked worktree");
@@ -1288,7 +1282,7 @@ mod tests {
         )
         .expect("update ignored cache");
 
-        capture_post_turn_checkpoint(&db.conn, conv.id, Some("sess-a"), &wt_str)
+        capture_post_turn_checkpoint(&db.conn, conv_id, Some("sess-a"), &wt_str)
             .await
             .expect("post turn")
             .expect("post tree");
@@ -1296,8 +1290,8 @@ mod tests {
         // Preview restore to Turn 1 pre-turn baseline.
         let preview = preview_checkpoint_restore(
             &db.conn,
-            conv.id,
-            folder.id,
+            conv_id,
+            folder_id,
             &wt_str,
             Some("sess-a"),
             1,
@@ -1316,8 +1310,8 @@ mod tests {
         fs::write(wt_dir.join("manual.txt"), "user scratch\n").expect("manual edit");
         let preview_dirty = preview_checkpoint_restore(
             &db.conn,
-            conv.id,
-            folder.id,
+            conv_id,
+            folder_id,
             &wt_str,
             Some("sess-a"),
             1,
@@ -1331,8 +1325,8 @@ mod tests {
         // Shared worktree refuses preview.
         let shared = preview_checkpoint_restore(
             &db.conn,
-            conv.id,
-            folder.id,
+            conv_id,
+            folder_id,
             &wt_str,
             Some("sess-a"),
             1,
@@ -1344,7 +1338,7 @@ mod tests {
         assert_eq!(shared.reason.as_deref(), Some("shared_worktree"));
 
         // Execute restore onto branched session `sess-b`.
-        let prepared = prepare_checkpoint_restore(&db.conn, conv.id, Some("sess-a"), 1, &wt_str)
+        let prepared = prepare_checkpoint_restore(&db.conn, conv_id, Some("sess-a"), 1, &wt_str)
             .await
             .expect("prepare");
         execute_checkpoint_restore(&db.conn, &prepared, Some("sess-b"))
@@ -1377,7 +1371,7 @@ mod tests {
             "module.exports = 99;\n"
         );
         // Safety backup ref exists and points to pre-restore state containing `manual.txt`.
-        let safety_ref = checkpoint_ref_name(conv.id, SAFETY_REF_SLUG);
+        let safety_ref = checkpoint_ref_name(conv_id, SAFETY_REF_SLUG);
         let safety_manual = run_git_trimmed_ok(
             &wt_str,
             &["show", &format!("{safety_ref}:manual.txt")],
@@ -1387,9 +1381,9 @@ mod tests {
         assert_eq!(safety_manual, "user scratch");
 
         // Cleanup removes metadata, capture index, and all refs/codeg/checkpoints/<conv_id>/* refs.
-        cleanup_conversation_checkpoints(&db.conn, conv.id, Some(&wt_str)).await;
+        cleanup_conversation_checkpoints(&db.conn, conv_id, Some(&wt_str)).await;
         assert!(
-            conversation_checkpoint_service::load_store(&db.conn, conv.id)
+            conversation_checkpoint_service::load_store(&db.conn, conv_id)
                 .await
                 .expect("load after cleanup")
                 .is_none()
@@ -1399,7 +1393,7 @@ mod tests {
             &[
                 "for-each-ref",
                 "--format=%(refname)",
-                &checkpoint_ref_prefix(conv.id),
+                &checkpoint_ref_prefix(conv_id),
             ],
         )
         .await;

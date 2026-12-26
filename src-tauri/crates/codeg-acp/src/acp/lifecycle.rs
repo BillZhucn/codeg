@@ -502,8 +502,8 @@ pub async fn handle_event(
                 write_turn_status(db_conn, &state_arc, &emitter, cid, stop_reason).await?;
             }
 
-            if *origin == TurnCompletionOrigin::Prompt {
-                if let Some((_, wt_path, false)) = manager
+            let post_turn_wt = if *origin == TurnCompletionOrigin::Prompt {
+                manager
                     .resolve_conversation_worktree_context(
                         db_conn,
                         Some(&envelope.connection_id),
@@ -511,22 +511,24 @@ pub async fn handle_event(
                         working_dir.as_deref(),
                     )
                     .await
+            } else {
+                None
+            };
+            if let Some((_, wt_path, false)) = post_turn_wt {
+                if let Err(e) = crate::worktree_checkpoint::capture_post_turn_checkpoint(
+                    db_conn,
+                    cid,
+                    external_id.as_deref(),
+                    &wt_path,
+                )
+                .await
                 {
-                    if let Err(e) = crate::worktree_checkpoint::capture_post_turn_checkpoint(
-                        db_conn,
-                        cid,
-                        external_id.as_deref(),
-                        &wt_path,
-                    )
-                    .await
-                    {
-                        tracing::warn!(
-                            target: "codeg_lib::acp::lifecycle",
-                            conversation_id = cid,
-                            error = %e,
-                            "[lifecycle] post-turn worktree checkpoint capture failed"
-                        );
-                    }
+                    tracing::warn!(
+                        target: "codeg_lib::acp::lifecycle",
+                        conversation_id = cid,
+                        error = %e,
+                        "[lifecycle] post-turn worktree checkpoint capture failed"
+                    );
                 }
             }
 

@@ -4022,53 +4022,54 @@ impl ConnectionManager {
                     inj.broker.invalidate_completed_for_child(cid).await;
                 }
             }
-            if delegation.is_none() && rewind.is_none() {
-                if let Some((_, wt_path, false)) = self
-                    .resolve_conversation_worktree_context(
-                        &db.conn,
-                        Some(conn_id),
-                        cid,
-                        launch_dir.as_deref(),
+            let pre_turn_wt = if delegation.is_none() && rewind.is_none() {
+                self.resolve_conversation_worktree_context(
+                    &db.conn,
+                    Some(conn_id),
+                    cid,
+                    launch_dir.as_deref(),
+                )
+                .await
+            } else {
+                None
+            };
+            if let Some((_, wt_path, false)) = pre_turn_wt {
+                let user_index = if !already_linked && conversation_id.is_none() {
+                    0usize
+                } else {
+                    Box::pin(
+                        crate::commands::conversation_ops::get_folder_conversation_with_text(
+                            &db.conn,
+                            cid,
+                            crate::parsers::codex::CodexText::Display,
+                        ),
                     )
                     .await
+                    .map(|(d, _)| {
+                        d.turns
+                            .iter()
+                            .filter(|t| matches!(t.role, crate::models::message::TurnRole::User))
+                            .count()
+                    })
+                    .unwrap_or(0)
+                };
+                let current_ext = state_arc.read().await.external_id.clone();
+                if let Err(e) = crate::worktree_checkpoint::capture_pre_turn_checkpoint(
+                    &db.conn,
+                    cid,
+                    current_ext.as_deref(),
+                    user_index,
+                    &wt_path,
+                )
+                .await
                 {
-                    let user_index = if !already_linked && conversation_id.is_none() {
-                        0usize
-                    } else {
-                        Box::pin(
-                            crate::commands::conversation_ops::get_folder_conversation_with_text(
-                                &db.conn,
-                                cid,
-                                crate::parsers::codex::CodexText::Display,
-                            ),
-                        )
-                        .await
-                        .map(|(d, _)| {
-                            d.turns
-                                .iter()
-                                .filter(|t| matches!(t.role, crate::models::message::TurnRole::User))
-                                .count()
-                        })
-                        .unwrap_or(0)
-                    };
-                    let current_ext = state_arc.read().await.external_id.clone();
-                    if let Err(e) = crate::worktree_checkpoint::capture_pre_turn_checkpoint(
-                        &db.conn,
-                        cid,
-                        current_ext.as_deref(),
+                    tracing::warn!(
+                        target: "codeg_lib::acp::manager",
+                        conversation_id = cid,
                         user_index,
-                        &wt_path,
-                    )
-                    .await
-                    {
-                        tracing::warn!(
-                            target: "codeg_lib::acp::manager",
-                            conversation_id = cid,
-                            user_index,
-                            error = %e,
-                            "[manager] pre-turn worktree checkpoint capture failed"
-                        );
-                    }
+                        error = %e,
+                        "[manager] pre-turn worktree checkpoint capture failed"
+                    );
                 }
             }
         }
@@ -9964,7 +9965,7 @@ impl ConnectionManager {
         db_conn: &DatabaseConnection,
         exclude_conn_id: Option<&str>,
         conversation_id: i32,
-        fallback_dir: Option<&str>,
+        fallback_dir: Option<&std::path::Path>,
     ) -> Option<(i32, String, bool)> {
         let row = conversation_service::get_by_id(db_conn, conversation_id)
             .await
@@ -9980,8 +9981,8 @@ impl ConnectionManager {
         .ok()
         .flatten()
         {
-            Some(f) if f.kind != crate::models::FolderKind::Chat => f.path,
-            _ => fallback_dir?.to_string(),
+            Some(f) if f.kind != crate::db::entities::folder::FolderKind::Chat => f.path,
+            _ => fallback_dir?.to_str()?.to_string(),
         };
         if !crate::worktree_checkpoint::is_linked_worktree_dir(std::path::Path::new(&folder_path)) {
             return None;

@@ -323,10 +323,8 @@ pub fn resolve_pre_turn_checkpoint<'a>(
                     // `0..k` from its parent (and if `node` itself lacks a
                     // direct checkpoint at `k`, its parent's pre-turn `k`
                     // snapshot is the baseline before `k` first ran).
-                    if let Some(fork_u) = node.fork_user_index {
-                        if user_index > fork_u {
-                            break;
-                        }
+                    if node.fork_user_index.is_some_and(|fork_u| user_index > fork_u) {
+                        break;
                     }
                     let Some(parent) = tree.nodes.iter().find(|n| n.id == parent_id) else {
                         break;
@@ -396,27 +394,27 @@ mod tests {
     #[tokio::test]
     async fn upsert_bind_pending_and_cap_eviction_roundtrip() {
         let db = fresh_in_memory_db().await;
-        let folder = seed_folder(&db, "/tmp/wt").await;
-        let conv = seed_conversation(&db, folder.id, AgentType::Codex).await;
+        let folder_id = seed_folder(&db, "/tmp/wt").await;
+        let conv_id = seed_conversation(&db, folder_id, AgentType::Codex).await;
 
-        let id0 = peek_next_checkpoint_id(&db.conn, conv.id)
+        let id0 = peek_next_checkpoint_id(&db.conn, conv_id)
             .await
             .expect("peek 1");
         assert_eq!(id0, "cp-1");
         let evicted = upsert_pre_turn_checkpoint(
-            &db.conn, conv.id, None, 0, &id0, "tree-0", "commit-0",
+            &db.conn, conv_id, None, 0, &id0, "tree-0", "commit-0",
         )
         .await
         .expect("upsert pending");
         assert!(evicted.is_empty());
 
         let dup_evicted =
-            bind_pending_external_id(&db.conn, conv.id, "sess-root")
+            bind_pending_external_id(&db.conn, conv_id, "sess-root")
                 .await
                 .expect("bind pending");
         assert!(dup_evicted.is_empty());
 
-        let store = load_store(&db.conn, conv.id)
+        let store = load_store(&db.conn, conv_id)
             .await
             .expect("load")
             .expect("present");
@@ -427,12 +425,12 @@ mod tests {
         // Cap enforcement beyond MAX_CHECKPOINTS_PER_CONVERSATION.
         let mut all_evicted = Vec::new();
         for u in 1..=(MAX_CHECKPOINTS_PER_CONVERSATION + 3) {
-            let cid = peek_next_checkpoint_id(&db.conn, conv.id)
+            let cid = peek_next_checkpoint_id(&db.conn, conv_id)
                 .await
                 .expect("peek");
             let ev = upsert_pre_turn_checkpoint(
                 &db.conn,
-                conv.id,
+                conv_id,
                 Some("sess-root"),
                 u,
                 &cid,
@@ -444,7 +442,7 @@ mod tests {
             all_evicted.extend(ev);
         }
         assert_eq!(all_evicted, vec!["cp-1", "cp-2", "cp-3", "cp-4"]);
-        let capped = load_store(&db.conn, conv.id)
+        let capped = load_store(&db.conn, conv_id)
             .await
             .expect("load capped")
             .expect("present");

@@ -7,13 +7,10 @@ use crate::{
     acp::manager::ConnectionManager,
     app_error::AppCommandError,
     db::{
+        entities::folder::FolderKind,
         service::{conversation_service, folder_service},
-        AppDatabase,
     },
-    models::{
-        message::{MessageTurn, TurnRole},
-        FolderKind,
-    },
+    models::message::{MessageTurn, TurnRole},
     parsers::codex::CodexText,
     worktree_checkpoint::{self, WorktreeCheckpointRestorePreview},
 };
@@ -48,41 +45,38 @@ fn resolve_target_user_index(
         return None;
     }
 
-    if let Some(amid) = input
+    if let Some(idx) = input
         .agent_message_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .and_then(|amid| {
+            user_turns
+                .iter()
+                .position(|t| t.agent_message_id.as_deref() == Some(amid))
+        })
     {
-        if let Some(idx) = user_turns
-            .iter()
-            .position(|t| t.agent_message_id.as_deref() == Some(amid))
-        {
-            return Some(idx);
-        }
+        return Some(idx);
     }
 
-    if let Some(tid) = input
+    if let Some(idx) = input
         .turn_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .and_then(|tid| user_turns.iter().position(|t| t.id == tid))
     {
-        if let Some(idx) = user_turns.iter().position(|t| t.id == tid) {
-            return Some(idx);
-        }
+        return Some(idx);
     }
 
-    if let Some(idx) = input.user_index {
-        if idx < user_turns.len() {
-            if let Some(expected_text) = input.text.as_deref() {
-                let actual = crate::acp::rewind::user_turn_text(user_turns[idx]);
-                if normalize_ws(&actual) == normalize_ws(expected_text) {
-                    return Some(idx);
-                }
-            } else {
+    if let Some(idx) = input.user_index.filter(|&i| i < user_turns.len()) {
+        if let Some(expected_text) = input.text.as_deref() {
+            let actual = crate::acp::rewind::user_turn_text(user_turns[idx]);
+            if normalize_ws(&actual) == normalize_ws(expected_text) {
                 return Some(idx);
             }
+        } else {
+            return Some(idx);
         }
     }
 
@@ -180,7 +174,7 @@ pub async fn preview_worktree_checkpoint_restore_core(
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
 pub async fn preview_worktree_checkpoint_restore(
-    db: tauri::State<'_, AppDatabase>,
+    db: tauri::State<'_, crate::db::AppDatabase>,
     manager: tauri::State<'_, ConnectionManager>,
     input: PreviewWorktreeCheckpointRestoreInput,
 ) -> Result<WorktreeCheckpointRestorePreview, AppCommandError> {
