@@ -39,6 +39,23 @@ async function back(nav: { back: () => void }) {
   })
 }
 
+/** Flush a macrotask + any chained history traversal (`history.go` in jsdom
+ *  queues two `setTimeout(..., 0)` ticks). */
+async function settleHistory(ticks = 4) {
+  await act(async () => {
+    for (let i = 0; i < ticks; i++) {
+      await new Promise((resolve) => window.setTimeout(resolve, 0))
+    }
+  })
+}
+
+async function browserBack() {
+  await act(async () => {
+    window.history.back()
+  })
+  await settleHistory()
+}
+
 beforeEach(() => {
   resetAppWorkspaceStore()
   window.history.replaceState(null, "", "/mobile?tab=conversations")
@@ -165,6 +182,266 @@ describe("useMobileNavigator", () => {
     const length = window.history.length
     act(() => result.current.push({ v: "conv", id: 7 }))
     expect(window.history.length).toBe(length)
+  })
+
+  it("returns to the initial page on native/browser history.back() after a sent draft had a closed drawer", async () => {
+    window.history.replaceState(null, "", "/mobile?tab=tasks")
+    const { result } = renderHook(useMobileNavigator, { wrapper })
+    act(() => result.current.push({ v: "new", folderId: 3, chat: false }))
+    const drawer = renderHook(
+      ({ open }: { open: boolean }) => useHistoryBackDismiss(open, () => {}),
+      { initialProps: { open: true } }
+    )
+    drawer.rerender({ open: false })
+    act(() => result.current.replace({ v: "conv", id: 9 }))
+    expect(address()).toBe("/mobile?tab=tasks&v=conv&id=9")
+
+    // Let the background unwind rewrite the draft's base entry so WebKit's
+    // native swipe, Android's `webView.goBack()` and `history.back()` see no
+    // leftover `v=new` entry underneath.
+    await settleHistory()
+    expect(address()).toBe("/mobile?tab=tasks&v=conv&id=9")
+
+    await browserBack()
+    expect(address()).toBe("/mobile?tab=tasks")
+    expect(result.current.location).toEqual({ tab: "tasks", view: null })
+    drawer.unmount()
+  })
+
+  it("defers a push issued while an unwind history.go is in flight so neither the push nor the base replace is lost", async () => {
+    const { result } = renderHook(useMobileNavigator, { wrapper })
+    act(() => result.current.push({ v: "new", folderId: 3, chat: false }))
+    const drawer = renderHook(
+      ({ open }: { open: boolean }) => useHistoryBackDismiss(open, () => {}),
+      { initialProps: { open: true } }
+    )
+    drawer.rerender({ open: false })
+    act(() => result.current.replace({ v: "conv", id: 9 }))
+
+    // Advance one `setTimeout(..., 0)` tick so `scheduleUnwind` has called
+    // `window.history.go(-1)`, while jsdom's second tick has not yet fired
+    // `popstate`.
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 0))
+    })
+    act(() => result.current.push({ v: "conv", id: 10 }))
+
+    // Let the in-flight unwind land, rewrite the base entry to `id=9`, and
+    // apply the deferred push of `id=10`.
+    await settleHistory()
+    expect(address()).toBe("/mobile?tab=conversations&v=conv&id=10")
+
+    // First back lands on `id=9` (never `v=new`); second back lands on root.
+    await browserBack()
+    expect(address()).toBe("/mobile?tab=conversations&v=conv&id=9")
+    await browserBack()
+    expect(address()).toBe("/mobile?tab=conversations")
+    drawer.unmount()
+  })
+
+  it("replays a push queued after a deferred back during an in-flight unwind", async () => {
+    const { result } = renderHook(useMobileNavigator, { wrapper })
+    act(() => result.current.push({ v: "new", folderId: 3, chat: false }))
+    const drawer = renderHook(
+      ({ open }: { open: boolean }) => useHistoryBackDismiss(open, () => {}),
+      { initialProps: { open: true } }
+    )
+    drawer.rerender({ open: false })
+    act(() => result.current.replace({ v: "conv", id: 9 }))
+
+    // Let `scheduleUnwind` issue `window.history.go(-1)` without completing
+    // `popstate` yet, then request `back()` followed by `push(id=10)`.
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 0))
+    })
+    act(() => {
+      result.current.back()
+      result.current.push({ v: "conv", id: 10 })
+    })
+
+    await settleHistory(8)
+    expect(address()).toBe("/mobile?tab=conversations&v=conv&id=10")
+
+    // Since `back()` popped `id=9` before `id=10` was pushed, going back from
+    // `id=10` returns directly to the initial tab root.
+    await browserBack()
+    expect(address()).toBe("/mobile?tab=conversations")
+    drawer.unmount()
+  })
+
+  it("preserves the pending base replace when a push arrives before the unwind timer fires", async () => {
+    const { result } = renderHook(useMobileNavigator, { wrapper })
+    act(() => result.current.push({ v: "new", folderId: 3, chat: false }))
+    const drawer = renderHook(
+      ({ open }: { open: boolean }) => useHistoryBackDismiss(open, () => {}),
+      { initialProps: { open: true } }
+    )
+    drawer.rerender({ open: false })
+    act(() => {
+      result.current.replace({ v: "conv", id: 9 })
+      result.current.push({ v: "conv", id: 10 })
+    })
+    expect(address()).toBe("/mobile?tab=conversations&v=conv&id=10")
+
+    await browserBack()
+    expect(address()).toBe("/mobile?tab=conversations&v=conv&id=9")
+    await browserBack()
+    expect(address()).toBe("/mobile?tab=conversations")
+    drawer.unmount()
+  })
+
+  it("rewrites the base entry when a draft binds while a drawer is still open", async () => {
+    const { result } = renderHook(useMobileNavigator, { wrapper })
+    act(() => result.current.push({ v: "new", folderId: 3, chat: false }))
+    const onDismiss = vi.fn()
+    const drawer = renderHook(
+      ({ open }: { open: boolean }) => useHistoryBackDismiss(open, onDismiss),
+      { initialProps: { open: true } }
+    )
+    // Draft binds while the drawer is open.
+    act(() => result.current.replace({ v: "conv", id: 9 }))
+    expect(address()).toBe("/mobile?tab=conversations&v=conv&id=9")
+
+    // First browser back dismisses the open drawer and stays on `id=9` (not `v=new`).
+    await browserBack()
+    expect(onDismiss).toHaveBeenCalledTimes(1)
+    expect(address()).toBe("/mobile?tab=conversations&v=conv&id=9")
+    drawer.rerender({ open: false })
+
+    // Next browser back returns directly to the initial tab root.
+    await browserBack()
+    expect(address()).toBe("/mobile?tab=conversations")
+    expect(result.current.location.view).toBeNull()
+    drawer.unmount()
+  })
+
+  it("unwinds once a drawer that was open during replace closes via its button", async () => {
+    const { result } = renderHook(useMobileNavigator, { wrapper })
+    act(() => result.current.push({ v: "new", folderId: 3, chat: false }))
+    const drawer = renderHook(
+      ({ open }: { open: boolean }) => useHistoryBackDismiss(open, () => {}),
+      { initialProps: { open: true } }
+    )
+    act(() => result.current.replace({ v: "conv", id: 9 }))
+    drawer.rerender({ open: false })
+    await settleHistory()
+    expect(address()).toBe("/mobile?tab=conversations&v=conv&id=9")
+
+    await browserBack()
+    expect(address()).toBe("/mobile?tab=conversations")
+    drawer.unmount()
+  })
+
+  it("steps over a closed drawer's dead entry on Android/browser history.back() from a conversation screen", async () => {
+    const { result } = renderHook(useMobileNavigator, { wrapper })
+    act(() => result.current.push({ v: "new", folderId: 3, chat: false }))
+    act(() => result.current.replace({ v: "conv", id: 9 }))
+    // User opens and closes a drawer on the newly created session via `✕`.
+    const drawer = renderHook(
+      ({ open }: { open: boolean }) => useHistoryBackDismiss(open, () => {}),
+      { initialProps: { open: true } }
+    )
+    drawer.rerender({ open: false })
+
+    await browserBack()
+    expect(address()).toBe("/mobile?tab=conversations")
+    expect(result.current.location.view).toBeNull()
+    drawer.unmount()
+  })
+
+  it("does not stack a second v=new entry when new conversation is requested again on a draft", async () => {
+    const { result } = renderHook(useMobileNavigator, { wrapper })
+    act(() => result.current.push({ v: "new", folderId: null, chat: true }))
+    expect(address()).toBe("/mobile?tab=conversations&v=new&chat=1")
+    act(() => result.current.push({ v: "new", folderId: 3, chat: false }))
+    expect(address()).toBe("/mobile?tab=conversations&v=new&folderId=3")
+    act(() => result.current.replace({ v: "conv", id: 9 }))
+    expect(address()).toBe("/mobile?tab=conversations&v=conv&id=9")
+
+    await browserBack()
+    expect(address()).toBe("/mobile?tab=conversations")
+    expect(result.current.location.view).toBeNull()
+  })
+
+  it("syncs replaced URLs through Next.js App Router's __NA history patch without losing __NA", () => {
+    const origPush = window.history.pushState.bind(window.history)
+    const origReplace = window.history.replaceState.bind(window.history)
+    const syncedUrls: string[] = []
+    const copyNextState = (data: Record<string, unknown> | null) => {
+      const next = data ? { ...data } : {}
+      const cur = window.history.state as Record<string, unknown> | null
+      if (cur?.__NA) next.__NA = cur.__NA
+      if (cur?.__PRIVATE_NEXTJS_INTERNALS_TREE) {
+        next.__PRIVATE_NEXTJS_INTERNALS_TREE =
+          cur.__PRIVATE_NEXTJS_INTERNALS_TREE
+      }
+      return next
+    }
+    origReplace(
+      { __NA: true, __PRIVATE_NEXTJS_INTERNALS_TREE: { tree: "mobile" } },
+      "",
+      "/mobile?tab=conversations"
+    )
+    window.history.pushState = ((
+      data: Record<string, unknown> | null,
+      unused: string,
+      url?: string | URL | null
+    ) => {
+      if (data?.__NA || data?._N) return origPush(data, unused, url)
+      const merged = copyNextState(data)
+      if (url) syncedUrls.push(String(url))
+      return origPush(merged, unused, url)
+    }) as History["pushState"]
+    window.history.replaceState = ((
+      data: Record<string, unknown> | null,
+      unused: string,
+      url?: string | URL | null
+    ) => {
+      if (data?.__NA || data?._N) return origReplace(data, unused, url)
+      const merged = copyNextState(data)
+      if (url) syncedUrls.push(String(url))
+      return origReplace(merged, unused, url)
+    }) as History["replaceState"]
+
+    try {
+      const { result } = renderHook(useMobileNavigator, { wrapper })
+      act(() => result.current.push({ v: "new", folderId: 3, chat: false }))
+      act(() => result.current.replace({ v: "conv", id: 9 }))
+
+      expect(syncedUrls).toEqual([
+        "/mobile?tab=conversations&v=new&folderId=3",
+        "/mobile?tab=conversations&v=conv&id=9",
+      ])
+      expect(window.history.state).toEqual({
+        __NA: true,
+        __PRIVATE_NEXTJS_INTERNALS_TREE: { tree: "mobile" },
+        codegMobileDepth: 1,
+      })
+    } finally {
+      window.history.pushState = origPush
+      window.history.replaceState = origReplace
+    }
+  })
+
+  it("preserves __NA when a non-Next replaceState spy is installed", () => {
+    window.history.replaceState(
+      { __NA: true, __PRIVATE_NEXTJS_INTERNALS_TREE: { tree: "mobile" } },
+      "",
+      "/mobile?tab=conversations"
+    )
+    const spy = vi.spyOn(window.history, "replaceState")
+    try {
+      const { result } = renderHook(useMobileNavigator, { wrapper })
+      act(() => result.current.replace({ v: "conv", id: 9 }))
+      expect(address()).toBe("/mobile?tab=conversations&v=conv&id=9")
+      expect(window.history.state).toMatchObject({
+        __NA: true,
+        __PRIVATE_NEXTJS_INTERNALS_TREE: { tree: "mobile" },
+        codegMobileDepth: 0,
+      })
+    } finally {
+      spy.mockRestore()
+    }
   })
 })
 
