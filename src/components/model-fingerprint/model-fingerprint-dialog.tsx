@@ -2,22 +2,32 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
+  Bot,
   Check,
   Copy,
   ExternalLink,
   Fingerprint,
   Loader2,
   Play,
+  Plus,
   RefreshCw,
+  RotateCcw,
+  Search,
+  ShieldCheck,
+  Sparkles,
   Square,
+  Zap,
 } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
 
+import { AgentIcon } from "@/components/agent-icon"
+import { ModelIdInputWithFetch } from "@/components/settings/provider-models"
 import { SegmentedFilter } from "@/components/token-usage/token-usage-filters"
 import { Badge } from "@/components/ui/badge"
 import { BrowserLink } from "@/components/ui/browser-link"
 import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
 import {
   Dialog,
   DialogContent,
@@ -35,31 +45,70 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { Textarea } from "@/components/ui/textarea"
+import { useProviderModels } from "@/hooks/use-provider-models"
 import {
+  acpListAgents,
   listModelProviders,
+  listProviderModels,
+  modelFingerprintAgentDetect,
+  modelFingerprintAgentProbe,
   modelFingerprintAnalyze,
   modelFingerprintBankStatus,
   modelFingerprintCancel,
   modelFingerprintDetect,
   modelFingerprintGenerateChallenges,
+  modelFingerprintHistoryDelete,
+  modelFingerprintHistoryList,
+  modelFingerprintHistorySave,
+  modelFingerprintListAgentModels,
+  modelFingerprintProbe,
 } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
+import { getAgentLabel } from "@/lib/custom-agents"
 import { subscribe } from "@/lib/platform"
 import type {
+  AcpAgentInfo,
+  AgentFingerprintModelListResult,
+  AgentType,
   FingerprintAnalysis,
   FingerprintApi,
   FingerprintBankStatus,
   FingerprintChallenge,
+  FingerprintHistoryEntry,
   FingerprintProgressEvent,
   FingerprintSample,
   ModelProviderInfo,
   ProviderProtocol,
 } from "@/lib/types"
 import { cn, randomUUID } from "@/lib/utils"
+import {
+  agentOptionsToCandidates,
+  apiToModelsProtocol,
+  batchRowToHistoryItem,
+  buildHistoryEntry,
+  firstSampleByteMs,
+  firstSampleResponseModel,
+  hostLabelOf,
+  isLikelyNonChatModel,
+  makeBatchRow,
+  mergeCandidateModels,
+  parseManualModelIds,
+  runPool,
+  stripEndpointSuffixForModelsList,
+  type BatchModelRow,
+} from "./batch-helpers"
+import { BatchResultsTable } from "./batch-results-table"
+import { FingerprintHistoryPanel } from "./history-panel"
+import { ResultPanel, SampleProgressGrid } from "./result-panel"
 
 export const MODEL_FINGERPRINT_PROGRESS_EVENT = "model-fingerprint://progress"
 const CUSTOM_PROVIDER_VALUE = "__custom__"
+const AGENT_DEFAULT_MODEL_VALUE = "__agent_default__"
 const LM_IKALE_URL = "https://lm.ikale.io"
+const API_AUTO_FINGERPRINT_GUARD = 20
+const AGENT_AUTO_FINGERPRINT_GUARD = 12
+const API_PROBE_CONCURRENCY = 4
+const AGENT_PROBE_CONCURRENCY = 2
 
 const API_OPTIONS: FingerprintApi[] = [
   "responses",
@@ -67,6 +116,9 @@ const API_OPTIONS: FingerprintApi[] = [
   "messages",
   "gemini",
 ]
+
+type DialogTab = "api" | "agent" | "manual" | "history"
+type SubMode = "single" | "batch"
 
 function protocolToApi(protocol: ProviderProtocol): FingerprintApi {
   switch (protocol) {
@@ -91,14 +143,19 @@ export function ModelFingerprintDialog({
   initialProviderId?: number | null
 }) {
   const t = useTranslations("ModelFingerprint")
-  const [tab, setTab] = useState<"api" | "manual">("api")
+  const [tab, setTab] = useState<DialogTab>("api")
   const [bankStatus, setBankStatus] = useState<FingerprintBankStatus | null>(
     null
   )
   const [bankLoading, setBankLoading] = useState(false)
   const [providers, setProviders] = useState<ModelProviderInfo[]>([])
+  const [agents, setAgents] = useState<AcpAgentInfo[]>([])
+  const [historyEntries, setHistoryEntries] = useState<
+    FingerprintHistoryEntry[]
+  >([])
 
-  // API quick-test state
+  // API state
+  const [apiSubMode, setApiSubMode] = useState<SubMode>("single")
   const [providerValue, setProviderValue] = useState<string>(
     CUSTOM_PROVIDER_VALUE
   )
@@ -106,6 +163,38 @@ export function ModelFingerprintDialog({
   const [baseUrl, setBaseUrl] = useState("")
   const [apiKey, setApiKey] = useState("")
   const [model, setModel] = useState("")
+  const [apiBatchRows, setApiBatchRows] = useState<BatchModelRow[]>([])
+  const [apiBatchSearch, setApiBatchSearch] = useState("")
+  const [filterNonChat, setFilterNonChat] = useState(true)
+  const [manualModelsText, setManualModelsText] = useState("")
+  const [apiFetchNotice, setApiFetchNotice] = useState<string | null>(null)
+  const [apiGuardNotice, setApiGuardNotice] = useState<string | null>(null)
+  const [apiBatchPhase, setApiBatchPhase] = useState<{
+    stage: "probing" | "fingerprinting"
+    done: number
+    total: number
+  } | null>(null)
+
+  // Local Agent state
+  const [agentSubMode, setAgentSubMode] = useState<SubMode>("batch")
+  const [selectedAgentType, setSelectedAgentType] = useState<AgentType | "">("")
+  const [agentModelsLoading, setAgentModelsLoading] = useState(false)
+  const [agentModelList, setAgentModelList] =
+    useState<AgentFingerprintModelListResult | null>(null)
+  const [agentSelectedModel, setAgentSelectedModel] = useState<string>(
+    AGENT_DEFAULT_MODEL_VALUE
+  )
+  const [agentBatchRows, setAgentBatchRows] = useState<BatchModelRow[]>([])
+  const [agentBatchSearch, setAgentBatchSearch] = useState("")
+  const [agentGuardNotice, setAgentGuardNotice] = useState<string | null>(null)
+  const [agentBatchPhase, setAgentBatchPhase] = useState<{
+    stage: "probing" | "fingerprinting"
+    done: number
+    total: number
+  } | null>(null)
+  const [agentCleanedBanner, setAgentCleanedBanner] = useState(false)
+
+  // Shared single-run & cancellation state
   const [running, setRunning] = useState(false)
   const [runError, setRunError] = useState<string | null>(null)
   const [samples, setSamples] = useState<Record<number, FingerprintSample>>({})
@@ -113,6 +202,11 @@ export function ModelFingerprintDialog({
     Record<number, FingerprintChallenge>
   >({})
   const activeRunIdRef = useRef<string | null>(null)
+  const batchCancelRef = useRef<{ cancelled: boolean }>({ cancelled: false })
+  const activeBatchRunIdsRef = useRef<Set<string>>(new Set())
+  const batchRunMapRef = useRef<
+    Map<string, { scope: "api" | "agent"; modelId: string }>
+  >(new Map())
 
   // Manual paste state
   const [challenges, setChallenges] = useState<FingerprintChallenge[]>([])
@@ -120,14 +214,41 @@ export function ModelFingerprintDialog({
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null)
   const [scoring, setScoring] = useState(false)
 
-  // Shared analysis result
+  // Shared single analysis result (scoped to the tab that produced it)
   const [analysis, setAnalysis] = useState<FingerprintAnalysis | null>(null)
+  const [analysisTab, setAnalysisTab] = useState<DialogTab | null>(null)
+  const [apiRawCandidates, setApiRawCandidates] = useState<
+    ReturnType<typeof mergeCandidateModels>
+  >([])
+  const [apiModelsLoading, setApiModelsLoading] = useState(false)
 
   const selectedProvider = useMemo(() => {
     if (providerValue === CUSTOM_PROVIDER_VALUE) return null
     const id = Number(providerValue)
     return providers.find((p) => p.id === id) ?? null
   }, [providerValue, providers])
+
+  const normalizedBaseForList = useMemo(
+    () => stripEndpointSuffixForModelsList(baseUrl),
+    [baseUrl]
+  )
+
+  const providerModels = useProviderModels(
+    open && tab === "api" && normalizedBaseForList
+      ? {
+          protocol: apiToModelsProtocol(api),
+          baseUrl: normalizedBaseForList,
+          apiKey: selectedProvider ? "" : apiKey,
+          providerId: selectedProvider ? selectedProvider.id : null,
+        }
+      : null
+  )
+
+  const availableAgents = useMemo(() => {
+    const enabledInstalled = agents.filter((a) => a.available && a.enabled)
+    if (enabledInstalled.length > 0) return enabledInstalled
+    return agents.filter((a) => a.available)
+  }, [agents])
 
   const loadBank = useCallback(async (refresh: boolean) => {
     setBankLoading(true)
@@ -144,6 +265,18 @@ export function ModelFingerprintDialog({
     }
   }, [])
 
+  const persistHistory = useCallback(async (entry: FingerprintHistoryEntry) => {
+    if (typeof modelFingerprintHistorySave !== "function") return
+    try {
+      const updated = await modelFingerprintHistorySave(entry)
+      if (Array.isArray(updated)) {
+        setHistoryEntries(updated)
+      }
+    } catch {
+      // Best-effort history save should never fail the active test view.
+    }
+  }, [])
+
   const applyProviderSelection = useCallback(
     (provider: ModelProviderInfo, preserveModel = false) => {
       setProviderValue(String(provider.id))
@@ -157,6 +290,12 @@ export function ModelFingerprintDialog({
         if (preserveModel && cur.trim()) return cur
         return provider.models[0]?.id ?? ""
       })
+      if (!preserveModel) {
+        setApiBatchRows([])
+        setApiRawCandidates([])
+        setApiFetchNotice(null)
+        setApiGuardNotice(null)
+      }
     },
     []
   )
@@ -192,6 +331,25 @@ export function ModelFingerprintDialog({
         }
       })
       .catch(() => {})
+    if (typeof acpListAgents === "function") {
+      acpListAgents()
+        .then((list) => {
+          if (!active || !Array.isArray(list)) return
+          setAgents(list)
+          const usable = list.filter((a) => a.available && a.enabled)
+          const fallback =
+            usable.length > 0 ? usable : list.filter((a) => a.available)
+          setSelectedAgentType((cur) => cur || fallback[0]?.agent_type || "")
+        })
+        .catch(() => {})
+    }
+    if (typeof modelFingerprintHistoryList === "function") {
+      modelFingerprintHistoryList()
+        .then((rows) => {
+          if (active && Array.isArray(rows)) setHistoryEntries(rows)
+        })
+        .catch(() => {})
+    }
     return () => {
       active = false
     }
@@ -205,12 +363,35 @@ export function ModelFingerprintDialog({
     subscribe<FingerprintProgressEvent>(
       MODEL_FINGERPRINT_PROGRESS_EVENT,
       (event) => {
-        if (!active || event.runId !== activeRunIdRef.current) return
-        setSamples((prev) => ({ ...prev, [event.index]: event.sample }))
-        setSampleChallenges((prev) => ({
-          ...prev,
-          [event.index]: event.challenge,
-        }))
+        if (!active) return
+        if (event.runId === activeRunIdRef.current) {
+          setSamples((prev) => ({ ...prev, [event.index]: event.sample }))
+          setSampleChallenges((prev) => ({
+            ...prev,
+            [event.index]: event.challenge,
+          }))
+          return
+        }
+        const batchTarget = batchRunMapRef.current.get(event.runId)
+        if (!batchTarget) return
+        const updater = (prev: BatchModelRow[]) =>
+          prev.map((row) =>
+            row.id === batchTarget.modelId
+              ? {
+                  ...row,
+                  samples: { ...row.samples, [event.index]: event.sample },
+                  challenges: {
+                    ...row.challenges,
+                    [event.index]: event.challenge,
+                  },
+                }
+              : row
+          )
+        if (batchTarget.scope === "api") {
+          setApiBatchRows(updater)
+        } else {
+          setAgentBatchRows(updater)
+        }
       }
     )
       .then((fn) => {
@@ -254,10 +435,32 @@ export function ModelFingerprintDialog({
     }
   }, [open, tab, challenges.length])
 
+  const handleCancelAll = useCallback(() => {
+    batchCancelRef.current.cancelled = true
+    const singleRunId = activeRunIdRef.current
+    if (singleRunId) {
+      void modelFingerprintCancel(singleRunId).catch(() => {})
+    }
+    for (const runId of activeBatchRunIdsRef.current) {
+      void modelFingerprintCancel(runId).catch(() => {})
+    }
+  }, [])
+
+  useEffect(
+    () => () => {
+      handleCancelAll()
+    },
+    [handleCancelAll]
+  )
+
   const handleProviderChange = (value: string) => {
     if (value === CUSTOM_PROVIDER_VALUE) {
       setProviderValue(CUSTOM_PROVIDER_VALUE)
       setApiKey("")
+      setApiBatchRows([])
+      setApiRawCandidates([])
+      setApiFetchNotice(null)
+      setApiGuardNotice(null)
       return
     }
     const provider = providers.find((p) => String(p.id) === value)
@@ -266,7 +469,8 @@ export function ModelFingerprintDialog({
     }
   }
 
-  const handleStartDetect = async () => {
+  // ── API Single Detect ───────────────────────────────────────────────────
+  const handleStartApiSingleDetect = async () => {
     const trimmedModel = model.trim()
     if (!trimmedModel) {
       setRunError(t("validationModelRequired"))
@@ -309,9 +513,42 @@ export function ModelFingerprintDialog({
       setSamples(nextSamples)
       setSampleChallenges(nextChallenges)
       setAnalysis(result.analysis)
+      setAnalysisTab("api")
       if (result.error) setRunError(result.error)
       if (!bankStatus?.ready) {
         void loadBank(false)
+      }
+      if (result.error !== "Cancelled.") {
+        const entry = buildHistoryEntry({
+          sourceKind: selectedProvider ? "api_provider" : "api_custom",
+          mode: "single",
+          targetLabel:
+            selectedProvider?.name ||
+            hostLabelOf(baseUrl) ||
+            t("customProvider"),
+          providerId: selectedProvider?.id ?? null,
+          api,
+          baseUrl,
+          ephemeralSessionsCleaned: false,
+          items: [
+            {
+              model: trimmedModel,
+              responseModel: firstSampleResponseModel(result.samples),
+              fingerprintStatus: result.analysis
+                ? result.analysis.decision
+                : "failed",
+              prediction: result.analysis?.prediction || null,
+              predictionName: result.analysis?.predictionName || null,
+              familyPredictionName:
+                result.analysis?.familyPredictionName || null,
+              probability: result.analysis?.probability ?? null,
+              firstByteMs: firstSampleByteMs(result.samples),
+              error: result.error,
+              analysis: result.analysis,
+            },
+          ],
+        })
+        void persistHistory(entry)
       }
     } catch (err) {
       setRunError(toErrorMessage(err))
@@ -323,12 +560,1082 @@ export function ModelFingerprintDialog({
     }
   }
 
-  const handleCancelDetect = () => {
-    const runId = activeRunIdRef.current
-    if (!runId) return
-    void modelFingerprintCancel(runId).catch(() => {})
+  // ── API Batch (Scheme C: Two-Stage Probe -> Fingerprint) ────────────────
+  const fetchApiBatchCandidates = useCallback(async (): Promise<
+    BatchModelRow[]
+  > => {
+    setApiFetchNotice(null)
+    setApiGuardNotice(null)
+    if (!selectedProvider && (!baseUrl.trim() || !apiKey.trim())) {
+      setRunError(t("validationEndpointRequired"))
+      return []
+    }
+    setRunError(null)
+    setApiModelsLoading(true)
+    let listed = providerModels.list?.models ?? []
+    let fetchErrorText: string | null = null
+
+    try {
+      if (providerModels.request) {
+        try {
+          const fresh = await listProviderModels(providerModels.request)
+          listed = fresh.models
+        } catch (err) {
+          fetchErrorText = toErrorMessage(err)
+        }
+      }
+
+      const merged = mergeCandidateModels(
+        listed,
+        selectedProvider?.models ?? []
+      )
+      setApiRawCandidates(merged)
+      const filtered = filterNonChat
+        ? merged.filter((m) => !isLikelyNonChatModel(m.id))
+        : merged
+
+      if (fetchErrorText) {
+        setApiFetchNotice(t("modelsFetchFallback", { reason: fetchErrorText }))
+      }
+
+      const nextRows = filtered.map((c) => makeBatchRow(c, true))
+      setApiBatchRows(nextRows)
+      return nextRows
+    } finally {
+      setApiModelsLoading(false)
+    }
+  }, [
+    apiKey,
+    baseUrl,
+    filterNonChat,
+    providerModels.list?.models,
+    providerModels.request,
+    selectedProvider,
+    t,
+  ])
+
+  const handleAddManualModels = () => {
+    const ids = parseManualModelIds(manualModelsText)
+    if (ids.length === 0) return
+    setApiBatchRows((prev) => {
+      const existing = new Set(prev.map((r) => r.id))
+      const added = ids
+        .filter((id) => !existing.has(id))
+        .map((id) => makeBatchRow({ id, label: null, group: null }, true))
+      return [...prev, ...added]
+    })
+    setManualModelsText("")
   }
 
+  const handleImportBankModels = () => {
+    const bankModels = bankStatus?.models ?? []
+    if (bankModels.length === 0) return
+    setApiBatchRows((prev) => {
+      const existing = new Set(prev.map((r) => r.id))
+      const added = bankModels
+        .filter((m) => !existing.has(m.id))
+        .map((m) =>
+          makeBatchRow(
+            { id: m.id, label: m.displayName, group: m.familyName },
+            true
+          )
+        )
+      return [...prev, ...added]
+    })
+  }
+
+  const runApiFingerprintStage = async (
+    rowsSnapshot: BatchModelRow[],
+    targetIds: string[],
+    cancelSignal: { cancelled: boolean }
+  ): Promise<BatchModelRow[]> => {
+    let working = rowsSnapshot.map((row) =>
+      targetIds.includes(row.id)
+        ? {
+            ...row,
+            fingerprintState: "queued" as const,
+            samples: {},
+            challenges: {},
+            analysis: null,
+            error: null,
+            firstByteMs: null,
+          }
+        : row
+    )
+    setApiBatchRows(working)
+
+    let done = 0
+    setApiBatchPhase({
+      stage: "fingerprinting",
+      done: 0,
+      total: targetIds.length,
+    })
+
+    const updateRow = (id: string, patch: Partial<BatchModelRow>) => {
+      working = working.map((r) => (r.id === id ? { ...r, ...patch } : r))
+      setApiBatchRows((prev) =>
+        prev.map((r) => (r.id === id ? { ...r, ...patch } : r))
+      )
+    }
+
+    await runPool(targetIds, 1, cancelSignal, async (modelId) => {
+      if (cancelSignal.cancelled) return
+      const runId = randomUUID()
+      activeBatchRunIdsRef.current.add(runId)
+      batchRunMapRef.current.set(runId, { scope: "api", modelId })
+      updateRow(modelId, { fingerprintState: "running" })
+
+      try {
+        const result = await modelFingerprintDetect({
+          providerId: selectedProvider?.id ?? null,
+          baseUrl: baseUrl.trim() || null,
+          apiKey: selectedProvider ? null : apiKey.trim(),
+          model: modelId,
+          api,
+          stream: true,
+          strict: false,
+          count: 3,
+          parallel: 3,
+          timeoutSecs: 120,
+          runId,
+        })
+        const nextSamples: Record<number, FingerprintSample> = {}
+        const nextChallenges: Record<number, FingerprintChallenge> = {}
+        result.samples.forEach((s, idx) => {
+          nextSamples[idx] = s
+        })
+        result.challenges.forEach((c, idx) => {
+          nextChallenges[idx] = c
+        })
+        const nextState = result.analysis ? result.analysis.decision : "failed"
+        updateRow(modelId, {
+          fingerprintState: nextState,
+          samples: nextSamples,
+          challenges: nextChallenges,
+          analysis: result.analysis,
+          error: result.error,
+          firstByteMs: firstSampleByteMs(result.samples),
+          responseModel:
+            firstSampleResponseModel(result.samples) ??
+            working.find((r) => r.id === modelId)?.responseModel ??
+            null,
+        })
+      } catch (err) {
+        updateRow(modelId, {
+          fingerprintState: "failed",
+          error: toErrorMessage(err),
+        })
+      } finally {
+        activeBatchRunIdsRef.current.delete(runId)
+        batchRunMapRef.current.delete(runId)
+        done += 1
+        setApiBatchPhase({
+          stage: "fingerprinting",
+          done,
+          total: targetIds.length,
+        })
+      }
+    })
+
+    return working
+  }
+
+  const handleRunApiBatch = async (
+    mode: "two_stage" | "probe_only" | "fingerprint_selected" | "retry_failed"
+  ) => {
+    if (!selectedProvider && (!baseUrl.trim() || !apiKey.trim())) {
+      setRunError(t("validationEndpointRequired"))
+      return
+    }
+    setRunError(null)
+    setApiGuardNotice(null)
+
+    const cancelSignal = { cancelled: false }
+    batchCancelRef.current = cancelSignal
+    setRunning(true)
+
+    try {
+      let currentRows = apiBatchRows
+      if (
+        (mode === "two_stage" || mode === "probe_only") &&
+        currentRows.length === 0
+      ) {
+        currentRows = await fetchApiBatchCandidates()
+      }
+
+      if (mode === "fingerprint_selected") {
+        const targetIds = currentRows
+          .filter(
+            (r) =>
+              r.selected && (r.probeState === "ok" || r.probeState === "idle")
+          )
+          .map((r) => r.id)
+        if (targetIds.length === 0) {
+          setRunError(t("noReachableModels"))
+          return
+        }
+        const finalRows = await runApiFingerprintStage(
+          currentRows,
+          targetIds,
+          cancelSignal
+        )
+        const tested = finalRows.filter(
+          (r) => r.probeState !== "idle" || r.fingerprintState !== "idle"
+        )
+        if (tested.length > 0) {
+          void persistHistory(
+            buildHistoryEntry({
+              sourceKind: selectedProvider ? "api_provider" : "api_custom",
+              mode: "batch",
+              targetLabel:
+                selectedProvider?.name ||
+                hostLabelOf(baseUrl) ||
+                t("customProvider"),
+              providerId: selectedProvider?.id ?? null,
+              api,
+              baseUrl,
+              ephemeralSessionsCleaned: false,
+              items: tested.map(batchRowToHistoryItem),
+            })
+          )
+        }
+        return
+      }
+
+      if (mode === "retry_failed") {
+        const probeFailedIds = currentRows
+          .filter((r) => r.probeState === "failed")
+          .map((r) => r.id)
+        const fpFailedIds = currentRows
+          .filter(
+            (r) =>
+              r.probeState !== "failed" &&
+              (r.fingerprintState === "failed" ||
+                r.fingerprintState === "unscorable" ||
+                r.fingerprintState === "not_model")
+          )
+          .map((r) => r.id)
+
+        let working = currentRows
+        if (probeFailedIds.length > 0) {
+          let done = 0
+          setApiBatchPhase({
+            stage: "probing",
+            done: 0,
+            total: probeFailedIds.length,
+          })
+          await runPool(
+            probeFailedIds,
+            API_PROBE_CONCURRENCY,
+            cancelSignal,
+            async (modelId) => {
+              if (cancelSignal.cancelled) return
+              const runId = randomUUID()
+              activeBatchRunIdsRef.current.add(runId)
+              working = working.map((r) =>
+                r.id === modelId
+                  ? { ...r, probeState: "probing", probeError: null }
+                  : r
+              )
+              setApiBatchRows(working)
+              try {
+                const res = await modelFingerprintProbe({
+                  providerId: selectedProvider?.id ?? null,
+                  baseUrl: baseUrl.trim() || null,
+                  apiKey: selectedProvider ? null : apiKey.trim(),
+                  model: modelId,
+                  api,
+                  timeoutSecs: 15,
+                  runId,
+                })
+                working = working.map((r) =>
+                  r.id === modelId
+                    ? {
+                        ...r,
+                        probeState: res.reachable ? "ok" : "failed",
+                        probeLatencyMs: res.latencyMs,
+                        probeHttpStatus: res.httpStatus,
+                        probeError: res.error,
+                        responseModel: res.responseModel ?? r.responseModel,
+                        selected: res.reachable,
+                      }
+                    : r
+                )
+                setApiBatchRows(working)
+              } catch (err) {
+                working = working.map((r) =>
+                  r.id === modelId
+                    ? {
+                        ...r,
+                        probeState: "failed",
+                        probeError: toErrorMessage(err),
+                      }
+                    : r
+                )
+                setApiBatchRows(working)
+              } finally {
+                activeBatchRunIdsRef.current.delete(runId)
+                done += 1
+                setApiBatchPhase({
+                  stage: "probing",
+                  done,
+                  total: probeFailedIds.length,
+                })
+              }
+            }
+          )
+        }
+
+        const newlyReachable = probeFailedIds.filter(
+          (id) => working.find((r) => r.id === id)?.probeState === "ok"
+        )
+        const nextFpIds = [...new Set([...fpFailedIds, ...newlyReachable])]
+        if (!cancelSignal.cancelled && nextFpIds.length > 0) {
+          working = await runApiFingerprintStage(
+            working,
+            nextFpIds,
+            cancelSignal
+          )
+        }
+        const tested = working.filter(
+          (r) => r.probeState !== "idle" || r.fingerprintState !== "idle"
+        )
+        if (tested.length > 0) {
+          void persistHistory(
+            buildHistoryEntry({
+              sourceKind: selectedProvider ? "api_provider" : "api_custom",
+              mode: "batch",
+              targetLabel:
+                selectedProvider?.name ||
+                hostLabelOf(baseUrl) ||
+                t("customProvider"),
+              providerId: selectedProvider?.id ?? null,
+              api,
+              baseUrl,
+              ephemeralSessionsCleaned: false,
+              items: tested.map(batchRowToHistoryItem),
+            })
+          )
+        }
+        return
+      }
+
+      // Stage 1: Probe selected models
+      const probeIds = currentRows.filter((r) => r.selected).map((r) => r.id)
+      if (probeIds.length === 0) {
+        setRunError(t("noModelsSelected"))
+        return
+      }
+
+      let working = currentRows.map((row) =>
+        row.selected
+          ? {
+              ...row,
+              probeState: "idle" as const,
+              probeLatencyMs: null,
+              probeHttpStatus: null,
+              probeError: null,
+              fingerprintState: "idle" as const,
+              samples: {},
+              challenges: {},
+              analysis: null,
+              error: null,
+              firstByteMs: null,
+            }
+          : row
+      )
+      setApiBatchRows(working)
+
+      let probeDone = 0
+      setApiBatchPhase({ stage: "probing", done: 0, total: probeIds.length })
+
+      await runPool(
+        probeIds,
+        API_PROBE_CONCURRENCY,
+        cancelSignal,
+        async (modelId) => {
+          if (cancelSignal.cancelled) return
+          const runId = randomUUID()
+          activeBatchRunIdsRef.current.add(runId)
+          working = working.map((r) =>
+            r.id === modelId ? { ...r, probeState: "probing" } : r
+          )
+          setApiBatchRows(working)
+
+          try {
+            const res = await modelFingerprintProbe({
+              providerId: selectedProvider?.id ?? null,
+              baseUrl: baseUrl.trim() || null,
+              apiKey: selectedProvider ? null : apiKey.trim(),
+              model: modelId,
+              api,
+              timeoutSecs: 15,
+              runId,
+            })
+            working = working.map((r) =>
+              r.id === modelId
+                ? {
+                    ...r,
+                    probeState: res.reachable ? "ok" : "failed",
+                    probeLatencyMs: res.latencyMs,
+                    probeHttpStatus: res.httpStatus,
+                    probeError: res.error,
+                    responseModel: res.responseModel ?? r.responseModel,
+                    selected: res.reachable,
+                  }
+                : r
+            )
+            setApiBatchRows(working)
+          } catch (err) {
+            working = working.map((r) =>
+              r.id === modelId
+                ? {
+                    ...r,
+                    probeState: "failed",
+                    probeError: toErrorMessage(err),
+                    selected: false,
+                  }
+                : r
+            )
+            setApiBatchRows(working)
+          } finally {
+            activeBatchRunIdsRef.current.delete(runId)
+            probeDone += 1
+            setApiBatchPhase({
+              stage: "probing",
+              done: probeDone,
+              total: probeIds.length,
+            })
+          }
+        }
+      )
+
+      const reachableIds = working
+        .filter((r) => probeIds.includes(r.id) && r.probeState === "ok")
+        .map((r) => r.id)
+
+      if (!cancelSignal.cancelled && mode === "two_stage") {
+        if (reachableIds.length === 0) {
+          setRunError(t("noReachableModels"))
+        } else if (reachableIds.length > API_AUTO_FINGERPRINT_GUARD) {
+          setApiGuardNotice(
+            t("batchReachableGuard", {
+              count: reachableIds.length,
+              limit: API_AUTO_FINGERPRINT_GUARD,
+            })
+          )
+        } else {
+          working = await runApiFingerprintStage(
+            working,
+            reachableIds,
+            cancelSignal
+          )
+        }
+      }
+
+      if (!bankStatus?.ready) {
+        void loadBank(false)
+      }
+
+      const tested = working.filter(
+        (r) => r.probeState !== "idle" || r.fingerprintState !== "idle"
+      )
+      if (tested.length > 0) {
+        void persistHistory(
+          buildHistoryEntry({
+            sourceKind: selectedProvider ? "api_provider" : "api_custom",
+            mode: "batch",
+            targetLabel:
+              selectedProvider?.name ||
+              hostLabelOf(baseUrl) ||
+              t("customProvider"),
+            providerId: selectedProvider?.id ?? null,
+            api,
+            baseUrl,
+            ephemeralSessionsCleaned: false,
+            items: tested.map(batchRowToHistoryItem),
+          })
+        )
+      }
+    } finally {
+      setApiBatchPhase(null)
+      setRunning(false)
+    }
+  }
+
+  // ── Local Agent Discovery, Single & Two-Stage Batch (1B) ────────────────
+  const handleLoadAgentModels = useCallback(
+    async (
+      agentTypeOverride?: AgentType
+    ): Promise<{
+      list: AgentFingerprintModelListResult | null
+      rows: BatchModelRow[]
+    }> => {
+      const targetAgent = agentTypeOverride || selectedAgentType
+      if (!targetAgent) {
+        setRunError(t("validationAgentRequired"))
+        return { list: null, rows: [] }
+      }
+      setAgentModelsLoading(true)
+      setRunError(null)
+      setAgentGuardNotice(null)
+      try {
+        const res = await modelFingerprintListAgentModels(targetAgent)
+        setAgentModelList(res)
+        const candidates = agentOptionsToCandidates(res.models)
+        const rows =
+          candidates.length > 0
+            ? candidates.map((c) => makeBatchRow(c, true))
+            : [
+                makeBatchRow(
+                  {
+                    id: AGENT_DEFAULT_MODEL_VALUE,
+                    label: t("agentDefaultModel"),
+                    group: null,
+                  },
+                  true
+                ),
+              ]
+        setAgentBatchRows(rows)
+        setAgentSelectedModel(
+          res.currentModel ||
+            res.recommendedModel ||
+            candidates[0]?.id ||
+            AGENT_DEFAULT_MODEL_VALUE
+        )
+        return { list: res, rows }
+      } catch (err) {
+        setRunError(toErrorMessage(err))
+        return { list: null, rows: [] }
+      } finally {
+        setAgentModelsLoading(false)
+      }
+    },
+    [selectedAgentType, t]
+  )
+
+  const handleStartAgentSingleDetect = async () => {
+    if (!selectedAgentType) {
+      setRunError(t("validationAgentRequired"))
+      return
+    }
+    const runId = randomUUID()
+    activeRunIdRef.current = runId
+    setRunning(true)
+    setRunError(null)
+    setAnalysis(null)
+    setSamples({})
+    setSampleChallenges({})
+    setAgentCleanedBanner(false)
+
+    const effectiveModel =
+      agentSelectedModel === AGENT_DEFAULT_MODEL_VALUE
+        ? null
+        : agentSelectedModel.trim() || null
+
+    try {
+      const result = await modelFingerprintAgentDetect({
+        agentType: selectedAgentType,
+        modelOptionId: agentModelList?.modelOptionId ?? null,
+        model: effectiveModel,
+        strict: false,
+        count: 3,
+        parallel: 2,
+        timeoutSecs: 120,
+        runId,
+      })
+      const nextSamples: Record<number, FingerprintSample> = {}
+      const nextChallenges: Record<number, FingerprintChallenge> = {}
+      result.samples.forEach((s, idx) => {
+        nextSamples[idx] = s
+      })
+      result.challenges.forEach((c, idx) => {
+        nextChallenges[idx] = c
+      })
+      setSamples(nextSamples)
+      setSampleChallenges(nextChallenges)
+      setAnalysis(result.analysis)
+      setAnalysisTab("agent")
+      setAgentCleanedBanner(true)
+      if (result.error) setRunError(result.error)
+      if (!bankStatus?.ready) {
+        void loadBank(false)
+      }
+      if (result.error !== "Cancelled.") {
+        const displayModel =
+          effectiveModel ||
+          firstSampleResponseModel(result.samples) ||
+          t("agentDefaultModel")
+        void persistHistory(
+          buildHistoryEntry({
+            sourceKind: "local_agent",
+            mode: "single",
+            targetLabel: getAgentLabel(selectedAgentType),
+            agentType: selectedAgentType,
+            ephemeralSessionsCleaned: true,
+            items: [
+              {
+                model: displayModel,
+                responseModel: firstSampleResponseModel(result.samples),
+                fingerprintStatus: result.analysis
+                  ? result.analysis.decision
+                  : "failed",
+                prediction: result.analysis?.prediction || null,
+                predictionName: result.analysis?.predictionName || null,
+                familyPredictionName:
+                  result.analysis?.familyPredictionName || null,
+                probability: result.analysis?.probability ?? null,
+                firstByteMs: firstSampleByteMs(result.samples),
+                error: result.error,
+                analysis: result.analysis,
+              },
+            ],
+          })
+        )
+      }
+    } catch (err) {
+      setRunError(toErrorMessage(err))
+      setAgentCleanedBanner(true)
+    } finally {
+      if (activeRunIdRef.current === runId) {
+        activeRunIdRef.current = null
+      }
+      setRunning(false)
+    }
+  }
+
+  const runAgentFingerprintStage = async (
+    agentType: AgentType,
+    modelOptionId: string | null,
+    rowsSnapshot: BatchModelRow[],
+    targetIds: string[],
+    cancelSignal: { cancelled: boolean }
+  ): Promise<BatchModelRow[]> => {
+    let working = rowsSnapshot.map((row) =>
+      targetIds.includes(row.id)
+        ? {
+            ...row,
+            fingerprintState: "queued" as const,
+            samples: {},
+            challenges: {},
+            analysis: null,
+            error: null,
+            firstByteMs: null,
+          }
+        : row
+    )
+    setAgentBatchRows(working)
+
+    let done = 0
+    setAgentBatchPhase({
+      stage: "fingerprinting",
+      done: 0,
+      total: targetIds.length,
+    })
+
+    const updateRow = (id: string, patch: Partial<BatchModelRow>) => {
+      working = working.map((r) => (r.id === id ? { ...r, ...patch } : r))
+      setAgentBatchRows((prev) =>
+        prev.map((r) => (r.id === id ? { ...r, ...patch } : r))
+      )
+    }
+
+    await runPool(targetIds, 1, cancelSignal, async (rowId) => {
+      if (cancelSignal.cancelled) return
+      const runId = randomUUID()
+      activeBatchRunIdsRef.current.add(runId)
+      batchRunMapRef.current.set(runId, { scope: "agent", modelId: rowId })
+      updateRow(rowId, { fingerprintState: "running" })
+
+      const effectiveModel = rowId === AGENT_DEFAULT_MODEL_VALUE ? null : rowId
+      try {
+        const result = await modelFingerprintAgentDetect({
+          agentType,
+          modelOptionId,
+          model: effectiveModel,
+          strict: false,
+          count: 3,
+          parallel: 2,
+          timeoutSecs: 120,
+          runId,
+        })
+        const nextSamples: Record<number, FingerprintSample> = {}
+        const nextChallenges: Record<number, FingerprintChallenge> = {}
+        result.samples.forEach((s, idx) => {
+          nextSamples[idx] = s
+        })
+        result.challenges.forEach((c, idx) => {
+          nextChallenges[idx] = c
+        })
+        const nextState = result.analysis ? result.analysis.decision : "failed"
+        updateRow(rowId, {
+          fingerprintState: nextState,
+          samples: nextSamples,
+          challenges: nextChallenges,
+          analysis: result.analysis,
+          error: result.error,
+          firstByteMs: firstSampleByteMs(result.samples),
+          responseModel:
+            firstSampleResponseModel(result.samples) ??
+            working.find((r) => r.id === rowId)?.responseModel ??
+            null,
+        })
+      } catch (err) {
+        updateRow(rowId, {
+          fingerprintState: "failed",
+          error: toErrorMessage(err),
+        })
+      } finally {
+        activeBatchRunIdsRef.current.delete(runId)
+        batchRunMapRef.current.delete(runId)
+        done += 1
+        setAgentBatchPhase({
+          stage: "fingerprinting",
+          done,
+          total: targetIds.length,
+        })
+      }
+    })
+
+    return working
+  }
+
+  const handleRunAgentBatch = async (
+    mode: "two_stage" | "probe_only" | "fingerprint_selected" | "retry_failed"
+  ) => {
+    if (!selectedAgentType) {
+      setRunError(t("validationAgentRequired"))
+      return
+    }
+    setRunError(null)
+    setAgentGuardNotice(null)
+    setAgentCleanedBanner(false)
+
+    const cancelSignal = { cancelled: false }
+    batchCancelRef.current = cancelSignal
+    setRunning(true)
+
+    try {
+      let currentList = agentModelList
+      let currentRows = agentBatchRows
+      if (
+        (mode === "two_stage" || mode === "probe_only") &&
+        (currentRows.length === 0 ||
+          currentList?.agentType !== selectedAgentType)
+      ) {
+        const loaded = await handleLoadAgentModels(selectedAgentType)
+        currentList = loaded.list
+        currentRows = loaded.rows
+      }
+      const modelOptionId = currentList?.modelOptionId ?? null
+
+      if (mode === "fingerprint_selected") {
+        const targetIds = currentRows
+          .filter(
+            (r) =>
+              r.selected && (r.probeState === "ok" || r.probeState === "idle")
+          )
+          .map((r) => r.id)
+        if (targetIds.length === 0) {
+          setRunError(t("noReachableModels"))
+          return
+        }
+        const finalRows = await runAgentFingerprintStage(
+          selectedAgentType,
+          modelOptionId,
+          currentRows,
+          targetIds,
+          cancelSignal
+        )
+        setAgentCleanedBanner(true)
+        const tested = finalRows.filter(
+          (r) => r.probeState !== "idle" || r.fingerprintState !== "idle"
+        )
+        if (tested.length > 0) {
+          void persistHistory(
+            buildHistoryEntry({
+              sourceKind: "local_agent",
+              mode: "batch",
+              targetLabel: getAgentLabel(selectedAgentType),
+              agentType: selectedAgentType,
+              ephemeralSessionsCleaned: true,
+              items: tested.map((r) => ({
+                ...batchRowToHistoryItem(r),
+                model:
+                  r.id === AGENT_DEFAULT_MODEL_VALUE
+                    ? r.responseModel || t("agentDefaultModel")
+                    : r.id,
+              })),
+            })
+          )
+        }
+        return
+      }
+
+      if (mode === "retry_failed") {
+        const probeFailedIds = currentRows
+          .filter((r) => r.probeState === "failed")
+          .map((r) => r.id)
+        const fpFailedIds = currentRows
+          .filter(
+            (r) =>
+              r.probeState !== "failed" &&
+              (r.fingerprintState === "failed" ||
+                r.fingerprintState === "unscorable" ||
+                r.fingerprintState === "not_model")
+          )
+          .map((r) => r.id)
+        let working = currentRows
+        if (probeFailedIds.length > 0) {
+          let done = 0
+          setAgentBatchPhase({
+            stage: "probing",
+            done: 0,
+            total: probeFailedIds.length,
+          })
+          await runPool(
+            probeFailedIds,
+            AGENT_PROBE_CONCURRENCY,
+            cancelSignal,
+            async (rowId) => {
+              if (cancelSignal.cancelled) return
+              const runId = randomUUID()
+              activeBatchRunIdsRef.current.add(runId)
+              working = working.map((r) =>
+                r.id === rowId
+                  ? { ...r, probeState: "probing", probeError: null }
+                  : r
+              )
+              setAgentBatchRows(working)
+              try {
+                const res = await modelFingerprintAgentProbe({
+                  agentType: selectedAgentType,
+                  modelOptionId,
+                  model: rowId === AGENT_DEFAULT_MODEL_VALUE ? null : rowId,
+                  timeoutSecs: 45,
+                  runId,
+                })
+                working = working.map((r) =>
+                  r.id === rowId
+                    ? {
+                        ...r,
+                        probeState: res.reachable ? "ok" : "failed",
+                        probeLatencyMs: res.latencyMs,
+                        probeError: res.error,
+                        responseModel: res.responseModel ?? r.responseModel,
+                        selected: res.reachable,
+                      }
+                    : r
+                )
+                setAgentBatchRows(working)
+              } catch (err) {
+                working = working.map((r) =>
+                  r.id === rowId
+                    ? {
+                        ...r,
+                        probeState: "failed",
+                        probeError: toErrorMessage(err),
+                      }
+                    : r
+                )
+                setAgentBatchRows(working)
+              } finally {
+                activeBatchRunIdsRef.current.delete(runId)
+                done += 1
+                setAgentBatchPhase({
+                  stage: "probing",
+                  done,
+                  total: probeFailedIds.length,
+                })
+              }
+            }
+          )
+        }
+        const newlyReachable = probeFailedIds.filter(
+          (id) => working.find((r) => r.id === id)?.probeState === "ok"
+        )
+        const nextFpIds = [...new Set([...fpFailedIds, ...newlyReachable])]
+        if (!cancelSignal.cancelled && nextFpIds.length > 0) {
+          working = await runAgentFingerprintStage(
+            selectedAgentType,
+            modelOptionId,
+            working,
+            nextFpIds,
+            cancelSignal
+          )
+        }
+        setAgentCleanedBanner(true)
+        const tested = working.filter(
+          (r) => r.probeState !== "idle" || r.fingerprintState !== "idle"
+        )
+        if (tested.length > 0) {
+          void persistHistory(
+            buildHistoryEntry({
+              sourceKind: "local_agent",
+              mode: "batch",
+              targetLabel: getAgentLabel(selectedAgentType),
+              agentType: selectedAgentType,
+              ephemeralSessionsCleaned: true,
+              items: tested.map((r) => ({
+                ...batchRowToHistoryItem(r),
+                model:
+                  r.id === AGENT_DEFAULT_MODEL_VALUE
+                    ? r.responseModel || t("agentDefaultModel")
+                    : r.id,
+              })),
+            })
+          )
+        }
+        return
+      }
+
+      const probeIds = currentRows.filter((r) => r.selected).map((r) => r.id)
+      if (probeIds.length === 0) {
+        setRunError(t("noModelsSelected"))
+        return
+      }
+
+      let working = currentRows.map((row) =>
+        row.selected
+          ? {
+              ...row,
+              probeState: "idle" as const,
+              probeLatencyMs: null,
+              probeHttpStatus: null,
+              probeError: null,
+              fingerprintState: "idle" as const,
+              samples: {},
+              challenges: {},
+              analysis: null,
+              error: null,
+              firstByteMs: null,
+            }
+          : row
+      )
+      setAgentBatchRows(working)
+
+      let probeDone = 0
+      setAgentBatchPhase({
+        stage: "probing",
+        done: 0,
+        total: probeIds.length,
+      })
+
+      await runPool(
+        probeIds,
+        AGENT_PROBE_CONCURRENCY,
+        cancelSignal,
+        async (rowId) => {
+          if (cancelSignal.cancelled) return
+          const runId = randomUUID()
+          activeBatchRunIdsRef.current.add(runId)
+          working = working.map((r) =>
+            r.id === rowId ? { ...r, probeState: "probing" } : r
+          )
+          setAgentBatchRows(working)
+          try {
+            const res = await modelFingerprintAgentProbe({
+              agentType: selectedAgentType,
+              modelOptionId,
+              model: rowId === AGENT_DEFAULT_MODEL_VALUE ? null : rowId,
+              timeoutSecs: 45,
+              runId,
+            })
+            working = working.map((r) =>
+              r.id === rowId
+                ? {
+                    ...r,
+                    probeState: res.reachable ? "ok" : "failed",
+                    probeLatencyMs: res.latencyMs,
+                    probeError: res.error,
+                    responseModel: res.responseModel ?? r.responseModel,
+                    selected: res.reachable,
+                  }
+                : r
+            )
+            setAgentBatchRows(working)
+          } catch (err) {
+            working = working.map((r) =>
+              r.id === rowId
+                ? {
+                    ...r,
+                    probeState: "failed",
+                    probeError: toErrorMessage(err),
+                    selected: false,
+                  }
+                : r
+            )
+            setAgentBatchRows(working)
+          } finally {
+            activeBatchRunIdsRef.current.delete(runId)
+            probeDone += 1
+            setAgentBatchPhase({
+              stage: "probing",
+              done: probeDone,
+              total: probeIds.length,
+            })
+          }
+        }
+      )
+
+      const reachableIds = working
+        .filter((r) => probeIds.includes(r.id) && r.probeState === "ok")
+        .map((r) => r.id)
+
+      if (!cancelSignal.cancelled && mode === "two_stage") {
+        if (reachableIds.length === 0) {
+          setRunError(t("noReachableModels"))
+        } else if (reachableIds.length > AGENT_AUTO_FINGERPRINT_GUARD) {
+          setAgentGuardNotice(
+            t("batchReachableGuard", {
+              count: reachableIds.length,
+              limit: AGENT_AUTO_FINGERPRINT_GUARD,
+            })
+          )
+        } else {
+          working = await runAgentFingerprintStage(
+            selectedAgentType,
+            modelOptionId,
+            working,
+            reachableIds,
+            cancelSignal
+          )
+        }
+      }
+
+      setAgentCleanedBanner(true)
+      if (!bankStatus?.ready) {
+        void loadBank(false)
+      }
+
+      const tested = working.filter(
+        (r) => r.probeState !== "idle" || r.fingerprintState !== "idle"
+      )
+      if (tested.length > 0) {
+        void persistHistory(
+          buildHistoryEntry({
+            sourceKind: "local_agent",
+            mode: "batch",
+            targetLabel: getAgentLabel(selectedAgentType),
+            agentType: selectedAgentType,
+            ephemeralSessionsCleaned: true,
+            items: tested.map((r) => ({
+              ...batchRowToHistoryItem(r),
+              model:
+                r.id === AGENT_DEFAULT_MODEL_VALUE
+                  ? r.responseModel || t("agentDefaultModel")
+                  : r.id,
+            })),
+          })
+        )
+      }
+    } finally {
+      setAgentBatchPhase(null)
+      setRunning(false)
+    }
+  }
+
+  // ── Manual Paste Scoring ────────────────────────────────────────────────
   const handleCopyPrompt = async (index: number, prompt: string) => {
     try {
       await navigator.clipboard.writeText(prompt)
@@ -358,9 +1665,29 @@ export function ModelFingerprintDialog({
     try {
       const next = await modelFingerprintAnalyze(outputs, false)
       setAnalysis(next)
+      setAnalysisTab("manual")
       if (!bankStatus?.ready) {
         void loadBank(false)
       }
+      void persistHistory(
+        buildHistoryEntry({
+          sourceKind: "manual",
+          mode: "single",
+          targetLabel: t("tabManual"),
+          ephemeralSessionsCleaned: false,
+          items: [
+            {
+              model: next.predictionName || t("unscorable"),
+              fingerprintStatus: next.decision,
+              prediction: next.prediction || null,
+              predictionName: next.predictionName || null,
+              familyPredictionName: next.familyPredictionName || null,
+              probability: next.probability ?? null,
+              analysis: next,
+            },
+          ],
+        })
+      )
     } catch (err) {
       setRunError(toErrorMessage(err))
     } finally {
@@ -368,13 +1695,65 @@ export function ModelFingerprintDialog({
     }
   }
 
-  const sampleIndices = Object.keys(samples)
-    .map(Number)
-    .sort((a, b) => a - b)
+  // ── History Actions ─────────────────────────────────────────────────────
+  const handleDeleteHistory = async (id: string) => {
+    try {
+      const updated = await modelFingerprintHistoryDelete(id)
+      setHistoryEntries(updated)
+    } catch (err) {
+      toast.error(toErrorMessage(err))
+    }
+  }
+
+  const handleClearHistory = async () => {
+    try {
+      const updated = await modelFingerprintHistoryDelete(null)
+      setHistoryEntries(updated)
+    } catch (err) {
+      toast.error(toErrorMessage(err))
+    }
+  }
+
+  const apiReachableSelectedCount = useMemo(
+    () =>
+      apiBatchRows.filter(
+        (r) => r.selected && (r.probeState === "ok" || r.probeState === "idle")
+      ).length,
+    [apiBatchRows]
+  )
+  const apiHasFailed = useMemo(
+    () =>
+      apiBatchRows.some(
+        (r) =>
+          r.probeState === "failed" ||
+          r.fingerprintState === "failed" ||
+          r.fingerprintState === "unscorable" ||
+          r.fingerprintState === "not_model"
+      ),
+    [apiBatchRows]
+  )
+  const agentReachableSelectedCount = useMemo(
+    () =>
+      agentBatchRows.filter(
+        (r) => r.selected && (r.probeState === "ok" || r.probeState === "idle")
+      ).length,
+    [agentBatchRows]
+  )
+  const agentHasFailed = useMemo(
+    () =>
+      agentBatchRows.some(
+        (r) =>
+          r.probeState === "failed" ||
+          r.fingerprintState === "failed" ||
+          r.fingerprintState === "unscorable" ||
+          r.fingerprintState === "not_model"
+      ),
+    [agentBatchRows]
+  )
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[86vh] max-w-3xl flex-col gap-3 overflow-hidden p-0">
+      <DialogContent className="flex max-h-[88vh] max-w-4xl flex-col gap-3 overflow-hidden p-0">
         <DialogHeader className="shrink-0 border-b border-border px-5 pt-4 pb-3">
           <div className="flex flex-wrap items-center gap-2 pe-6">
             <Fingerprint className="size-4 text-primary" aria-hidden="true" />
@@ -419,17 +1798,25 @@ export function ModelFingerprintDialog({
         </DialogHeader>
 
         <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-5 pb-5">
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <SegmentedFilter
               ariaLabel={t("modeLabel")}
               value={tab}
               onChange={(next) => {
-                setTab(next as "api" | "manual")
+                setTab(next as DialogTab)
                 setRunError(null)
               }}
               options={[
                 { value: "api", label: t("tabApi") },
+                { value: "agent", label: t("tabAgent") },
                 { value: "manual", label: t("tabManual") },
+                {
+                  value: "history",
+                  label:
+                    historyEntries.length > 0
+                      ? t("tabHistoryCount", { count: historyEntries.length })
+                      : t("tabHistory"),
+                },
               ]}
             />
           </div>
@@ -442,6 +1829,7 @@ export function ModelFingerprintDialog({
                   <Select
                     value={providerValue}
                     onValueChange={handleProviderChange}
+                    disabled={running}
                   >
                     <SelectTrigger className="h-8 text-xs">
                       <SelectValue />
@@ -463,6 +1851,7 @@ export function ModelFingerprintDialog({
                   <Label className="text-xs">{t("apiFormatLabel")}</Label>
                   <Select
                     value={api}
+                    disabled={running}
                     onValueChange={(next) => {
                       const nextApi = next as FingerprintApi
                       setApi(nextApi)
@@ -497,6 +1886,7 @@ export function ModelFingerprintDialog({
                       <button
                         key={`${ep.protocol}-${ep.baseUrl}`}
                         type="button"
+                        disabled={running}
                         onClick={() => {
                           setApi(epApi)
                           setBaseUrl(ep.baseUrl)
@@ -520,6 +1910,7 @@ export function ModelFingerprintDialog({
                   <Label className="text-xs">{t("baseUrlLabel")}</Label>
                   <Input
                     value={baseUrl}
+                    disabled={running}
                     onChange={(e) => setBaseUrl(e.target.value)}
                     placeholder="https://api.openai.com/v1"
                     className="h-8 font-mono text-xs"
@@ -530,7 +1921,7 @@ export function ModelFingerprintDialog({
                   <Input
                     type="password"
                     value={apiKey}
-                    disabled={Boolean(selectedProvider)}
+                    disabled={running || Boolean(selectedProvider)}
                     onChange={(e) => setApiKey(e.target.value)}
                     placeholder={
                       selectedProvider
@@ -542,117 +1933,717 @@ export function ModelFingerprintDialog({
                 </div>
               </div>
 
-              <div className="space-y-1.5">
-                <Label className="text-xs">{t("modelLabel")}</Label>
-                <Input
-                  value={model}
-                  onChange={(e) => setModel(e.target.value)}
-                  placeholder="claude-sonnet-4-5"
-                  className="h-8 font-mono text-xs"
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-2.5">
+                <SegmentedFilter
+                  ariaLabel={t("subModeLabel")}
+                  value={apiSubMode}
+                  onChange={(next) => {
+                    setApiSubMode(next as SubMode)
+                    setRunError(null)
+                  }}
+                  options={[
+                    { value: "single", label: t("subModeSingle") },
+                    { value: "batch", label: t("subModeBatch") },
+                  ]}
                 />
-                {selectedProvider && selectedProvider.models.length > 0 ? (
-                  <div className="flex flex-wrap gap-1">
-                    {selectedProvider.models.slice(0, 10).map((m) => (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() => setModel(m.id)}
-                        className={cn(
-                          "rounded-full border px-2 py-0.5 font-mono text-[0.6875rem] transition-colors",
-                          model === m.id
-                            ? "border-primary/40 bg-primary/10 text-foreground"
-                            : "border-border bg-card text-muted-foreground hover:text-foreground"
-                        )}
-                      >
-                        {m.id}
-                      </button>
-                    ))}
-                  </div>
+                {apiBatchPhase ? (
+                  <span className="flex items-center gap-1.5 text-xs text-muted-foreground tabular-nums">
+                    <Loader2 className="size-3.5 animate-spin text-primary" />
+                    {apiBatchPhase.stage === "probing"
+                      ? t("batchProgressProbing", {
+                          done: apiBatchPhase.done,
+                          total: apiBatchPhase.total,
+                        })
+                      : t("batchProgressFingerprinting", {
+                          done: apiBatchPhase.done,
+                          total: apiBatchPhase.total,
+                        })}
+                  </span>
                 ) : null}
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 pt-1">
-                {running ? (
-                  <Button
-                    type="button"
-                    variant="destructive"
-                    size="sm"
-                    className="h-8 text-xs"
-                    onClick={handleCancelDetect}
-                  >
-                    <Square className="size-3.5" />
-                    {t("cancelRun")}
-                  </Button>
-                ) : (
-                  <Button
-                    type="button"
-                    size="sm"
-                    className="h-8 text-xs"
-                    onClick={() => void handleStartDetect()}
-                  >
-                    <Play className="size-3.5" />
-                    {t("startDetect")}
-                  </Button>
-                )}
-                <span className="text-[0.6875rem] text-muted-foreground">
-                  {t("detectHint")}
-                </span>
-              </div>
-
-              {sampleIndices.length > 0 ? (
-                <div className="grid gap-2 sm:grid-cols-3">
-                  {sampleIndices.map((idx) => {
-                    const s = samples[idx]
-                    const ch = sampleChallenges[idx]
-                    return (
-                      <div
-                        key={idx}
-                        className="rounded-md border border-border bg-card p-2 text-[0.6875rem]"
-                        data-testid={`fingerprint-sample-${idx}`}
-                      >
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="font-medium">
-                            {t("sampleTitle", { index: idx + 1 })}
-                          </span>
-                          <Badge
-                            variant={
-                              s.state === "failed"
-                                ? "destructive"
-                                : s.state === "complete" ||
-                                    s.state === "truncated"
-                                  ? "secondary"
-                                  : "outline"
-                            }
-                            className="px-1.5 py-0 text-[0.625rem]"
+              {apiSubMode === "single" ? (
+                <>
+                  <div className="space-y-1.5">
+                    <Label className="text-xs">{t("modelLabel")}</Label>
+                    <ModelIdInputWithFetch
+                      value={model}
+                      onChange={setModel}
+                      state={providerModels}
+                      disabled={running}
+                      placeholder="claude-sonnet-4-5"
+                      aria-label={t("modelLabel")}
+                      className="font-mono text-xs"
+                    />
+                    {selectedProvider && selectedProvider.models.length > 0 ? (
+                      <div className="flex flex-wrap gap-1">
+                        {selectedProvider.models.slice(0, 10).map((m) => (
+                          <button
+                            key={m.id}
+                            type="button"
+                            disabled={running}
+                            onClick={() => setModel(m.id)}
+                            className={cn(
+                              "rounded-full border px-2 py-0.5 font-mono text-[0.6875rem] transition-colors",
+                              model === m.id
+                                ? "border-primary/40 bg-primary/10 text-foreground"
+                                : "border-border bg-card text-muted-foreground hover:text-foreground"
+                            )}
                           >
-                            {t(`sampleStates.${s.state}`)}
-                          </Badge>
+                            {m.id}
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {running ? (
+                      <Button
+                        type="button"
+                        variant="destructive"
+                        size="sm"
+                        className="h-8 text-xs"
+                        onClick={handleCancelAll}
+                      >
+                        <Square className="size-3.5" />
+                        {t("cancelRun")}
+                      </Button>
+                    ) : (
+                      <Button
+                        type="button"
+                        size="sm"
+                        className="h-8 text-xs"
+                        onClick={() => void handleStartApiSingleDetect()}
+                      >
+                        <Play className="size-3.5" />
+                        {t("startDetect")}
+                      </Button>
+                    )}
+                    <span className="text-[0.6875rem] text-muted-foreground">
+                      {t("detectHint")}
+                    </span>
+                  </div>
+
+                  <SampleProgressGrid
+                    samples={samples}
+                    challenges={sampleChallenges}
+                  />
+                </>
+              ) : (
+                <div className="space-y-3" data-testid="api-batch-section">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {running ? (
+                      <Button
+                        type="button"
+                        variant="destructive"
+                        size="sm"
+                        className="h-8 text-xs"
+                        onClick={handleCancelAll}
+                      >
+                        <Square className="size-3.5" />
+                        {t("cancelRun")}
+                      </Button>
+                    ) : (
+                      <>
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="h-8 text-xs"
+                          onClick={() => void handleRunApiBatch("two_stage")}
+                        >
+                          <Sparkles className="size-3.5" />
+                          {t("startTwoStage")}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="h-8 text-xs"
+                          onClick={() => void handleRunApiBatch("probe_only")}
+                        >
+                          <Zap className="size-3.5" />
+                          {t("startProbeOnly")}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="h-8 text-xs"
+                          disabled={apiModelsLoading}
+                          onClick={() => void fetchApiBatchCandidates()}
+                        >
+                          <RefreshCw
+                            className={cn(
+                              "size-3.5",
+                              apiModelsLoading && "animate-spin"
+                            )}
+                          />
+                          {apiModelsLoading
+                            ? t("fetchingModels")
+                            : t("fetchModels")}
+                        </Button>
+                      </>
+                    )}
+                  </div>
+
+                  <p className="text-[0.6875rem] text-muted-foreground">
+                    {t("batchApiHint")}
+                  </p>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
+                      <Checkbox
+                        checked={filterNonChat}
+                        disabled={running}
+                        onCheckedChange={(v) => {
+                          const nextFilter = v === true
+                          setFilterNonChat(nextFilter)
+                          if (apiRawCandidates.length > 0) {
+                            setApiBatchRows((prev) => {
+                              const byId = new Map(prev.map((r) => [r.id, r]))
+                              const manualExtras = prev.filter(
+                                (r) =>
+                                  !apiRawCandidates.some((c) => c.id === r.id)
+                              )
+                              const visible = nextFilter
+                                ? apiRawCandidates.filter(
+                                    (c) => !isLikelyNonChatModel(c.id)
+                                  )
+                                : apiRawCandidates
+                              return [
+                                ...visible.map(
+                                  (c) => byId.get(c.id) ?? makeBatchRow(c, true)
+                                ),
+                                ...manualExtras,
+                              ]
+                            })
+                          }
+                        }}
+                      />
+                      <span>{t("filterNonChat")}</span>
+                    </label>
+                    {apiBatchRows.length > 0 ? (
+                      <div className="flex flex-wrap items-center gap-1">
+                        <div className="relative w-44">
+                          <Search className="pointer-events-none absolute start-2.5 top-1/2 size-3 -translate-y-1/2 text-muted-foreground" />
+                          <Input
+                            value={apiBatchSearch}
+                            onChange={(e) => setApiBatchSearch(e.target.value)}
+                            placeholder={t("searchModelsPlaceholder")}
+                            className="h-7 ps-7 text-xs"
+                          />
                         </div>
-                        <div className="mt-1 flex items-center justify-between text-muted-foreground tabular-nums">
-                          <span>
-                            {s.count}/{ch?.expectedCount ?? s.expectedCount}
-                          </span>
-                          {s.firstByteMs !== null ? (
-                            <span>{s.firstByteMs} ms</span>
-                          ) : null}
-                        </div>
-                        {s.responseModel ? (
-                          <div className="mt-0.5 truncate font-mono text-[0.625rem] text-muted-foreground">
-                            {s.responseModel}
-                          </div>
-                        ) : null}
-                        {s.error ? (
-                          <div className="mt-1 line-clamp-3 text-destructive">
-                            {s.error}
-                          </div>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          disabled={running}
+                          onClick={() =>
+                            setApiBatchRows((prev) =>
+                              prev.map((r) => ({ ...r, selected: true }))
+                            )
+                          }
+                        >
+                          {t("selectAll")}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          disabled={running}
+                          onClick={() =>
+                            setApiBatchRows((prev) =>
+                              prev.map((r) => ({ ...r, selected: false }))
+                            )
+                          }
+                        >
+                          {t("selectNone")}
+                        </Button>
+                        {apiBatchRows.some((r) => r.probeState === "ok") ? (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="xs"
+                            disabled={running}
+                            onClick={() =>
+                              setApiBatchRows((prev) =>
+                                prev.map((r) => ({
+                                  ...r,
+                                  selected: r.probeState === "ok",
+                                }))
+                              )
+                            }
+                          >
+                            {t("selectReachable")}
+                          </Button>
                         ) : null}
                       </div>
-                    )
-                  })}
+                    ) : null}
+                  </div>
+
+                  {apiFetchNotice ? (
+                    <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+                      {apiFetchNotice}
+                    </div>
+                  ) : null}
+
+                  {apiGuardNotice ? (
+                    <div className="rounded-md border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-700 dark:text-sky-300">
+                      {apiGuardNotice}
+                    </div>
+                  ) : null}
+
+                  {apiBatchRows.length > 0 ? (
+                    <>
+                      <BatchResultsTable
+                        rows={apiBatchRows}
+                        disabled={running}
+                        searchQuery={apiBatchSearch}
+                        onToggleSelect={(id, selected) =>
+                          setApiBatchRows((prev) =>
+                            prev.map((r) =>
+                              r.id === id ? { ...r, selected } : r
+                            )
+                          )
+                        }
+                      />
+                      {!running ? (
+                        <div className="flex flex-wrap items-center gap-2">
+                          {apiReachableSelectedCount > 0 &&
+                          apiBatchRows.some((r) => r.probeState === "ok") ? (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="secondary"
+                              className="h-7 text-xs"
+                              onClick={() =>
+                                void handleRunApiBatch("fingerprint_selected")
+                              }
+                            >
+                              <Fingerprint className="size-3.5" />
+                              {t("startFingerprintSelected", {
+                                count: apiReachableSelectedCount,
+                              })}
+                            </Button>
+                          ) : null}
+                          {apiHasFailed ? (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              className="h-7 text-xs"
+                              onClick={() =>
+                                void handleRunApiBatch("retry_failed")
+                              }
+                            >
+                              <RotateCcw className="size-3.5" />
+                              {t("retryFailed")}
+                            </Button>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </>
+                  ) : null}
+
+                  <div className="space-y-1.5 border-t border-border/60 pt-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <Label className="text-[0.6875rem] text-muted-foreground">
+                        {t("manualModelsLabel")}
+                      </Label>
+                      {bankStatus?.models.length ? (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          disabled={running}
+                          className="h-6 text-[0.6875rem]"
+                          onClick={handleImportBankModels}
+                        >
+                          <Plus className="size-3" />
+                          {t("importBankModels")}
+                        </Button>
+                      ) : null}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Input
+                        value={manualModelsText}
+                        disabled={running}
+                        onChange={(e) => setManualModelsText(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault()
+                            handleAddManualModels()
+                          }
+                        }}
+                        placeholder={t("manualModelsPlaceholder")}
+                        className="h-7 flex-1 font-mono text-xs"
+                      />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        disabled={running || !manualModelsText.trim()}
+                        className="h-7 text-xs"
+                        onClick={handleAddManualModels}
+                      >
+                        <Plus className="size-3" />
+                        {t("addManualModels")}
+                      </Button>
+                    </div>
+                  </div>
                 </div>
-              ) : null}
+              )}
             </div>
-          ) : (
+          ) : tab === "agent" ? (
+            <div
+              className="space-y-3 rounded-lg border border-border bg-muted/20 p-3"
+              data-testid="local-agent-section"
+            >
+              <div className="flex items-start gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/5 px-3 py-2 text-[0.6875rem] text-emerald-700 dark:text-emerald-300">
+                <ShieldCheck className="mt-0.5 size-3.5 shrink-0" />
+                <span>{t("agentIsolationNotice")}</span>
+              </div>
+
+              {availableAgents.length === 0 ? (
+                <div className="flex flex-col items-center justify-center gap-2 py-6 text-xs text-muted-foreground">
+                  <Bot className="size-6 opacity-40" />
+                  <span>{t("agentEmpty")}</span>
+                </div>
+              ) : (
+                <>
+                  <div className="flex flex-wrap items-end gap-2">
+                    <div className="min-w-48 flex-1 space-y-1">
+                      <Label className="text-xs">{t("agentLabel")}</Label>
+                      <Select
+                        value={selectedAgentType}
+                        disabled={running || agentModelsLoading}
+                        onValueChange={(next) => {
+                          setSelectedAgentType(next as AgentType)
+                          setAgentModelList(null)
+                          setAgentBatchRows([])
+                          setAgentSelectedModel(AGENT_DEFAULT_MODEL_VALUE)
+                          setAgentGuardNotice(null)
+                          setAgentCleanedBanner(false)
+                          setRunError(null)
+                        }}
+                      >
+                        <SelectTrigger className="h-8 text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {availableAgents.map((a) => (
+                            <SelectItem key={a.agent_type} value={a.agent_type}>
+                              <span className="inline-flex items-center gap-1.5">
+                                <AgentIcon
+                                  agentType={a.agent_type}
+                                  className="size-3.5"
+                                />
+                                <span>{getAgentLabel(a.agent_type)}</span>
+                              </span>
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-8 text-xs"
+                      disabled={
+                        running || agentModelsLoading || !selectedAgentType
+                      }
+                      onClick={() => void handleLoadAgentModels()}
+                    >
+                      <RefreshCw
+                        className={cn(
+                          "size-3.5",
+                          agentModelsLoading && "animate-spin"
+                        )}
+                      />
+                      {agentModelsLoading
+                        ? t("agentLoadingModels")
+                        : t("agentLoadModels")}
+                    </Button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-2.5">
+                    <SegmentedFilter
+                      ariaLabel={t("subModeLabel")}
+                      value={agentSubMode}
+                      onChange={(next) => {
+                        setAgentSubMode(next as SubMode)
+                        setRunError(null)
+                      }}
+                      options={[
+                        { value: "batch", label: t("subModeBatch") },
+                        { value: "single", label: t("subModeSingle") },
+                      ]}
+                    />
+                    <div className="flex items-center gap-2">
+                      {agentBatchPhase ? (
+                        <span className="flex items-center gap-1.5 text-xs text-muted-foreground tabular-nums">
+                          <Loader2 className="size-3.5 animate-spin text-primary" />
+                          {agentBatchPhase.stage === "probing"
+                            ? t("batchProgressProbing", {
+                                done: agentBatchPhase.done,
+                                total: agentBatchPhase.total,
+                              })
+                            : t("batchProgressFingerprinting", {
+                                done: agentBatchPhase.done,
+                                total: agentBatchPhase.total,
+                              })}
+                        </span>
+                      ) : null}
+                      {agentCleanedBanner && !running ? (
+                        <Badge
+                          variant="outline"
+                          className="gap-1 border-emerald-500/40 text-[0.6875rem] text-emerald-600 dark:text-emerald-400"
+                          data-testid="ephemeral-cleaned-badge"
+                        >
+                          <ShieldCheck className="size-3" />
+                          {t("ephemeralCleanedBadge")}
+                        </Badge>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  {agentSubMode === "single" ? (
+                    <>
+                      <div className="space-y-1">
+                        <Label className="text-xs">{t("modelLabel")}</Label>
+                        {agentModelList && agentModelList.models.length > 0 ? (
+                          <Select
+                            value={agentSelectedModel}
+                            disabled={running}
+                            onValueChange={setAgentSelectedModel}
+                          >
+                            <SelectTrigger className="h-8 font-mono text-xs">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value={AGENT_DEFAULT_MODEL_VALUE}>
+                                {t("agentDefaultModel")}
+                              </SelectItem>
+                              {agentModelList.models.map((m) => (
+                                <SelectItem key={m.id} value={m.id}>
+                                  {m.name !== m.id
+                                    ? `${m.id} (${m.name})`
+                                    : m.id}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        ) : (
+                          <p className="text-xs text-muted-foreground">
+                            {agentModelList
+                              ? t("agentNoAdvertisedModels")
+                              : t("agentDefaultModel")}
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        {running ? (
+                          <Button
+                            type="button"
+                            variant="destructive"
+                            size="sm"
+                            className="h-8 text-xs"
+                            onClick={handleCancelAll}
+                          >
+                            <Square className="size-3.5" />
+                            {t("cancelRun")}
+                          </Button>
+                        ) : (
+                          <Button
+                            type="button"
+                            size="sm"
+                            className="h-8 text-xs"
+                            onClick={() => void handleStartAgentSingleDetect()}
+                          >
+                            <Play className="size-3.5" />
+                            {t("startDetect")}
+                          </Button>
+                        )}
+                        <span className="text-[0.6875rem] text-muted-foreground">
+                          {t("detectHint")}
+                        </span>
+                      </div>
+
+                      <SampleProgressGrid
+                        samples={samples}
+                        challenges={sampleChallenges}
+                      />
+                    </>
+                  ) : (
+                    <div
+                      className="space-y-3"
+                      data-testid="agent-batch-section"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        {running ? (
+                          <Button
+                            type="button"
+                            variant="destructive"
+                            size="sm"
+                            className="h-8 text-xs"
+                            onClick={handleCancelAll}
+                          >
+                            <Square className="size-3.5" />
+                            {t("cancelRun")}
+                          </Button>
+                        ) : (
+                          <>
+                            <Button
+                              type="button"
+                              size="sm"
+                              className="h-8 text-xs"
+                              disabled={agentModelsLoading}
+                              onClick={() =>
+                                void handleRunAgentBatch("two_stage")
+                              }
+                            >
+                              <Sparkles className="size-3.5" />
+                              {t("startTwoStage")}
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              className="h-8 text-xs"
+                              disabled={agentModelsLoading}
+                              onClick={() =>
+                                void handleRunAgentBatch("probe_only")
+                              }
+                            >
+                              <Zap className="size-3.5" />
+                              {t("startProbeOnly")}
+                            </Button>
+                          </>
+                        )}
+                      </div>
+
+                      <p className="text-[0.6875rem] text-muted-foreground">
+                        {t("agentBatchHint")}
+                      </p>
+
+                      {agentGuardNotice ? (
+                        <div className="rounded-md border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-700 dark:text-sky-300">
+                          {agentGuardNotice}
+                        </div>
+                      ) : null}
+
+                      {agentBatchRows.length > 0 ? (
+                        <>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[0.6875rem] text-muted-foreground">
+                              {t("fetchedModelsCount", {
+                                count: agentBatchRows.length,
+                              })}
+                            </span>
+                            <div className="flex flex-wrap items-center gap-1">
+                              <div className="relative w-44">
+                                <Search className="pointer-events-none absolute start-2.5 top-1/2 size-3 -translate-y-1/2 text-muted-foreground" />
+                                <Input
+                                  value={agentBatchSearch}
+                                  onChange={(e) =>
+                                    setAgentBatchSearch(e.target.value)
+                                  }
+                                  placeholder={t("searchModelsPlaceholder")}
+                                  className="h-7 ps-7 text-xs"
+                                />
+                              </div>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="xs"
+                                disabled={running}
+                                onClick={() =>
+                                  setAgentBatchRows((prev) =>
+                                    prev.map((r) => ({ ...r, selected: true }))
+                                  )
+                                }
+                              >
+                                {t("selectAll")}
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="xs"
+                                disabled={running}
+                                onClick={() =>
+                                  setAgentBatchRows((prev) =>
+                                    prev.map((r) => ({ ...r, selected: false }))
+                                  )
+                                }
+                              >
+                                {t("selectNone")}
+                              </Button>
+                            </div>
+                          </div>
+
+                          <BatchResultsTable
+                            rows={agentBatchRows}
+                            disabled={running}
+                            searchQuery={agentBatchSearch}
+                            onToggleSelect={(id, selected) =>
+                              setAgentBatchRows((prev) =>
+                                prev.map((r) =>
+                                  r.id === id ? { ...r, selected } : r
+                                )
+                              )
+                            }
+                          />
+
+                          {!running ? (
+                            <div className="flex flex-wrap items-center gap-2">
+                              {agentReachableSelectedCount > 0 &&
+                              agentBatchRows.some(
+                                (r) => r.probeState === "ok"
+                              ) ? (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="secondary"
+                                  className="h-7 text-xs"
+                                  onClick={() =>
+                                    void handleRunAgentBatch(
+                                      "fingerprint_selected"
+                                    )
+                                  }
+                                >
+                                  <Fingerprint className="size-3.5" />
+                                  {t("startFingerprintSelected", {
+                                    count: agentReachableSelectedCount,
+                                  })}
+                                </Button>
+                              ) : null}
+                              {agentHasFailed ? (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-7 text-xs"
+                                  onClick={() =>
+                                    void handleRunAgentBatch("retry_failed")
+                                  }
+                                >
+                                  <RotateCcw className="size-3.5" />
+                                  {t("retryFailed")}
+                                </Button>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </>
+                      ) : null}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          ) : tab === "manual" ? (
             <div className="space-y-3 rounded-lg border border-border bg-muted/20 p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="text-xs text-muted-foreground">
@@ -731,6 +2722,12 @@ export function ModelFingerprintDialog({
                 {t("scoreReplies")}
               </Button>
             </div>
+          ) : (
+            <FingerprintHistoryPanel
+              entries={historyEntries}
+              onDelete={(id) => void handleDeleteHistory(id)}
+              onClearAll={() => void handleClearHistory()}
+            />
           )}
 
           {runError ? (
@@ -739,7 +2736,13 @@ export function ModelFingerprintDialog({
             </div>
           ) : null}
 
-          {analysis ? <ResultPanel analysis={analysis} /> : null}
+          {analysis &&
+          analysisTab === tab &&
+          ((tab === "api" && apiSubMode === "single") ||
+            (tab === "agent" && agentSubMode === "single") ||
+            tab === "manual") ? (
+            <ResultPanel analysis={analysis} />
+          ) : null}
 
           <p className="text-[0.6875rem] leading-relaxed text-muted-foreground">
             {t("disclaimer")}
@@ -747,133 +2750,5 @@ export function ModelFingerprintDialog({
         </div>
       </DialogContent>
     </Dialog>
-  )
-}
-
-function ResultPanel({ analysis }: { analysis: FingerprintAnalysis }) {
-  const t = useTranslations("ModelFingerprint")
-  const topResults = analysis.results.slice(0, 8)
-  const topScore = topResults[0]?.score ?? 0
-  const minScore =
-    topResults.length > 0 ? topResults[topResults.length - 1].score : 0
-  const span = Math.max(0.0001, topScore - minScore)
-
-  return (
-    <div
-      className="space-y-3 rounded-lg border border-border bg-card p-3"
-      data-testid="fingerprint-result-panel"
-    >
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div>
-          <div className="text-[0.6875rem] text-muted-foreground">
-            {t("predictionLabel")}
-          </div>
-          <div className="text-base font-semibold">
-            {analysis.predictionName || t("unscorable")}
-          </div>
-          {analysis.familyPredictionName ? (
-            <div className="text-xs text-muted-foreground">
-              {t("familyLabel", { family: analysis.familyPredictionName })}
-            </div>
-          ) : null}
-        </div>
-        <div className="flex flex-wrap items-center gap-1.5">
-          <Badge variant="outline" className="text-[0.6875rem]">
-            {t(`decisions.${analysis.decision}`)}
-          </Badge>
-          {analysis.probability !== null ? (
-            <Badge className="text-[0.6875rem] tabular-nums">
-              {(analysis.probability * 100).toFixed(1)}%
-            </Badge>
-          ) : null}
-        </div>
-      </div>
-
-      <p className="text-xs text-muted-foreground">
-        {analysis.evidence.reason}
-      </p>
-
-      {topResults.length > 0 ? (
-        <div className="space-y-1.5">
-          <div className="text-[0.6875rem] font-medium text-muted-foreground">
-            {t("topCandidates")}
-          </div>
-          {topResults.map((row, idx) => {
-            const pctWidth =
-              row.probability !== null
-                ? Math.max(2, Math.min(100, row.probability * 100))
-                : Math.max(
-                    4,
-                    Math.min(100, ((row.score - minScore) / span) * 100)
-                  )
-            return (
-              <div key={row.model} className="space-y-0.5 text-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="min-w-0 truncate">
-                    <span className="me-1.5 font-mono text-[0.6875rem] text-muted-foreground">
-                      {idx + 1}.
-                    </span>
-                    <span className={cn(idx === 0 && "font-semibold")}>
-                      {row.displayName}
-                    </span>
-                    <span className="ms-1.5 text-[0.6875rem] text-muted-foreground">
-                      {row.familyName}
-                    </span>
-                  </span>
-                  <span className="shrink-0 font-mono text-[0.6875rem] tabular-nums text-muted-foreground">
-                    {row.probability !== null
-                      ? `${(row.probability * 100).toFixed(1)}%`
-                      : row.score.toFixed(3)}
-                  </span>
-                </div>
-                <div className="h-1.5 overflow-hidden rounded-full bg-muted">
-                  <div
-                    className={cn(
-                      "h-full rounded-full",
-                      idx === 0 ? "bg-sky-500" : "bg-muted-foreground/45"
-                    )}
-                    style={{ width: `${pctWidth}%` }}
-                  />
-                </div>
-              </div>
-            )
-          })}
-        </div>
-      ) : null}
-
-      <div className="grid gap-1.5 text-[0.6875rem] text-muted-foreground sm:grid-cols-3">
-        {analysis.diagnostics.map((d) => (
-          <div
-            key={d.index}
-            className="flex items-center justify-between rounded border border-border px-2 py-1 tabular-nums"
-          >
-            <span>{t("sampleTitle", { index: d.index + 1 })}</span>
-            <span>
-              {d.parsedNumbers}/{d.minimumNumbers} {d.accepted ? "✓" : "×"}
-            </span>
-          </div>
-        ))}
-      </div>
-
-      {analysis.sequence ? (
-        <div className="flex flex-wrap items-center gap-3 text-[0.6875rem] text-muted-foreground tabular-nums">
-          <span>
-            {t("autocorrelation", {
-              value: analysis.sequence.autocorrelation.toFixed(3),
-            })}
-          </span>
-          <span>
-            {t("smallStepShare", {
-              value: `${(analysis.sequence.smallStepShare * 100).toFixed(1)}%`,
-            })}
-          </span>
-          <span>
-            {t("modelLike", {
-              value: analysis.sequence.modelLike ? t("yes") : t("no"),
-            })}
-          </span>
-        </div>
-      ) : null}
-    </div>
   )
 }

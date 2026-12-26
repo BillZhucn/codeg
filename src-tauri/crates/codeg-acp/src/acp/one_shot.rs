@@ -29,7 +29,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::RwLock;
@@ -41,6 +41,7 @@ use crate::acp::plan_approval::{PlanApprovalAnswer, PlanApprovalDecision};
 use crate::acp::question::QuestionAnswer;
 use crate::acp::types::{
     AcpEvent, ConnectionStatus, EventEnvelope, PermissionOptionInfo, PromptInputBlock,
+    SessionConfigKindInfo, SessionConfigOptionInfo,
 };
 use crate::acp::SessionState;
 use crate::cli_run::policy::{decide_permission, PermissionDecision, PermissionPolicy};
@@ -583,8 +584,11 @@ struct DisconnectOnDrop {
 
 impl Drop for DisconnectOnDrop {
     fn drop(&mut self) {
-        let manager = self.manager.clone_ref();
         let connection_id = std::mem::take(&mut self.connection_id);
+        if connection_id.is_empty() {
+            return;
+        }
+        let manager = self.manager.clone_ref();
         // `disconnect` only takes the map lock and queues a command, but it is
         // async and a drop cannot wait.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -593,6 +597,425 @@ impl Drop for DisconnectOnDrop {
             });
         }
     }
+}
+
+/// Request for an observed throwaway one-shot run (e.g. model fingerprint
+/// probing and live sampling on a local ACP agent).
+#[derive(Debug, Clone)]
+pub struct ObservedOneShotRequest {
+    pub agent_type: AgentType,
+    pub mode_id: Option<String>,
+    pub config_values: BTreeMap<String, String>,
+    /// Optional `(option_id, expected_value)` that must be held by the session
+    /// once selectors are ready; if the agent rejected the switch and fell back
+    /// to another model, the run fails without sending the prompt.
+    pub required_model: Option<(String, String)>,
+    pub prompt: String,
+    pub timeout: Option<Duration>,
+}
+
+/// Answer produced by [`run_observed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedOneShotAnswer {
+    pub text: String,
+    pub cut_short: bool,
+    pub first_byte_ms: Option<u64>,
+    pub active_model: Option<String>,
+    pub external_id: Option<String>,
+}
+
+/// Callback invoked on main-thread assistant text chunks; returning `true`
+/// stops reading early and tears down the throwaway session immediately.
+pub type OneShotDeltaCallback = Box<dyn FnMut(&str) -> bool + Send>;
+
+fn active_model_from_options(
+    options: &[SessionConfigOptionInfo],
+    preferred_option_id: Option<&str>,
+) -> Option<String> {
+    let pick = |opt: &SessionConfigOptionInfo| match &opt.kind {
+        SessionConfigKindInfo::Select(select) if !select.current_value.is_empty() => {
+            Some(select.current_value.clone())
+        }
+        _ => None,
+    };
+    if let Some(id) = preferred_option_id {
+        if let Some(found) = options.iter().find(|o| o.id == id).and_then(pick) {
+            return Some(found);
+        }
+    }
+    options
+        .iter()
+        .find(|o| o.id == "model")
+        .and_then(pick)
+        .or_else(|| {
+            options
+                .iter()
+                .find(|o| o.category.as_deref() == Some("model"))
+                .and_then(pick)
+        })
+}
+
+fn is_safe_session_id_component(sid: &str) -> bool {
+    !sid.is_empty()
+        && !sid.contains('/')
+        && !sid.contains('\\')
+        && !sid.contains("..")
+        && !sid.contains('\0')
+}
+
+/// Best-effort file cleanup for a throwaway one-shot session so local history
+/// directories stay unpolluted. Only removes files that provably belong to
+/// `external_id` under Codeg's throwaway generation root or Codeg-owned ACP
+/// transcripts; never modifies third-party SQLite stores.
+pub fn cleanup_ephemeral_session(agent_type: AgentType, external_id: Option<&str>) {
+    let Some(sid) = external_id.map(str::trim).filter(|s| is_safe_session_id_component(s)) else {
+        return;
+    };
+
+    if agent_type.uses_acp_transcript() {
+        let dir = codeg_history::acp::registry::registry_id_for(agent_type);
+        if let Some(path) = codeg_history::acp_transcript::transcript_path_in(
+            &crate::paths::codeg_acp_transcripts_root(),
+            dir,
+            sid,
+        ) {
+            let _ = std::fs::remove_file(path);
+        }
+        return;
+    }
+
+    let generated = GenerationPaths::current();
+
+    if agent_type == AgentType::Gemini {
+        let Some(gemini_tmp) = dirs::home_dir().map(|h| h.join(".gemini").join("tmp")) else {
+            return;
+        };
+        let Ok(aliases) = std::fs::read_dir(&gemini_tmp) else {
+            return;
+        };
+        let short_id = if sid.len() >= 8 { &sid[..8] } else { sid };
+        for entry in aliases.flatten() {
+            let alias_dir = entry.path();
+            if !alias_dir.is_dir() {
+                continue;
+            }
+            let Ok(project_root) = std::fs::read_to_string(alias_dir.join(".project_root")) else {
+                continue;
+            };
+            if !generated.contains(project_root.trim()) {
+                continue;
+            }
+            let chats_dir = alias_dir.join("chats");
+            let Ok(chat_entries) = std::fs::read_dir(&chats_dir) else {
+                continue;
+            };
+            for chat in chat_entries.flatten() {
+                let path = chat.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !name.starts_with("session-")
+                    || !(name.ends_with(".json") || name.ends_with(".jsonl"))
+                {
+                    continue;
+                }
+                if name.contains(sid) {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                if name.contains(short_id) {
+                    if let Ok(content) = std::fs::read(&path) {
+                        let prefix = &content[..content.len().min(4096)];
+                        if String::from_utf8_lossy(prefix).contains(sid) {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if agent_type == AgentType::ClaudeCode {
+        let Some(projects_dir) = dirs::home_dir().map(|h| h.join(".claude").join("projects")) else {
+            return;
+        };
+        let Ok(entries) = std::fs::read_dir(&projects_dir) else {
+            return;
+        };
+        let filename = format!("{sid}.jsonl");
+        for entry in entries.flatten() {
+            let candidate = entry.path().join(&filename);
+            if !candidate.is_file() {
+                continue;
+            }
+            if let Ok(content) = std::fs::read(&candidate) {
+                let prefix = &content[..content.len().min(8192)];
+                let head = String::from_utf8_lossy(prefix);
+                let first_line = head.lines().next().unwrap_or("");
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(first_line) {
+                    if json
+                        .get("cwd")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|cwd| generated.contains(cwd))
+                    {
+                        let _ = std::fs::remove_file(&candidate);
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn run_observed_on_session(
+    session: &mut OneShotSession,
+    request: &ObservedOneShotRequest,
+    cancel: &CancellationToken,
+    mut on_delta: Option<OneShotDeltaCallback>,
+) -> Result<ObservedOneShotAnswer, OneShotError> {
+    let deadline = request.timeout.map(|d| Instant::now() + d);
+    let remaining_until = |end: Option<Instant>| -> Result<Duration, OneShotError> {
+        let Some(end) = end else {
+            return Ok(Duration::from_secs(60));
+        };
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            let secs = request.timeout.unwrap_or_default().as_secs_f64();
+            return Err(OneShotError::Failed(format!(
+                "Timed out after {secs:.1}s."
+            )));
+        }
+        Ok(left)
+    };
+
+    let selectors_wait = remaining_until(deadline)?.min(Duration::from_secs(60));
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(OneShotError::Cancelled),
+        res = session.guard.manager.wait_for_selectors_ready(&session.guard.connection_id, selectors_wait) => {
+            if let Err(err) = res {
+                return Err(OneShotError::Failed(err.to_string()));
+            }
+        }
+    }
+
+    let preferred_opt_id = request
+        .required_model
+        .as_ref()
+        .map(|(opt_id, _)| opt_id.as_str());
+    let (active_model, external_id) = {
+        let s = session.state.read().await;
+        if let Some((ref opt_id, ref wanted)) = request.required_model {
+            if let Some(opts) = s.config_options.as_deref() {
+                if let Some(opt) = opts.iter().find(|o| o.id == *opt_id) {
+                    if let SessionConfigKindInfo::Select(sel) = &opt.kind {
+                        let healed = s.asserted_config_values.get(opt_id);
+                        let matched = sel.current_value == *wanted
+                            || healed.is_some_and(|h| sel.current_value == *h);
+                        if !matched {
+                            return Err(OneShotError::Failed(format!(
+                                "Agent did not switch to model '{wanted}' (active: '{}')",
+                                sel.current_value
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        let active = s
+            .config_options
+            .as_deref()
+            .and_then(|opts| active_model_from_options(opts, preferred_opt_id));
+        (active, s.external_id.clone())
+    };
+
+    if cancel.is_cancelled() {
+        return Err(OneShotError::Cancelled);
+    }
+
+    let started = Instant::now();
+    let connection_id = session.guard.connection_id.clone();
+    session
+        .guard
+        .manager
+        .send_prompt(
+            &connection_id,
+            vec![PromptInputBlock::Text {
+                text: request.prompt.clone(),
+            }],
+            crate::acp::prompt_admission::PromptSource::internal(),
+        )
+        .await
+        .and_then(crate::acp::types::PromptSendOutcome::into_result)
+        .map_err(|e| OneShotError::Failed(e.to_string()))?;
+
+    let mut last_error: Option<String> = None;
+    let mut streamed_text = String::new();
+    let mut first_byte_ms: Option<u64> = None;
+
+    loop {
+        let wait_step = if deadline.is_some() {
+            remaining_until(deadline)?.min(LIVENESS_INTERVAL)
+        } else {
+            LIVENESS_INTERVAL
+        };
+        let next = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(OneShotError::Cancelled),
+            next = tokio::time::timeout(wait_step, session.rx.recv()) => next,
+        };
+        let step = match next {
+            Ok(Ok(envelope)) => match &envelope.payload {
+                AcpEvent::ContentDelta {
+                    text,
+                    parent_tool_use_id: None,
+                } => {
+                    if !text.is_empty() {
+                        if first_byte_ms.is_none() {
+                            first_byte_ms = Some(started.elapsed().as_millis() as u64);
+                        }
+                        streamed_text.push_str(text);
+                        if let Some(cb) = on_delta.as_mut() {
+                            if cb(text) {
+                                return Ok(ObservedOneShotAnswer {
+                                    text: streamed_text,
+                                    cut_short: true,
+                                    first_byte_ms,
+                                    active_model,
+                                    external_id,
+                                });
+                            }
+                        }
+                    }
+                    Step::Continue
+                }
+                other => {
+                    on_event(
+                        &session.guard.manager,
+                        &connection_id,
+                        other,
+                        &mut last_error,
+                    )
+                    .await
+                }
+            },
+            Ok(Err(RecvError::Lagged(_))) | Err(_) => {
+                if deadline.is_some_and(|end| Instant::now() >= end) {
+                    let secs = request.timeout.unwrap_or_default().as_secs_f64();
+                    return Err(OneShotError::Failed(format!(
+                        "Timed out after {secs:.1}s."
+                    )));
+                }
+                match check_state(
+                    &session.guard.manager,
+                    &connection_id,
+                    &session.state,
+                    session.turns_before,
+                    &mut last_error,
+                )
+                .await
+                {
+                    Some(step) => step,
+                    None => continue,
+                }
+            }
+            Ok(Err(RecvError::Closed)) => Step::Ended,
+        };
+
+        match step {
+            Step::Continue => {}
+            Step::TurnEnded(stop_reason) => {
+                let text = match answer(&session.state, &stop_reason, last_error.clone()).await {
+                    Ok(t) => t,
+                    Err(_)
+                        if !matches!(stop_reason.as_str(), "refusal" | "cancelled")
+                            && !streamed_text.trim().is_empty() =>
+                    {
+                        streamed_text
+                    }
+                    Err(err) => return Err(err),
+                };
+                if first_byte_ms.is_none() {
+                    first_byte_ms = Some(started.elapsed().as_millis() as u64);
+                }
+                return Ok(ObservedOneShotAnswer {
+                    text,
+                    cut_short: matches!(stop_reason.as_str(), "max_tokens" | "max_turn_requests"),
+                    first_byte_ms,
+                    active_model,
+                    external_id,
+                });
+            }
+            Step::Ended => {
+                let s = session.state.read().await;
+                if s.turns_completed > session.turns_before && !s.turn_in_flight {
+                    drop(s);
+                    let text = match answer(&session.state, "end_turn", last_error).await {
+                        Ok(t) => t,
+                        Err(_) if !streamed_text.trim().is_empty() => streamed_text,
+                        Err(err) => return Err(err),
+                    };
+                    if first_byte_ms.is_none() {
+                        first_byte_ms = Some(started.elapsed().as_millis() as u64);
+                    }
+                    return Ok(ObservedOneShotAnswer {
+                        text,
+                        cut_short: false,
+                        first_byte_ms,
+                        active_model,
+                        external_id,
+                    });
+                }
+                return Err(OneShotError::Failed(last_error.unwrap_or_else(|| {
+                    "the agent process ended before it answered".to_string()
+                })));
+            }
+        }
+    }
+}
+
+/// Runs a throwaway hidden one-shot session with selector verification, live
+/// chunk observation, optional early stop, bounded timeout, and guaranteed
+/// teardown + ephemeral session cleanup on every exit path.
+#[codeg_macros::boxed_async]
+pub async fn run_observed(
+    manager: &ConnectionManager,
+    db: &AppDatabase,
+    data_dir: &Path,
+    request: ObservedOneShotRequest,
+    cancel: &CancellationToken,
+    on_delta: Option<OneShotDeltaCallback>,
+) -> Result<ObservedOneShotAnswer, OneShotError> {
+    let agent_type = request.agent_type;
+    let mut session = open(
+        manager,
+        db,
+        data_dir,
+        agent_type,
+        request.mode_id.clone(),
+        request.config_values.clone(),
+        cancel,
+    )
+    .await?;
+
+    let result = run_observed_on_session(&mut session, &request, cancel, on_delta).await;
+
+    let external_id = session.state.read().await.external_id.clone();
+    let conn_id = std::mem::take(&mut session.guard.connection_id);
+    if !conn_id.is_empty() {
+        let _ = tokio::time::timeout(Duration::from_secs(2), manager.disconnect(&conn_id)).await;
+    }
+    cleanup_ephemeral_session(agent_type, external_id.as_deref());
+
+    result.map(|mut ans| {
+        if ans.external_id.is_none() {
+            ans.external_id = external_id;
+        }
+        ans
+    })
 }
 
 #[cfg(test)]
@@ -808,5 +1231,45 @@ mod tests {
             matches!(&result, Err(OneShotError::Unavailable(m)) if m.contains("disabled")),
             "{result:?}"
         );
+    }
+
+    #[test]
+    fn active_model_from_options_prefers_requested_option_then_model_id_or_category() {
+        use crate::acp::types::SessionConfigSelectInfo;
+        let opts = vec![
+            SessionConfigOptionInfo {
+                id: "custom_model".into(),
+                name: "Custom".into(),
+                description: None,
+                category: Some("model".into()),
+                recommended_value: None,
+                kind: SessionConfigKindInfo::Select(SessionConfigSelectInfo {
+                    current_value: "claude-sonnet-4-5".into(),
+                    options: Vec::new(),
+                    groups: Vec::new(),
+                }),
+            },
+            SessionConfigOptionInfo {
+                id: "model".into(),
+                name: "Model".into(),
+                description: None,
+                category: Some("model".into()),
+                recommended_value: None,
+                kind: SessionConfigKindInfo::Select(SessionConfigSelectInfo {
+                    current_value: "gpt-5".into(),
+                    options: Vec::new(),
+                    groups: Vec::new(),
+                }),
+            },
+        ];
+        assert_eq!(
+            active_model_from_options(&opts, Some("custom_model")).as_deref(),
+            Some("claude-sonnet-4-5")
+        );
+        assert_eq!(active_model_from_options(&opts, None).as_deref(), Some("gpt-5"));
+        assert!(is_safe_session_id_component("abc-123_456"));
+        assert!(!is_safe_session_id_component("../escape"));
+        assert!(!is_safe_session_id_component("a/b"));
+        assert!(!is_safe_session_id_component(""));
     }
 }

@@ -4,12 +4,15 @@
 //! commit `99c77bca4a9e`). Zero new Cargo dependencies: reuses `reqwest`,
 //! `zstd`, `sha2`, `rand`, `regex`, `url`, `uuid`, `futures`, and `tokio`.
 
+pub mod agent;
 pub mod analysis;
 pub mod challenge;
 pub mod codec;
 pub mod data;
 pub mod features;
+pub mod history;
 pub mod numeric;
+pub mod probe;
 pub mod ranker;
 pub mod request;
 pub mod rerank;

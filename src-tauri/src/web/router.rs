@@ -2502,8 +2502,24 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             post(handlers::model_fingerprint::model_fingerprint_generate_challenges),
         )
         .route(
+            "/model_fingerprint_probe",
+            post(handlers::model_fingerprint::model_fingerprint_probe),
+        )
+        .route(
             "/model_fingerprint_detect",
             post(handlers::model_fingerprint::model_fingerprint_detect),
+        )
+        .route(
+            "/model_fingerprint_list_agent_models",
+            post(handlers::model_fingerprint::model_fingerprint_list_agent_models),
+        )
+        .route(
+            "/model_fingerprint_agent_probe",
+            post(handlers::model_fingerprint::model_fingerprint_agent_probe),
+        )
+        .route(
+            "/model_fingerprint_agent_detect",
+            post(handlers::model_fingerprint::model_fingerprint_agent_detect),
         )
         .route(
             "/model_fingerprint_cancel",
@@ -2512,6 +2528,18 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
         .route(
             "/model_fingerprint_analyze",
             post(handlers::model_fingerprint::model_fingerprint_analyze),
+        )
+        .route(
+            "/model_fingerprint_history_list",
+            post(handlers::model_fingerprint::model_fingerprint_history_list),
+        )
+        .route(
+            "/model_fingerprint_history_save",
+            post(handlers::model_fingerprint::model_fingerprint_history_save),
+        )
+        .route(
+            "/model_fingerprint_history_delete",
+            post(handlers::model_fingerprint::model_fingerprint_history_delete),
         )
         // ─── Quick Messages ───
         .route(

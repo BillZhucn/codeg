@@ -1046,9 +1046,16 @@ mod group_23 {
         crate::commands::model_provider::list_provider_models,
         crate::commands::model_fingerprint::model_fingerprint_bank_status,
         crate::commands::model_fingerprint::model_fingerprint_generate_challenges,
+        crate::commands::model_fingerprint::model_fingerprint_probe,
         crate::commands::model_fingerprint::model_fingerprint_detect,
+        crate::commands::model_fingerprint::model_fingerprint_list_agent_models,
+        crate::commands::model_fingerprint::model_fingerprint_agent_probe,
+        crate::commands::model_fingerprint::model_fingerprint_agent_detect,
         crate::commands::model_fingerprint::model_fingerprint_cancel,
         crate::commands::model_fingerprint::model_fingerprint_analyze,
+        crate::commands::model_fingerprint::model_fingerprint_history_list,
+        crate::commands::model_fingerprint::model_fingerprint_history_save,
+        crate::commands::model_fingerprint::model_fingerprint_history_delete,
     }
 }
 

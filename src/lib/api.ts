@@ -326,12 +326,18 @@ import type {
   UsageLimitsHistorySnapshot,
   UsageLimitsSettings,
   UsageLimitsSnapshot,
+  AgentFingerprintDetectParams,
+  AgentFingerprintModelListResult,
+  AgentFingerprintProbeParams,
   FingerprintAnalysis,
   FingerprintBankStatus,
   FingerprintChallenge,
   FingerprintDetectParams,
   FingerprintDetectResult,
+  FingerprintHistoryEntry,
   FingerprintOutput,
+  FingerprintProbeParams,
+  FingerprintProbeResult,
 } from "./types"
 
 export async function listConversations(params?: {
@@ -5533,6 +5539,27 @@ function isTransportAbandonedError(err: unknown): boolean {
   return false
 }
 
+export async function modelFingerprintProbe(
+  params: FingerprintProbeParams
+): Promise<FingerprintProbeResult> {
+  const timeoutMs = Math.max(
+    30_000,
+    Math.round((params.timeoutSecs ?? 15) * 1000) + 15_000
+  )
+  try {
+    return await getTransport().call(
+      "model_fingerprint_probe",
+      { params },
+      { timeoutMs }
+    )
+  } catch (err) {
+    if (params.runId && isTransportAbandonedError(err)) {
+      void modelFingerprintCancel(params.runId).catch(() => {})
+    }
+    throw err
+  }
+}
+
 export async function modelFingerprintDetect(
   params: FingerprintDetectParams
 ): Promise<FingerprintDetectResult> {
@@ -5540,6 +5567,60 @@ export async function modelFingerprintDetect(
   try {
     return await getTransport().call(
       "model_fingerprint_detect",
+      { params },
+      { timeoutMs }
+    )
+  } catch (err) {
+    if (params.runId && isTransportAbandonedError(err)) {
+      void modelFingerprintCancel(params.runId).catch(() => {})
+    }
+    throw err
+  }
+}
+
+export async function modelFingerprintListAgentModels(
+  agentType: AgentType
+): Promise<AgentFingerprintModelListResult> {
+  return getTransport().call(
+    "model_fingerprint_list_agent_models",
+    { agentType },
+    { timeoutMs: 70_000 }
+  )
+}
+
+export async function modelFingerprintAgentProbe(
+  params: AgentFingerprintProbeParams
+): Promise<FingerprintProbeResult> {
+  const timeoutMs = Math.max(
+    70_000,
+    Math.round((params.timeoutSecs ?? 45) * 1000) + 30_000
+  )
+  try {
+    return await getTransport().call(
+      "model_fingerprint_agent_probe",
+      { params },
+      { timeoutMs }
+    )
+  } catch (err) {
+    if (params.runId && isTransportAbandonedError(err)) {
+      void modelFingerprintCancel(params.runId).catch(() => {})
+    }
+    throw err
+  }
+}
+
+export async function modelFingerprintAgentDetect(
+  params: AgentFingerprintDetectParams
+): Promise<FingerprintDetectResult> {
+  const timeoutMs = fingerprintDetectTimeoutMs({
+    model: params.model ?? "",
+    count: params.count ?? 3,
+    parallel: params.parallel ?? 2,
+    timeoutSecs: params.timeoutSecs ?? 120,
+  })
+  try {
+    return await getTransport().call(
+      "model_fingerprint_agent_detect",
       { params },
       { timeoutMs }
     )
@@ -5564,6 +5645,24 @@ export async function modelFingerprintAnalyze(
     { outputs, strict },
     { timeoutMs: MODEL_FINGERPRINT_BANK_TIMEOUT_MS }
   )
+}
+
+export async function modelFingerprintHistoryList(): Promise<
+  FingerprintHistoryEntry[]
+> {
+  return getTransport().call("model_fingerprint_history_list")
+}
+
+export async function modelFingerprintHistorySave(
+  entry: FingerprintHistoryEntry
+): Promise<FingerprintHistoryEntry[]> {
+  return getTransport().call("model_fingerprint_history_save", { entry })
+}
+
+export async function modelFingerprintHistoryDelete(
+  id: string | null = null
+): Promise<FingerprintHistoryEntry[]> {
+  return getTransport().call("model_fingerprint_history_delete", { id })
 }
 
 // Automations

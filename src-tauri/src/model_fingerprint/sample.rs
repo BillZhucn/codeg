@@ -29,7 +29,7 @@ const PROGRESS_THROTTLE: Duration = Duration::from_millis(80);
 static ANSI: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("valid regex"));
 
-static SAMPLE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+pub(crate) static SAMPLE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()

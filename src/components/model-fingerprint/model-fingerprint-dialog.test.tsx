@@ -4,24 +4,43 @@ import { NextIntlClientProvider } from "next-intl"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import en from "@/i18n/messages/en.json"
+import type { FingerprintHistoryEntry } from "@/lib/types"
 import { ModelFingerprintDialog } from "./model-fingerprint-dialog"
 
 const h = vi.hoisted(() => ({
   bankStatus: vi.fn(),
   listProviders: vi.fn(),
+  listProviderModels: vi.fn(),
+  acpListAgents: vi.fn(),
   generateChallenges: vi.fn(),
+  probe: vi.fn(),
   detect: vi.fn(),
+  listAgentModels: vi.fn(),
+  agentProbe: vi.fn(),
+  agentDetect: vi.fn(),
   cancel: vi.fn(),
   analyze: vi.fn(),
+  historyList: vi.fn(),
+  historySave: vi.fn(),
+  historyDelete: vi.fn(),
 }))
 
 vi.mock("@/lib/api", () => ({
   modelFingerprintBankStatus: h.bankStatus,
   listModelProviders: h.listProviders,
+  listProviderModels: h.listProviderModels,
+  acpListAgents: h.acpListAgents,
   modelFingerprintGenerateChallenges: h.generateChallenges,
+  modelFingerprintProbe: h.probe,
   modelFingerprintDetect: h.detect,
+  modelFingerprintListAgentModels: h.listAgentModels,
+  modelFingerprintAgentProbe: h.agentProbe,
+  modelFingerprintAgentDetect: h.agentDetect,
   modelFingerprintCancel: h.cancel,
   modelFingerprintAnalyze: h.analyze,
+  modelFingerprintHistoryList: h.historyList,
+  modelFingerprintHistorySave: h.historySave,
+  modelFingerprintHistoryDelete: h.historyDelete,
 }))
 
 vi.mock("@/lib/platform", () => ({
@@ -31,6 +50,75 @@ vi.mock("@/lib/platform", () => ({
 vi.mock("sonner", () => ({
   toast: { error: vi.fn(), info: vi.fn(), success: vi.fn() },
 }))
+
+const sampleDetectResponse = (
+  model: string,
+  predictionName = "Claude Sonnet 4.5"
+) => ({
+  runId: "r1",
+  challenges: [{ id: "c1", expectedCount: 300, prompt: "p1" }],
+  samples: [
+    {
+      state: "complete" as const,
+      text: "1, 2, 3",
+      rawText: "1, 2, 3",
+      count: 300,
+      expectedCount: 300,
+      firstByteMs: 120,
+      responseModel: model,
+      responseId: "msg_1",
+      error: null,
+    },
+  ],
+  analysis: {
+    decision: "scored" as const,
+    prediction: model,
+    predictionName,
+    familyPrediction: "claude",
+    familyPredictionName: "Claude",
+    results: [
+      {
+        model,
+        displayName: predictionName,
+        family: "claude",
+        familyName: "Claude",
+        score: 1.5,
+        probability: 0.91,
+      },
+    ],
+    rankingScore: 1.5,
+    probability: 0.91,
+    probabilityStatus: "reference_calibrated" as const,
+    probabilityScope: "reference-closed-set",
+    calibration: null,
+    usedOutputs: 3,
+    diagnostics: [
+      {
+        index: 0,
+        parsedNumbers: 300,
+        minimumNumbers: 165,
+        accepted: true,
+        rawOutOfRangeCount: 0,
+      },
+    ],
+    sequence: {
+      autocorrelation: -0.31,
+      smallStepShare: 0.04,
+      modelLike: true,
+    },
+    method: "shared-detector-v2",
+    modelVersion: { baseSha256: "abc" },
+    evidence: {
+      insufficient: false,
+      label: "Calibrated ranking",
+      reason:
+        "Confidence is a closed-set probability within the reference bank.",
+      threshold: null,
+      method: "reference-calibrated-ranking",
+    },
+  },
+  error: null,
+})
 
 describe("ModelFingerprintDialog", () => {
   beforeEach(() => {
@@ -64,74 +152,96 @@ describe("ModelFingerprintDialog", () => {
         updated_at: "",
       },
     ])
-    h.detect.mockResolvedValue({
-      runId: "r1",
-      challenges: [{ id: "c1", expectedCount: 300, prompt: "p1" }],
-      samples: [
+    h.listProviderModels.mockResolvedValue({
+      url: "https://api.deepseek.com/v1/models",
+      models: [
+        { id: "claude-sonnet-4-5" },
+        { id: "broken-model" },
+        { id: "text-embedding-3-small" },
+      ],
+    })
+    h.acpListAgents.mockResolvedValue([
+      {
+        agent_type: "codex",
+        registry_id: "codex",
+        registry_version: null,
+        name: "Codex",
+        description: "",
+        available: true,
+        enabled: true,
+        sort_order: 0,
+        installed_version: "1.0.0",
+        env: {},
+        config_json: null,
+        opencode_auth_json: null,
+        codex_auth_json: null,
+        codex_config_toml: null,
+        model_provider_id: null,
+        model_provider_protocol: null,
+        model_provider_model: null,
+      },
+    ])
+    h.probe.mockImplementation(async ({ model }: { model: string }) => {
+      if (model === "broken-model") {
+        return {
+          reachable: false,
+          latencyMs: 90,
+          httpStatus: 404,
+          responseModel: null,
+          error: "HTTP 404: model not found",
+        }
+      }
+      return {
+        reachable: true,
+        latencyMs: 140,
+        httpStatus: 200,
+        responseModel: model,
+        error: null,
+      }
+    })
+    h.detect.mockResolvedValue(sampleDetectResponse("claude-sonnet-4-5"))
+    h.listAgentModels.mockResolvedValue({
+      agentType: "codex",
+      modelOptionId: "model",
+      currentModel: "gpt-5",
+      recommendedModel: "gpt-5",
+      models: [
+        { id: "gpt-5", name: "GPT-5", description: null, group: null },
         {
-          state: "complete",
-          text: "1, 2, 3",
-          rawText: "1, 2, 3",
-          count: 300,
-          expectedCount: 300,
-          firstByteMs: 120,
-          responseModel: "claude-sonnet-4-5",
-          responseId: "msg_1",
-          error: null,
+          id: "unavailable-model",
+          name: "Unavailable",
+          description: null,
+          group: null,
         },
       ],
-      analysis: {
-        decision: "scored",
-        prediction: "claude-sonnet-4-5",
-        predictionName: "Claude Sonnet 4.5",
-        familyPrediction: "claude",
-        familyPredictionName: "Claude",
-        results: [
-          {
-            model: "claude-sonnet-4-5",
-            displayName: "Claude Sonnet 4.5",
-            family: "claude",
-            familyName: "Claude",
-            score: 1.5,
-            probability: 0.91,
-          },
-        ],
-        rankingScore: 1.5,
-        probability: 0.91,
-        probabilityStatus: "reference_calibrated",
-        probabilityScope: "reference-closed-set",
-        calibration: null,
-        usedOutputs: 3,
-        diagnostics: [
-          {
-            index: 0,
-            parsedNumbers: 300,
-            minimumNumbers: 165,
-            accepted: true,
-            rawOutOfRangeCount: 0,
-          },
-        ],
-        sequence: {
-          autocorrelation: -0.31,
-          smallStepShare: 0.04,
-          modelLike: true,
-        },
-        method: "shared-detector-v2",
-        modelVersion: { baseSha256: "abc" },
-        evidence: {
-          insufficient: false,
-          label: "Calibrated ranking",
-          reason:
-            "Confidence is a closed-set probability within the reference bank.",
-          threshold: null,
-          method: "reference-calibrated-ranking",
-        },
-      },
-      error: null,
     })
+    h.agentProbe.mockImplementation(async ({ model }: { model?: string }) => {
+      if (model === "unavailable-model") {
+        return {
+          reachable: false,
+          latencyMs: 300,
+          httpStatus: null,
+          responseModel: null,
+          error: "Agent did not switch to model 'unavailable-model'",
+        }
+      }
+      return {
+        reachable: true,
+        latencyMs: 420,
+        httpStatus: null,
+        responseModel: model ?? "gpt-5",
+        error: null,
+      }
+    })
+    h.agentDetect.mockResolvedValue(sampleDetectResponse("gpt-5", "GPT-5"))
     h.generateChallenges.mockResolvedValue([
       { id: "c1", expectedCount: 300, prompt: "Choose 300 integers" },
     ])
+    h.historyList.mockResolvedValue([])
+    h.historySave.mockImplementation(async (entry: FingerprintHistoryEntry) => [
+      entry,
+    ])
+    h.historyDelete.mockResolvedValue([])
   })
 
   it("runs API detection with saved providerId without sending apiKey and renders result", async () => {
@@ -166,6 +276,106 @@ describe("ModelFingerprintDialog", () => {
     ).toBeInTheDocument()
     expect(screen.getAllByText("Claude Sonnet 4.5").length).toBeGreaterThan(0)
     expect(screen.getAllByText("91.0%").length).toBeGreaterThan(0)
+  })
+
+  it("runs API two-stage batch test: filters non-chat, probes all, fingerprints only reachable, and saves history", async () => {
+    const user = userEvent.setup()
+    render(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <ModelFingerprintDialog
+          open
+          onOpenChange={() => {}}
+          initialProviderId={7}
+        />
+      </NextIntlClientProvider>
+    )
+
+    await waitFor(() => expect(screen.getByText(/42/)).toBeInTheDocument())
+
+    await user.click(
+      screen.getByRole("button", { name: /Test supported models/i })
+    )
+    await user.click(
+      screen.getByRole("button", { name: /Probe & fingerprint/i })
+    )
+
+    await waitFor(() => expect(h.historySave).toHaveBeenCalledTimes(1))
+
+    // Non-chat `text-embedding-3-small` was filtered out before probing.
+    expect(h.probe).toHaveBeenCalledTimes(2)
+    expect(h.probe).toHaveBeenCalledWith(
+      expect.objectContaining({ model: "claude-sonnet-4-5", providerId: 7 })
+    )
+    expect(h.probe).toHaveBeenCalledWith(
+      expect.objectContaining({ model: "broken-model", providerId: 7 })
+    )
+    // Only the reachable model proceeded to Stage 2 fingerprinting.
+    expect(h.detect).toHaveBeenCalledTimes(1)
+    expect(h.detect).toHaveBeenCalledWith(
+      expect.objectContaining({ model: "claude-sonnet-4-5" })
+    )
+    expect(h.historySave).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sourceKind: "api_provider",
+        mode: "batch",
+        ephemeralSessionsCleaned: false,
+        summary: expect.objectContaining({
+          totalModels: 2,
+          probedOk: 1,
+          probedFailed: 1,
+          fingerprintedOk: 1,
+        }),
+      })
+    )
+  })
+
+  it("runs Local Agent two-stage test via ephemeral sessions, shows cleanup badge, and saves to history", async () => {
+    const user = userEvent.setup()
+    render(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <ModelFingerprintDialog
+          open
+          onOpenChange={() => {}}
+          initialProviderId={7}
+        />
+      </NextIntlClientProvider>
+    )
+
+    await waitFor(() => expect(screen.getByText(/42/)).toBeInTheDocument())
+
+    await user.click(screen.getByRole("button", { name: /Local Agent/i }))
+    await user.click(
+      screen.getByRole("button", { name: /Probe & fingerprint/i })
+    )
+
+    await waitFor(() => expect(h.historySave).toHaveBeenCalledTimes(1))
+
+    expect(h.listAgentModels).toHaveBeenCalledWith("codex")
+    expect(h.agentProbe).toHaveBeenCalledTimes(2)
+    expect(h.agentDetect).toHaveBeenCalledTimes(1)
+    expect(h.agentDetect).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agentType: "codex",
+        modelOptionId: "model",
+        model: "gpt-5",
+      })
+    )
+    expect(screen.getByTestId("ephemeral-cleaned-badge")).toBeInTheDocument()
+    expect(h.historySave).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sourceKind: "local_agent",
+        mode: "batch",
+        ephemeralSessionsCleaned: true,
+      })
+    )
+
+    // Switch to History tab and inspect + delete the saved run.
+    await user.click(screen.getByRole("button", { name: /History \(1\)/i }))
+    expect(screen.getByTestId("fingerprint-history-panel")).toBeInTheDocument()
+    await user.click(screen.getByText("Codex"))
+    expect(screen.getByTestId("fingerprint-history-detail")).toBeInTheDocument()
+    await user.click(screen.getByRole("button", { name: /Delete record/i }))
+    await waitFor(() => expect(h.historyDelete).toHaveBeenCalledTimes(1))
   })
 
   it("resets model when switching to a different provider and preserves edits for the same provider", async () => {

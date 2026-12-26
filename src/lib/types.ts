@@ -6312,6 +6312,107 @@ export interface FingerprintProgressEvent {
   sample: FingerprintSample
 }
 
+export interface FingerprintProbeParams {
+  providerId?: number | null
+  baseUrl?: string | null
+  apiKey?: string | null
+  model: string
+  api?: FingerprintApi | null
+  timeoutSecs?: number
+  runId?: string | null
+}
+
+export interface FingerprintProbeResult {
+  reachable: boolean
+  latencyMs: number
+  httpStatus: number | null
+  responseModel: string | null
+  error: string | null
+}
+
+export interface AgentFingerprintModelOption {
+  id: string
+  name: string
+  description: string | null
+  group: string | null
+}
+
+export interface AgentFingerprintModelListResult {
+  agentType: AgentType
+  modelOptionId: string | null
+  currentModel: string | null
+  recommendedModel: string | null
+  models: AgentFingerprintModelOption[]
+}
+
+export interface AgentFingerprintProbeParams {
+  agentType: AgentType
+  modelOptionId?: string | null
+  model?: string | null
+  timeoutSecs?: number
+  runId?: string | null
+}
+
+export interface AgentFingerprintDetectParams {
+  agentType: AgentType
+  modelOptionId?: string | null
+  model?: string | null
+  strict?: boolean
+  count?: number
+  parallel?: number
+  timeoutSecs?: number
+  runId?: string | null
+}
+
+export type FingerprintHistorySourceKind =
+  | "api_provider"
+  | "api_custom"
+  | "local_agent"
+  | "manual"
+
+export type FingerprintHistoryMode = "single" | "batch"
+
+export interface FingerprintHistorySummary {
+  totalModels: number
+  probedOk: number
+  probedFailed: number
+  fingerprintedOk: number
+  fingerprintedFailed: number
+}
+
+export interface FingerprintHistoryItem {
+  model: string
+  modelLabel?: string | null
+  probeStatus?: string | null
+  probeLatencyMs?: number | null
+  probeHttpStatus?: number | null
+  probeError?: string | null
+  responseModel?: string | null
+  fingerprintStatus: string
+  prediction?: string | null
+  predictionName?: string | null
+  familyPredictionName?: string | null
+  probability?: number | null
+  firstByteMs?: number | null
+  error?: string | null
+  analysis?: FingerprintAnalysis | null
+}
+
+export interface FingerprintHistoryEntry {
+  id: string
+  createdAt: string
+  sourceKind: FingerprintHistorySourceKind
+  mode: FingerprintHistoryMode
+  targetLabel: string
+  providerId?: number | null
+  agentType?: string | null
+  api?: FingerprintApi | null
+  baseUrlDisplay?: string | null
+  ephemeralSessionsCleaned: boolean
+  summary: FingerprintHistorySummary
+  items: FingerprintHistoryItem[]
+}
+
 export interface TokenUsageSyncStatus {
   total_conversations: number
   synced_conversations: number
