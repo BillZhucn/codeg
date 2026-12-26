@@ -21,6 +21,7 @@ import { useContext, useId, useMemo, useState } from "react"
 import { useTranslations } from "next-intl"
 import {
   ArrowUpRight,
+  BellOff,
   BookOpen,
   CalendarClock,
   Check,
@@ -29,7 +30,9 @@ import {
   CircleAlert,
   CircleCheckBig,
   ClipboardList,
+  GitPullRequest,
   List,
+  PlayCircle,
   RotateCcw,
   Send,
   Signpost,
@@ -93,6 +96,10 @@ export const CODEG_MCP_TOOL_ICONS: Record<
   get_agent_options: SlidersHorizontal,
   list_sessions: List,
   send_session_message: Send,
+  watch_pull_request: GitPullRequest,
+  unwatch_pull_request: BellOff,
+  watch_workflow_run: PlayCircle,
+  unwatch_workflow_run: BellOff,
   task_progress: Signpost,
   task_complete: CircleCheckBig,
   create_automation: CalendarClock,
@@ -233,6 +240,24 @@ export function CodegMcpToolCard({
           ? t("sendSessionMessage", { session: target })
           : t("sendSessionMessageNoTarget")
       }
+      case "watch_pull_request":
+        return model.detail
+          ? t("watchPullRequest", { target: model.detail })
+          : t("watchPullRequestNoTarget")
+      case "unwatch_pull_request":
+        if (model.unwatchAll) return t("unwatchPullRequestAll")
+        return model.detail
+          ? t("unwatchPullRequest", { target: model.detail })
+          : t("unwatchPullRequestNoTarget")
+      case "watch_workflow_run":
+        return model.detail
+          ? t("watchWorkflowRun", { target: model.detail })
+          : t("watchWorkflowRunNoTarget")
+      case "unwatch_workflow_run":
+        if (model.unwatchAll) return t("unwatchWorkflowRunAll")
+        return model.detail
+          ? t("unwatchWorkflowRun", { target: model.detail })
+          : t("unwatchWorkflowRunNoTarget")
       case "task_progress":
         return model.detail
           ? t("taskProgress", { message: model.detail })
@@ -271,6 +296,7 @@ export function CodegMcpToolCard({
   const isRunning = model.status === "running"
   const resultText = model.resultText?.trim() ?? ""
   const prompt = model.prompt?.trim() ?? ""
+  const watchNote = model.watchNote?.trim() ?? ""
   const attachments = model.attachments
   // The progress message / completion summary / message sent to a sub-agent,
   // which the row cuts off at one line — the panel is where it can be read
@@ -294,6 +320,7 @@ export function CodegMcpToolCard({
     targetSessionId !== null ||
     resultText !== "" ||
     prompt !== "" ||
+    watchNote !== "" ||
     attachments.length > 0 ||
     report !== "" ||
     ack !== null
@@ -475,6 +502,16 @@ export function CodegMcpToolCard({
                   {prompt}
                 </div>
               </ScrollArea>
+            </div>
+          )}
+          {watchNote !== "" && (
+            <div>
+              <div className="mb-1 text-3xs font-medium uppercase tracking-wide text-muted-foreground">
+                {t("watchNoteLabel")}
+              </div>
+              <div className="whitespace-pre-wrap break-words rounded-md bg-muted/40 px-2 py-1.5 text-xs text-foreground/90">
+                {watchNote}
+              </div>
             </div>
           )}
           {/* The files handed to the board task, as the paths that were sent:

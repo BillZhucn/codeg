@@ -152,6 +152,10 @@ const EXACT_TOOL_NAME_ALIASES: Record<string, string> = {
   get_agent_options: "get_agent_options",
   list_sessions: "list_sessions",
   send_session_message: "send_session_message",
+  watch_pull_request: "watch_pull_request",
+  unwatch_pull_request: "unwatch_pull_request",
+  watch_workflow_run: "watch_workflow_run",
+  unwatch_workflow_run: "unwatch_workflow_run",
   task_progress: "task_progress",
   task_complete: "task_complete",
   create_automation: "create_automation",
@@ -723,6 +727,14 @@ function normalizeUncached(toolName: string): string {
   if (/[^a-z0-9]list_sessions$/.test(canonical)) return "list_sessions"
   if (/[^a-z0-9]send_session_message$/.test(canonical))
     return "send_session_message"
+  if (/[^a-z0-9]watch_pull_request$/.test(canonical))
+    return "watch_pull_request"
+  if (/[^a-z0-9]unwatch_pull_request$/.test(canonical))
+    return "unwatch_pull_request"
+  if (/[^a-z0-9]watch_workflow_run$/.test(canonical))
+    return "watch_workflow_run"
+  if (/[^a-z0-9]unwatch_workflow_run$/.test(canonical))
+    return "unwatch_workflow_run"
   if (/[^a-z0-9]task_progress$/.test(canonical)) return "task_progress"
   if (/[^a-z0-9]task_complete$/.test(canonical)) return "task_complete"
   if (/[^a-z0-9]create_automation$/.test(canonical)) return "create_automation"
@@ -769,6 +781,10 @@ const DELEGATION_COMPANION_TOOLS: ReadonlySet<string> = new Set([
   "get_agent_options",
   "list_sessions",
   "send_session_message",
+  "watch_pull_request",
+  "unwatch_pull_request",
+  "watch_workflow_run",
+  "unwatch_workflow_run",
 ])
 
 // Built-in tools whose meta name outranks their input shape, for the same

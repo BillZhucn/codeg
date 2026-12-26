@@ -19,6 +19,7 @@ import {
   subscribeBackDismissChanges,
   wasPopStateConsumedByBackDismiss,
 } from "@/hooks/use-history-back-dismiss"
+import { blurActiveElement } from "@/lib/blur-focused-element"
 import { isConversationDeleted } from "@/stores/app-workspace-store"
 
 import { effectiveTabOf, ownerTabOf, useMobileLayout } from "./mobile-layout"
@@ -62,6 +63,7 @@ const NATIVE_BACK_EVENT = "codeg:native-back"
  *  `window.location.search`, so an unwound base entry has its replaced URL
  *  before any subscriber renders. */
 const prePopStateHandlers = new Set<(event: PopStateEvent) => void>()
+let lastSilentUnwindPopState: Event | null = null
 
 function currentDepth(): number {
   const state: unknown = window.history.state
@@ -77,6 +79,13 @@ function currentDepth(): number {
 function subscribe(onChange: () => void): () => void {
   const onPopState = (event: PopStateEvent) => {
     for (const handler of prePopStateHandlers) handler(event)
+    // Release any focused input before React hides the kept-alive screen:
+    // hiding a focused field via `display: none` / `visibility: hidden`
+    // orphans iOS WKWebView's native `^ v ✓` form accessory bar. Skip only
+    // for a background base-entry unwind that stays on the same screen.
+    if (lastSilentUnwindPopState !== event) {
+      blurActiveElement()
+    }
     onChange()
   }
   window.addEventListener("popstate", onPopState)
@@ -142,6 +151,9 @@ function replaceEntry(
   mobileDepth: number,
   keepDismissDepth: boolean
 ): void {
+  if (!sameMobileLocation(location, currentLocation())) {
+    blurActiveElement()
+  }
   const prev: unknown = window.history.state
   const nextState: Record<string, unknown> =
     prev && typeof prev === "object"
@@ -155,6 +167,9 @@ function replaceEntry(
 }
 
 function pushEntry(location: MobileLocation): void {
+  if (!sameMobileLocation(location, currentLocation())) {
+    blurActiveElement()
+  }
   // A fresh state, not the current one spread: a layer's back-dismiss
   // entry (`useHistoryBackDismiss`) must not be carried onto a screen.
   window.history.pushState(
@@ -359,6 +374,7 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
   )
 
   const back = useCallback(() => {
+    blurActiveElement()
     cancelUnwindTimer()
     const unwinding = unwindingRef.current
     if (unwinding !== null) {
@@ -437,6 +453,9 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
           }
         }
         snapshot = readSnapshot()
+        if (pendingBackCount === 0 && snapshot.href === prev.href) {
+          lastSilentUnwindPopState = event
+        }
         if (pendingBackCount > 0) {
           queueMicrotask(() => {
             for (let i = 0; i < pendingBackCount; i++) back()
@@ -527,6 +546,7 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const onNativeBack = (event: Event) => {
       event.preventDefault()
+      blurActiveElement()
       if (backDismissLayerOpen()) window.history.back()
       else if (effectiveCurrentLocation().view !== null) back()
     }
