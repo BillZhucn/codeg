@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::app_error::AppCommandError;
@@ -26,14 +26,17 @@ pub struct DetectedExternalApp {
 
 const DETECTED_APPS_CACHE_TTL: Duration = Duration::from_secs(60);
 
-static DETECTED_APPS_CACHE: OnceLock<Mutex<Option<(Instant, Vec<DetectedExternalApp>)>>> =
-    OnceLock::new();
+struct DetectedAppsCacheEntry {
+    checked_at: Instant,
+    apps: Vec<DetectedExternalApp>,
+}
+
+static DETECTED_APPS_CACHE: Mutex<Option<DetectedAppsCacheEntry>> = Mutex::new(None);
 
 fn read_cached_detected_apps() -> Option<Vec<DetectedExternalApp>> {
-    let cache = DETECTED_APPS_CACHE.get_or_init(|| Mutex::new(None));
-    let guard = cache.lock().ok()?;
-    let (at, apps) = guard.as_ref()?;
-    (at.elapsed() < DETECTED_APPS_CACHE_TTL).then(|| apps.clone())
+    let guard = DETECTED_APPS_CACHE.lock().ok()?;
+    let entry = guard.as_ref()?;
+    (entry.checked_at.elapsed() < DETECTED_APPS_CACHE_TTL).then(|| entry.apps.clone())
 }
 
 /// List external editors and terminals detected on the workspace host.
@@ -56,9 +59,11 @@ pub async fn list_external_open_apps_core(
             )
         })?;
 
-    let cache = DETECTED_APPS_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), detected.clone()));
+    if let Ok(mut guard) = DETECTED_APPS_CACHE.lock() {
+        *guard = Some(DetectedAppsCacheEntry {
+            checked_at: Instant::now(),
+            apps: detected.clone(),
+        });
     }
     Ok(detected)
 }
