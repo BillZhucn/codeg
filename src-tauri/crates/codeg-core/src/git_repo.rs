@@ -15,13 +15,15 @@
 //! tree, which makes them an unusual target for a workspace-oriented editor.
 
 use std::{
+    collections::{BTreeSet, HashMap, HashSet},
     ffi::OsStr,
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::app_error::AppCommandError;
+use crate::{app_error::AppCommandError, commands::folders::git_command_error};
 
 /// Returns true when `path` is the root of a git working tree.
 ///
@@ -163,6 +165,598 @@ pub fn fixture_linked_worktree(root: &Path) -> (PathBuf, PathBuf) {
         crate::paths::simplify_verbatim_path(&fs::canonicalize(&main).expect("canon main")),
         crate::paths::simplify_verbatim_path(&fs::canonicalize(&worktree).expect("canon worktree")),
     )
+}
+
+const PATHSPEC_BATCH_SIZE: usize = 200;
+
+static SCRATCH_INDEX_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_scratch_index_path(git_dir: &Path) -> PathBuf {
+    let seq = SCRATCH_INDEX_SEQ.fetch_add(1, Ordering::Relaxed);
+    git_dir.join(format!("codeg-diff-index-{}-{seq}", std::process::id()))
+}
+
+async fn run_git_raw(path: &str, args: &[&str]) -> Result<std::process::Output, AppCommandError> {
+    crate::process::tokio_command("git")
+        .args(args)
+        .current_dir(path)
+        .output()
+        .await
+        .map_err(AppCommandError::io)
+}
+
+/// Run `git` against an explicit temporary index file instead of the
+/// worktree's own `.git/index` — see [`ScratchIndex`].
+///
+/// `core.splitIndex=false` keeps the scratch index self-contained in a single
+/// file so writing it never leaves a `sharedindex.*` sibling behind in the git
+/// directory.
+pub async fn run_git_with_index(
+    path: &str,
+    index: &Path,
+    args: &[&str],
+) -> Result<std::process::Output, AppCommandError> {
+    crate::process::tokio_command("git")
+        .args(["-c", "core.splitIndex=false"])
+        .args(args)
+        .current_dir(path)
+        .env("GIT_INDEX_FILE", index)
+        .output()
+        .await
+        .map_err(AppCommandError::io)
+}
+
+/// A worktree's own git directory (`<repo>/.git/worktrees/<name>` for a linked
+/// worktree, `<repo>/.git` for the main one). Engine-private scratch indexes
+/// and markers live here so nothing under it shows up in `git status` or can
+/// be committed by an agent.
+pub async fn git_dir(path: &str) -> Result<PathBuf, AppCommandError> {
+    let out = run_git_raw(path, &["rev-parse", "--absolute-git-dir"]).await?;
+    if !out.status.success() {
+        return Err(git_command_error("rev-parse --absolute-git-dir", &out.stderr));
+    }
+    let dir = String::from_utf8_lossy(&out.stdout)
+        .trim_end_matches(['\r', '\n'])
+        .to_string();
+    if dir.is_empty() {
+        return Err(AppCommandError::external_command(
+            "git rev-parse --absolute-git-dir returned nothing",
+            path.to_string(),
+        ));
+    }
+    Ok(PathBuf::from(dir))
+}
+
+/// A throwaway git index inside the worktree's private git directory, deleted
+/// (along with any `.lock` sibling) when dropped so the user's real
+/// `.git/index` is never mutated by diff/scope probes or failed commits.
+pub struct ScratchIndex {
+    pub path: PathBuf,
+}
+
+impl Drop for ScratchIndex {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+        let mut lock = self.path.as_os_str().to_os_string();
+        lock.push(".lock");
+        let _ = fs::remove_file(&lock);
+    }
+}
+
+impl ScratchIndex {
+    /// Allocate a fresh, initially absent scratch index file inside `git_dir`.
+    /// Git treats a non-existent `GIT_INDEX_FILE` as an empty index and creates
+    /// it on the first `read-tree` or `add`.
+    pub fn empty_in(git_dir: &Path) -> Self {
+        let path = next_scratch_index_path(git_dir);
+        let _ = fs::remove_file(&path);
+        Self { path }
+    }
+
+    /// Build one for `wt_path`: a COPY of the worktree's own index, plus
+    /// intent-to-add entries for everything untracked (`add -A -N`).
+    pub async fn build(wt_path: &str, anchor: &str) -> Result<Self, AppCommandError> {
+        let scratch = Self::copy_of(wt_path, Some(anchor)).await?;
+        let add = run_git_with_index(wt_path, &scratch.path, &["add", "-A", "-N"]).await?;
+        if !add.status.success() {
+            return Err(git_command_error("add -A -N", &add.stderr));
+        }
+        Ok(scratch)
+    }
+
+    /// A copy of the worktree's own index and nothing more. With no index to
+    /// copy, `anchor` seeds it with `read-tree`; without an anchor either it is
+    /// left empty, which is what a repository nothing was ever staged in has.
+    pub async fn copy_of(wt_path: &str, anchor: Option<&str>) -> Result<Self, AppCommandError> {
+        let git_dir = git_dir(wt_path).await?;
+        let scratch = Self::empty_in(&git_dir);
+        let index = git_dir.join("index");
+        let copied = fs::File::open(&index).and_then(|mut source| {
+            let metadata = source.metadata()?;
+            let mut destination = fs::File::create(&scratch.path)?;
+            std::io::copy(&mut source, &mut destination)?;
+            destination.set_permissions(metadata.permissions())?;
+            // Preserve the source index's mtime so git's "racily clean" check
+            // rehashes same-size edits made within filesystem timestamp
+            // resolution.
+            destination.set_modified(metadata.modified()?)
+        });
+        if let Err(e) = copied {
+            match anchor {
+                Some(anchor) => {
+                    let read =
+                        run_git_with_index(wt_path, &scratch.path, &["read-tree", anchor]).await?;
+                    if !read.status.success() {
+                        return Err(git_command_error("read-tree", &read.stderr));
+                    }
+                }
+                None if index.exists() => return Err(AppCommandError::io(e)),
+                None => {}
+            }
+        }
+        Ok(scratch)
+    }
+}
+
+/// Isolated commit index prepared for an explicit selection of `files`, leaving
+/// unselected staged / partially-staged entries in the real `.git/index` out of
+/// the commit and untouched on disk.
+pub struct SelectiveCommitIndex {
+    pub scratch: ScratchIndex,
+    pub repo_root: String,
+    pub has_head: bool,
+    pub merge_in_progress: bool,
+    pub selected_repo_paths: Vec<String>,
+}
+
+struct RealIndexFacts {
+    staged_paths: HashSet<String>,
+    staged_deletions: HashSet<String>,
+    staged_renames: Vec<(String, String)>,
+}
+
+async fn repo_root_and_prefix(path: &str) -> Result<(String, String), AppCommandError> {
+    let top_out = run_git_raw(
+        path,
+        &["-c", "core.quotePath=false", "rev-parse", "--show-toplevel"],
+    )
+    .await?;
+    if !top_out.status.success() {
+        return Err(git_command_error("rev-parse --show-toplevel", &top_out.stderr));
+    }
+    let repo_root = String::from_utf8_lossy(&top_out.stdout)
+        .trim_end_matches(['\r', '\n'])
+        .to_string();
+    if repo_root.is_empty() {
+        return Err(AppCommandError::external_command(
+            "git rev-parse --show-toplevel returned nothing",
+            path.to_string(),
+        ));
+    }
+
+    let prefix_out = run_git_raw(
+        path,
+        &["-c", "core.quotePath=false", "rev-parse", "--show-prefix"],
+    )
+    .await?;
+    if !prefix_out.status.success() {
+        return Err(git_command_error("rev-parse --show-prefix", &prefix_out.stderr));
+    }
+    let prefix = String::from_utf8_lossy(&prefix_out.stdout)
+        .trim_end_matches(['\r', '\n'])
+        .to_string();
+
+    Ok((repo_root, prefix))
+}
+
+async fn run_git_stdout_ok(path: &str, args: &[&str]) -> Option<Vec<u8>> {
+    let out = run_git_raw(path, args).await.ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
+async fn read_real_index_facts(
+    repo_root: &str,
+    git_dir_path: &Path,
+    has_head: bool,
+    merge_in_progress: bool,
+) -> RealIndexFacts {
+    let mut facts = RealIndexFacts {
+        staged_paths: HashSet::new(),
+        staged_deletions: HashSet::new(),
+        staged_renames: Vec::new(),
+    };
+    if !git_dir_path.join("index").exists() {
+        return facts;
+    }
+
+    if has_head {
+        if let Some(stdout) = run_git_stdout_ok(
+            repo_root,
+            &[
+                "--no-optional-locks",
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--cached",
+                "--find-renames",
+                "--name-status",
+                "-z",
+            ],
+        )
+        .await
+        {
+            let raw = String::from_utf8_lossy(&stdout);
+            let mut fields = raw.split('\0').filter(|s| !s.is_empty());
+            while let Some(status_token) = fields.next() {
+                let kind = status_token.chars().next().unwrap_or('M');
+                if kind == 'R' || kind == 'C' {
+                    let (Some(from), Some(to)) = (fields.next(), fields.next()) else {
+                        break;
+                    };
+                    if kind == 'R' {
+                        facts.staged_paths.insert(from.to_string());
+                        facts.staged_paths.insert(to.to_string());
+                        facts
+                            .staged_renames
+                            .push((from.to_string(), to.to_string()));
+                    } else {
+                        facts.staged_paths.insert(to.to_string());
+                    }
+                } else if kind == 'D' {
+                    let Some(p) = fields.next() else {
+                        break;
+                    };
+                    facts.staged_paths.insert(p.to_string());
+                    facts.staged_deletions.insert(p.to_string());
+                } else {
+                    let Some(p) = fields.next() else {
+                        break;
+                    };
+                    facts.staged_paths.insert(p.to_string());
+                }
+            }
+        }
+    } else if let Some(stdout) = run_git_stdout_ok(
+        repo_root,
+        &[
+            "--no-optional-locks",
+            "-c",
+            "core.quotePath=false",
+            "ls-files",
+            "-z",
+        ],
+    )
+    .await
+    {
+        for p in String::from_utf8_lossy(&stdout)
+            .split('\0')
+            .filter(|s| !s.is_empty())
+        {
+            facts.staged_paths.insert(p.to_string());
+        }
+    }
+
+    if merge_in_progress {
+        if let Some(stdout) = run_git_stdout_ok(
+            repo_root,
+            &[
+                "--no-optional-locks",
+                "-c",
+                "core.quotePath=false",
+                "ls-files",
+                "--unmerged",
+                "-z",
+            ],
+        )
+        .await
+        {
+            for rec in String::from_utf8_lossy(&stdout)
+                .split('\0')
+                .filter(|s| !s.is_empty())
+            {
+                if let Some((_, p)) = rec.split_once('\t') {
+                    facts.staged_paths.insert(p.to_string());
+                }
+            }
+        }
+    }
+
+    facts
+}
+
+fn resolve_repo_rel_path(prefix: &str, raw_file: &str) -> Option<String> {
+    if raw_file.is_empty() {
+        return None;
+    }
+    let normalized = raw_file.replace('\\', "/");
+    let combined = if prefix.is_empty() {
+        normalized
+    } else {
+        format!("{prefix}{normalized}")
+    };
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in combined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop()?;
+            }
+            part => stack.push(part),
+        }
+    }
+    (!stack.is_empty()).then(|| stack.join("/"))
+}
+
+fn top_literal_pathspec(repo_rel: &str) -> String {
+    format!(":(top,literal){repo_rel}")
+}
+
+/// Build an isolated [`ScratchIndex`] containing ONLY `HEAD` plus the changes
+/// for `files`, without mutating the repository's real `.git/index`.
+///
+/// Used by both `git_commit_core` and `commit_message::scope::read` so commit
+/// message generation and the actual commit see the exact same file set while
+/// leaving unselected staged or partially-staged files untouched.
+pub async fn prepare_selective_commit_index(
+    path: &str,
+    files: &[String],
+) -> Result<SelectiveCommitIndex, AppCommandError> {
+    let git_dir_path = git_dir(path).await?;
+    let (repo_root, prefix) = repo_root_and_prefix(path).await?;
+    let has_head = run_git_raw(&repo_root, &["rev-parse", "-q", "--verify", "HEAD^{commit}"])
+        .await?
+        .status
+        .success();
+    let merge_in_progress = git_dir_path.join("MERGE_HEAD").exists();
+    let facts = read_real_index_facts(&repo_root, &git_dir_path, has_head, merge_in_progress).await;
+
+    let new_to_old: HashMap<&str, &str> = facts
+        .staged_renames
+        .iter()
+        .map(|(old_p, new_p)| (new_p.as_str(), old_p.as_str()))
+        .collect();
+    let repo_root_path = Path::new(&repo_root);
+
+    let mut selected_set: BTreeSet<String> = BTreeSet::new();
+    let mut to_remove: BTreeSet<String> = BTreeSet::new();
+    let mut to_add_force: BTreeSet<String> = BTreeSet::new();
+    let mut to_add_normal: BTreeSet<String> = BTreeSet::new();
+
+    let classify_single = |repo_rel: String,
+                           to_remove: &mut BTreeSet<String>,
+                           to_add_force: &mut BTreeSet<String>,
+                           to_add_normal: &mut BTreeSet<String>| {
+        if facts.staged_deletions.contains(&repo_rel) {
+            to_remove.insert(repo_rel);
+        } else if facts.staged_paths.contains(&repo_rel) {
+            to_add_force.insert(repo_rel);
+        } else {
+            to_add_normal.insert(repo_rel);
+        }
+    };
+
+    for raw in files {
+        let Some(cand) = resolve_repo_rel_path(&prefix, raw) else {
+            continue;
+        };
+
+        if raw.contains(" -> ")
+            && !repo_root_path.join(&cand).exists()
+            && !facts.staged_paths.contains(&cand)
+        {
+            let matched_rename = facts
+                .staged_renames
+                .iter()
+                .find(|(old_r, new_r)| cand == format!("{old_r} -> {new_r}"))
+                .map(|(old_r, new_r)| (old_r.clone(), new_r.clone()))
+                .or_else(|| {
+                    let (left, right) = raw.split_once(" -> ")?;
+                    Some((
+                        resolve_repo_rel_path(&prefix, left)?,
+                        resolve_repo_rel_path(&prefix, right)?,
+                    ))
+                });
+
+            if let Some((old_repo, new_repo)) = matched_rename {
+                selected_set.insert(old_repo.clone());
+                if !repo_root_path.join(&old_repo).exists()
+                    || facts.staged_deletions.contains(&old_repo)
+                {
+                    to_remove.insert(old_repo);
+                } else {
+                    classify_single(
+                        old_repo,
+                        &mut to_remove,
+                        &mut to_add_force,
+                        &mut to_add_normal,
+                    );
+                }
+                selected_set.insert(new_repo.clone());
+                classify_single(
+                    new_repo,
+                    &mut to_remove,
+                    &mut to_add_force,
+                    &mut to_add_normal,
+                );
+                continue;
+            }
+        }
+
+        if let Some(&old_repo) = new_to_old.get(cand.as_str()) {
+            if !repo_root_path.join(old_repo).exists()
+                || facts.staged_deletions.contains(old_repo)
+            {
+                selected_set.insert(old_repo.to_string());
+                to_remove.insert(old_repo.to_string());
+            }
+        }
+
+        selected_set.insert(cand.clone());
+        classify_single(
+            cand,
+            &mut to_remove,
+            &mut to_add_force,
+            &mut to_add_normal,
+        );
+    }
+
+    to_add_force.retain(|p| !to_remove.contains(p));
+    to_add_normal.retain(|p| !to_remove.contains(p) && !to_add_force.contains(p));
+
+    if merge_in_progress && facts.staged_paths.iter().any(|p| !selected_set.contains(p)) {
+        return Err(AppCommandError::external_command(
+            "git commit failed",
+            "cannot do a partial commit during a merge",
+        ));
+    }
+
+    let scratch = if merge_in_progress {
+        ScratchIndex::copy_of(&repo_root, has_head.then_some("HEAD")).await?
+    } else {
+        let s = ScratchIndex::empty_in(&git_dir_path);
+        if has_head {
+            let out = run_git_with_index(&repo_root, &s.path, &["read-tree", "HEAD"]).await?;
+            if !out.status.success() {
+                return Err(git_command_error("read-tree", &out.stderr));
+            }
+        }
+        s
+    };
+
+    let to_remove_vec: Vec<String> = to_remove.into_iter().collect();
+    for chunk in to_remove_vec.chunks(PATHSPEC_BATCH_SIZE) {
+        let mut args = vec![
+            "rm".to_string(),
+            "--cached".to_string(),
+            "-q".to_string(),
+            "--ignore-unmatch".to_string(),
+            "--".to_string(),
+        ];
+        args.extend(chunk.iter().map(|p| top_literal_pathspec(p)));
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = run_git_with_index(&repo_root, &scratch.path, &arg_refs).await?;
+        if !out.status.success() {
+            return Err(git_command_error("rm --cached", &out.stderr));
+        }
+    }
+
+    let to_add_force_vec: Vec<String> = to_add_force.into_iter().collect();
+    for chunk in to_add_force_vec.chunks(PATHSPEC_BATCH_SIZE) {
+        let mut args = vec![
+            "add".to_string(),
+            "-f".to_string(),
+            "-A".to_string(),
+            "--".to_string(),
+        ];
+        args.extend(chunk.iter().map(|p| top_literal_pathspec(p)));
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = run_git_with_index(&repo_root, &scratch.path, &arg_refs).await?;
+        if !out.status.success() {
+            return Err(git_command_error("add", &out.stderr));
+        }
+    }
+
+    let to_add_normal_vec: Vec<String> = to_add_normal.into_iter().collect();
+    for chunk in to_add_normal_vec.chunks(PATHSPEC_BATCH_SIZE) {
+        let mut args = vec!["add".to_string(), "-A".to_string(), "--".to_string()];
+        args.extend(chunk.iter().map(|p| top_literal_pathspec(p)));
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = run_git_with_index(&repo_root, &scratch.path, &arg_refs).await?;
+        if !out.status.success() {
+            return Err(git_command_error("add", &out.stderr));
+        }
+    }
+
+    Ok(SelectiveCommitIndex {
+        scratch,
+        repo_root,
+        has_head,
+        merge_in_progress,
+        selected_repo_paths: selected_set.into_iter().collect(),
+    })
+}
+
+/// After a commit against [`SelectiveCommitIndex::scratch`] lands on `HEAD`,
+/// bring ONLY the committed paths in the repository's real `.git/index` in sync
+/// with the new `HEAD` so unselected staged / partially-staged entries remain
+/// untouched.
+pub async fn sync_real_index_after_selective_commit(plan: &SelectiveCommitIndex) {
+    if plan.merge_in_progress {
+        match run_git_raw(&plan.repo_root, &["reset", "-q", "HEAD"]).await {
+            Ok(out) if !out.status.success() => {
+                tracing::warn!(
+                    target: "codeg_lib::git_repo",
+                    "[git_repo] failed to reset merged index in {}: {}",
+                    plan.repo_root,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            _ => {}
+        }
+        let _ =
+            run_git_raw(&plan.repo_root, &["update-index", "-q", "--refresh", "--unmerged"]).await;
+        return;
+    }
+
+    let mut sync_paths: BTreeSet<String> = plan.selected_repo_paths.iter().cloned().collect();
+    let diff_args: &[&str] = if plan.has_head {
+        &[
+            "-c",
+            "core.quotePath=false",
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "-z",
+            "HEAD~1",
+            "HEAD",
+        ]
+    } else {
+        &[
+            "-c",
+            "core.quotePath=false",
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "--root",
+            "-z",
+            "HEAD",
+        ]
+    };
+    if let Some(stdout) = run_git_stdout_ok(&plan.repo_root, diff_args).await {
+        for p in String::from_utf8_lossy(&stdout)
+            .split('\0')
+            .filter(|s| !s.is_empty())
+        {
+            sync_paths.insert(p.to_string());
+        }
+    }
+
+    let sync_vec: Vec<String> = sync_paths.into_iter().collect();
+    for chunk in sync_vec.chunks(PATHSPEC_BATCH_SIZE) {
+        let mut args = vec![
+            "reset".to_string(),
+            "-q".to_string(),
+            "HEAD".to_string(),
+            "--".to_string(),
+        ];
+        args.extend(chunk.iter().map(|p| top_literal_pathspec(p)));
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        match run_git_raw(&plan.repo_root, &arg_refs).await {
+            Ok(out) if !out.status.success() => {
+                tracing::warn!(
+                    target: "codeg_lib::git_repo",
+                    "[git_repo] failed to sync real index after selective commit in {}: {}",
+                    plan.repo_root,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let _ = run_git_raw(&plan.repo_root, &["update-index", "-q", "--refresh", "--unmerged"]).await;
 }
 
 #[cfg(test)]
