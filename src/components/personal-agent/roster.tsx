@@ -894,10 +894,21 @@ export const PersonalAgentRoster = memo(function PersonalAgentRoster({
     return () => window.removeEventListener("keydown", onKey, true)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dragging])
-  // Gone mid-drag (the page left): nothing kept dragging.
+  // Gone mid-drag or with a context menu open (the page left): clear root flags.
+  const openMenuIdsRef = useRef<Set<number>>(new Set())
+  const handleRosterMenuOpenChange = (botId: number, open: boolean) => {
+    if (open) openMenuIdsRef.current.add(botId)
+    else openMenuIdsRef.current.delete(botId)
+    document.documentElement.toggleAttribute(
+      "data-pa-roster-menu-open",
+      openMenuIdsRef.current.size > 0
+    )
+  }
   useEffect(
     () => () => {
+      openMenuIdsRef.current.clear()
       document.documentElement.removeAttribute("data-pa-roster-dragging")
+      document.documentElement.removeAttribute("data-pa-roster-menu-open")
     },
     []
   )
@@ -1123,7 +1134,9 @@ export const PersonalAgentRoster = memo(function PersonalAgentRoster({
     const r = b.roster
     const notify = r?.notify ?? true
     return (
-      <ContextMenu>
+      <ContextMenu
+        onOpenChange={(open) => handleRosterMenuOpenChange(b.id, open)}
+      >
         <ContextMenuTrigger asChild>{trigger}</ContextMenuTrigger>
         <ContextMenuContent data-pa-roster-menu={b.id} className="min-w-48">
           <ContextMenuItem

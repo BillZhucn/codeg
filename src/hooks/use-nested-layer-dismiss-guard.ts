@@ -58,12 +58,23 @@ export function useNestedLayerDismissGuard<T extends HTMLElement = HTMLElement>(
   const shieldedAtPressRef = useRef(false)
 
   useEffect(() => {
-    const onPointerDown = () => {
+    const onPointerDown = (event: PointerEvent) => {
       // Radix writes the layer's `pointer-events` as an inline style, so this
       // reads its intent directly — no computed-style flush, and unaffected by
-      // the `pointer-events-auto` class the content also carries.
+      // the `pointer-events-auto` class the content also carries. Non-modal
+      // `ContextMenu` overlays avoid mutating `body.style.pointerEvents` for
+      // performance and shield via an open menu + fixed backdrop instead, so
+      // also recognize an open context menu above this layer.
+      const openContextMenu = document.querySelector(
+        '[data-slot="context-menu-content"][data-state="open"]'
+      )
       shieldedAtPressRef.current =
-        nodeRef.current?.style.pointerEvents === "none"
+        nodeRef.current?.style.pointerEvents === "none" ||
+        (openContextMenu !== null &&
+          !(
+            event.target instanceof Node &&
+            openContextMenu.contains(event.target)
+          ))
     }
     // Capture, so it runs before Radix's document-level `pointerdown` listener.
     document.addEventListener("pointerdown", onPointerDown, true)

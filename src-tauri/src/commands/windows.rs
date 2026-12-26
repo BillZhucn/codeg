@@ -2464,6 +2464,7 @@ pub async fn pet_show_context_menu(
     labels: PetMenuLabels,
     x: f64,
     y: f64,
+    current_scale: Option<f64>,
 ) -> Result<(), AppCommandError> {
     use tauri::menu::{CheckMenuItem, MenuBuilder, MenuItem, PredefinedMenuItem};
 
@@ -2471,8 +2472,10 @@ pub async fn pet_show_context_menu(
         .get_webview_window(PET_WINDOW_LABEL)
         .ok_or_else(|| AppCommandError::window("Pet window not open", String::new()))?;
 
-    let config = crate::commands::pet::pet_get_settings_core(&db.conn).await?;
-    let current = config.scale;
+    let current = match current_scale.filter(|value| value.is_finite() && *value > 0.0) {
+        Some(scale) => scale,
+        None => crate::commands::pet::pet_get_settings_core(&db.conn).await?.scale,
+    };
 
     let menu_err = |stage: &str, e: tauri::Error| AppCommandError::window(stage, e.to_string());
 

@@ -6581,6 +6581,6 @@ button.pa-choice:enabled:not(.pa-choice-chosen):hover {
 }
 
 /* Nor while a row's menu is open: the menu is what the owner looks at. */
-body:has([data-pa-roster-menu][data-state="open"]) [data-pa-roster-hovercard] {
+:root[data-pa-roster-menu-open] [data-pa-roster-hovercard] {
   display: none;
 }

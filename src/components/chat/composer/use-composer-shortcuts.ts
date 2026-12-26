@@ -116,6 +116,7 @@ export function useComposerShortcuts({
 
   const [quickMessages, setQuickMessages] = useState<QuickMessage[]>([])
   const [quickMessagesLoading, setQuickMessagesLoading] = useState(false)
+  const quickMessagesLoadedOnceRef = useRef(false)
   // Held in a ref so `insertSkillShortcut` (and every handler built on it) stays
   // referentially stable across a host's re-renders — the callback fires a frame
   // later, so reading the latest value at call time is exactly right.
@@ -125,9 +126,25 @@ export function useComposerShortcuts({
   }, [onAfterInsert])
 
   const refreshQuickMessages = useCallback(() => {
-    setQuickMessagesLoading(true)
+    if (!quickMessagesLoadedOnceRef.current) {
+      setQuickMessagesLoading(true)
+    }
     quickMessagesList()
-      .then((list) => setQuickMessages(list))
+      .then((list) => {
+        quickMessagesLoadedOnceRef.current = true
+        setQuickMessages((prev) =>
+          prev.length === list.length &&
+          prev.every(
+            (item, idx) =>
+              item.id === list[idx]?.id &&
+              item.title === list[idx]?.title &&
+              item.content === list[idx]?.content &&
+              item.sort_order === list[idx]?.sort_order
+          )
+            ? prev
+            : list
+        )
+      })
       .catch((error) => {
         console.error(`[${logLabel}] load quick messages failed:`, error)
       })
