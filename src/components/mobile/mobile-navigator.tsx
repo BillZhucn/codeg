@@ -263,15 +263,43 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
     mobileDepth: number
     followUps: UnwindFollowUp[]
   } | null>(null)
+  const queuedFollowUpsRef = useRef<UnwindFollowUp[]>([])
   const programmaticBackCountRef = useRef(0)
+
+  const hasInFlightTraversal = useCallback(
+    () => unwindingRef.current !== null || programmaticBackCountRef.current > 0,
+    []
+  )
+
+  const activeFollowUpQueue = useCallback(
+    (): UnwindFollowUp[] =>
+      unwindingRef.current !== null
+        ? unwindingRef.current.followUps
+        : queuedFollowUpsRef.current,
+    []
+  )
 
   const effectiveCurrentLocation = useCallback((): MobileLocation => {
     const unwinding = unwindingRef.current
-    if (unwinding === null) return currentLocation()
-    let loc = unwinding.location
-    for (const step of unwinding.followUps) {
-      if (step.kind === "push") loc = { tab: loc.tab, view: step.view }
-      else if (step.kind === "replace") loc = step.location
+    const queue =
+      unwinding !== null ? unwinding.followUps : queuedFollowUpsRef.current
+    let loc = unwinding !== null ? unwinding.location : currentLocation()
+    if (queue.length === 0) return loc
+    const stack: MobileLocation[] = [loc]
+    for (const step of queue) {
+      if (step.kind === "push") {
+        loc = { tab: loc.tab, view: step.view }
+        stack.push(loc)
+      } else if (step.kind === "replace") {
+        loc = step.location
+        stack[stack.length - 1] = loc
+      } else if (stack.length > 1) {
+        stack.pop()
+        loc = stack[stack.length - 1]!
+      } else {
+        loc = { tab: loc.tab, view: null }
+        stack[0] = loc
+      }
     }
     return loc
   }, [])
@@ -287,7 +315,7 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
     cancelUnwindTimer()
     unwindTimerRef.current = window.setTimeout(() => {
       unwindTimerRef.current = null
-      if (unwindingRef.current !== null || backDismissLayerOpen()) return
+      if (hasInFlightTraversal() || backDismissLayerOpen()) return
       const depth = currentDepth()
       const targetLocation = pendingBaseReplacesRef.current.get(depth)
       if (!targetLocation) return
@@ -306,22 +334,10 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
       }
       window.history.go(-leftover)
     }, 0)
-  }, [cancelUnwindTimer])
+  }, [cancelUnwindTimer, hasInFlightTraversal])
 
-  const replaceLocation = useCallback(
+  const replaceImmediate = useCallback(
     (next: MobileLocation) => {
-      const unwinding = unwindingRef.current
-      if (unwinding !== null) {
-        if (unwinding.followUps.length === 0) {
-          unwinding.location = next
-          pendingBaseReplacesRef.current.set(unwinding.mobileDepth, next)
-          replaceEntry(next, currentDepth(), true)
-          window.dispatchEvent(new Event(NAV_EVENT))
-        } else {
-          unwinding.followUps.push({ kind: "replace", location: next })
-        }
-        return
-      }
       const mobileDepth = currentDepth()
       const dismissDepth = entryBackDismissDepth()
       replaceEntry(next, mobileDepth, dismissDepth > 0)
@@ -339,6 +355,32 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
     [cancelUnwindTimer, scheduleUnwind]
   )
 
+  const replaceLocation = useCallback(
+    (next: MobileLocation) => {
+      const unwinding = unwindingRef.current
+      if (unwinding !== null) {
+        if (
+          unwinding.followUps.length === 0 &&
+          queuedFollowUpsRef.current.length === 0
+        ) {
+          unwinding.location = next
+          pendingBaseReplacesRef.current.set(unwinding.mobileDepth, next)
+          replaceEntry(next, currentDepth(), true)
+          window.dispatchEvent(new Event(NAV_EVENT))
+        } else {
+          unwinding.followUps.push({ kind: "replace", location: next })
+        }
+        return
+      }
+      if (programmaticBackCountRef.current > 0) {
+        queuedFollowUpsRef.current.push({ kind: "replace", location: next })
+        return
+      }
+      replaceImmediate(next)
+    },
+    [replaceImmediate]
+  )
+
   const push = useCallback(
     (view: MobileView) => {
       const now = effectiveCurrentLocation()
@@ -352,18 +394,23 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
         replaceLocation(next)
         return
       }
-      // Once `history.go(-leftover)` has been issued, `pushState` will not
-      // cancel the browser's queued traversal in WebKit/Chromium: queue the
-      // push so it runs onto the rewritten base entry as soon as `popstate`
-      // lands.
-      if (unwindingRef.current !== null) {
-        unwindingRef.current.followUps.push({ kind: "push", view })
+      // Once `history.go(...)` has been issued, `pushState` will not cancel
+      // the browser's queued traversal in WebKit/Chromium: queue the push so
+      // it runs as soon as the in-flight `popstate` lands.
+      if (hasInFlightTraversal()) {
+        activeFollowUpQueue().push({ kind: "push", view })
         return
       }
       cancelUnwindTimer()
       pushEntry(next)
     },
-    [cancelUnwindTimer, effectiveCurrentLocation, replaceLocation]
+    [
+      activeFollowUpQueue,
+      cancelUnwindTimer,
+      effectiveCurrentLocation,
+      hasInFlightTraversal,
+      replaceLocation,
+    ]
   )
 
   const replace = useCallback(
@@ -373,19 +420,9 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
     [effectiveCurrentLocation, replaceLocation]
   )
 
-  const back = useCallback(() => {
+  const backImmediate = useCallback(() => {
     blurActiveElement()
     cancelUnwindTimer()
-    const unwinding = unwindingRef.current
-    if (unwinding !== null) {
-      const last = unwinding.followUps[unwinding.followUps.length - 1]
-      if (last?.kind === "push") {
-        unwinding.followUps.pop()
-      } else {
-        unwinding.followUps.push({ kind: "back" })
-      }
-      return
-    }
     const depth = currentDepth()
     pendingBaseReplacesRef.current.delete(depth)
     if (depth > 0) {
@@ -402,7 +439,7 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
       view: null,
     }
     if (leftover === 0) {
-      replaceLocation(rootLocation)
+      replaceImmediate(rootLocation)
       return
     }
     // The screen's own entry, below what closed layers left on it: unwind to
@@ -413,7 +450,54 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
       followUps: [],
     }
     window.history.go(-leftover)
-  }, [cancelUnwindTimer, replaceLocation])
+  }, [cancelUnwindTimer, replaceImmediate])
+
+  const back = useCallback(() => {
+    blurActiveElement()
+    cancelUnwindTimer()
+    if (hasInFlightTraversal()) {
+      const queue = activeFollowUpQueue()
+      const last = queue[queue.length - 1]
+      if (last?.kind === "push") {
+        queue.pop()
+      } else {
+        queue.push({ kind: "back" })
+      }
+      return
+    }
+    backImmediate()
+  }, [
+    activeFollowUpQueue,
+    backImmediate,
+    cancelUnwindTimer,
+    hasInFlightTraversal,
+  ])
+
+  const drainFollowUps = useCallback(() => {
+    while (queuedFollowUpsRef.current.length > 0) {
+      if (
+        unwindingRef.current !== null ||
+        programmaticBackCountRef.current > 0
+      ) {
+        return
+      }
+      const step = queuedFollowUpsRef.current.shift()!
+      if (step.kind === "push") {
+        const now = currentLocation()
+        const next = { tab: now.tab, view: step.view }
+        if (sameMobileLocation(next, now)) continue
+        if (now.view?.v === "new" && step.view.v === "new") {
+          replaceImmediate(next)
+        } else {
+          pushEntry(next)
+        }
+      } else if (step.kind === "replace") {
+        replaceImmediate(step.location)
+      } else {
+        backImmediate()
+      }
+    }
+  }, [backImmediate, replaceImmediate])
 
   useLayoutEffect(() => {
     const readSnapshot = () => ({
@@ -428,6 +512,37 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
       snapshot = readSnapshot()
     }
 
+    const flushQueuedStepsFromPopState = () => {
+      while (queuedFollowUpsRef.current.length > 0) {
+        const nextStep = queuedFollowUpsRef.current[0]!
+        if (nextStep.kind === "back") {
+          queueMicrotask(drainFollowUps)
+          return true
+        }
+        queuedFollowUpsRef.current.shift()
+        if (nextStep.kind === "push") {
+          const now = currentLocation()
+          const next = { tab: now.tab, view: nextStep.view }
+          if (!sameMobileLocation(next, now)) {
+            if (now.view?.v === "new" && nextStep.view.v === "new") {
+              replaceImmediate(next)
+            } else {
+              pushEntry(next)
+            }
+          }
+        } else {
+          replaceImmediate(nextStep.location)
+        }
+        if (
+          unwindingRef.current !== null ||
+          programmaticBackCountRef.current > 0
+        ) {
+          return true
+        }
+      }
+      return false
+    }
+
     const onPrePopState = (event: PopStateEvent) => {
       if (lastHandledPopState === event) return
       lastHandledPopState = event
@@ -437,29 +552,13 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
         unwindingRef.current = null
         pendingBaseReplacesRef.current.delete(unwinding.mobileDepth)
         replaceEntry(unwinding.location, unwinding.mobileDepth, false)
-        let pendingBackCount = 0
-        for (const step of unwinding.followUps) {
-          if (pendingBackCount > 0) {
-            if (step.kind === "back") pendingBackCount += 1
-            continue
-          }
-          if (step.kind === "push") {
-            pushEntry({ tab: currentLocation().tab, view: step.view })
-          } else if (step.kind === "replace") {
-            replaceEntry(step.location, currentDepth(), false)
-            window.dispatchEvent(new Event(NAV_EVENT))
-          } else {
-            pendingBackCount += 1
-          }
+        if (unwinding.followUps.length > 0) {
+          queuedFollowUpsRef.current.unshift(...unwinding.followUps)
         }
+        const scheduledAsyncStep = flushQueuedStepsFromPopState()
         snapshot = readSnapshot()
-        if (pendingBackCount === 0 && snapshot.href === prev.href) {
+        if (!scheduledAsyncStep && snapshot.href === prev.href) {
           lastSilentUnwindPopState = event
-        }
-        if (pendingBackCount > 0) {
-          queueMicrotask(() => {
-            for (let i = 0; i < pendingBackCount; i++) back()
-          })
         }
         return
       }
@@ -476,6 +575,14 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
 
       if (programmaticBackCountRef.current > 0) {
         programmaticBackCountRef.current -= 1
+        if (
+          programmaticBackCountRef.current === 0 &&
+          queuedFollowUpsRef.current.length > 0
+        ) {
+          flushQueuedStepsFromPopState()
+          snapshot = readSnapshot()
+          return
+        }
         if (
           pendingBaseReplacesRef.current.has(now.mobileDepth) &&
           !backDismissLayerOpen() &&
@@ -541,7 +648,13 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
       window.removeEventListener(NAV_EVENT, syncSnapshot)
       offDismiss()
     }
-  }, [back, cancelUnwindTimer, scheduleUnwind])
+  }, [
+    back,
+    cancelUnwindTimer,
+    drainFollowUps,
+    replaceImmediate,
+    scheduleUnwind,
+  ])
 
   useEffect(() => {
     const onNativeBack = (event: Event) => {

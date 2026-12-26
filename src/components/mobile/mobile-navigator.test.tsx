@@ -239,6 +239,36 @@ describe("useMobileNavigator", () => {
     drawer.unmount()
   })
 
+  it("replays a push queued after a deferred back during an in-flight unwind", async () => {
+    const { result } = renderHook(useMobileNavigator, { wrapper })
+    act(() => result.current.push({ v: "new", folderId: 3, chat: false }))
+    const drawer = renderHook(
+      ({ open }: { open: boolean }) => useHistoryBackDismiss(open, () => {}),
+      { initialProps: { open: true } }
+    )
+    drawer.rerender({ open: false })
+    act(() => result.current.replace({ v: "conv", id: 9 }))
+
+    // Let `scheduleUnwind` issue `window.history.go(-1)` without completing
+    // `popstate` yet, then request `back()` followed by `push(id=10)`.
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 0))
+    })
+    act(() => {
+      result.current.back()
+      result.current.push({ v: "conv", id: 10 })
+    })
+
+    await settleHistory(8)
+    expect(address()).toBe("/mobile?tab=conversations&v=conv&id=10")
+
+    // Since `back()` popped `id=9` before `id=10` was pushed, going back from
+    // `id=10` returns directly to the initial tab root.
+    await browserBack()
+    expect(address()).toBe("/mobile?tab=conversations")
+    drawer.unmount()
+  })
+
   it("preserves the pending base replace when a push arrives before the unwind timer fires", async () => {
     const { result } = renderHook(useMobileNavigator, { wrapper })
     act(() => result.current.push({ v: "new", folderId: 3, chat: false }))
