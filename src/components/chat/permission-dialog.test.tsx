@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { NextIntlClientProvider } from "next-intl"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -1708,5 +1708,56 @@ describe("PermissionDialog", () => {
     })
     fireEvent.mouseDown(option)
     expect(input).toHaveValue("mcp(codeg-mcp/browser_snapshot)")
+  })
+
+  it("gives the rule input a full-width mobile row and blurs cleanly on Enter or drawer close", async () => {
+    const permission: PendingPermission = {
+      request_id: "req-mobile-rule",
+      tool_call: {
+        title: "Push PR branch",
+        kind: "execute",
+        rawInput: {
+          CommandLine:
+            "node scripts/fork-pr-workflow.mjs push --dir D:/Git/codeg-wt/topic",
+        },
+      },
+      options: baseOptions,
+    }
+
+    renderWithIntl(
+      <PermissionDialog
+        permission={permission}
+        onRespond={() => {}}
+        agentType="antigravity"
+        connectionId="conn-1"
+        workspacePath="/repo"
+      />
+    )
+    await waitFor(() => {
+      expect(acpAntigravityInspectPermissionRules).toHaveBeenCalled()
+    })
+
+    fireEvent.click(screen.getByRole("button", { name: "Save rule" }))
+    const input = screen.getByPlaceholderText(
+      /command\(git status\)/
+    ) as HTMLInputElement
+    expect(input).toHaveClass("max-sm:h-9", "max-sm:text-base")
+    expect(input.parentElement).toHaveClass("max-sm:basis-full")
+
+    // Pressing Done/Enter when no completion list is open dismisses focus cleanly.
+    act(() => {
+      input.focus()
+    })
+    expect(document.activeElement).toBe(input)
+    fireEvent.keyDown(input, { key: "Enter" })
+    expect(document.activeElement).not.toBe(input)
+
+    // Closing the rule drawer blurs a focused input before unmounting it.
+    act(() => {
+      input.focus()
+    })
+    const blurSpy = vi.spyOn(input, "blur")
+    fireEvent.click(screen.getByRole("button", { name: "Save rule" }))
+    expect(blurSpy).toHaveBeenCalled()
   })
 })

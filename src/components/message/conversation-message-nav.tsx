@@ -181,9 +181,9 @@ export const MessageNavList = memo(function MessageNavList({
   // until one is — the latest. `{ turnId: null }` is "closed by hand".
   const [chosen, setChosen] = useState<{ turnId: string | null } | null>(null)
   const [showAll, setShowAll] = useState(false)
-  const [expandedFileLists, setExpandedFileLists] = useState<
-    Record<string, boolean>
-  >({})
+  const [expandedFilesTurnId, setExpandedFilesTurnId] = useState<string | null>(
+    null
+  )
   const lastTurnId = entries[entries.length - 1]?.turnId ?? null
   const runningTurnId = running?.turnId ?? null
   const orderedEntries = useMemo(
@@ -198,6 +198,15 @@ export const MessageNavList = memo(function MessageNavList({
       : orderedEntries.slice(-DEFAULT_VISIBLE_TURNS)
   }, [hasCollapsedTurns, showAll, orderedEntries, order])
   const openTurnId = chosen ? chosen.turnId : lastTurnId
+  if (
+    expandedFilesTurnId !== null &&
+    (expandedFilesTurnId !== openTurnId ||
+      !visibleEntries.some(
+        (entry) => entry.turnId === openTurnId && hasDetails(entry)
+      ))
+  ) {
+    setExpandedFilesTurnId(null)
+  }
   // Which files show their diff, by file id (unique to a conversation). Held
   // here, not in a row: a row scrolled out of view is unmounted.
   const [openDiffs, setOpenDiffs] = useState<Record<string, boolean>>({})
@@ -219,7 +228,7 @@ export const MessageNavList = memo(function MessageNavList({
     setOpenDiffs((prev) => ({ ...prev, [fileId]: !prev[fileId] }))
   }, [])
   const toggleShowAllFiles = useCallback((turnId: string) => {
-    setExpandedFileLists((prev) => ({ ...prev, [turnId]: !prev[turnId] }))
+    setExpandedFilesTurnId((prev) => (prev === turnId ? null : turnId))
   }, [])
   const openFile = useCallback(
     (path: string) => {
@@ -255,7 +264,7 @@ export const MessageNavList = memo(function MessageNavList({
         folderPath={folder?.path}
         openDiffs={open ? openDiffs : NO_OPEN_DIFFS}
         view={view}
-        showAllFiles={expandedFileLists[entry.turnId] ?? false}
+        showAllFiles={open && expandedFilesTurnId === entry.turnId}
         onSelect={select}
         onToggleOpen={toggleOpen}
         onToggleDiff={toggleDiff}

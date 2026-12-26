@@ -20,6 +20,7 @@ import {
   type FirstSendGate,
   type ComposerInjectContent,
 } from "@/components/chat/message-input"
+import type { ComposerQuoteCommentsBinding } from "@/components/chat/composer/composer-quote-tiles"
 import type { ComposerAgentPicker } from "@/components/chat/settings-agent-rail"
 import { MessageQueueDisplay } from "@/components/chat/message-queue-display"
 import { useMobileUi } from "@/contexts/mobile-ui-context"
@@ -111,6 +112,7 @@ interface ChatInputProps {
   firstSendState?: FirstSendGate
   injectContent?: ComposerInjectContent | null
   onInjectConsumed?: () => void
+  quoteComments?: ComposerQuoteCommentsBinding | null
   /** Pass-through: see `MessageInput.conversationId`. */
   conversationId?: number | null
   /** Drop the input's own horizontal padding when an ancestor already supplies
@@ -168,6 +170,7 @@ export const ChatInput = memo(function ChatInput({
   firstSendState,
   injectContent,
   onInjectConsumed,
+  quoteComments,
   conversationId,
   flush = false,
   lazyMountComposer = false,
@@ -285,6 +288,7 @@ export const ChatInput = memo(function ChatInput({
         feedbackAddDisabled={feedbackAddDisabled}
         injectContent={injectContent}
         onInjectConsumed={onInjectConsumed}
+        quoteComments={quoteComments}
         conversationId={conversationId}
         placeholder={
           firstSendState === "waiting"

@@ -487,7 +487,10 @@ function WorkspaceContent({ children }: { children: React.ReactNode }) {
             belowChrome
             collapsed={mode !== "fusion"}
             disabled={
-              mode !== "fusion" || filesMaximized || conversationMaximized
+              !isConversations ||
+              mode !== "fusion" ||
+              filesMaximized ||
+              conversationMaximized
             }
             className={cn(
               mode === "fusion" &&
@@ -1283,7 +1286,7 @@ function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
             variant="gap"
             belowChrome
             collapsed={!sidebarOpen}
-            disabled={!sidebarOpen}
+            disabled={!sidebarOpen || shellSlideAnimating}
           />
 
           <ResizablePanel
@@ -1322,7 +1325,7 @@ function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
                 <ResizableHandle
                   variant="gap"
                   collapsed={!terminalOpen}
-                  disabled={!terminalOpen}
+                  disabled={!terminalOpen || terminalAnimating}
                 />
 
                 <ResizablePanel
@@ -1343,7 +1346,7 @@ function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
             variant="gap"
             belowChrome
             collapsed={!auxOpen}
-            disabled={!auxOpen}
+            disabled={!auxOpen || shellSlideAnimating}
           />
 
           <ResizablePanel

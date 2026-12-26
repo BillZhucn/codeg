@@ -111,6 +111,12 @@ import { WelcomeHero, WelcomeTip } from "@/components/chat/welcome-hero"
 import { useMobileUi } from "@/contexts/mobile-ui-context"
 import { CHAT_DOCK_PX } from "@/lib/chat-content-width"
 import type { ComposerInjectContent } from "@/components/chat/message-input"
+import type {
+  ComposerQuoteActions,
+  ComposerQuoteCommentsBinding,
+  ComposerQuoteItem,
+} from "@/components/chat/composer/composer-quote-tiles"
+import type { QuoteSelectionAnchor } from "@/lib/selection-quote-anchor"
 import { TileScrollContainer } from "@/components/conversations/tile-scroll-container"
 import { stableTabViewOrder } from "@/lib/tab-view-order"
 import { GroupSplitHandle } from "@/components/conversations/group-split-handle"
@@ -3418,14 +3424,97 @@ export const ConversationTabView = memo(function ConversationTabView({
     setComposerInject(null)
   }, [])
 
-  // Quote a transcript selection as a detached Quote Tile above the editor. A
-  // fresh object every time so quoting the same passage twice still re-fires
-  // the composer's inject effect.
-  const handleQuoteSelection = useCallback((selected: string) => {
-    const normalized = normalizeQuotedText(selected)
-    if (!normalized) return
-    setComposerInject({ quote: normalized })
+  const quoteActionsRef = useRef<ComposerQuoteActions | null>(null)
+  const [transcriptQuotes, setTranscriptQuotes] = useState<ComposerQuoteItem[]>(
+    []
+  )
+  const [activeQuoteId, setActiveQuoteId] = useState<string | null>(null)
+  const [hoveredQuoteId, setHoveredQuoteId] = useState<string | null>(null)
+  const [transcriptAnchorVisible, setTranscriptAnchorVisible] = useState(false)
+
+  const handleQuotesChange = useCallback((next: ComposerQuoteItem[]) => {
+    setTranscriptQuotes(next)
+    setActiveQuoteId((prev) =>
+      prev && next.some((item) => item.id === prev) ? prev : null
+    )
+    setHoveredQuoteId((prev) =>
+      prev && next.some((item) => item.id === prev) ? prev : null
+    )
   }, [])
+
+  const handleRegisterQuoteActions = useCallback(
+    (actions: ComposerQuoteActions | null) => {
+      quoteActionsRef.current = actions
+    },
+    []
+  )
+
+  const handleSaveQuoteComment = useCallback(
+    (id: string, comment: string, opts?: { focusComposer?: boolean }) => {
+      quoteActionsRef.current?.saveComment(id, comment, opts)
+    },
+    []
+  )
+
+  const handleRemoveTranscriptQuote = useCallback((id: string) => {
+    quoteActionsRef.current?.removeQuote(id)
+  }, [])
+
+  const handleActiveQuoteChange = useCallback((id: string | null) => {
+    if (!id) setTranscriptAnchorVisible(false)
+    setActiveQuoteId(id)
+  }, [])
+
+  const quoteCommentsBinding = useMemo<ComposerQuoteCommentsBinding>(
+    () => ({
+      activeQuoteId,
+      hoveredQuoteId,
+      transcriptAnchorVisible,
+      onQuotesChange: handleQuotesChange,
+      onActiveQuoteChange: handleActiveQuoteChange,
+      onHoverQuoteChange: setHoveredQuoteId,
+      onRegisterActions: handleRegisterQuoteActions,
+    }),
+    [
+      activeQuoteId,
+      hoveredQuoteId,
+      transcriptAnchorVisible,
+      handleQuotesChange,
+      handleActiveQuoteChange,
+      handleRegisterQuoteActions,
+    ]
+  )
+
+  // Pin a transcript selection on the message with a numbered blue badge +
+  // inline highlight, attach its chip to the composer, and open the floating
+  // "添加可选评论..." popover right at the selection (P2).
+  const handleQuoteSelection = useCallback(
+    (selected: string, anchor?: QuoteSelectionAnchor) => {
+      const normalized = normalizeQuotedText(selected)
+      if (!normalized) return
+      const id = randomUUID()
+      const actions = quoteActionsRef.current
+      if (actions) {
+        actions.addQuote(
+          {
+            id,
+            text: normalized,
+            ...(anchor ? { anchor } : {}),
+          },
+          { focusComposer: false }
+        )
+      } else {
+        setComposerInject({
+          quote: normalized,
+          id,
+          ...(anchor ? { anchor } : {}),
+          focusComposer: false,
+        })
+      }
+      setActiveQuoteId(id)
+    },
+    []
+  )
 
   /**
    * "Ask about this selection": the selection bubble opens this conversation's
@@ -3970,6 +4059,14 @@ export const ConversationTabView = memo(function ConversationTabView({
             onQuoteSelection={
               composerAvailable ? handleQuoteSelection : undefined
             }
+            quoteAnnotations={transcriptQuotes}
+            activeQuoteId={activeQuoteId}
+            hoveredQuoteId={hoveredQuoteId}
+            onActiveQuoteChange={handleActiveQuoteChange}
+            onHoverQuoteChange={setHoveredQuoteId}
+            onSaveQuoteComment={handleSaveQuoteComment}
+            onRemoveQuote={handleRemoveTranscriptQuote}
+            onActiveQuoteAnchorVisibleChange={setTranscriptAnchorVisible}
             // Asking opens its own conversation, so it needs a folder to open it in
             // rather than a usable composer here — a transcript whose composer is
             // blocked (session/load failure) can still spawn the question elsewhere.
@@ -4052,6 +4149,12 @@ export const ConversationTabView = memo(function ConversationTabView({
       handleOpenNewSession,
       composerAvailable,
       handleQuoteSelection,
+      transcriptQuotes,
+      activeQuoteId,
+      hoveredQuoteId,
+      handleActiveQuoteChange,
+      handleSaveQuoteComment,
+      handleRemoveTranscriptQuote,
       canAskSelection,
       renderAskComposer,
       conn.supportsFork,
@@ -4418,6 +4521,7 @@ export const ConversationTabView = memo(function ConversationTabView({
       hideInput={inlineWelcomeComposer || Boolean(acpLoadError)}
       injectContent={composerInject}
       onInjectConsumed={handleComposerInjectConsumed}
+      quoteComments={quoteCommentsBinding}
       conversationId={dbConversationId}
       composerBanner={acpLoadErrorBanner}
       feedbackList={feedbackList}
@@ -4553,6 +4657,7 @@ export const ConversationTabView = memo(function ConversationTabView({
                   feedbackAddDisabled={!feedback.canSubmit}
                   injectContent={composerInject}
                   onInjectConsumed={handleComposerInjectConsumed}
+                  quoteComments={quoteCommentsBinding}
                   conversationId={dbConversationId}
                   flush
                   lazyMountComposer={!shouldMountComposer}
@@ -4820,9 +4925,108 @@ export function selectResidentTabIds(
   return resident
 }
 
-export function ConversationDetailPanel() {
+function ConversationPanelContextMenu({
+  groupContainerRef,
+  canCreateConversation,
+  canExport,
+  canReloadActiveConversation,
+  hasActiveSessionSummary,
+  hasActiveTab,
+  onNewConversation,
+  onExportImage,
+  onExportMarkdown,
+  onExportHtml,
+  onReloadActiveConversation,
+  onOpenDetails,
+  onCloseActiveTab,
+  children,
+}: {
+  groupContainerRef: React.RefObject<HTMLDivElement | null>
+  canCreateConversation: boolean
+  canExport: boolean
+  canReloadActiveConversation: boolean
+  hasActiveSessionSummary: boolean
+  hasActiveTab: boolean
+  onNewConversation: () => void
+  onExportImage: () => void
+  onExportMarkdown: () => void
+  onExportHtml: () => void
+  onReloadActiveConversation: () => void
+  onOpenDetails: () => void
+  onCloseActiveTab: () => void
+  children: React.ReactNode
+}) {
   const t = useTranslations("Folder.conversation")
   const tDetails = useTranslations("Folder.sessionDetails")
+  // Isolated in its own component so opening/closing the transcript right-click
+  // menu never re-renders `ConversationDetailPanel` or its resident tab shells.
+  const panelMenu = useTouchSelectionMenuGuard(groupContainerRef)
+
+  return (
+    <ContextMenu open={panelMenu.open} onOpenChange={panelMenu.onOpenChange}>
+      <ContextMenuTrigger asChild>
+        <div
+          ref={groupContainerRef}
+          className="relative min-h-0 flex-1 overflow-hidden"
+          onPointerDownCapture={panelMenu.onPointerDownCapture}
+        >
+          {children}
+        </div>
+      </ContextMenuTrigger>
+      <ContextMenuContent>
+        <ContextMenuItem
+          disabled={!canCreateConversation}
+          onSelect={onNewConversation}
+        >
+          <SquarePen className="h-4 w-4" />
+          {t("newConversation")}
+        </ContextMenuItem>
+        <ContextMenuSub>
+          <ContextMenuSubTrigger disabled={!canExport}>
+            <Download className="h-4 w-4" />
+            {t("exportConversation")}
+          </ContextMenuSubTrigger>
+          <ContextMenuSubContent>
+            <ContextMenuItem onSelect={onExportImage}>
+              <FileImage className="h-4 w-4" />
+              {t("exportImage")}
+            </ContextMenuItem>
+            <ContextMenuItem onSelect={onExportMarkdown}>
+              <FileText className="h-4 w-4" />
+              {t("exportMarkdown")}
+            </ContextMenuItem>
+            <ContextMenuItem onSelect={onExportHtml}>
+              <FileCode className="h-4 w-4" />
+              {t("exportHtml")}
+            </ContextMenuItem>
+          </ContextMenuSubContent>
+        </ContextMenuSub>
+        <ContextMenuItem
+          disabled={!canReloadActiveConversation}
+          onSelect={onReloadActiveConversation}
+        >
+          <RefreshCw className="h-4 w-4" />
+          {t("reload")}
+        </ContextMenuItem>
+        <ContextMenuItem
+          disabled={!hasActiveSessionSummary}
+          onSelect={onOpenDetails}
+        >
+          <Info className="h-4 w-4" />
+          {tDetails("menuLabel")}
+        </ContextMenuItem>
+        <ContextMenuSeparator />
+        <ContextMenuItem disabled={!hasActiveTab} onSelect={onCloseActiveTab}>
+          <X className="h-4 w-4" />
+          {t("closeConversation")}
+        </ContextMenuItem>
+      </ContextMenuContent>
+    </ContextMenu>
+  )
+}
+
+export function ConversationDetailPanel() {
+  const t = useTranslations("Folder.conversation")
   const isMobile = useIsMobile()
   const isFocusSession = useSessionViewModeStore((s) => s.mode === "focus")
   const toggleSessionViewMode = useSessionViewModeStore((s) => s.toggleMode)
@@ -5234,9 +5438,7 @@ export function ConversationDetailPanel() {
 
   const tileTabRefs = useRef<Map<string, HTMLDivElement | null>>(new Map())
   const groupContainerRef = useRef<HTMLDivElement | null>(null)
-  // The panel's context menu wraps the transcript, so a touch long-press that
-  // selects text would also open it — modal, over the selection's copy bubble.
-  const panelMenu = useTouchSelectionMenuGuard(groupContainerRef)
+  const handleOpenDetails = useCallback(() => setDetailsOpen(true), [])
 
   // Scroll each TILED group's selected tab into view when the selection (or
   // the group's tiled-ness) changes — the signature string keeps the effect
@@ -5582,96 +5784,48 @@ export function ConversationDetailPanel() {
             )}
           </>
         )}
-        <ContextMenu
-          open={panelMenu.open}
-          onOpenChange={panelMenu.onOpenChange}
+        <ConversationPanelContextMenu
+          groupContainerRef={groupContainerRef}
+          canCreateConversation={Boolean(folder?.path)}
+          canExport={canExport}
+          canReloadActiveConversation={canReloadActiveConversation}
+          hasActiveSessionSummary={Boolean(activeSessionSummary)}
+          hasActiveTab={Boolean(activeTabId)}
+          onNewConversation={handleNewConversation}
+          onExportImage={handleExportImage}
+          onExportMarkdown={handleExportMarkdown}
+          onExportHtml={handleExportHtml}
+          onReloadActiveConversation={handleReloadActiveConversation}
+          onOpenDetails={handleOpenDetails}
+          onCloseActiveTab={handleCloseActiveTab}
         >
-          <ContextMenuTrigger asChild>
-            <div
-              ref={groupContainerRef}
-              className="relative min-h-0 flex-1 overflow-hidden"
-              onPointerDownCapture={panelMenu.onPointerDownCapture}
-            >
-              {/* Flat sibling shells keyed by stable group id + divider
-                  overlays — stable across every split/tile flip, otherwise
-                  sibling tabs remount and a live streaming response is torn
-                  down. */}
-              {orderedGroupIds.map((groupId) => renderGroupShell(groupId))}
-              {/* The handles resize the on-screen view's own layout (a
-                  folder's, while tabs follow the folder), which the visible
-                  one only differs from before the tab set is known. */}
-              {isSplit &&
-                visibleLayout === groupLayout &&
-                groupHandles.map((handle) => (
-                  <GroupSplitHandle
-                    key={`${handle.splitId}:${handle.index}`}
-                    handle={handle}
-                    containerRef={groupContainerRef}
-                    onResize={resizeGroupSplit}
-                    gap={!isMobile}
-                  />
-                ))}
-              {/* The selected folder has nothing open: every shell above is
-                  hidden, other folders' live tabs included. */}
-              {tabsFollowFolder && visibleTabs.length === 0 && (
-                <div className="absolute inset-0">
-                  <FolderTabsEmptyState />
-                </div>
-              )}
+          {/* Flat sibling shells keyed by stable group id + divider
+              overlays — stable across every split/tile flip, otherwise
+              sibling tabs remount and a live streaming response is torn
+              down. */}
+          {orderedGroupIds.map((groupId) => renderGroupShell(groupId))}
+          {/* The handles resize the on-screen view's own layout (a
+              folder's, while tabs follow the folder), which the visible
+              one only differs from before the tab set is known. */}
+          {isSplit &&
+            visibleLayout === groupLayout &&
+            groupHandles.map((handle) => (
+              <GroupSplitHandle
+                key={`${handle.splitId}:${handle.index}`}
+                handle={handle}
+                containerRef={groupContainerRef}
+                onResize={resizeGroupSplit}
+                gap={!isMobile}
+              />
+            ))}
+          {/* The selected folder has nothing open: every shell above is
+              hidden, other folders' live tabs included. */}
+          {tabsFollowFolder && visibleTabs.length === 0 && (
+            <div className="absolute inset-0">
+              <FolderTabsEmptyState />
             </div>
-          </ContextMenuTrigger>
-          <ContextMenuContent>
-            <ContextMenuItem
-              disabled={!folder?.path}
-              onSelect={handleNewConversation}
-            >
-              <SquarePen className="h-4 w-4" />
-              {t("newConversation")}
-            </ContextMenuItem>
-            <ContextMenuSub>
-              <ContextMenuSubTrigger disabled={!canExport}>
-                <Download className="h-4 w-4" />
-                {t("exportConversation")}
-              </ContextMenuSubTrigger>
-              <ContextMenuSubContent>
-                <ContextMenuItem onSelect={handleExportImage}>
-                  <FileImage className="h-4 w-4" />
-                  {t("exportImage")}
-                </ContextMenuItem>
-                <ContextMenuItem onSelect={handleExportMarkdown}>
-                  <FileText className="h-4 w-4" />
-                  {t("exportMarkdown")}
-                </ContextMenuItem>
-                <ContextMenuItem onSelect={handleExportHtml}>
-                  <FileCode className="h-4 w-4" />
-                  {t("exportHtml")}
-                </ContextMenuItem>
-              </ContextMenuSubContent>
-            </ContextMenuSub>
-            <ContextMenuItem
-              disabled={!canReloadActiveConversation}
-              onSelect={handleReloadActiveConversation}
-            >
-              <RefreshCw className="h-4 w-4" />
-              {t("reload")}
-            </ContextMenuItem>
-            <ContextMenuItem
-              disabled={!activeSessionSummary}
-              onSelect={() => setDetailsOpen(true)}
-            >
-              <Info className="h-4 w-4" />
-              {tDetails("menuLabel")}
-            </ContextMenuItem>
-            <ContextMenuSeparator />
-            <ContextMenuItem
-              disabled={!activeTabId}
-              onSelect={handleCloseActiveTab}
-            >
-              <X className="h-4 w-4" />
-              {t("closeConversation")}
-            </ContextMenuItem>
-          </ContextMenuContent>
-        </ContextMenu>
+          )}
+        </ConversationPanelContextMenu>
       </div>
       <TabDragGhost />
       {activeSessionSummary && (

@@ -273,7 +273,7 @@ describe("sending while dictating", () => {
     const onSend = vi.fn()
     await open({ onSend })
     const heard = hold()
-    expect(screen.queryByTitle(MI.send)).toBeNull()
+    expect(screen.getByTitle(MI.send)).toBeDisabled()
     await speak()
 
     const send = screen.getByTitle(MI.send)

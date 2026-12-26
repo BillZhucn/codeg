@@ -50,8 +50,10 @@ import {
   formatQuotedBlocksMarkdown,
   normalizeQuotedText,
   prependQuotesToText,
-  splitLeadingQuoteBlocks,
+  splitLeadingQuoteItems,
+  type ParsedLeadingQuoteItem,
 } from "@/lib/message-quote"
+import type { QuoteSelectionAnchor } from "@/lib/selection-quote-anchor"
 import { useWebLinkDown } from "@/hooks/use-web-link"
 import { useShortcutSettings } from "@/hooks/use-shortcut-settings"
 import { imageFilesFromClipboardApi } from "@/lib/clipboard-images"
@@ -115,9 +117,11 @@ import { useMobileUi } from "@/contexts/mobile-ui-context"
 import { useAgentVocabulary } from "@/hooks/use-agent-vocabulary"
 import {
   clearMessageInputDraftV2,
+  draftQuoteEntryToItem,
   loadMessageInputDraftV2,
   saveMessageInputDraftV2,
   setLiveComposerContent,
+  type DraftQuoteEntry,
 } from "@/lib/message-input-draft"
 import { rankByTextMatch } from "@/lib/fuzzy-text-match"
 import {
@@ -150,11 +154,9 @@ import {
   COMPOSER_PILL_ROUND,
   COMPOSER_HOVER_PILL,
   COMPOSER_TEXT_INSET,
-  COMPOSER_TEXT_LINE,
   COMPOSER_TEXT_OPEN,
   ComposerFrame,
   composerOpenShape,
-  useTextWrapped,
 } from "@/components/chat/composer/composer-frame"
 import {
   buildKnownInvocations,
@@ -194,10 +196,14 @@ import type {
 import { ComposerImageThumbnails } from "@/components/chat/composer/composer-image-thumbnails"
 import {
   ComposerQuoteTiles,
+  type ComposerQuoteCommentsBinding,
   type ComposerQuoteItem,
 } from "@/components/chat/composer/composer-quote-tiles"
 import { useComposerAttachments } from "@/components/chat/composer/use-composer-attachments"
-import { useComposerShortcuts } from "@/components/chat/composer/use-composer-shortcuts"
+import {
+  useComposerShortcuts,
+  type ComposerShortcuts,
+} from "@/components/chat/composer/use-composer-shortcuts"
 import { LegacyDraftRecovery } from "@/components/chat/composer/legacy-draft-recovery"
 import { addToDraft } from "@/components/chat/composer/add-to-draft"
 import { VoiceBar, VoiceButton } from "@/components/chat/composer/voice"
@@ -208,8 +214,41 @@ import { useComposerVoice } from "@/lib/voice/use-composer-voice"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useTabStore } from "@/stores/tab-store"
 
+function quoteItemFromParsed(item: ParsedLeadingQuoteItem): ComposerQuoteItem {
+  return {
+    id: randomUUID(),
+    text: item.text,
+    ...(item.comment ? { comment: item.comment } : {}),
+  }
+}
+
+function quoteItemFromDraftEntry(entry: DraftQuoteEntry): ComposerQuoteItem {
+  const normalized = draftQuoteEntryToItem(entry)
+  return {
+    id: randomUUID(),
+    text: normalized.text,
+    ...(normalized.comment ? { comment: normalized.comment } : {}),
+    ...(normalized.anchor ? { anchor: normalized.anchor } : {}),
+  }
+}
+
+function toDraftQuoteEntries(
+  items: readonly ComposerQuoteItem[]
+): DraftQuoteEntry[] {
+  return items.map((item) => {
+    const comment = item.comment?.trim() ? item.comment : undefined
+    const anchor = item.anchor
+    if (!comment && !anchor) return item.text
+    return {
+      text: item.text,
+      ...(comment ? { comment } : {}),
+      ...(anchor ? { anchor } : {}),
+    }
+  })
+}
+
 function extractQuotesFromBlocks(blocks: PromptInputBlock[]): {
-  quotes: string[]
+  quotes: ParsedLeadingQuoteItem[]
   blocks: PromptInputBlock[]
 } {
   const textIndex = blocks.findIndex((block) => block.type === "text")
@@ -218,15 +257,15 @@ function extractQuotesFromBlocks(blocks: PromptInputBlock[]): {
     PromptInputBlock,
     { type: "text" }
   >
-  const { quotes, body } = splitLeadingQuoteBlocks(firstText.text)
-  if (quotes.length === 0) return { quotes: [], blocks }
+  const { items, body } = splitLeadingQuoteItems(firstText.text)
+  if (items.length === 0) return { quotes: [], blocks }
   const nextBlocks = blocks.slice()
   if (body.trim().length > 0) {
     nextBlocks[textIndex] = { ...firstText, text: body }
   } else {
     nextBlocks.splice(textIndex, 1)
   }
-  return { quotes, blocks: nextBlocks }
+  return { quotes: items, blocks: nextBlocks }
 }
 
 /**
@@ -251,8 +290,12 @@ export type ComposerInjectContent =
       quoteMode?: "replace" | "append"
     }
   | {
-      /** Attach a single transcript selection as a detached Quote Tile. */
+      /** Attach a single transcript selection as a detached Quote Chip. */
       quote: string
+      id?: string
+      comment?: string
+      anchor?: QuoteSelectionAnchor
+      focusComposer?: boolean
     }
   | {
       /**
@@ -384,6 +427,7 @@ interface MessageInputProps {
   getSentHistory?: () => string[]
   injectContent?: ComposerInjectContent | null
   onInjectConsumed?: () => void
+  quoteComments?: ComposerQuoteCommentsBinding | null
   /**
    * The conversation this composer writes to (its database id; `null` for a
    * conversation without a row yet). Set only by the conversation view: it
@@ -429,27 +473,12 @@ const MODIFIER_ONLY_KEYS = new Set([
   "ScrollLock",
 ])
 
-/** The box's two shapes (see `ComposerFrame`). One line: "+", the
- *  extensions' buttons, the editor, the settings chip — as wide as the
- *  values it shows, which leave the editor its room (`textRef`) — the
- *  microphone and send. Open: the image strip (when there is one), the
- *  editor, then "+", the extensions' buttons, the chip (taking what room is
- *  left), the microphone and send. The extensions' buttons are in the same place in both, so they are on hand in
- *  either. Dictating, always open: the recording's bar in the place of the
- *  buttons, all but send. */
-const SHAPE_LINE = {
-  areas: '"plus ext editor capsule mic send"',
-  columns: "auto auto minmax(0,1fr) auto auto auto",
-}
-/** The same while the chip has no values to fit to the room (they are still
- *  loading, or it reads the agent's name): its column is capped instead, at
- *  what the "+", the microphone, send, their gaps (8rem) and the editor's
- *  4.75rem leave. */
-const SHAPE_LINE_NO_VALUES = {
-  ...SHAPE_LINE,
-  columns:
-    "auto auto minmax(0,1fr) fit-content(calc(100% - 12.75rem)) auto auto",
-}
+/** The box's permanent two-row layout (see `ComposerFrame`): optional quote
+ *  tiles and image strip at the top, full-width editor row above, and a
+ *  dedicated control bar below — "+" and extension actions with the left-aligned
+ *  settings chip on the start side, and microphone plus persistent send/stop
+ *  action on the end side. While dictating, the recording bar takes the control
+ *  row up to send. */
 const OPEN_COLUMNS = "auto auto minmax(0,1fr) auto auto"
 const OPEN_BUTTONS = "plus ext capsule mic send"
 const VOICE_BUTTONS = "voice voice voice voice send"
@@ -479,89 +508,24 @@ const SUGGESTION_PILL =
 /**
  * The predicted follow-up prompt over the empty editor, in the placeholder's
  * place and colour, with what takes it — a Space (or a Tab) — in a pill right
- * after it. In the editor's cell, over the editor (never in the way of a
- * click: the editor under it takes the focus), on its lines: on the one line
- * (`COMPOSER_TEXT_LINE`'s 2rem) in one line, and if it does not fit there —
- * too wide, or more than one line of its own — it says so (`onOverflow`, read
- * on the one line and as its width changes), for the box to open; open
- * (`COMPOSER_TEXT_OPEN`), wrapped over as many 1.375rem lines as it takes, the
- * pill at its end, the cell as tall as they are. Open, a change of its width
- * (the box resized) asks for it to be measured on the one line again
- * (`onRefit`): it may fit there now.
+ * after it. Sits in the editor's full-width cell over the editor (never in the
+ * way of a click: the editor under it takes focus), wrapped across as many
+ * 1.375rem lines as needed with the pill inline at the end.
  */
 function SuggestionHint({
   suggestion,
   hint,
-  open,
-  onOverflow,
-  onRefit,
 }: {
   suggestion: string
   hint: string
-  open: boolean
-  onOverflow: () => void
-  onRefit: () => void
 }) {
-  const textRef = useRef<HTMLSpanElement>(null)
-  const boxRef = useRef<HTMLDivElement>(null)
-  useLayoutEffect(() => {
-    if (open) return
-    const text = textRef.current
-    if (!text) return
-    // A line break of its own: never one line (the one line would run its
-    // lines together).
-    if (suggestion.includes("\n")) {
-      onOverflow()
-      return
-    }
-    // Layout px on both sides, so a zoomed canvas reads the same.
-    const read = () => {
-      if (text.scrollWidth > text.clientWidth + 1) onOverflow()
-    }
-    read()
-    if (typeof ResizeObserver === "undefined") return
-    const ro = new ResizeObserver(read)
-    ro.observe(text)
-    return () => ro.disconnect()
-  }, [open, suggestion, onOverflow])
-  useLayoutEffect(() => {
-    if (!open) return
-    const box = boxRef.current
-    if (!box || typeof ResizeObserver === "undefined") return
-    let width: number | null = null
-    const ro = new ResizeObserver(() => {
-      const now = box.offsetWidth
-      if (width !== null && now !== width) onRefit()
-      width = now
-    })
-    ro.observe(box)
-    return () => ro.disconnect()
-  }, [open, onRefit])
-
-  const tone =
-    "pointer-events-none z-10 text-base text-muted-foreground md:text-sm"
-  if (!open) {
-    return (
-      <div
-        aria-hidden
-        data-prompt-suggestion=""
-        className={cn(tone, "flex h-8 min-w-0 items-center gap-2")}
-      >
-        <span ref={textRef} className="min-w-0 truncate">
-          {suggestion}
-        </span>
-        <span className={cn(SUGGESTION_PILL, "shrink-0")}>{hint}</span>
-      </div>
-    )
-  }
   return (
     <div
-      ref={boxRef}
       aria-hidden
       data-prompt-suggestion=""
       // Inset as the open text is (`COMPOSER_TEXT_OPEN`).
       className={cn(
-        tone,
+        "pointer-events-none z-10 text-base text-muted-foreground md:text-sm",
         COMPOSER_TEXT_INSET,
         "min-w-0 pe-1 leading-[1.375rem] break-words whitespace-pre-wrap"
       )}
@@ -630,6 +594,7 @@ export function MessageInput({
   feedbackAddDisabled,
   injectContent,
   onInjectConsumed,
+  quoteComments = null,
   conversationId,
   getSentHistory,
   lazyMountComposer = false,
@@ -725,12 +690,14 @@ export function MessageInput({
   // The editor owns the content now; this mirror of its empty state drives the
   // send button and `hasSendableContent`.
   const [composerEmpty, setComposerEmpty] = useState(true)
-  // Detached Quote Tiles rendered above the editor (serialized to `> ...` on send).
+  // Detached Quote Chips rendered above the editor (serialized to `> ...` + optional `↳ ...` on send).
   const [quotedItems, setQuotedItems] = useState<ComposerQuoteItem[]>([])
   const quotedItemsRef = useRef<ComposerQuoteItem[]>([])
+  const onQuotesChangeRef = useRef(quoteComments?.onQuotesChange)
   useLayoutEffect(() => {
     quotedItemsRef.current = quotedItems
-  }, [quotedItems])
+    onQuotesChangeRef.current = quoteComments?.onQuotesChange
+  }, [quotedItems, quoteComments?.onQuotesChange])
   const updateQuotedItems = useCallback(
     (
       next:
@@ -741,6 +708,7 @@ export function MessageInput({
         typeof next === "function" ? next(quotedItemsRef.current) : next
       quotedItemsRef.current = resolved
       setQuotedItems(resolved)
+      onQuotesChangeRef.current?.(resolved)
     },
     []
   )
@@ -962,23 +930,13 @@ export function MessageInput({
   const isCoarsePointer = useIsCoarsePointer()
   const customContextMenuEnabled =
     clipboardReadSupported && !mobileUi && !isCoarsePointer
-  const [contextMenuOpen, setContextMenuOpen] = useState(false)
   // Tracks whether the most recent pointer gesture was direct touch/pen so
   // hybrid fine-pointer touchscreen laptops still keep native menus on touch.
   const lastPointerWasDirectRef = useRef(false)
-  // Snapshotted when the custom right-click menu opens: whether the editor holds
-  // a non-empty selection, which gates the Cut/Copy items. Read from the editor's
-  // ProseMirror state (not the DOM Selection) so it stays correct after the radix
-  // menu takes focus.
-  const [contextSelectionActive, setContextSelectionActive] = useState(false)
-  // The token the last right click landed on, selected before the menu opened
-  // so every item below acts on it. Null when the pointer found nothing to act
-  // on (whitespace, the chrome around the text); cleared when the menu closes.
-  const [contextToken, setContextToken] = useState<TextToken | null>(null)
-  if (!customContextMenuEnabled && contextMenuOpen) {
-    setContextMenuOpen(false)
-    setContextToken(null)
-  }
+  // The token the last right click landed on, selected in capture phase before
+  // the menu opens and read from a ref by `ComposerContextMenu` so right-clicking
+  // never forces a state re-render of the entire `MessageInput` tree.
+  const contextTokenRef = useRef<TextToken | null>(null)
   const isPromptingRef = useRef(isPrompting)
   const hydratedRef = useRef(false)
   // Tracks the last queue-item id hydrated, so a re-edit of the *same* item
@@ -1028,14 +986,14 @@ export function MessageInput({
   const writeDraftNow = useCallback(() => {
     const ed = editorRef.current
     if (!ed || !effectiveDraftStorageKey || isEditingQueueItem) return
-    const quoteTexts = quotedItemsRef.current.map((item) => item.text)
-    if (ed.isEmpty() && quoteTexts.length === 0) {
+    const draftQuotes = toDraftQuoteEntries(quotedItemsRef.current)
+    if (ed.isEmpty() && draftQuotes.length === 0) {
       clearMessageInputDraftV2(effectiveDraftStorageKey)
     } else {
       saveMessageInputDraftV2(
         effectiveDraftStorageKey,
         stripEmbeddedReferences(ed.getJSON()),
-        quoteTexts
+        draftQuotes
       )
     }
   }, [effectiveDraftStorageKey, isEditingQueueItem])
@@ -1128,12 +1086,10 @@ export function MessageInput({
       ) {
         const editor = ed.getEditor()
         if (editingDraftBlocks && editingDraftBlocks.length > 0 && editor) {
-          // Full fidelity: restore leading quotes as Quote Tiles, then inline
+          // Full fidelity: restore leading quotes as Quote Chips, then inline
           // badges + images from the remaining blocks.
           const extracted = extractQuotesFromBlocks(editingDraftBlocks)
-          updateQuotedItems(
-            extracted.quotes.map((text) => ({ id: randomUUID(), text }))
-          )
+          updateQuotedItems(extracted.quotes.map(quoteItemFromParsed))
           if (extracted.blocks.length > 0) {
             hydrateFromBlocks(
               editor,
@@ -1145,19 +1101,15 @@ export function MessageInput({
             ed.clear()
           }
         } else if (editingDraftText != null) {
-          const extracted = splitLeadingQuoteBlocks(editingDraftText)
-          updateQuotedItems(
-            extracted.quotes.map((text) => ({ id: randomUUID(), text }))
-          )
+          const extracted = splitLeadingQuoteItems(editingDraftText)
+          updateQuotedItems(extracted.items.map(quoteItemFromParsed))
           ed.setText(extracted.body)
         }
       } else if (effectiveDraftStorageKey) {
         const loaded = loadMessageInputDraftV2(effectiveDraftStorageKey)
         if (loaded?.kind === "doc") {
           ed.setDoc(loaded.doc)
-          updateQuotedItems(
-            (loaded.quotes ?? []).map((text) => ({ id: randomUUID(), text }))
-          )
+          updateQuotedItems((loaded.quotes ?? []).map(quoteItemFromDraftEntry))
         } else if (loaded?.kind === "legacyMarkdown") {
           ed.setText(loaded.markdown)
           updateQuotedItems([])
@@ -1232,9 +1184,7 @@ export function MessageInput({
         const editor = handle?.getEditor()
         if (editingDraftBlocks && editingDraftBlocks.length > 0 && editor) {
           const extracted = extractQuotesFromBlocks(editingDraftBlocks)
-          updateQuotedItems(
-            extracted.quotes.map((text) => ({ id: randomUUID(), text }))
-          )
+          updateQuotedItems(extracted.quotes.map(quoteItemFromParsed))
           if (extracted.blocks.length > 0) {
             hydrateFromBlocks(
               editor,
@@ -1246,10 +1196,8 @@ export function MessageInput({
             handle?.clear()
           }
         } else if (editingDraftText != null) {
-          const extracted = splitLeadingQuoteBlocks(editingDraftText)
-          updateQuotedItems(
-            extracted.quotes.map((text) => ({ id: randomUUID(), text }))
-          )
+          const extracted = splitLeadingQuoteItems(editingDraftText)
+          updateQuotedItems(extracted.items.map(quoteItemFromParsed))
           handle?.setText(extracted.body)
         }
         setComposerEmpty(editor ? isComposerEmpty(editor) : true)
@@ -1292,12 +1240,22 @@ export function MessageInput({
       if ("quote" in payload) {
         const normalized = normalizeQuotedText(payload.quote)
         if (normalized) {
+          const comment = payload.comment
+            ? normalizeQuotedText(payload.comment)
+            : ""
           updateQuotedItems((prev) => [
             ...prev,
-            { id: randomUUID(), text: normalized },
+            {
+              id: payload.id ?? randomUUID(),
+              text: normalized,
+              ...(comment ? { comment } : {}),
+              ...(payload.anchor ? { anchor: payload.anchor } : {}),
+            },
           ])
           writeDraftNow()
-          handle?.focusProgrammatic("end")
+          if (payload.focusComposer !== false) {
+            handle?.focusProgrammatic("end")
+          }
         }
       } else if ("handBack" in payload) {
         // Added after whatever the composer holds, never in its place. If the
@@ -1310,7 +1268,7 @@ export function MessageInput({
         if (extracted.quotes.length > 0) {
           updateQuotedItems((prev) => [
             ...prev,
-            ...extracted.quotes.map((text) => ({ id: randomUUID(), text })),
+            ...extracted.quotes.map(quoteItemFromParsed),
           ])
         }
         if (extracted.blocks.length > 0) {
@@ -1470,11 +1428,84 @@ export function MessageInput({
         historyDraftRef.current = null
       }
       updateQuotedItems((prev) => prev.filter((item) => item.id !== id))
-      scheduleDraftSave()
+      writeDraftNow()
       editorRef.current?.focusProgrammatic("end")
     },
-    [updateQuotedItems, scheduleDraftSave]
+    [updateQuotedItems, writeDraftNow]
   )
+  const handleSaveQuoteComment = useCallback(
+    (id: string, rawComment: string, opts?: { focusComposer?: boolean }) => {
+      setFirstSend((prev) => (prev ? null : prev))
+      if (historyIndexRef.current !== null) {
+        historyIndexRef.current = null
+        historyDraftRef.current = null
+      }
+      const normalizedComment = normalizeQuotedText(rawComment)
+      updateQuotedItems((prev) =>
+        prev.map((item) => {
+          if (item.id !== id) return item
+          const next: ComposerQuoteItem = {
+            id: item.id,
+            text: item.text,
+            ...(normalizedComment ? { comment: normalizedComment } : {}),
+            ...(item.anchor ? { anchor: item.anchor } : {}),
+          }
+          return next
+        })
+      )
+      writeDraftNow()
+      if (opts?.focusComposer !== false) {
+        editorRef.current?.focusProgrammatic("end")
+      }
+    },
+    [updateQuotedItems, writeDraftNow]
+  )
+  const handleAddQuoteDirect = useCallback(
+    (item: ComposerQuoteItem, opts?: { focusComposer?: boolean }) => {
+      const normalized = normalizeQuotedText(item.text)
+      if (!normalized) return
+      dropSend()
+      setFirstSend((prev) => (prev ? null : prev))
+      if (historyIndexRef.current !== null) {
+        historyIndexRef.current = null
+        historyDraftRef.current = null
+      }
+      const normalizedComment = item.comment
+        ? normalizeQuotedText(item.comment)
+        : ""
+      updateQuotedItems((prev) => [
+        ...prev,
+        {
+          id: item.id,
+          text: normalized,
+          ...(normalizedComment ? { comment: normalizedComment } : {}),
+          ...(item.anchor ? { anchor: item.anchor } : {}),
+        },
+      ])
+      writeDraftNow()
+      if (opts?.focusComposer !== false) {
+        editorRef.current?.focusProgrammatic("end")
+      }
+    },
+    [dropSend, updateQuotedItems, writeDraftNow]
+  )
+  const onRegisterQuoteActions = quoteComments?.onRegisterActions
+  useLayoutEffect(() => {
+    if (!onRegisterQuoteActions) return
+    onRegisterQuoteActions({
+      addQuote: handleAddQuoteDirect,
+      saveComment: handleSaveQuoteComment,
+      removeQuote: handleRemoveQuote,
+    })
+    return () => {
+      onRegisterQuoteActions(null)
+    }
+  }, [
+    onRegisterQuoteActions,
+    handleAddQuoteDirect,
+    handleSaveQuoteComment,
+    handleRemoveQuote,
+  ])
   const handleComposerChange = useCallback(() => {
     if (firstSend) setFirstSend(null)
     // The history's own writes are not edits. They must not end navigation, and
@@ -1534,10 +1565,8 @@ export function MessageInput({
       }
       applyingHistoryRef.current = true
       if (step.action === "show") {
-        const extracted = splitLeadingQuoteBlocks(step.text ?? "")
-        updateQuotedItems(
-          extracted.quotes.map((text) => ({ id: randomUUID(), text }))
-        )
+        const extracted = splitLeadingQuoteItems(step.text ?? "")
+        updateQuotedItems(extracted.items.map(quoteItemFromParsed))
         editorRef.current?.setText(extracted.body)
       } else {
         const draft = historyDraftRef.current
@@ -2084,7 +2113,7 @@ export function MessageInput({
   const handleComposerContextMenu = useCallback(
     (event: React.MouseEvent<HTMLDivElement>) => {
       if (mobileUi || isCoarsePointer || lastPointerWasDirectRef.current) {
-        setContextToken(null)
+        contextTokenRef.current = null
         return
       }
       const editor = editorRef.current?.getEditor()
@@ -2092,39 +2121,16 @@ export function MessageInput({
       const overText =
         editor && target instanceof Node && editor.view.dom.contains(target)
       if (!editor || !overText) {
-        setContextToken(null)
+        contextTokenRef.current = null
         return
       }
-      setContextToken(
-        selectTokenForContextMenu(editor, event.clientX, event.clientY)
+      contextTokenRef.current = selectTokenForContextMenu(
+        editor,
+        event.clientX,
+        event.clientY
       )
     },
     [isCoarsePointer, mobileUi]
-  )
-
-  // Opening the custom right-click menu: snapshot whether there's a selection
-  // (gates Cut/Copy — the token selection above has usually just made one) and
-  // refresh the quick-messages list. The editor keeps its selection while the
-  // menu is open (`InactiveSelectionHighlight` keeps it painted too), so an
-  // insert lands back where the right click was. Note the token selection makes
-  // that an insert OVER the token: Paste and a quick message replace the
-  // highlighted run, the way typing over any selection does.
-  const handleContextMenuOpenChange = useCallback(
-    (open: boolean) => {
-      if (!open) {
-        setContextMenuOpen(false)
-        setContextToken(null)
-        return
-      }
-      if (!customContextMenuEnabled || lastPointerWasDirectRef.current) {
-        return
-      }
-      const editor = editorRef.current?.getEditor()
-      setContextSelectionActive(editor ? !editor.state.selection.empty : false)
-      setContextMenuOpen(true)
-      menuShortcuts.refreshQuickMessages()
-    },
-    [customContextMenuEnabled, menuShortcuts]
   )
 
   // Plain-text ("paste without formatting") paste, shared by the custom
@@ -2424,8 +2430,11 @@ export function MessageInput({
         return true
       })
     }
-    const quoteTexts = quotedItemsRef.current.map((item) => item.text)
-    if (quoteTexts.length > 0) {
+    const quoteEntries = quotedItemsRef.current.map((item) => ({
+      text: item.text,
+      comment: item.comment,
+    }))
+    if (quoteEntries.length > 0) {
       const firstTextIdx = blocks.findIndex((block) => block.type === "text")
       if (firstTextIdx >= 0) {
         const firstText = blocks[firstTextIdx] as Extract<
@@ -2434,16 +2443,16 @@ export function MessageInput({
         >
         blocks[firstTextIdx] = {
           ...firstText,
-          text: prependQuotesToText(quoteTexts, firstText.text),
+          text: prependQuotesToText(quoteEntries, firstText.text),
         }
       } else {
         blocks.unshift({
           type: "text",
-          text: formatQuotedBlocksMarkdown(quoteTexts),
+          text: formatQuotedBlocksMarkdown(quoteEntries),
         })
       }
     }
-    const displayProse = prependQuotesToText(quoteTexts, rawDisplayProse)
+    const displayProse = prependQuotesToText(quoteEntries, rawDisplayProse)
     if (blocks.length === 0 && attachments.length === 0) return null
 
     // `attachments` holds only images now — files live inline as badges above.
@@ -2860,67 +2869,15 @@ export function MessageInput({
   const hasImageAttachments = imageAttachments.length > 0
   const showDragActive = attach.isDragActive && !editingDisabled
 
-  // One line — "+", the text, the settings chip, send — until what it holds
-  // has no room there, as the assistant's box (on the desktop as on a
-  // phone): open (the text over its row of buttons) once the text takes a
-  // second line, until it fits on one again or is gone (`useTextWrapped`),
-  // and for an attachment, a queued message being edited, files dragged over
-  // it, or a dictation. The focus, a short text, a menu leave it one line.
-  // Same DOM in both shapes (see `ComposerFrame`), so the editor never
-  // remounts. No floor: opened, it is as tall as its text and its row of
-  // buttons, growing line by line from the one line.
-  //
-  // A suggested reply over the empty box is drawn as its text would be: on
-  // the one line while it fits there (with its "Space to use" pill), open
-  // once it does not (`SuggestionHint` says so, measured on the one line),
-  // wrapping over as many lines as it takes — until it is taken, typed over
-  // or withdrawn.
+  // Always two-row on both desktop and mobile: full-width text area on top,
+  // dedicated control bar below ("+" and model/settings chip on the left,
+  // microphone and persistent send/stop button on the right). No single-line
+  // collapse or model-chip icon folding, so typing never shifts controls.
   const suggestionShown = offeredSuggestion !== null && composerEmpty
   // `SuggestionHint` is drawn only (aria-hidden, and the placeholder it
   // replaces is empty): what a screen reader hears of it is this id's text,
   // the editor's description while it is shown.
   const suggestionDescriptionId = useId()
-  const [wideSuggestion, setWideSuggestion] = useState<string | null>(null)
-  // Gone (taken, typed over, withdrawn): forgotten, so one shown again is
-  // measured again.
-  if (!suggestionShown && wideSuggestion !== null) setWideSuggestion(null)
-  const suggestionOpen = suggestionShown && wideSuggestion === offeredSuggestion
-  const onSuggestionOverflow = useCallback(
-    () => setWideSuggestion(offeredSuggestion),
-    [offeredSuggestion]
-  )
-  // The box's width changed while it was open for the suggestion: measured
-  // on the one line again, where it may fit now.
-  const onSuggestionRefit = useCallback(() => setWideSuggestion(null), [])
-  const openAnyway =
-    hasQuotes ||
-    attachments.length > 0 ||
-    isEditingQueueItem ||
-    showDragActive ||
-    suggestionOpen ||
-    voiceUp
-  const isBlankNow = useCallback(() => {
-    const editor = editorRef.current?.getEditor()
-    return editor ? isComposerEmpty(editor) : true
-  }, [])
-  const wrapped = useTextWrapped(
-    editorRef,
-    effectiveComposerReady,
-    openAnyway,
-    {
-      drawn: composerEmpty,
-      now: isBlankNow,
-    }
-  )
-  const open = wrapped || openAnyway
-
-  // The settings chip on the one line: the model, the effort and the mode
-  // while the box is empty, as many as leave the text's cell its room
-  // (`textCellRef`) — the agent's icon only once it holds text or a suggested
-  // reply, which leaves the text the room. Whatever the focus. Open, every
-  // value that fits.
-  const textCellRef = useRef<HTMLDivElement | null>(null)
-  const chipIconOnly = !open && (!composerEmpty || suggestionShown)
   // Only the rows it has: an empty one would still take its gap.
   const shapeOpen = useMemo(
     () =>
@@ -2951,7 +2908,6 @@ export function MessageInput({
       t,
     ]
   )
-  const hasSettingValues = sessionSettings.some((setting) => setting.summary)
   const handleSessionSettingChange = useCallback(
     (target: SessionSettingTarget, value: string) => {
       if (target.type === "mode") handleModeSelect(value)
@@ -2964,8 +2920,8 @@ export function MessageInput({
   const keepCaret = dictating
     ? (event: React.MouseEvent) => event.preventDefault()
     : undefined
-  // With the microphone there, an empty box has nothing to send and no send
-  // button, which could only be disabled: the microphone has its place.
+  // Send stays anchored beside the microphone even while empty (disabled until
+  // there is content or dictation), so neither button shifts when typing starts.
   const actionButtons = isEditingQueueItem ? (
     <div className="flex items-center gap-1">
       <Button
@@ -3079,7 +3035,7 @@ export function MessageInput({
     >
       <Square className="size-4" />
     </Button>
-  ) : voice.visible && !hasSendableContent ? null : (
+  ) : (
     <div className="flex items-center gap-1">
       <Button
         onMouseDown={keepCaret}
@@ -3232,431 +3188,340 @@ export function MessageInput({
             "ring-1 ring-primary/40"
         )}
       >
-        <ContextMenu
-          open={customContextMenuEnabled && contextMenuOpen}
-          onOpenChange={handleContextMenuOpenChange}
+        <ComposerContextMenu
+          enabled={customContextMenuEnabled}
+          locked={locked}
+          editingDisabled={editingDisabled}
+          editorRef={editorRef}
+          lastPointerWasDirectRef={lastPointerWasDirectRef}
+          contextTokenRef={contextTokenRef}
+          quickMessages={menuShortcuts.quickMessages}
+          quickMessagesLoading={menuShortcuts.quickMessagesLoading}
+          onRefreshQuickMessages={menuShortcuts.refreshQuickMessages}
+          onInsertQuickMessage={menuShortcuts.insertQuickMessage}
+          onCut={handleContextCut}
+          onCopy={handleContextCopy}
+          onPaste={handleContextPaste}
+          onSelectAll={handleContextSelectAll}
         >
-          {/* Disabled in non-secure web (no async clipboard read) and on
-              mobile/touch (`mobileUi` or coarse pointer) so the native editing
-              menu and touch callout stay intact; quick messages remain
-              available in the "+" menu (`ComposerAddMenu`). Desktop/secure-web
-              get the full custom menu. */}
-          <ContextMenuTrigger
-            asChild
-            disabled={!customContextMenuEnabled}
-            style={
-              customContextMenuEnabled
-                ? undefined
-                : { WebkitTouchCallout: "default" }
-            }
+          <div
+            {...chromeFocus}
+            onPointerDownCapture={handleComposerPointerDownCapture}
+            onKeyDownCapture={handleComposerKeyDownCapture}
+            onContextMenuCapture={handleComposerContextMenu}
+            className={cn(
+              // `codeg-composer-chrome` paints the text I-beam across the box's
+              // blank areas (padding, the dead space below a short message, the
+              // action-bar gaps) so the whole input reads as clickable-to-type;
+              // interactive controls re-assert their own cursor (see globals.css).
+              // Resting border uses `border-foreground/20` (a touch darker than
+              // the default `border-input`, which is near-invisible at rest and
+              // vanishes over a workspace background image); it adapts per theme
+              // (dark ink in light mode, light ink in dark) and stays legible.
+              // Focus still swaps to `border-ring` below.
+              "codeg-composer-chrome codeg-composer-pill @container relative flex flex-col border border-foreground/15 bg-transparent transition-colors",
+              // The assistant's box (`ComposerFrame`'s measure): round ends,
+              // kept as it opens, and the focus on the border alone.
+              COMPOSER_PILL_ROUND,
+              // Standard focus ring — always shown when the composer is
+              // focused (the plain default input style). `bg-background
+              // ws-transparent-bg`: opaque surface normally, but with a
+              // workspace-bg image the composer goes transparent to reveal the
+              // real image like the rest of the canvas (no frosted treatment) —
+              // the border stays. Off (no image) it's the plain background,
+              // unchanged. When the folder/branch row is attached below, the
+              // solid surface + an INSET focus ring live here so the shared
+              // rounded box (clipped by the wrapper) reads as one control and
+              // the ring isn't clipped away.
+              folderBranchPickerAttached && "bg-background ws-transparent-bg",
+              "focus-within:border-ring",
+              // Active session, tiled across multiple sessions: a gradient
+              // flows around the border to mark which tile is active — but ONLY
+              // while the composer itself is not focused. Focusing it hides the
+              // flow (globals.css) so the default focus ring above takes over.
+              // A lone/non-tiled session (showActiveFlow=false) and inactive
+              // tiles show the plain default border.
+              showActiveFlow && "codeg-composer-flow",
+              !folderBranchPickerAttached &&
+                showDragActive &&
+                "ring-1 ring-primary/40",
+              className
+            )}
           >
-            <div
-              {...chromeFocus}
-              onPointerDownCapture={handleComposerPointerDownCapture}
-              onKeyDownCapture={handleComposerKeyDownCapture}
-              onContextMenuCapture={handleComposerContextMenu}
-              className={cn(
-                // `codeg-composer-chrome` paints the text I-beam across the box's
-                // blank areas (padding, the dead space below a short message, the
-                // action-bar gaps) so the whole input reads as clickable-to-type;
-                // interactive controls re-assert their own cursor (see globals.css).
-                // Resting border uses `border-foreground/20` (a touch darker than
-                // the default `border-input`, which is near-invisible at rest and
-                // vanishes over a workspace background image); it adapts per theme
-                // (dark ink in light mode, light ink in dark) and stays legible.
-                // Focus still swaps to `border-ring` below.
-                "codeg-composer-chrome codeg-composer-pill @container relative flex flex-col border border-foreground/15 bg-transparent transition-colors",
-                // The assistant's box (`ComposerFrame`'s measure): round ends,
-                // kept as it opens, and the focus on the border alone.
-                COMPOSER_PILL_ROUND,
-                // Standard focus ring — always shown when the composer is
-                // focused (the plain default input style). `bg-background
-                // ws-transparent-bg`: opaque surface normally, but with a
-                // workspace-bg image the composer goes transparent to reveal the
-                // real image like the rest of the canvas (no frosted treatment) —
-                // the border stays. Off (no image) it's the plain background,
-                // unchanged. When the folder/branch row is attached below, the
-                // solid surface + an INSET focus ring live here so the shared
-                // rounded box (clipped by the wrapper) reads as one control and
-                // the ring isn't clipped away.
-                folderBranchPickerAttached && "bg-background ws-transparent-bg",
-                "focus-within:border-ring",
-                // Active session, tiled across multiple sessions: a gradient
-                // flows around the border to mark which tile is active — but ONLY
-                // while the composer itself is not focused. Focusing it hides the
-                // flow (globals.css) so the default focus ring above takes over.
-                // A lone/non-tiled session (showActiveFlow=false) and inactive
-                // tiles show the plain default border.
-                showActiveFlow && "codeg-composer-flow",
-                !folderBranchPickerAttached &&
-                  showDragActive &&
-                  "ring-1 ring-primary/40",
-                className
-              )}
+            {showActiveFlow && (
+              <span aria-hidden="true" className="codeg-composer-flow-ring" />
+            )}
+            {effectiveComposerReady && effectiveDraftStorageKey && (
+              <LegacyDraftRecovery
+                key={effectiveDraftStorageKey}
+                draftKey={effectiveDraftStorageKey}
+                editorRef={editorRef}
+                available={
+                  !locked &&
+                  !isEditingQueueItem &&
+                  !firstSend &&
+                  !injectContent &&
+                  !hasSendableContent &&
+                  !voiceUp &&
+                  !intakePending
+                }
+                onRestore={(editor, quotes) => {
+                  updateQuotedItems(quotes.map(quoteItemFromDraftEntry))
+                  setComposerEmpty(editor.isEmpty())
+                }}
+              />
+            )}
+            {firstSend && (
+              <div className="flex items-center gap-2 px-3 pt-2 text-xs text-muted-foreground">
+                <Clock className="size-3.5 shrink-0" />
+                <span role="status" className="flex-1">
+                  {t("waitingToSend")}
+                </span>
+                <button
+                  type="button"
+                  className="text-foreground hover:underline"
+                  onClick={() => setFirstSend(null)}
+                >
+                  {t("cancel")}
+                </button>
+              </div>
+            )}
+            {/* 0.5rem in from the border and between the parts, the text
+                included (see `COMPOSER_FRAME_PAD`). */}
+            <ComposerFrame
+              open
+              line={shapeOpen}
+              expanded={shapeOpen}
+              className={COMPOSER_FRAME_PAD}
             >
-              {showActiveFlow && (
-                <span aria-hidden="true" className="codeg-composer-flow-ring" />
-              )}
-              {effectiveComposerReady && effectiveDraftStorageKey && (
-                <LegacyDraftRecovery
-                  key={effectiveDraftStorageKey}
-                  draftKey={effectiveDraftStorageKey}
-                  editorRef={editorRef}
-                  available={
-                    !locked &&
-                    !isEditingQueueItem &&
-                    !firstSend &&
-                    !injectContent &&
-                    !hasSendableContent &&
-                    !voiceUp &&
-                    !intakePending
-                  }
-                  onRestore={(editor, quotes) => {
-                    updateQuotedItems(
-                      quotes.map((text) => ({ id: randomUUID(), text }))
-                    )
-                    setComposerEmpty(editor.isEmpty())
-                  }}
-                />
-              )}
-              {firstSend && (
-                <div className="flex items-center gap-2 px-3 pt-2 text-xs text-muted-foreground">
-                  <Clock className="size-3.5 shrink-0" />
-                  <span role="status" className="flex-1">
-                    {t("waitingToSend")}
-                  </span>
-                  <button
-                    type="button"
-                    className="text-foreground hover:underline"
-                    onClick={() => setFirstSend(null)}
-                  >
-                    {t("cancel")}
-                  </button>
+              {hasQuotes ? (
+                <div
+                  className="-mx-2 -mt-2 min-w-0"
+                  style={{ gridArea: "quote" }}
+                >
+                  <ComposerQuoteTiles
+                    quotes={quotedItems}
+                    onRemove={handleRemoveQuote}
+                    onSaveComment={handleSaveQuoteComment}
+                    activeQuoteId={quoteComments?.activeQuoteId}
+                    hoveredQuoteId={quoteComments?.hoveredQuoteId}
+                    onActiveQuoteChange={quoteComments?.onActiveQuoteChange}
+                    onHoverQuoteChange={quoteComments?.onHoverQuoteChange}
+                    transcriptPopoverOpen={
+                      Boolean(quoteComments?.activeQuoteId) &&
+                      Boolean(quoteComments?.transcriptAnchorVisible)
+                    }
+                    disabled={locked}
+                  />
                 </div>
-              )}
-              {/* 0.5rem in from the border and between the parts, the text
-                  included (see `COMPOSER_FRAME_PAD`). */}
-              <ComposerFrame
-                open={open}
-                line={hasSettingValues ? SHAPE_LINE : SHAPE_LINE_NO_VALUES}
-                expanded={shapeOpen}
-                className={COMPOSER_FRAME_PAD}
+              ) : null}
+              {hasImageAttachments ? (
+                // The strip keeps its own 0.5rem in (`px-2 pt-2`): out to
+                // the frame's edges, so its pictures stand where the text
+                // does (`COMPOSER_BLOCK_INSET`).
+                <div
+                  className={cn("-mx-2 -mt-2 min-w-0", COMPOSER_BLOCK_INSET)}
+                  style={{ gridArea: "ctx" }}
+                >
+                  <ConversationContextBar
+                    hasExtraContent={hasImageAttachments}
+                    scrollEndTrigger={attachments.length}
+                    extraContent={
+                      <ComposerImageThumbnails
+                        attachments={imageAttachments}
+                        onRemove={attach.removeAttachment}
+                        disabled={sendPending}
+                      />
+                    }
+                  />
+                </div>
+              ) : null}
+              {/* The editor and a suggested reply over it share one cell
+                  (`SuggestionHint`): as tall as the taller. */}
+              <div
+                className="grid min-w-0 grid-cols-[minmax(0,1fr)] *:col-start-1 *:row-start-1"
+                style={{ gridArea: "editor" }}
               >
-                {hasQuotes ? (
-                  <div className="min-w-0" style={{ gridArea: "quote" }}>
-                    <ComposerQuoteTiles
-                      quotes={quotedItems}
-                      onRemove={handleRemoveQuote}
-                      disabled={locked}
+                {suggestionShown && offeredSuggestion ? (
+                  <>
+                    <SuggestionHint
+                      suggestion={offeredSuggestion}
+                      hint={t("promptSuggestionHint")}
                     />
-                  </div>
+                    {/* Out of flow (`sr-only`), so the cell is sized as
+                        before. */}
+                    <span id={suggestionDescriptionId} className="sr-only">
+                      {offeredSuggestion} {t("promptSuggestionHint")}
+                    </span>
+                  </>
                 ) : null}
-                {hasImageAttachments ? (
-                  // The strip keeps its own 0.5rem in (`px-2 pt-2`): out to
-                  // the frame's edges, so its pictures stand where the text
-                  // does (`COMPOSER_BLOCK_INSET`).
+                {lazyMountComposer ? (
                   <div
-                    className={cn("-mx-2 -mt-2 min-w-0", COMPOSER_BLOCK_INSET)}
-                    style={{ gridArea: "ctx" }}
-                  >
-                    <ConversationContextBar
-                      hasExtraContent={hasImageAttachments}
-                      scrollEndTrigger={attachments.length}
-                      extraContent={
-                        <ComposerImageThumbnails
-                          attachments={imageAttachments}
-                          onRemove={attach.removeAttachment}
-                          disabled={sendPending}
+                    data-lazy-composer-placeholder=""
+                    className={cn(
+                      "text-sm text-muted-foreground",
+                      COMPOSER_EDITOR_MAX_HEIGHT,
+                      COMPOSER_TEXT_OPEN
+                    )}
+                  />
+                ) : (
+                  <RichComposer
+                    ref={editorRef}
+                    placeholder={shownPlaceholder}
+                    ariaLabel={resolvedPlaceholder}
+                    ariaDescribedBy={
+                      suggestionShown && offeredSuggestion
+                        ? suggestionDescriptionId
+                        : undefined
+                    }
+                    promptSuggestion={offeredSuggestion}
+                    autoFocus={autoFocus}
+                    disabled={sendPending}
+                    referenceSearch={referenceSearch}
+                    mentionUiLabels={mentionUiLabels}
+                    tabLabels={referenceGroupLabels}
+                    // The `@` panel spans the whole composer and opens above it —
+                    // the same box the `/` menu hangs off (this container), so the
+                    // two read as one affordance.
+                    mentionAnchorRef={containerRef}
+                    knownInvocations={knownInvocations}
+                    onChange={handleComposerChange}
+                    onReady={handleComposerReady}
+                    onSubmit={handleSend}
+                    onFocus={handleEditorFocus}
+                    onPasteFiles={attach.handlePasteFiles}
+                    onDropFiles={attach.handleEditorDrop}
+                    onPlainPaste={handlePlainPasteShortcut}
+                    plainPasteDisabled={locked}
+                    onUserNativePaste={triggerUserInteraction}
+                    submitShortcut={shortcuts.send_message}
+                    newlineShortcut={shortcuts.newline_in_message}
+                    isExternalMenuOpen={slashMenuVisible}
+                    onExternalMenuKeyDown={handleExternalMenuKeyDown}
+                    onHistoryKeyDown={handleHistoryKeyDown}
+                    // The box's old 15rem cap, less the action row and border,
+                    // on the editor itself so it scrolls rather than being
+                    // clipped; the text's padding matches the open two-row frame.
+                    className={cn(
+                      COMPOSER_EDITOR_MAX_HEIGHT,
+                      COMPOSER_TEXT_OPEN
+                    )}
+                  />
+                )}
+              </div>
+              {voiceUp ? null : (
+                <>
+                  <div className="flex" style={{ gridArea: "plus" }}>
+                    <ComposerAddMenu
+                      disabled={locked}
+                      attachments={attach}
+                      // The assistant's "+", its glyph matched to the send
+                      // button's paper plane: Lucide draws the plane across 20
+                      // of its 24 units and the "+" across 14, so at the same
+                      // 16px the "+" read smaller. At 20px the two read level;
+                      // the stroke is thinned back to the plane's 1.33px.
+                      triggerClassName={cn(
+                        COMPOSER_HOVER_PILL,
+                        "[&_svg]:size-5 [&_svg]:[stroke-width:1.6]"
+                      )}
+                      shortcuts={menuShortcuts}
+                      slashCommands={slashCommands}
+                      onAddFeedback={onAddFeedback}
+                      feedbackAddDisabled={feedbackAddDisabled}
+                      extensionItems={
+                        <ExtensionAttachmentSourceItems
+                          conversationId={conversationId ?? null}
+                          folderPath={defaultPath ?? null}
+                          onAttach={handleExtensionAttach}
+                          captureContext={captureExtensionContext}
                         />
                       }
                     />
                   </div>
-                ) : null}
-                {/* The editor and a suggested reply over it share one cell
-                    (`SuggestionHint`): as tall as the taller. */}
-                <div
-                  ref={textCellRef}
-                  className={cn(
-                    "grid min-w-0 grid-cols-[minmax(0,1fr)] *:col-start-1 *:row-start-1",
-                    !open && COMPOSER_CELL_GAP
-                  )}
-                  style={{ gridArea: "editor" }}
-                >
-                  {suggestionShown && offeredSuggestion ? (
-                    <>
-                      <SuggestionHint
-                        suggestion={offeredSuggestion}
-                        hint={t("promptSuggestionHint")}
-                        open={open}
-                        onOverflow={onSuggestionOverflow}
-                        onRefit={onSuggestionRefit}
-                      />
-                      {/* Out of flow (`sr-only`), so the cell is sized as
-                          before. */}
-                      <span id={suggestionDescriptionId} className="sr-only">
-                        {offeredSuggestion} {t("promptSuggestionHint")}
-                      </span>
-                    </>
-                  ) : null}
-                  {lazyMountComposer ? (
-                    <div
-                      data-lazy-composer-placeholder=""
-                      className={cn(
-                        "text-sm text-muted-foreground",
-                        COMPOSER_EDITOR_MAX_HEIGHT,
-                        open ? COMPOSER_TEXT_OPEN : COMPOSER_TEXT_LINE
-                      )}
+                  {/* Extension composer buttons (plan §8.5); nothing while
+                  extensions are off — the part then takes no room
+                  (`empty:hidden`, its gap a margin). */}
+                  <div
+                    className="ms-1 flex min-w-0 items-center gap-1 empty:hidden"
+                    style={{ gridArea: "ext" }}
+                  >
+                    <ExtensionComposerActions
+                      conversationId={conversationId ?? null}
+                      folderPath={defaultPath ?? null}
+                      disabled={locked}
+                      onInsertText={handleExtensionInsertText}
                     />
-                  ) : (
-                    <RichComposer
-                      ref={editorRef}
-                      placeholder={shownPlaceholder}
-                      ariaLabel={resolvedPlaceholder}
-                      ariaDescribedBy={
-                        suggestionShown && offeredSuggestion
-                          ? suggestionDescriptionId
-                          : undefined
-                      }
-                      promptSuggestion={offeredSuggestion}
-                      autoFocus={autoFocus}
-                      disabled={sendPending}
-                      referenceSearch={referenceSearch}
-                      mentionUiLabels={mentionUiLabels}
-                      tabLabels={referenceGroupLabels}
-                      // The `@` panel spans the whole composer and opens above it —
-                      // the same box the `/` menu hangs off (this container), so the
-                      // two read as one affordance.
-                      mentionAnchorRef={containerRef}
-                      knownInvocations={knownInvocations}
-                      onChange={handleComposerChange}
-                      onReady={handleComposerReady}
-                      onSubmit={handleSend}
-                      onFocus={handleEditorFocus}
-                      onPasteFiles={attach.handlePasteFiles}
-                      onDropFiles={attach.handleEditorDrop}
-                      onPlainPaste={handlePlainPasteShortcut}
-                      plainPasteDisabled={locked}
-                      onUserNativePaste={triggerUserInteraction}
-                      submitShortcut={shortcuts.send_message}
-                      newlineShortcut={shortcuts.newline_in_message}
-                      isExternalMenuOpen={slashMenuVisible}
-                      onExternalMenuKeyDown={handleExternalMenuKeyDown}
-                      onHistoryKeyDown={handleHistoryKeyDown}
-                      // The box's old 15rem cap, less the action row and border,
-                      // on the editor itself so it scrolls rather than being
-                      // clipped; the text's padding by the shape (see
-                      // `ComposerFrame`'s measure).
-                      className={cn(
-                        COMPOSER_EDITOR_MAX_HEIGHT,
-                        open ? COMPOSER_TEXT_OPEN : COMPOSER_TEXT_LINE
-                      )}
-                    />
-                  )}
+                  </div>
+                </>
+              )}
+              {!voiceUp && (hasAnySelector || agentPicker) && (
+                // Left-aligned next to "+" and extension actions, fitted to
+                // the remaining toolbar width: values drop by priority
+                // (model kept last) only when the container itself is narrow,
+                // never collapsing to icon-only when typing.
+                <SessionSettingsPicker
+                  agentType={agentType ?? null}
+                  settings={sessionSettings}
+                  loadingLabel={
+                    showSelectorsLoading
+                      ? showConfigLoading
+                        ? t("loadingSettings")
+                        : t("loadingMode")
+                      : // Still connecting, so not yet known to have none.
+                        agentPicker && commandsLoading
+                        ? t("loadingSettings")
+                        : null
+                  }
+                  agentPicker={agentPicker}
+                  onChange={handleSessionSettingChange}
+                  // As writing in the box does: reconnects a session that
+                  // dropped, so its settings load instead of missing.
+                  onOpen={onFocus}
+                  fit
+                  slotClassName="ms-1"
+                  slotStyle={{ gridArea: "capsule" }}
+                />
+              )}
+              {voiceUp ? (
+                <div className="min-w-0" style={{ gridArea: "voice" }}>
+                  <VoiceBar voice={voice} textInset={COMPOSER_TEXT_INSET} />
                 </div>
-                {voiceUp ? null : (
-                  <>
-                    <div className="flex" style={{ gridArea: "plus" }}>
-                      <ComposerAddMenu
-                        disabled={locked}
-                        attachments={attach}
-                        // The assistant's "+", its glyph matched to the send
-                        // button's paper plane: Lucide draws the plane across 20
-                        // of its 24 units and the "+" across 14, so at the same
-                        // 16px the "+" read smaller. At 20px the two read level;
-                        // the stroke is thinned back to the plane's 1.33px.
-                        triggerClassName={cn(
-                          COMPOSER_HOVER_PILL,
-                          "[&_svg]:size-5 [&_svg]:[stroke-width:1.6]"
-                        )}
-                        shortcuts={menuShortcuts}
-                        slashCommands={slashCommands}
-                        onAddFeedback={onAddFeedback}
-                        feedbackAddDisabled={feedbackAddDisabled}
-                        extensionItems={
-                          <ExtensionAttachmentSourceItems
-                            conversationId={conversationId ?? null}
-                            folderPath={defaultPath ?? null}
-                            onAttach={handleExtensionAttach}
-                            captureContext={captureExtensionContext}
-                          />
-                        }
-                      />
-                    </div>
-                    {/* Extension composer buttons (plan §8.5), in both shapes;
-                    nothing while extensions are off — the part then takes
-                    no room (`empty:hidden`, its gap a margin). */}
-                    <div
-                      className={cn(
-                        "flex min-w-0 items-center gap-1 empty:hidden",
-                        COMPOSER_CELL_GAP
-                      )}
-                      style={{ gridArea: "ext" }}
-                    >
-                      <ExtensionComposerActions
-                        conversationId={conversationId ?? null}
-                        folderPath={defaultPath ?? null}
-                        disabled={locked}
-                        onInsertText={handleExtensionInsertText}
-                        // One line: one button, so the text keeps its room in a
-                        // narrow box (a canvas card).
-                        collapsed={!open}
-                      />
-                    </div>
-                  </>
-                )}
-                {!voiceUp && (hasAnySelector || agentPicker) && (
-                  // Beside send, fitted to its room: values drop by
-                  // priority (model, then mode, then effort) rather than all
-                  // squeezing. On one line it reads the model, the effort and
-                  // the mode, as many as leave the text its room, the mode
-                  // dropped first — the agent's icon only while the box is
-                  // written in (`chipIconOnly`).
-                  <SessionSettingsPicker
-                    agentType={agentType ?? null}
-                    settings={sessionSettings}
-                    loadingLabel={
-                      showSelectorsLoading
-                        ? showConfigLoading
-                          ? t("loadingSettings")
-                          : t("loadingMode")
-                        : // Still connecting, so not yet known to have none.
-                          agentPicker && commandsLoading
-                          ? t("loadingSettings")
-                          : null
-                    }
-                    agentPicker={agentPicker}
-                    onChange={handleSessionSettingChange}
-                    // As writing in the box does: reconnects a session that
-                    // dropped, so its settings load instead of missing.
-                    onOpen={onFocus}
-                    fit
-                    brief={!open}
-                    textRef={open ? undefined : textCellRef}
-                    iconOnly={chipIconOnly}
-                    slotClassName={COMPOSER_CELL_GAP}
-                    slotStyle={{ gridArea: "capsule" }}
+              ) : voice.visible ? (
+                <div
+                  className={cn("flex", COMPOSER_CELL_GAP)}
+                  style={{ gridArea: "mic" }}
+                >
+                  <VoiceButton
+                    voice={voice}
+                    // Its glyph matched to the send button's paper plane, as
+                    // the "+" is: Lucide draws the microphone across 14 of
+                    // its 24 units and the plane across 20. The stroke is
+                    // thinned back to the plane's 1.33px.
+                    className="[&_svg]:size-4.5 [&_svg]:[stroke-width:1.78]"
                   />
-                )}
-                {voiceUp ? (
-                  <div className="min-w-0" style={{ gridArea: "voice" }}>
-                    <VoiceBar voice={voice} textInset={COMPOSER_TEXT_INSET} />
-                  </div>
-                ) : voice.visible ? (
-                  <div
-                    className={cn("flex", COMPOSER_CELL_GAP)}
-                    style={{ gridArea: "mic" }}
-                  >
-                    <VoiceButton
-                      voice={voice}
-                      // Its glyph matched to the send button's paper plane, as
-                      // the "+" is: Lucide draws the microphone across 14 of
-                      // its 24 units and the plane across 20. The stroke is
-                      // thinned back to the plane's 1.33px.
-                      className="[&_svg]:size-4.5 [&_svg]:[stroke-width:1.78]"
-                    />
-                  </div>
-                ) : null}
-                {actionButtons && (
-                  <div
-                    className={cn(
-                      "flex",
-                      COMPOSER_CELL_GAP,
-                      // Beside the bar's buttons, under its live text.
-                      voiceUp && "self-end"
-                    )}
-                    style={{ gridArea: "send" }}
-                  >
-                    {actionButtons}
-                  </div>
-                )}
-              </ComposerFrame>
-              {showDragActive && (
-                <div className="pointer-events-none absolute inset-1 z-20 flex items-center justify-center rounded-md border border-dashed border-primary/50 bg-background/80 text-xs text-muted-foreground">
-                  {t("dropFilesToAttach")}
+                </div>
+              ) : null}
+              {actionButtons && (
+                <div
+                  className={cn(
+                    "flex",
+                    COMPOSER_CELL_GAP,
+                    // Beside the bar's buttons, under its live text.
+                    voiceUp && "self-end"
+                  )}
+                  style={{ gridArea: "send" }}
+                >
+                  {actionButtons}
                 </div>
               )}
-            </div>
-          </ContextMenuTrigger>
-          <ContextMenuContent>
-            {contextToken && composerTokenOpenTarget(contextToken) !== null && (
-              <>
-                <ComposerTokenAction token={contextToken} />
-                <ContextMenuSeparator />
-              </>
+            </ComposerFrame>
+            {showDragActive && (
+              <div className="pointer-events-none absolute inset-1 z-20 flex items-center justify-center rounded-md border border-dashed border-primary/50 bg-background/80 text-xs text-muted-foreground">
+                {t("dropFilesToAttach")}
+              </div>
             )}
-            <ContextMenuItem
-              disabled={locked || !contextSelectionActive}
-              onSelect={() => void handleContextCut()}
-            >
-              <Scissors className="size-4" />
-              {t("cut")}
-            </ContextMenuItem>
-            <ContextMenuItem
-              disabled={!contextSelectionActive}
-              onSelect={() => void handleContextCopy()}
-            >
-              <Copy className="size-4" />
-              {t("copy")}
-            </ContextMenuItem>
-            <ContextMenuItem
-              disabled={locked}
-              onSelect={() => {
-                void handleContextPaste()
-              }}
-            >
-              <ClipboardPaste className="size-4" />
-              {t("pasteAsPlainText")}
-            </ContextMenuItem>
-            <ContextMenuItem
-              disabled={editingDisabled}
-              onSelect={() => handleContextSelectAll()}
-            >
-              <TextSelect className="size-4" />
-              {t("selectAll")}
-            </ContextMenuItem>
-            <ContextMenuSeparator />
-            <ContextMenuSub>
-              <ContextMenuSubTrigger disabled={locked}>
-                <MessageSquareText className="size-4" />
-                {t("quickMessages")}
-              </ContextMenuSubTrigger>
-              <ContextMenuSubContent
-                className="min-w-40 overflow-y-auto"
-                style={{
-                  maxWidth: "min(20rem, calc(100vw - 1rem))",
-                  maxHeight:
-                    "min(32rem, var(--radix-context-menu-content-available-height))",
-                }}
-              >
-                {menuShortcuts.quickMessagesLoading &&
-                menuShortcuts.quickMessages.length === 0 ? (
-                  <div className="px-3 py-4 text-center text-xs text-muted-foreground">
-                    {t("quickMessagesLoading")}
-                  </div>
-                ) : menuShortcuts.quickMessages.length === 0 ? (
-                  <div className="px-3 py-4 text-center text-xs text-muted-foreground">
-                    {t("quickMessagesEmpty")}
-                  </div>
-                ) : (
-                  menuShortcuts.quickMessages.map((message) => (
-                    <ContextMenuItem
-                      key={message.id}
-                      onSelect={() => menuShortcuts.insertQuickMessage(message)}
-                    >
-                      <span className="truncate">
-                        {message.title || (
-                          <span className="italic text-muted-foreground">
-                            {t("quickMessageUntitled")}
-                          </span>
-                        )}
-                      </span>
-                    </ContextMenuItem>
-                  ))
-                )}
-              </ContextMenuSubContent>
-            </ContextMenuSub>
-          </ContextMenuContent>
-        </ContextMenu>
+          </div>
+        </ComposerContextMenu>
         {hasFolderBranchPicker && (
           // `px-2` mirrors the action bar so this row lines up with the composer
           // above. The row only renders while attached below the composer, so
@@ -3707,5 +3572,172 @@ export function MessageInput({
         />
       )}
     </div>
+  )
+}
+
+function ComposerContextMenu({
+  enabled,
+  locked,
+  editingDisabled,
+  editorRef,
+  lastPointerWasDirectRef,
+  contextTokenRef,
+  quickMessages,
+  quickMessagesLoading,
+  onRefreshQuickMessages,
+  onInsertQuickMessage,
+  onCut,
+  onCopy,
+  onPaste,
+  onSelectAll,
+  children,
+}: {
+  enabled: boolean
+  locked: boolean
+  editingDisabled: boolean
+  editorRef: React.RefObject<RichComposerHandle | null>
+  lastPointerWasDirectRef: React.RefObject<boolean>
+  contextTokenRef: React.RefObject<TextToken | null>
+  quickMessages: ComposerShortcuts["quickMessages"]
+  quickMessagesLoading: boolean
+  onRefreshQuickMessages: () => void
+  onInsertQuickMessage: ComposerShortcuts["insertQuickMessage"]
+  onCut: () => Promise<void>
+  onCopy: () => Promise<void>
+  onPaste: () => Promise<void>
+  onSelectAll: () => void
+  children: React.ReactNode
+}) {
+  const t = useTranslations("Folder.chat.messageInput")
+  const [open, setOpen] = useState(false)
+  const [selectionActive, setSelectionActive] = useState(false)
+  const [token, setToken] = useState<TextToken | null>(null)
+
+  if (!enabled && open) {
+    setOpen(false)
+    setToken(null)
+  }
+
+  const handleOpenChange = useCallback(
+    (nextOpen: boolean) => {
+      if (!nextOpen) {
+        setOpen(false)
+        setToken(null)
+        contextTokenRef.current = null
+        return
+      }
+      if (!enabled || lastPointerWasDirectRef.current) {
+        return
+      }
+      const editor = editorRef.current?.getEditor()
+      setSelectionActive(editor ? !editor.state.selection.empty : false)
+      setToken(contextTokenRef.current)
+      setOpen(true)
+    },
+    [contextTokenRef, editorRef, enabled, lastPointerWasDirectRef]
+  )
+
+  const handleQuickMessagesOpenChange = useCallback(
+    (subOpen: boolean) => {
+      if (subOpen) {
+        onRefreshQuickMessages()
+      }
+    },
+    [onRefreshQuickMessages]
+  )
+
+  return (
+    <ContextMenu open={enabled && open} onOpenChange={handleOpenChange}>
+      {/* Disabled in non-secure web (no async clipboard read) and on
+          mobile/touch (`mobileUi` or coarse pointer) so the native editing
+          menu and touch callout stay intact; quick messages remain
+          available in the "+" menu (`ComposerAddMenu`). Desktop/secure-web
+          get the full custom menu. */}
+      <ContextMenuTrigger
+        asChild
+        disabled={!enabled}
+        style={enabled ? undefined : { WebkitTouchCallout: "default" }}
+      >
+        {children}
+      </ContextMenuTrigger>
+      <ContextMenuContent>
+        {token && composerTokenOpenTarget(token) !== null && (
+          <>
+            <ComposerTokenAction token={token} />
+            <ContextMenuSeparator />
+          </>
+        )}
+        <ContextMenuItem
+          disabled={locked || !selectionActive}
+          onSelect={() => void onCut()}
+        >
+          <Scissors className="size-4" />
+          {t("cut")}
+        </ContextMenuItem>
+        <ContextMenuItem
+          disabled={!selectionActive}
+          onSelect={() => void onCopy()}
+        >
+          <Copy className="size-4" />
+          {t("copy")}
+        </ContextMenuItem>
+        <ContextMenuItem
+          disabled={locked}
+          onSelect={() => {
+            void onPaste()
+          }}
+        >
+          <ClipboardPaste className="size-4" />
+          {t("pasteAsPlainText")}
+        </ContextMenuItem>
+        <ContextMenuItem
+          disabled={editingDisabled}
+          onSelect={() => onSelectAll()}
+        >
+          <TextSelect className="size-4" />
+          {t("selectAll")}
+        </ContextMenuItem>
+        <ContextMenuSeparator />
+        <ContextMenuSub onOpenChange={handleQuickMessagesOpenChange}>
+          <ContextMenuSubTrigger disabled={locked}>
+            <MessageSquareText className="size-4" />
+            {t("quickMessages")}
+          </ContextMenuSubTrigger>
+          <ContextMenuSubContent
+            className="min-w-40 overflow-y-auto"
+            style={{
+              maxWidth: "min(20rem, calc(100vw - 1rem))",
+              maxHeight:
+                "min(32rem, var(--radix-context-menu-content-available-height))",
+            }}
+          >
+            {quickMessagesLoading && quickMessages.length === 0 ? (
+              <div className="px-3 py-4 text-center text-xs text-muted-foreground">
+                {t("quickMessagesLoading")}
+              </div>
+            ) : quickMessages.length === 0 ? (
+              <div className="px-3 py-4 text-center text-xs text-muted-foreground">
+                {t("quickMessagesEmpty")}
+              </div>
+            ) : (
+              quickMessages.map((message) => (
+                <ContextMenuItem
+                  key={message.id}
+                  onSelect={() => onInsertQuickMessage(message)}
+                >
+                  <span className="truncate">
+                    {message.title || (
+                      <span className="italic text-muted-foreground">
+                        {t("quickMessageUntitled")}
+                      </span>
+                    )}
+                  </span>
+                </ContextMenuItem>
+              ))
+            )}
+          </ContextMenuSubContent>
+        </ContextMenuSub>
+      </ContextMenuContent>
+    </ContextMenu>
   )
 }
