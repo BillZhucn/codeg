@@ -4,7 +4,11 @@ import { useState, type RefObject } from "react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
 
-import { legacyDraftKey, recoverLegacyDraft } from "@/lib/message-input-draft"
+import {
+  legacyDraftKey,
+  recoverLegacyDraft,
+  type DraftQuoteEntry,
+} from "@/lib/message-input-draft"
 
 import type { RichComposerHandle } from "./rich-composer"
 
@@ -19,7 +23,7 @@ export function LegacyDraftRecovery({
   draftKey: string
   editorRef: RefObject<RichComposerHandle | null>
   available: boolean
-  onRestore: (editor: RichComposerHandle, quotes: string[]) => void
+  onRestore: (editor: RichComposerHandle, quotes: DraftQuoteEntry[]) => void
 }) {
   const t = useTranslations("Folder.chat.messageInput")
   const [source, setSource] = useState(() => legacyDraftKey(draftKey))
