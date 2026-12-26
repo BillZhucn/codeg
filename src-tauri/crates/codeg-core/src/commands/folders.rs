@@ -7399,7 +7399,12 @@ mod tests {
         let untracked_set: HashSet<&str> = untracked_after.lines().collect();
         assert_eq!(
             untracked_set,
-            HashSet::from(["edited.txt", "picked.txt", "restaged.txt"])
+            HashSet::from([
+                ".test-hooks/pre-commit",
+                "edited.txt",
+                "picked.txt",
+                "restaged.txt",
+            ])
         );
     }
 
