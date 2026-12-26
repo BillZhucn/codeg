@@ -209,6 +209,10 @@ export function useTerminalContext() {
   return ctx
 }
 
+export function useOptionalTerminalContext(): TerminalContextValue | null {
+  return useContext(TerminalContext)
+}
+
 export function TerminalProvider({ children }: { children: ReactNode }) {
   const { activeFolder, activeFolderId } = useActiveFolder()
   const { shortcuts } = useShortcutSettings()

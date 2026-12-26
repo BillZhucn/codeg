@@ -10445,3 +10445,12 @@ export interface AntigravityTeamworkRun {
 export interface AntigravityTeamworkBoard {
   runs: AntigravityTeamworkRun[]
 }
+
+export type ExternalAppKind = "editor" | "terminal"
+
+export interface DetectedExternalApp {
+  id: string
+  label: string
+  kind: ExternalAppKind
+  supportsLine: boolean
+}

@@ -3014,7 +3014,24 @@
       "switchToSession": "切換至此對話",
       "keepCurrentSessionFiles": "僅保留目前工作階段",
       "closeSessionFilesMenu": "關閉同工作階段檔案（{count}）",
-      "closeOtherSessionFilesMenu": "關閉其他工作階段檔案（{count}）"
+      "closeOtherSessionFilesMenu": "關閉其他工作階段檔案（{count}）",
+      "showChanges": "顯示變更",
+      "hideChanges": "隱藏變更",
+      "noChanges": "目前無未提交變更",
+      "uncommittedChangesStat": "未提交變更：+{additions} -{deletions}",
+      "viewSource": "檢視原始碼",
+      "renderedPreview": "渲染預覽",
+      "viewModeMenu": "檢視選項",
+      "wordWrap": "自動換行",
+      "findInFile": "在檔案中尋找",
+      "open": "開啟",
+      "openWithApp": "使用 {app} 開啟",
+      "defaultApp": "預設應用程式",
+      "builtinTerminal": "內建終端機",
+      "revealInFolder": "在資料夾中顯示",
+      "copyRelativePath": "複製相對路徑",
+      "toggleFileTree": "檔案樹",
+      "openExternalFailed": "開啟失敗"
     },
     "terminal": {
       "rename": "重新命名",
@@ -3174,7 +3191,12 @@
       "officeWatchFailed": "無法啟動即時預覽",
       "officeWatchRetry": "重試",
       "officeServerInstallHint": "OfficeCLI 需安裝在伺服器主機上。請在伺服器上執行以下指令後重試：",
-      "officeRemoteDesktopUnsupported": "遠端桌面視窗暫不支援即時預覽。請在伺服器的 Web 介面中開啟此工作區以預覽 Office 檔案。"
+      "officeRemoteDesktopUnsupported": "遠端桌面視窗暫不支援即時預覽。請在伺服器的 Web 介面中開啟此工作區以預覽 Office 檔案。",
+      "copyFileContent": "複製全文",
+      "copiedFileContent": "已複製全文",
+      "diffSplit": "雙欄",
+      "diffInline": "內嵌",
+      "closeFind": "關閉尋找"
     },
     "fileViewer": {
       "title": "檔案預覽",

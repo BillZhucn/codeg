@@ -66,6 +66,41 @@ pub async fn open_in_code(
     Ok(Json(()))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListExternalOpenAppsParams {
+    #[serde(default)]
+    pub refresh: Option<bool>,
+}
+
+/// Detect installed external editors and terminals on this host.
+pub async fn list_external_open_apps(
+    Json(params): Json<ListExternalOpenAppsParams>,
+) -> Result<Json<Vec<crate::commands::open_in::DetectedExternalApp>>, AppCommandError> {
+    Ok(Json(
+        crate::commands::open_in::list_external_open_apps_core(params.refresh.unwrap_or(false))
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenInExternalAppParams {
+    pub app_id: String,
+    pub path: String,
+    #[serde(default)]
+    pub line: Option<u32>,
+}
+
+/// Launch a known external editor or terminal against a file or directory on this host.
+pub async fn open_in_external_app(
+    Json(params): Json<OpenInExternalAppParams>,
+) -> Result<Json<()>, AppCommandError> {
+    crate::commands::open_in::open_in_external_app_core(params.app_id, params.path, params.line)
+        .await?;
+    Ok(Json(()))
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenWorktreeFolderParams {

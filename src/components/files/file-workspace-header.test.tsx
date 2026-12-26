@@ -11,9 +11,22 @@ const mocks = vi.hoisted(() => ({
   toggleFileTabPreview: vi.fn(),
   // Returns a promise in both runtimes — the caller attaches a `.catch`.
   openPath: vi.fn(() => Promise.resolve()),
+  openLocalFile: vi.fn(() => Promise.resolve()),
+  revealItemInDir: vi.fn(() => Promise.resolve()),
+  isLocalDesktop: vi.fn(() => false),
+  isRemoteDesktopWindow: vi.fn(() => false),
   allFolders: [] as { id: number; path: string }[],
   downloadWorkspaceFile: vi.fn(),
   isWorkspaceFileApiAvailable: vi.fn(() => true),
+  listExternalOpenApps: vi.fn(() => Promise.resolve([])),
+  openInExternalApp: vi.fn(() => Promise.resolve()),
+  auxPanel: null as {
+    isOpen: boolean
+    activeTab: string
+    setOpen: (open: boolean) => void
+    openTab: (tab: string) => void
+    revealInFileTree: (path: string) => void
+  } | null,
   toastSuccess: vi.fn(),
   toastError: vi.fn(),
 }))
@@ -28,15 +41,26 @@ vi.mock("@/contexts/workspace-context", () => ({
     toggleFileTabPreview: mocks.toggleFileTabPreview,
   }),
 }))
+vi.mock("@/contexts/aux-panel-context", () => ({
+  useOptionalAuxPanelContext: () => mocks.auxPanel,
+}))
 vi.mock("@/components/files/file-path-breadcrumb", () => ({
   FilePathBreadcrumb: ({ fileName }: { fileName: string }) => (
     <span>{fileName}</span>
   ),
 }))
-vi.mock("@/lib/platform", () => ({ openPath: mocks.openPath }))
+vi.mock("@/lib/platform", () => ({
+  openPath: mocks.openPath,
+  openLocalFile: mocks.openLocalFile,
+  revealItemInDir: mocks.revealItemInDir,
+  isLocalDesktop: mocks.isLocalDesktop,
+  isRemoteDesktopWindow: mocks.isRemoteDesktopWindow,
+}))
 vi.mock("@/lib/api", () => ({
   downloadWorkspaceFile: mocks.downloadWorkspaceFile,
   isWorkspaceFileApiAvailable: mocks.isWorkspaceFileApiAvailable,
+  listExternalOpenApps: mocks.listExternalOpenApps,
+  openInExternalApp: mocks.openInExternalApp,
   WORKSPACE_DOWNLOAD_CANCELLED: "cancelled",
 }))
 vi.mock("@/stores/app-workspace-store", () => ({
@@ -52,6 +76,12 @@ import {
   usePublishHtmlPreviewControls,
   type HtmlPreviewControls,
 } from "./html-preview-controls"
+import {
+  resetFilePanelControlsForTests,
+  usePublishFilePanelControls,
+  type FilePanelControls,
+} from "./file-panel-controls"
+import { resetExternalOpenAppsForTests } from "./external-open-apps"
 import { FileWorkspaceHeader } from "./file-workspace-header"
 
 /** Stands in for the HTML preview mounted in the column below the header. */
@@ -66,15 +96,35 @@ function PreviewStub({
   return null
 }
 
-function renderHeader(preview?: {
+function PanelControlsStub({
+  tabId,
+  controls,
+}: {
   tabId: string
-  controls: HtmlPreviewControls
+  controls: FilePanelControls
 }) {
+  usePublishFilePanelControls(tabId, controls)
+  return null
+}
+
+function renderHeader(
+  preview?: {
+    tabId: string
+    controls: HtmlPreviewControls
+  },
+  panel?: {
+    tabId: string
+    controls: FilePanelControls
+  }
+) {
   return render(
     <NextIntlClientProvider locale="en" messages={enMessages}>
       <FileWorkspaceHeader />
       {preview && (
         <PreviewStub tabId={preview.tabId} controls={preview.controls} />
+      )}
+      {panel && (
+        <PanelControlsStub tabId={panel.tabId} controls={panel.controls} />
       )}
     </NextIntlClientProvider>
   )
@@ -137,12 +187,23 @@ beforeEach(() => {
   mocks.activeFileTab = null
   mocks.previewFileTabIds = new Set<string>()
   mocks.allFolders = [{ id: 1, path: "/repo" }]
+  mocks.auxPanel = null
+  mocks.isLocalDesktop.mockReset()
+  mocks.isLocalDesktop.mockReturnValue(false)
+  mocks.isRemoteDesktopWindow.mockReset()
+  mocks.isRemoteDesktopWindow.mockReturnValue(false)
   mocks.downloadWorkspaceFile.mockReset()
   mocks.downloadWorkspaceFile.mockResolvedValue({ status: "started" })
   mocks.isWorkspaceFileApiAvailable.mockReset()
   mocks.isWorkspaceFileApiAvailable.mockReturnValue(true)
+  mocks.listExternalOpenApps.mockReset()
+  mocks.listExternalOpenApps.mockResolvedValue([])
+  mocks.openInExternalApp.mockReset()
+  mocks.openInExternalApp.mockResolvedValue(undefined)
   vi.clearAllMocks()
   resetHtmlPreviewControlsForTests()
+  resetFilePanelControlsForTests()
+  resetExternalOpenAppsForTests([])
 })
 
 describe("FileWorkspaceHeader", () => {
@@ -412,5 +473,145 @@ describe("FileWorkspaceHeader — the download button", () => {
     expect(mocks.toastError).toHaveBeenCalledWith("Failed to download a.ts", {
       description: "disk full",
     })
+  })
+})
+
+describe("FileWorkspaceHeader — Codex pill toolbar", () => {
+  it("toggles in-place changes, triggers find, and displays uncommitted diff stats", () => {
+    const toggleChanges = vi.fn()
+    const triggerFind = vi.fn()
+    mocks.activeFileTab = fileTab({
+      id: "file:/repo/docs/guide.md",
+      title: "guide.md",
+      path: "/repo/docs/guide.md",
+      language: "markdown",
+    })
+    mocks.previewFileTabIds = new Set(["file:/repo/docs/guide.md"])
+
+    renderHeader(undefined, {
+      tabId: "file:/repo/docs/guide.md",
+      controls: {
+        cursorLine: null,
+        gitDiffStats: { additions: 12, deletions: 3 },
+        changesToggle: {
+          active: false,
+          available: true,
+          toggle: toggleChanges,
+        },
+        find: { active: false, trigger: triggerFind },
+        wordWrap: { on: true, toggle: vi.fn() },
+      },
+    })
+
+    expect(screen.getByText("+12")).toBeInTheDocument()
+    expect(screen.getByText("-3")).toBeInTheDocument()
+
+    const showChangesBtn = screen.getByRole("button", { name: "Show changes" })
+    fireEvent.click(showChangesBtn)
+    expect(toggleChanges).toHaveBeenCalledTimes(1)
+
+    const findBtn = screen.getByRole("button", { name: "Find in file" })
+    fireEvent.click(findBtn)
+    expect(triggerFind).toHaveBeenCalledTimes(1)
+
+    const viewSourceBtn = screen.getByRole("button", { name: "Edit Source" })
+    expect(viewSourceBtn).toHaveTextContent("View source")
+    fireEvent.click(viewSourceBtn)
+    expect(mocks.toggleFileTabPreview).toHaveBeenCalledWith(
+      "file:/repo/docs/guide.md"
+    )
+  })
+
+  it("launches the preferred external editor with current cursor line and remembers menu selection", async () => {
+    mocks.isLocalDesktop.mockReturnValue(true)
+    resetExternalOpenAppsForTests([
+      {
+        id: "vscode",
+        label: "VS Code",
+        kind: "editor",
+        supportsLine: true,
+      },
+      {
+        id: "cursor",
+        label: "Cursor",
+        kind: "editor",
+        supportsLine: true,
+      },
+    ])
+    mocks.activeFileTab = fileTab({
+      id: "file:/repo/src/a.ts",
+      title: "a.ts",
+      path: "/repo/src/a.ts",
+    })
+
+    renderHeader(undefined, {
+      tabId: "file:/repo/src/a.ts",
+      controls: {
+        cursorLine: 42,
+        gitDiffStats: null,
+        changesToggle: null,
+        find: null,
+        wordWrap: null,
+      },
+    })
+
+    const primaryBtn = screen.getByRole("button", { name: "Open in VS Code" })
+    fireEvent.click(primaryBtn)
+    expect(mocks.openInExternalApp).toHaveBeenCalledWith(
+      "vscode",
+      "/repo/src/a.ts",
+      42
+    )
+
+    // Pick Cursor from the dropdown — it launches AND becomes the new primary pill target.
+    await openMoreMenu()
+    await act(async () => {
+      screen.getByRole("menuitem", { name: "Cursor" }).click()
+    })
+    expect(mocks.openInExternalApp).toHaveBeenCalledWith(
+      "cursor",
+      "/repo/src/a.ts",
+      42
+    )
+    expect(
+      screen.getByRole("button", { name: "Open in Cursor" })
+    ).toBeInTheDocument()
+  })
+
+  it("reveals the active file's parent directory in the file tree when closed, and collapses when already open", () => {
+    const setOpen = vi.fn()
+    const openTab = vi.fn()
+    const revealInFileTree = vi.fn()
+    mocks.auxPanel = {
+      isOpen: false,
+      activeTab: "session_details",
+      setOpen,
+      openTab,
+      revealInFileTree,
+    }
+    mocks.activeFileTab = fileTab({
+      id: "file:/repo/src/components/a.ts",
+      title: "a.ts",
+      path: "/repo/src/components/a.ts",
+    })
+
+    const view = renderHeader()
+    fireEvent.click(screen.getByRole("button", { name: "File tree" }))
+    expect(revealInFileTree).toHaveBeenCalledWith("src/components")
+
+    mocks.auxPanel = {
+      isOpen: true,
+      activeTab: "file_tree",
+      setOpen,
+      openTab,
+      revealInFileTree,
+    }
+    view.rerender(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <FileWorkspaceHeader />
+      </NextIntlClientProvider>
+    )
+    fireEvent.click(screen.getByRole("button", { name: "File tree" }))
+    expect(setOpen).toHaveBeenCalledWith(false)
   })
 })

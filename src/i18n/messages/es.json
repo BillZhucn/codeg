@@ -3014,7 +3014,24 @@
       "switchToSession": "Cambiar a esta sesión",
       "keepCurrentSessionFiles": "Conservar solo la sesión actual",
       "closeSessionFilesMenu": "Cerrar archivos de la sesión ({count})",
-      "closeOtherSessionFilesMenu": "Cerrar archivos de otras sesiones ({count})"
+      "closeOtherSessionFilesMenu": "Cerrar archivos de otras sesiones ({count})",
+      "showChanges": "Mostrar cambios",
+      "hideChanges": "Ocultar cambios",
+      "noChanges": "Sin cambios pendientes",
+      "uncommittedChangesStat": "Cambios sin confirmar: +{additions} -{deletions}",
+      "viewSource": "Ver código fuente",
+      "renderedPreview": "Vista previa",
+      "viewModeMenu": "Opciones de vista",
+      "wordWrap": "Ajuste de línea",
+      "findInFile": "Buscar en el archivo",
+      "open": "Abrir",
+      "openWithApp": "Abrir en {app}",
+      "defaultApp": "Aplicación predeterminada",
+      "builtinTerminal": "Terminal integrada",
+      "revealInFolder": "Mostrar en la carpeta",
+      "copyRelativePath": "Copiar ruta relativa",
+      "toggleFileTree": "Árbol de archivos",
+      "openExternalFailed": "Error al abrir"
     },
     "terminal": {
       "rename": "Renombrar",
@@ -3174,7 +3191,12 @@
       "officeWatchFailed": "No se pudo iniciar la vista previa en vivo",
       "officeWatchRetry": "Reintentar",
       "officeServerInstallHint": "OfficeCLI debe instalarse en el host del servidor. Ejecuta este comando allí y vuelve a intentarlo:",
-      "officeRemoteDesktopUnsupported": "La vista previa en vivo no está disponible en una ventana de escritorio remoto. Abre este espacio de trabajo en la interfaz web del servidor para previsualizar archivos de Office."
+      "officeRemoteDesktopUnsupported": "La vista previa en vivo no está disponible en una ventana de escritorio remoto. Abre este espacio de trabajo en la interfaz web del servidor para previsualizar archivos de Office.",
+      "copyFileContent": "Copiar contenido del archivo",
+      "copiedFileContent": "Contenido copiado",
+      "diffSplit": "Dividido",
+      "diffInline": "En línea",
+      "closeFind": "Cerrar búsqueda"
     },
     "fileViewer": {
       "title": "Vista previa del archivo",

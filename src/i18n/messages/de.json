@@ -3014,7 +3014,24 @@
       "switchToSession": "Zu dieser Sitzung wechseln",
       "keepCurrentSessionFiles": "Nur aktuelle Sitzung behalten",
       "closeSessionFilesMenu": "Sitzungsdateien schließen ({count})",
-      "closeOtherSessionFilesMenu": "Dateien anderer Sitzungen schließen ({count})"
+      "closeOtherSessionFilesMenu": "Dateien anderer Sitzungen schließen ({count})",
+      "showChanges": "Änderungen anzeigen",
+      "hideChanges": "Änderungen ausblenden",
+      "noChanges": "Keine ungesicherten Änderungen",
+      "uncommittedChangesStat": "Ungesicherte Änderungen: +{additions} -{deletions}",
+      "viewSource": "Quellcode anzeigen",
+      "renderedPreview": "Vorschau",
+      "viewModeMenu": "Ansichtsoptionen",
+      "wordWrap": "Zeilenumbruch",
+      "findInFile": "In Datei suchen",
+      "open": "Öffnen",
+      "openWithApp": "In {app} öffnen",
+      "defaultApp": "Standard-App",
+      "builtinTerminal": "Integriertes Terminal",
+      "revealInFolder": "Im Ordner anzeigen",
+      "copyRelativePath": "Relativen Pfad kopieren",
+      "toggleFileTree": "Dateibaum",
+      "openExternalFailed": "Öffnen fehlgeschlagen"
     },
     "terminal": {
       "rename": "Umbenennen",
@@ -3174,7 +3191,12 @@
       "officeWatchFailed": "Live-Vorschau konnte nicht gestartet werden",
       "officeWatchRetry": "Erneut versuchen",
       "officeServerInstallHint": "OfficeCLI muss auf dem Server-Host installiert sein. Führe diesen Befehl dort aus und versuche es erneut:",
-      "officeRemoteDesktopUnsupported": "Die Live-Vorschau ist in einem Remote-Desktop-Fenster nicht verfügbar. Öffne diesen Arbeitsbereich in der Web-Oberfläche des Servers, um Office-Dateien anzusehen."
+      "officeRemoteDesktopUnsupported": "Die Live-Vorschau ist in einem Remote-Desktop-Fenster nicht verfügbar. Öffne diesen Arbeitsbereich in der Web-Oberfläche des Servers, um Office-Dateien anzusehen.",
+      "copyFileContent": "Dateiinhalt kopieren",
+      "copiedFileContent": "Dateiinhalt kopiert",
+      "diffSplit": "Geteilt",
+      "diffInline": "Inline",
+      "closeFind": "Suche schließen"
     },
     "fileViewer": {
       "title": "Dateivorschau",

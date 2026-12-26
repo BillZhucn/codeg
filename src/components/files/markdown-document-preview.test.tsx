@@ -596,3 +596,41 @@ describe("MarkdownDocumentPreview strikethrough", () => {
     expect(container.textContent).toContain("间隔 3~5 分钟，重试 1~2 次")
   })
 })
+
+describe("MarkdownDocumentPreview in-page search", () => {
+  it("opens the floating find bar on Ctrl+F, counts matches, and steps through them", async () => {
+    const { container } = renderDocument(
+      "# Workflow\n\nBranch `fork/personal` merges PRs into `fork/personal` cleanly."
+    )
+    const root = container.firstElementChild as HTMLElement
+    fireEvent.keyDown(root, { key: "f", ctrlKey: true })
+
+    const input = await screen.findByPlaceholderText("Find in document")
+    fireEvent.change(input, { target: { value: "fork/personal" } })
+
+    await waitFor(() => {
+      expect(screen.getByText("1 / 2")).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByRole("button", { name: "Next match" }))
+    await waitFor(() => {
+      expect(screen.getByText("2 / 2")).toBeInTheDocument()
+    })
+
+    fireEvent.keyDown(input, { key: "Escape" })
+    expect(screen.queryByPlaceholderText("Find in document")).toBeNull()
+  })
+
+  it("preserves exact text-node offsets even after characters whose lowercase length differs", async () => {
+    const { container } = renderDocument("İİİ target")
+    const root = container.firstElementChild as HTMLElement
+    fireEvent.keyDown(root, { key: "f", ctrlKey: true })
+
+    const input = await screen.findByPlaceholderText("Find in document")
+    fireEvent.change(input, { target: { value: "target" } })
+
+    await waitFor(() => {
+      expect(screen.getByText("1 / 1")).toBeInTheDocument()
+    })
+  })
+})

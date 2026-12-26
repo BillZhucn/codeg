@@ -7,11 +7,13 @@ import "pdfjs-dist/legacy/web/pdf_viewer.css"
 
 import {
   useEffect,
+  useMemo,
   useRef,
   useState,
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react"
+import { usePublishFileTabFind } from "@/components/files/file-panel-controls"
 import { useTranslations } from "next-intl"
 import {
   ChevronDown,
@@ -143,6 +145,17 @@ export function PdfViewer({ tab }: { tab: FileWorkspaceTab }) {
   const [findNotFound, setFindNotFound] = useState(false)
   const [password, setPassword] = useState("")
   const ime = useImeGuard()
+  const pdfFindControl = useMemo(
+    () => ({
+      active: findQuery.trim().length > 0,
+      trigger: () => {
+        findInputRef.current?.focus()
+        findInputRef.current?.select()
+      },
+    }),
+    [findQuery]
+  )
+  usePublishFileTabFind(tabId, ready ? pdfFindControl : null)
 
   useEffect(() => {
     const container = containerRef.current

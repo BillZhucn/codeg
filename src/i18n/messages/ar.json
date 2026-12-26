@@ -3014,7 +3014,24 @@
       "switchToSession": "التبديل إلى هذه الجلسة",
       "keepCurrentSessionFiles": "إبقاء الجلسة الحالية فقط",
       "closeSessionFilesMenu": "إغلاق ملفات هذه الجلسة ({count})",
-      "closeOtherSessionFilesMenu": "إغلاق ملفات الجلسات الأخرى ({count})"
+      "closeOtherSessionFilesMenu": "إغلاق ملفات الجلسات الأخرى ({count})",
+      "showChanges": "إظهار التغييرات",
+      "hideChanges": "إخفاء التغييرات",
+      "noChanges": "لا توجد تغييرات غير مودعة",
+      "uncommittedChangesStat": "تغييرات غير مودعة: +{additions} -{deletions}",
+      "viewSource": "عرض المصدر",
+      "renderedPreview": "معاينة منسقة",
+      "viewModeMenu": "خيارات العرض",
+      "wordWrap": "التفاف النص",
+      "findInFile": "بحث في الملف",
+      "open": "فتح",
+      "openWithApp": "فتح في {app}",
+      "defaultApp": "التطبيق الافتراضي",
+      "builtinTerminal": "الطرفية المدمجة",
+      "revealInFolder": "إظهار في المجلد",
+      "copyRelativePath": "نسخ المسار النسبي",
+      "toggleFileTree": "شجرة الملفات",
+      "openExternalFailed": "تعذر الفتح"
     },
     "terminal": {
       "rename": "إعادة تسمية",
@@ -3174,7 +3191,12 @@
       "officeWatchFailed": "تعذّر بدء المعاينة المباشرة",
       "officeWatchRetry": "إعادة المحاولة",
       "officeServerInstallHint": "يجب تثبيت OfficeCLI على مضيف الخادم. شغّل هذا الأمر هناك ثم أعد المحاولة:",
-      "officeRemoteDesktopUnsupported": "المعاينة المباشرة غير متاحة في نافذة سطح المكتب البعيد. افتح مساحة العمل هذه في واجهة الويب الخاصة بالخادم لمعاينة ملفات Office."
+      "officeRemoteDesktopUnsupported": "المعاينة المباشرة غير متاحة في نافذة سطح المكتب البعيد. افتح مساحة العمل هذه في واجهة الويب الخاصة بالخادم لمعاينة ملفات Office.",
+      "copyFileContent": "نسخ محتوى الملف",
+      "copiedFileContent": "تم نسخ المحتوى",
+      "diffSplit": "منقسم",
+      "diffInline": "مدمج",
+      "closeFind": "إغلاق البحث"
     },
     "fileViewer": {
       "title": "معاينة الملف",
