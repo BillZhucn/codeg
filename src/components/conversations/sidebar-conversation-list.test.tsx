@@ -674,28 +674,49 @@ describe("SidebarConversationList — folder drag gesture", () => {
     return el
   }
 
-  // Press folder 1, cross the 6px threshold (mounts the collapsed surface), then
-  // move to y=40 → slot floor(40/32)=1 (a MIDDLE slot, distinct from the
-  // bottom-clamp value the old bug produced), i.e. order [1,2,3] → [2,1,3].
-  function dragFolderOneToSlotOne() {
-    act(() => firePointer(grip(1), "pointerdown", { clientY: 100 }))
-    // Threshold crossing flips into drag mode. The surface is not mounted yet,
-    // so this move must NOT retarget (the regression Codex flagged).
-    act(() => firePointer(window, "pointermove", { clientY: 120 }))
-    // Surface mounted now → retarget to slot 1.
-    act(() => firePointer(window, "pointermove", { clientY: 40 }))
+  function groupGrip(groupId: number): HTMLElement {
+    const button = document.querySelector(`[data-folder-group-id="${groupId}"]`)
+    const el = button?.parentElement
+    if (!el) throw new Error(`grip for group ${groupId} not found`)
+    return el
   }
 
-  it("commits the reorder to the targeted slot on pointerup", async () => {
+  // In the stationary virtualized list (32px/row, DEFAULT_SECTION_ORDER):
+  //   0 (0..32):   section:assistants
+  //   1 (32..64):  assistants
+  //   2 (64..96):  section:folders
+  //   3..4 (96..160, mid=128):  F1 + conv-11
+  //   5..6 (160..224, mid=192): F2 + conv-21
+  //   7..8 (224..288, mid=256): F3 + conv-31
+  // Moving F1 past F2's midpoint (clientY=205, < F3's mid 256) targets the
+  // middle slot between F2 and F3 → [F2, F1, F3].
+  function dragFolderOneToSlotOne() {
+    act(() => firePointer(grip(1), "pointerdown", { clientY: 100 }))
+    act(() => firePointer(window, "pointermove", { clientY: 112 }))
+    act(() => firePointer(window, "pointermove", { clientY: 205 }))
+  }
+
+  it("commits the reorder to the targeted slot on pointerup while keeping sections and conversations visible", async () => {
     render(tree())
-    dragFolderOneToSlotOne()
+    act(() => firePointer(grip(1), "pointerdown", { clientY: 100 }))
+    act(() => firePointer(window, "pointermove", { clientY: 112 }))
+    // Regression guard: starting a drag must NOT unmount Virtualizer or hide
+    // other sections ("Folders", "Chat") or expanded conversations inside folders.
+    expect(document.body.textContent).toContain("Folders")
+    expect(document.body.textContent).toContain("Chat")
+    expect(document.body.textContent).toContain("conv-11")
+    expect(document.body.textContent).toContain("conv-21")
+    expect(document.body.textContent).toContain("conv-31")
+
+    act(() => firePointer(window, "pointermove", { clientY: 205 }))
+    expect(
+      document.querySelector('[data-sidebar-drop-line][data-drop-depth="0"]')
+    ).not.toBeNull()
+
     await act(async () => {
-      firePointer(window, "pointerup", { clientY: 40 })
+      firePointer(window, "pointerup", { clientY: 205 })
     })
     expect(stableWorkspaceFns.applySidebarLayout).toHaveBeenCalledTimes(1)
-    // A middle slot — not the last — so this can only pass with correct
-    // surface-relative targeting, not the old bottom-clamp behavior. The wire
-    // format is the full layout: with no groups, three top-level folders.
     expect(stableWorkspaceFns.applySidebarLayout).toHaveBeenCalledWith([
       { kind: "folder", id: 2, groupId: null },
       { kind: "folder", id: 1, groupId: null },
@@ -717,7 +738,7 @@ describe("SidebarConversationList — folder drag gesture", () => {
       useAppWorkspaceStore.setState({ folders, allFolders: folders })
     })
     await act(async () => {
-      firePointer(window, "pointerup", { clientY: 40 })
+      firePointer(window, "pointerup", { clientY: 205 })
     })
     expect(stableWorkspaceFns.applySidebarLayout).toHaveBeenCalledWith([
       { kind: "folder", id: 2, groupId: null },
@@ -725,15 +746,27 @@ describe("SidebarConversationList — folder drag gesture", () => {
     ])
   })
 
-  it("does not reorder when released right after crossing the threshold (before the surface can retarget)", async () => {
+  it("does not reorder or jump when crossing the threshold within the folder's own span", async () => {
     render(tree())
     act(() => firePointer(grip(1), "pointerdown", { clientY: 100 }))
-    // Cross the threshold from a 'scrolled' position, then release immediately.
-    // The collapsed surface mounts only after this move, so there is no valid
-    // target yet — the old viewport-fallback would have bottom-clamped here.
-    act(() => firePointer(window, "pointermove", { clientY: 200 }))
+    // Cross the 6px threshold while still inside F1's own expanded span (96..160)
+    // and release immediately: must remain a no-op rather than jumping slots.
+    act(() => firePointer(window, "pointermove", { clientY: 120 }))
+    expect(document.querySelector("[data-sidebar-drop-line]")).toBeNull()
     await act(async () => {
-      firePointer(window, "pointerup", { clientY: 200 })
+      firePointer(window, "pointerup", { clientY: 120 })
+    })
+    expect(stableWorkspaceFns.applySidebarLayout).not.toHaveBeenCalled()
+  })
+
+  it("clears the pending reorder when dragged back to the original slot before release", async () => {
+    render(tree())
+    dragFolderOneToSlotOne()
+    expect(document.querySelector("[data-sidebar-drop-line]")).not.toBeNull()
+    act(() => firePointer(window, "pointermove", { clientY: 115 }))
+    expect(document.querySelector("[data-sidebar-drop-line]")).toBeNull()
+    await act(async () => {
+      firePointer(window, "pointerup", { clientY: 115 })
     })
     expect(stableWorkspaceFns.applySidebarLayout).not.toHaveBeenCalled()
   })
@@ -741,7 +774,7 @@ describe("SidebarConversationList — folder drag gesture", () => {
   it("aborts without persisting on pointercancel", () => {
     render(tree())
     dragFolderOneToSlotOne()
-    act(() => firePointer(window, "pointercancel", { clientY: 40 }))
+    act(() => firePointer(window, "pointercancel", { clientY: 205 }))
     expect(stableWorkspaceFns.applySidebarLayout).not.toHaveBeenCalled()
   })
 
@@ -764,6 +797,119 @@ describe("SidebarConversationList — folder drag gesture", () => {
       firePointer(window, "pointerup", { clientY: 103 })
     })
     expect(stableWorkspaceFns.applySidebarLayout).not.toHaveBeenCalled()
+  })
+
+  it("reorders inside a group, drops into a collapsed group (expanding it), and ungroups via the trailing drop row", async () => {
+    localStorage.setItem(
+      "workspace:sidebar-folder-group-expanded",
+      JSON.stringify({ 8: false })
+    )
+    const groupedFolders = [
+      { ...folder(5, "M5"), sort_order: 1, group_id: 7 },
+      { ...folder(6, "M6"), sort_order: 2, group_id: 7 },
+      { ...folder(9, "M9"), sort_order: 1, group_id: 8 },
+    ] as FolderDetail[]
+    useAppWorkspaceStore.setState({
+      folders: groupedFolders,
+      allFolders: groupedFolders,
+      folderGroups: [
+        { id: 7, name: "Dev", color: "inherit", sort_order: 1 },
+        { id: 8, name: "Games", color: "inherit", sort_order: 2 },
+      ],
+      conversations: [conv(51, 5), conv(61, 6), conv(91, 9)],
+    })
+    render(tree())
+    // Rows (32px each):
+    // 0 (0..32):   section:assistants
+    // 1 (32..64):  assistants
+    // 2 (64..96):  section:folders
+    // 3 (96..128): folder-group:7 ("Dev")
+    // 4..5 (128..192, mid=160): folder:5 + conv-51
+    // 6..7 (192..256, mid=224): folder:6 + conv-61
+    // 8 (256..288): folder-group:8 ("Games", collapsed)
+    // (When dragging grouped folder 6, row 9 at 288..320 becomes folder-ungroup!)
+
+    // 1) Reorder M6 above M5 inside group 7 (clientY=140 < 160), conversations stay visible
+    act(() => firePointer(grip(6), "pointerdown", { clientY: 200 }))
+    act(() => firePointer(window, "pointermove", { clientY: 140 }))
+    expect(document.body.textContent).toContain("conv-51")
+    expect(document.body.textContent).toContain("conv-61")
+    expect(
+      document.querySelector('[data-sidebar-drop-line][data-drop-depth="1"]')
+    ).not.toBeNull()
+    await act(async () => {
+      firePointer(window, "pointerup", { clientY: 140 })
+    })
+    expect(stableWorkspaceFns.applySidebarLayout).toHaveBeenLastCalledWith([
+      { kind: "group", id: 7, groupId: null },
+      { kind: "folder", id: 6, groupId: 7 },
+      { kind: "folder", id: 5, groupId: 7 },
+      { kind: "group", id: 8, groupId: null },
+      { kind: "folder", id: 9, groupId: 8 },
+    ])
+    window.dispatchEvent(new MouseEvent("click", { bubbles: true }))
+    stableWorkspaceFns.applySidebarLayout.mockClear()
+
+    // 2) Ungroup M6 via the trailing "Drop here to remove from group" row (288..320)
+    act(() => firePointer(grip(6), "pointerdown", { clientY: 200 }))
+    act(() => firePointer(window, "pointermove", { clientY: 215 }))
+    expect(document.querySelector("[data-folder-ungroup-drop]")).not.toBeNull()
+    act(() => firePointer(window, "pointermove", { clientY: 300 }))
+    expect(
+      document.querySelector("[data-folder-ungroup-drop][data-drop-over]")
+    ).not.toBeNull()
+    await act(async () => {
+      firePointer(window, "pointerup", { clientY: 300 })
+    })
+    expect(stableWorkspaceFns.applySidebarLayout).toHaveBeenLastCalledWith([
+      { kind: "group", id: 7, groupId: null },
+      { kind: "folder", id: 5, groupId: 7 },
+      { kind: "group", id: 8, groupId: null },
+      { kind: "folder", id: 9, groupId: 8 },
+      { kind: "folder", id: 6, groupId: null },
+    ])
+    window.dispatchEvent(new MouseEvent("click", { bubbles: true }))
+    stableWorkspaceFns.applySidebarLayout.mockClear()
+
+    // 3) Drop M5 onto collapsed group 8's middle band (272 in 256..288) → files into 8 & expands 8
+    expect(document.querySelector('[data-folder-id="9"]')).toBeNull()
+    act(() => firePointer(grip(5), "pointerdown", { clientY: 140 }))
+    act(() => firePointer(window, "pointermove", { clientY: 272 }))
+    await act(async () => {
+      firePointer(window, "pointerup", { clientY: 272 })
+    })
+    expect(stableWorkspaceFns.applySidebarLayout).toHaveBeenLastCalledWith([
+      { kind: "group", id: 7, groupId: null },
+      { kind: "folder", id: 6, groupId: 7 },
+      { kind: "group", id: 8, groupId: null },
+      { kind: "folder", id: 5, groupId: 8 },
+      { kind: "folder", id: 9, groupId: 8 },
+    ])
+    expect(document.querySelector('[data-folder-id="9"]')).not.toBeNull()
+    window.dispatchEvent(new MouseEvent("click", { bubbles: true }))
+    stableWorkspaceFns.applySidebarLayout.mockClear()
+
+    // 4) Reorder group 8 above group 7 without hiding members or conversations
+    // Now group 8 is expanded too:
+    // 3 (96..128): group 7 ("Dev")
+    // 4..5 (128..192): M5 + conv-51
+    // 6..7 (192..256): M6 + conv-61 (group 7 span = 96..256, mid = 176)
+    // 8 (256..288): group 8 ("Games")
+    act(() => firePointer(groupGrip(8), "pointerdown", { clientY: 270 }))
+    act(() => firePointer(window, "pointermove", { clientY: 110 }))
+    expect(document.body.textContent).toContain("conv-51")
+    expect(document.body.textContent).toContain("conv-91")
+    await act(async () => {
+      firePointer(window, "pointerup", { clientY: 110 })
+    })
+    expect(stableWorkspaceFns.applySidebarLayout).toHaveBeenLastCalledWith([
+      { kind: "group", id: 8, groupId: null },
+      { kind: "folder", id: 9, groupId: 8 },
+      { kind: "group", id: 7, groupId: null },
+      { kind: "folder", id: 5, groupId: 7 },
+      { kind: "folder", id: 6, groupId: 7 },
+    ])
+    localStorage.removeItem("workspace:sidebar-folder-group-expanded")
   })
 })
 
