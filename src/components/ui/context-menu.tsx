@@ -322,17 +322,22 @@ function ActivatedContextMenuContent({
             portalBody
           )
         : null}
-      {portalBody && isMenuOpen && !ctx.modal
+      {portalBody && !ctx.modal
         ? createPortal(
-            <div
-              aria-hidden="true"
-              data-slot="context-menu-backdrop"
-              className="fixed inset-0 z-50"
-              onMouseDown={(event) => event.preventDefault()}
-              onTouchStart={(event) => event.preventDefault()}
-              onContextMenu={(event) => event.preventDefault()}
-              onWheel={(event) => event.preventDefault()}
-            />,
+            <span aria-hidden="true" style={{ display: "contents" }}>
+              {isMenuOpen ? (
+                <div
+                  aria-hidden="true"
+                  data-slot="context-menu-backdrop"
+                  className="pointer-events-auto fixed inset-0 z-50"
+                  style={{ pointerEvents: "auto" }}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onTouchStart={(event) => event.preventDefault()}
+                  onContextMenu={(event) => event.preventDefault()}
+                  onWheel={(event) => event.preventDefault()}
+                />
+              ) : null}
+            </span>,
             portalBody
           )
         : null}

@@ -103,12 +103,20 @@ describe("ContextMenu lazy activation and non-modal shielding", () => {
     ).toBeNull()
   })
 
-  it("keeps an enclosing Dialog open when dismissing a nested ContextMenu", async () => {
+  it("keeps an enclosing Dialog open and shields underlying controls when dismissing a nested ContextMenu", async () => {
     const onDialogOpenChange = vi.fn()
+    const onUnderlyingClick = vi.fn()
     render(
       <Dialog open onOpenChange={onDialogOpenChange}>
         <DialogContent>
           <DialogTitle>Preview</DialogTitle>
+          <button
+            type="button"
+            data-testid="dialog-action"
+            onClick={onUnderlyingClick}
+          >
+            Commit
+          </button>
           <ContextMenu>
             <ContextMenuTrigger data-testid="dialog-target">
               Right click me
@@ -122,19 +130,46 @@ describe("ContextMenu lazy activation and non-modal shielding", () => {
     )
     await settle()
 
+    // Modal Dialog disables body pointer-events and re-enables them on its own content.
+    const dialogAction = screen.getByTestId("dialog-action")
+    expect(document.body.style.pointerEvents).toBe("none")
+    expect(window.getComputedStyle(dialogAction).pointerEvents).toBe("auto")
+
     fireEvent.contextMenu(screen.getByTestId("dialog-target"))
+    const menu = screen.getByRole("menu")
     expect(screen.getByRole("menuitem", { name: "Copy" })).toBeTruthy()
     await settle()
 
-    const backdrop = document.querySelector(
+    const backdrop = document.querySelector<HTMLElement>(
       "[data-slot=context-menu-backdrop]"
     )!
-    fireMouse(backdrop, "pointerdown")
-    fireMouse(backdrop, "pointerup")
-    fireMouse(backdrop, "click")
+    expect(backdrop).not.toBeNull()
+    // Backdrop must explicitly override body's `pointer-events: none` and stack
+    // between the Dialog and the ContextMenu popper wrapper.
+    expect(window.getComputedStyle(backdrop).pointerEvents).toBe("auto")
+    expect(
+      backdrop.compareDocumentPosition(dialogAction) &
+        Node.DOCUMENT_POSITION_PRECEDING
+    ).toBeTruthy()
+    expect(
+      backdrop.compareDocumentPosition(menu) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy()
+
+    // Simulate hit-testing an outside press over the Dialog's button: pick the
+    // topmost layer above the click point whose computed pointer-events is enabled.
+    const outsideLayersInPaintOrder = [dialogAction, backdrop]
+    const hitTarget = [...outsideLayersInPaintOrder]
+      .reverse()
+      .find((el) => window.getComputedStyle(el).pointerEvents !== "none")!
+    expect(hitTarget).toBe(backdrop)
+
+    fireMouse(hitTarget, "pointerdown")
+    fireMouse(hitTarget, "pointerup")
+    fireMouse(hitTarget, "click")
     await settle()
 
     expect(screen.queryByRole("menu")).toBeNull()
+    expect(onUnderlyingClick).not.toHaveBeenCalled()
     expect(onDialogOpenChange).not.toHaveBeenCalled()
   })
 })
