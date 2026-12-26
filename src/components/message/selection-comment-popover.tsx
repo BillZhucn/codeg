@@ -279,22 +279,43 @@ export function TranscriptQuoteAnnotations({
     height: number
   }>({ width: 320, height: POPOVER_ESTIMATED_HEIGHT })
 
-  // Track uncommitted draft text in the active popover so clicking outside (e.g.
-  // immediately selecting a second passage or clicking into the main composer)
-  // preserves typed comment text rather than silently discarding it, whereas
-  // explicit Cancel / Escape discards it.
+  // Track uncommitted draft text in the active popover so clicking outside,
+  // toggling a pin, or switching directly to another quote's pin or composer
+  // chip preserves typed comment text rather than silently discarding it,
+  // whereas explicit Cancel / Escape discards it.
   const activeQuote = quotes.find((item) => item.id === activeQuoteId) ?? null
+  const quotesRef = useRef(quotes)
+  const onSaveCommentRef = useRef(onSaveComment)
+  useLayoutEffect(() => {
+    quotesRef.current = quotes
+    onSaveCommentRef.current = onSaveComment
+  }, [quotes, onSaveComment])
+
   const pendingDraftRef = useRef<{ id: string; text: string } | null>(null)
+  const commitPendingIfDirty = useCallback(() => {
+    const pending = pendingDraftRef.current
+    if (!pending) return
+    pendingDraftRef.current = null
+    const target = quotesRef.current.find((item) => item.id === pending.id)
+    if (!target) return
+    if (pending.text.trim() !== (target.comment ?? "").trim()) {
+      onSaveCommentRef.current(target.id, pending.text)
+    }
+  }, [])
+
   useEffect(() => {
-    if (!activeQuote) {
+    if (!activeQuoteId) {
       pendingDraftRef.current = null
       return
     }
-    pendingDraftRef.current = {
-      id: activeQuote.id,
-      text: activeQuote.comment ?? "",
+    const current = quotesRef.current.find((item) => item.id === activeQuoteId)
+    pendingDraftRef.current = current
+      ? { id: current.id, text: current.comment ?? "" }
+      : null
+    return () => {
+      commitPendingIfDirty()
     }
-  }, [activeQuote])
+  }, [activeQuoteId, commitPendingIfDirty])
 
   const measure = useCallback((): MeasuredAnnotation[] => {
     const container = containerRef.current
@@ -509,21 +530,14 @@ export function TranscriptQuoteAnnotations({
       ) {
         return
       }
-      const pending = pendingDraftRef.current
-      if (
-        pending &&
-        pending.id === activeQuote.id &&
-        pending.text.trim() !== (activeQuote.comment ?? "").trim()
-      ) {
-        onSaveComment(activeQuote.id, pending.text)
-      }
+      commitPendingIfDirty()
       onActiveQuoteChange(null)
     }
     document.addEventListener("pointerdown", handlePointerDown, true)
     return () => {
       document.removeEventListener("pointerdown", handlePointerDown, true)
     }
-  }, [activeMeasured, activeQuote, onActiveQuoteChange, onSaveComment])
+  }, [activeMeasured, activeQuote, commitPendingIfDirty, onActiveQuoteChange])
 
   if (quotes.length === 0 || measured.length === 0) return null
 

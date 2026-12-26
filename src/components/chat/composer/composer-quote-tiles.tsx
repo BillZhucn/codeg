@@ -1,6 +1,12 @@
 "use client"
 
-import { useState } from "react"
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react"
 import {
   MessageSquare,
   MessageSquareText,
@@ -99,6 +105,33 @@ function QuoteChip({
   const preview = singleLinePreview(quote.text)
   const hasComment = Boolean(quote.comment?.trim())
   const emphasized = isActive || isHovered
+  const quoteCommentRef = useRef(quote.comment)
+  const onSaveCommentRef = useRef(onSaveComment)
+  useLayoutEffect(() => {
+    quoteCommentRef.current = quote.comment
+    onSaveCommentRef.current = onSaveComment
+  }, [quote.comment, onSaveComment])
+
+  const pendingDraftRef = useRef<string | null>(null)
+  const commitPendingIfDirty = useCallback(() => {
+    const pending = pendingDraftRef.current
+    if (pending == null) return
+    pendingDraftRef.current = null
+    if (pending.trim() !== (quoteCommentRef.current ?? "").trim()) {
+      onSaveCommentRef.current?.(pending)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!showChipPopover) {
+      pendingDraftRef.current = null
+      return
+    }
+    pendingDraftRef.current = quoteCommentRef.current ?? ""
+    return () => {
+      commitPendingIfDirty()
+    }
+  }, [showChipPopover, commitPendingIfDirty])
 
   const chipNode = (
     <div
@@ -175,12 +208,20 @@ function QuoteChip({
           initialComment={quote.comment ?? ""}
           labels={labels}
           disabled={disabled}
-          onCancel={onClosePopover}
+          onDraftChange={(text) => {
+            pendingDraftRef.current = text
+          }}
+          onCancel={() => {
+            pendingDraftRef.current = null
+            onClosePopover()
+          }}
           onSave={(comment) => {
+            pendingDraftRef.current = null
             onSaveComment(comment)
             onClosePopover()
           }}
           onDelete={() => {
+            pendingDraftRef.current = null
             onRemove()
             onClosePopover()
           }}

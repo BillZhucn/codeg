@@ -71,4 +71,54 @@ describe("selection-quote-anchor", () => {
 
     expect(captureQuoteSelectionAnchor(range, container)).toBeUndefined()
   })
+
+  it("does not rebind an offscreen persisted turn anchor onto another mounted turn with identical text", () => {
+    const container = document.createElement("div")
+    container.innerHTML = `
+      <div ${QUOTE_TURN_ATTR}="turn-visible">
+        <p>Same repeated sentence here.</p>
+      </div>
+    `
+    expect(
+      resolveQuoteSelectionAnchor(
+        {
+          turnId: "turn-offscreen",
+          startOffset: 0,
+          endOffset: 22,
+          exact: "Same repeated sentence",
+          suffix: " here.",
+        },
+        container
+      )
+    ).toBeNull()
+  })
+
+  it("rebinds a settled transient live-* turn id only when a single mounted turn matches its context unambiguously", () => {
+    const container = document.createElement("div")
+    container.innerHTML = `
+      <div ${QUOTE_TURN_ATTR}="turn-old">
+        <p>Other context around target phrase in old turn.</p>
+      </div>
+      <div ${QUOTE_TURN_ATTR}="turn-settled">
+        <p>Exact prefix before target phrase and exact suffix.</p>
+      </div>
+    `
+    const anchor = {
+      turnId: "live-42-stream",
+      startOffset: 20,
+      endOffset: 33,
+      exact: "target phrase",
+      prefix: "Exact prefix before ",
+      suffix: " and exact suffix.",
+    }
+    const resolved = resolveQuoteSelectionAnchor(anchor, container)
+    expect(resolved?.toString()).toBe("target phrase")
+
+    // Add a duplicate turn with identical surrounding context: ambiguous -> null.
+    const dup = document.createElement("div")
+    dup.setAttribute(QUOTE_TURN_ATTR, "turn-settled-dup")
+    dup.innerHTML = "<p>Exact prefix before target phrase and exact suffix.</p>"
+    container.appendChild(dup)
+    expect(resolveQuoteSelectionAnchor(anchor, container)).toBeNull()
+  })
 })

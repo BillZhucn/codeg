@@ -145,6 +145,34 @@ describe("TranscriptQuoteAnnotations", () => {
       // Trash deletes the quote annotation altogether.
       fireEvent.click(screen.getByTestId("selection-comment-delete"))
       expect(onRemoveQuote).toHaveBeenCalledWith("q2")
+
+      // Typing a draft in q2 and clicking pin 1 directly preserves q2's pending draft before switching.
+      onSaveComment.mockClear()
+      view.rerender(
+        <Harness
+          quotes={items}
+          activeQuoteId="q2"
+          onActiveQuoteChange={onActiveQuoteChange}
+          onSaveComment={onSaveComment}
+          onRemoveQuote={onRemoveQuote}
+        />
+      )
+      fireEvent.change(screen.getByTestId("selection-comment-input"), {
+        target: { value: "unsaved comment before switching pins" },
+      })
+      view.rerender(
+        <Harness
+          quotes={items}
+          activeQuoteId="q1"
+          onActiveQuoteChange={onActiveQuoteChange}
+          onSaveComment={onSaveComment}
+          onRemoveQuote={onRemoveQuote}
+        />
+      )
+      expect(onSaveComment).toHaveBeenCalledWith(
+        "q2",
+        "unsaved comment before switching pins"
+      )
     } finally {
       Range.prototype.getClientRects = origGetClientRects
       Range.prototype.getBoundingClientRect = origGetBoundingClientRect

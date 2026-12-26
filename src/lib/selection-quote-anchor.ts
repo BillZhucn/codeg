@@ -279,6 +279,41 @@ function charRangeToDomRange(
   return range
 }
 
+function isTransientQuoteTurnId(turnId: string): boolean {
+  return turnId.startsWith("live-") || turnId.startsWith("optimistic-")
+}
+
+function findStrictContextMatches(
+  fullText: string,
+  anchor: QuoteSelectionAnchor
+): { start: number; end: number }[] {
+  if (!anchor.exact) return []
+  if (!anchor.prefix && !anchor.suffix) {
+    return fullText === anchor.exact
+      ? [{ start: 0, end: anchor.exact.length }]
+      : []
+  }
+  const matches: { start: number; end: number }[] = []
+  let searchFrom = 0
+  while (searchFrom <= fullText.length - anchor.exact.length) {
+    const idx = fullText.indexOf(anchor.exact, searchFrom)
+    if (idx < 0) break
+    const end = idx + anchor.exact.length
+    const prefixOk = anchor.prefix
+      ? idx >= anchor.prefix.length &&
+        fullText.slice(idx - anchor.prefix.length, idx) === anchor.prefix
+      : true
+    const suffixOk = anchor.suffix
+      ? fullText.slice(end, end + anchor.suffix.length) === anchor.suffix
+      : true
+    if (prefixOk && suffixOk) {
+      matches.push({ start: idx, end })
+    }
+    searchFrom = idx + 1
+  }
+  return matches
+}
+
 /**
  * Reconstruct a live DOM `Range` inside `container` for a persisted or active
  * {@link QuoteSelectionAnchor}. Returns `null` when the target turn is
@@ -297,23 +332,45 @@ export function resolveQuoteSelectionAnchor(
         return charRangeToDomRange(segments, located.start, located.end)
       }
     }
+    return null
   }
 
-  // Fallback when a live streaming turn settles and swaps its transient id for
-  // its persisted database turn id: scan mounted turns newest-first for an
-  // unambiguous match on `exact` + surrounding context.
-  if (anchor.exact.length >= 6 || anchor.prefix || anchor.suffix) {
-    const turns = container.querySelectorAll(QUOTE_TURN_SELECTOR)
-    for (let i = turns.length - 1; i >= 0; i -= 1) {
-      const turnEl = turns[i]
-      if (turnEl === exactTurn) continue
-      const { segments, fullText } = collectTextSegments(turnEl)
-      if (!fullText || !fullText.includes(anchor.exact)) continue
-      const located = locateBestRangeOffsets(fullText, anchor)
-      if (located) {
-        return charRangeToDomRange(segments, located.start, located.end)
+  // Only transient client-side streaming/optimistic turn ids ever transition to
+  // a new persisted turn id; an already-persisted turn id missing from the DOM
+  // is merely virtualized offscreen and must never steal another turn's text.
+  // Rebinding a settled transient turn also requires a single unambiguous
+  // context-verified match across all mounted turns.
+  if (!isTransientQuoteTurnId(anchor.turnId)) {
+    return null
+  }
+
+  const turns = container.querySelectorAll(QUOTE_TURN_SELECTOR)
+  let uniqueCandidate: {
+    segments: readonly TextSegment[]
+    start: number
+    end: number
+  } | null = null
+
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    const turnEl = turns[i]
+    const { segments, fullText } = collectTextSegments(turnEl)
+    if (!fullText || !fullText.includes(anchor.exact)) continue
+    const matches = findStrictContextMatches(fullText, anchor)
+    if (matches.length > 1) return null
+    if (matches.length === 1) {
+      if (uniqueCandidate) return null
+      uniqueCandidate = {
+        segments,
+        start: matches[0].start,
+        end: matches[0].end,
       }
     }
   }
-  return null
+
+  if (!uniqueCandidate) return null
+  return charRangeToDomRange(
+    uniqueCandidate.segments,
+    uniqueCandidate.start,
+    uniqueCandidate.end
+  )
 }
