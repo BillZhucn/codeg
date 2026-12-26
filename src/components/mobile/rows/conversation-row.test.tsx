@@ -169,6 +169,28 @@ describe("MobileConversationRow", () => {
     )
   })
 
+  it("keeps the primary row button on the right gutter when sub-sessions exist", () => {
+    const plain = renderRow(false, { ...row, at: Date.now() - 60_000 })
+    const plainButton = plain.container.querySelector("button")
+    expect(plainButton?.className).toContain("pe-4")
+    plain.unmount()
+
+    const withKids = renderRow(
+      false,
+      { ...row, at: Date.now() - 60_000, childCount: 3 },
+      { onToggleExpand: vi.fn() }
+    )
+    const rowButton = withKids.container.querySelector("button")
+    const toggle = withKids.container.querySelector<HTMLButtonElement>(
+      `[data-subsession-toggle="${row.id}"]`
+    )
+    expect(rowButton?.className).toContain("pe-4")
+    expect(rowButton?.className).not.toContain("pe-1.5")
+    expect(toggle?.className).toContain("end-0")
+    expect(toggle?.className).toContain("bottom-0")
+    expect(toggle?.className).toContain("pe-4")
+  })
+
   it("tints the sub-session toggle amber for waiting and emerald for running", () => {
     const waiting: ConversationRowData = {
       ...row,

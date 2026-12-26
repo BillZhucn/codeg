@@ -454,7 +454,8 @@ function AncestorGuideRails({ depth }: { depth: number }) {
  * branch · agent) with what it waits on. Its state is in the avatar's badge,
  * the time's colour and the small pill; an unseen end is a bold title and a
  * dot. A tap opens it, a long press (or a right click) asks for its menu; when
- * it has sub-sessions, a sibling pill button expands or collapses them.
+ * it has sub-sessions, a sibling pill button on the second line's end expands
+ * or collapses them without shifting the first line's time off the gutter.
  *
  * Rendered again only when what it shows changes (`sameRow`), its time
  * aside, which renews itself; the list's callbacks must be stable.
@@ -604,9 +605,8 @@ function MobileConversationRowImpl({
           // both sides: the avatar under the title's first letter, the time
           // and the pill on the headings' end.
           className={cn(
-            "relative z-10 flex min-w-0 flex-1 items-center py-2.5 text-start select-none [-webkit-touch-callout:none]",
-            depth > 0 ? "gap-2.5" : "gap-3 ps-4",
-            showExpand ? "pe-1.5" : "pe-4"
+            "group/main relative z-10 flex min-w-0 flex-1 items-center pe-4 py-2.5 text-start select-none [-webkit-touch-callout:none]",
+            depth > 0 ? "gap-2.5" : "gap-3 ps-4"
           )}
         >
           {/* A muted tile on the page; on a tinted row (hovered, pressed,
@@ -618,7 +618,7 @@ function MobileConversationRowImpl({
               depth > 0 ? "size-8" : "size-9",
               selected
                 ? "bg-background ring-1 ring-border/70"
-                : "bg-muted group-hover/row:bg-background group-hover/row:ring-1 group-hover/row:ring-border/70 group-active/row:bg-background group-active/row:ring-1 group-active/row:ring-border/70"
+                : "bg-muted group-hover/row:bg-background group-hover/row:ring-1 group-hover/row:ring-border/70 group-active/main:bg-background group-active/main:ring-1 group-active/main:ring-border/70"
             )}
           >
             {isAssistant ? (
@@ -671,6 +671,15 @@ function MobileConversationRowImpl({
                   <span className="sr-only">{t("conversations.unread")}</span>
                 </span>
               ) : null}
+              {showExpand ? (
+                <span
+                  aria-hidden
+                  className="pointer-events-none invisible inline-flex h-4 min-w-8 shrink-0 items-center justify-center gap-0.5 rounded-full border px-1.5 text-[0.71875rem] leading-none font-medium tabular-nums"
+                >
+                  <span className="size-3 shrink-0" />
+                  <span>{row.childCount}</span>
+                </span>
+              ) : null}
             </span>
           </span>
         </button>
@@ -688,11 +697,11 @@ function MobileConversationRowImpl({
               e.stopPropagation()
               onToggleExpand(row.id)
             }}
-            className="relative z-10 flex shrink-0 items-center self-stretch ps-1.5 pe-3.5 outline-none"
+            className="group/toggle absolute end-0 bottom-0 z-20 flex h-[2.05rem] shrink-0 items-center ps-2.5 pe-4 pt-1 select-none outline-none [-webkit-touch-callout:none]"
           >
             <span
               className={cn(
-                "inline-flex h-7 min-w-10 items-center justify-center gap-0.5 rounded-full border px-2 text-xs font-medium tabular-nums transition-colors active:scale-[0.97]",
+                "inline-flex h-[1.125rem] min-w-8 items-center justify-center gap-0.5 rounded-full border px-1.5 text-[0.71875rem] leading-none font-medium tabular-nums transition-[background-color,border-color,color,transform] duration-150 ease-out group-focus-visible/toggle:ring-2 group-focus-visible/toggle:ring-ring/50 group-active/toggle:scale-[0.96]",
                 row.waitingChildId != null
                   ? "border-amber-500/35 bg-amber-500/12 text-amber-700 dark:text-amber-400"
                   : live && row.activeChildCount > 0
@@ -703,7 +712,7 @@ function MobileConversationRowImpl({
               <ChevronDown
                 aria-hidden
                 className={cn(
-                  "size-3.5 shrink-0 transition-transform duration-200 ease-out",
+                  "size-3 shrink-0 transition-transform duration-200 ease-out",
                   !expanded && "-rotate-90 rtl:rotate-90"
                 )}
               />
