@@ -7,17 +7,34 @@ import { getActiveRemoteConnectionId, getServerBaseUrl } from "@/lib/transport"
 import { isTauriRuntime } from "@/lib/transport/detect"
 
 import { sanitizeComposerDraftDoc } from "./composer-draft-sanitize"
+import {
+  isValidQuoteSelectionAnchor,
+  type QuoteSelectionAnchor,
+} from "./selection-quote-anchor"
 
 interface PersistedDraftState {
   text: string
 }
 
+export interface PersistedQuoteItem {
+  text: string
+  comment?: string
+  anchor?: QuoteSelectionAnchor
+}
+
+/**
+ * A stored quote entry in a v2 draft: plain `string` when carrying only quote
+ * text (100% backwards-compatible with pre-comment v2 drafts), or an object
+ * when carrying an optional bound `comment` and/or transcript `anchor`.
+ */
+export type DraftQuoteEntry = string | PersistedQuoteItem
+
 /** v2 draft payload: the composer's Tiptap document (preserves reference badges,
  *  which a Markdown round-trip would downgrade to plain links) plus optional
- *  detached quote tiles rendered above the editor. */
+ *  detached quote chips rendered above the editor. */
 interface PersistedDraftStateV2 {
   doc: JSONContent
-  quotes?: string[]
+  quotes?: DraftQuoteEntry[]
 }
 
 const STORAGE_PREFIX = "codeg:message-input-draft:v1"
@@ -44,14 +61,56 @@ function canPersist(key: string): boolean {
   return typeof window !== "undefined" && !key.startsWith(FRAME_PREFIX)
 }
 
+export function draftQuoteEntryToItem(
+  entry: DraftQuoteEntry
+): PersistedQuoteItem {
+  if (typeof entry === "string") return { text: entry }
+  const comment =
+    typeof entry.comment === "string" && entry.comment.trim().length > 0
+      ? entry.comment
+      : undefined
+  const anchor = isValidQuoteSelectionAnchor(entry.anchor)
+    ? entry.anchor
+    : undefined
+  return {
+    text: entry.text,
+    ...(comment ? { comment } : {}),
+    ...(anchor ? { anchor } : {}),
+  }
+}
+
 function normalizeDraftQuotes(
-  quotes?: readonly string[]
-): string[] | undefined {
+  quotes?: readonly DraftQuoteEntry[]
+): DraftQuoteEntry[] | undefined {
   if (!quotes || quotes.length === 0) return undefined
-  const filtered = quotes.filter(
-    (quote) => typeof quote === "string" && quote.trim().length > 0
-  )
-  return filtered.length > 0 ? filtered : undefined
+  const out: DraftQuoteEntry[] = []
+  for (const raw of quotes) {
+    if (typeof raw === "string") {
+      if (raw.trim().length > 0) out.push(raw)
+      continue
+    }
+    if (!raw || typeof raw !== "object" || typeof raw.text !== "string") {
+      continue
+    }
+    if (raw.text.trim().length === 0) continue
+    const comment =
+      typeof raw.comment === "string" && raw.comment.trim().length > 0
+        ? raw.comment
+        : undefined
+    const anchor = isValidQuoteSelectionAnchor(raw.anchor)
+      ? raw.anchor
+      : undefined
+    if (!comment && !anchor) {
+      out.push(raw.text)
+    } else {
+      out.push({
+        text: raw.text,
+        ...(comment ? { comment } : {}),
+        ...(anchor ? { anchor } : {}),
+      })
+    }
+  }
+  return out.length > 0 ? out : undefined
 }
 let idlePersistHandle: number | null = null
 let persistenceListenersBound = false
@@ -341,7 +400,7 @@ function clearText(draftKey: string): void {
  * string to hydrate via `setText` (migration), or null when no draft exists.
  */
 export type LoadedDraftV2 =
-  | { kind: "doc"; doc: JSONContent; quotes?: string[] }
+  | { kind: "doc"; doc: JSONContent; quotes?: DraftQuoteEntry[] }
   | { kind: "legacyMarkdown"; markdown: string }
   | null
 
@@ -408,7 +467,7 @@ function loadDoc(draftKey: string): LoadedDraftV2 {
 export function saveMessageInputDraftV2(
   key: string,
   doc: JSONContent,
-  quotes?: readonly string[]
+  quotes?: readonly DraftQuoteEntry[]
 ): void {
   const draftKey = draftScope() + key
   const normalizedQuotes = normalizeDraftQuotes(quotes)

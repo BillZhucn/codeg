@@ -1475,6 +1475,77 @@ describe("MessageInput injectContent", () => {
     )
     localStorage.clear()
   })
+
+  it("serializes per-quote optional comments as paired blocks on send and restores them from queue edit and draft storage", async () => {
+    const draftStorageKey = "conv:quote-inline-comment-roundtrip"
+    localStorage.clear()
+    const onSend = vi.fn()
+
+    const { view, editor } = await mount({ draftStorageKey, onSend })
+    view.rerender(
+      tree({
+        draftStorageKey,
+        onSend,
+        injectContent: {
+          quote: "fork, no reason to rebuild",
+          comment: "agree with keeping fork",
+        },
+      })
+    )
+    await waitFor(() =>
+      expect(screen.getAllByTestId("composer-quote-tile")).toHaveLength(1)
+    )
+    expect(screen.getByTestId("composer-quote-tile")).toHaveAttribute(
+      "data-has-comment",
+      "true"
+    )
+
+    act(() => {
+      editor.commands.setContent("overall plan please")
+    })
+    view.unmount()
+
+    // Reload from v2 draft storage: both quote chip and its bound comment survive.
+    composerHandle.current = null
+    const reloaded = await mount({ draftStorageKey, onSend })
+    await waitFor(() =>
+      expect(screen.getByTestId("composer-quote-tile")).toHaveAttribute(
+        "data-has-comment",
+        "true"
+      )
+    )
+
+    fireEvent.click(screen.getByRole("button", { name: "Send" }))
+    expect(onSend).toHaveBeenCalledTimes(1)
+    const sentDraft = onSend.mock.calls[0][0]
+    expect(sentDraft.displayText).toBe(
+      "> fork, no reason to rebuild\n↳ agree with keeping fork\n\noverall plan please"
+    )
+    reloaded.view.unmount()
+
+    // Restore from queue-edit blocks: restores chip with `data-has-comment="true"` and body.
+    composerHandle.current = null
+    const queueEdit = await mount({
+      isEditingQueueItem: true,
+      editingItemId: "q-comment-1",
+      editingDraftBlocks: [
+        {
+          type: "text",
+          text: "> fork, no reason to rebuild\n↳ agree with keeping fork\n\noverall plan please",
+        },
+      ],
+    })
+    await waitFor(() =>
+      expect(screen.getByTestId("composer-quote-tile")).toHaveAttribute(
+        "data-has-comment",
+        "true"
+      )
+    )
+    expect(serializeDocToText(queueEdit.editor.state.doc).trim()).toBe(
+      "overall plan please"
+    )
+    localStorage.clear()
+  })
 })
 
 // A surface with no message queue (a canvas card) still renders this composer

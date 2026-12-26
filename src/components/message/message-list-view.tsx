@@ -11,6 +11,7 @@ import {
   type ClipboardEvent,
   type ComponentProps,
   type ReactNode,
+  type RefObject,
 } from "react"
 import {
   isLiveTurnId,
@@ -137,6 +138,14 @@ import {
   type ViewportTop,
 } from "@/components/message/virtualized-message-thread"
 import { SelectionActionBubble } from "@/components/message/selection-action-bubble"
+import {
+  TranscriptQuoteAnnotations,
+  type TranscriptQuoteAnnotationItem,
+} from "@/components/message/selection-comment-popover"
+import {
+  resolveQuoteSelectionAnchor,
+  type QuoteSelectionAnchor,
+} from "@/lib/selection-quote-anchor"
 import type { MessageNavEntry } from "@/components/message/conversation-message-nav"
 import type { MessageScrollContextValue } from "@/components/message/message-scroll-context"
 import {
@@ -244,7 +253,22 @@ interface MessageListViewProps {
    * read-only surfaces (sub-agent dialog, task transcripts), which then offer
    * copy alone. MUST be referentially stable.
    */
-  onQuoteSelection?: (text: string) => void
+  onQuoteSelection?: (text: string, anchor?: QuoteSelectionAnchor) => void
+  /** Draft quote/comment annotations pinned to selections in this transcript. */
+  quoteAnnotations?: readonly TranscriptQuoteAnnotationItem[]
+  /** Quote annotation whose inline comment popover is open. */
+  activeQuoteId?: string | null
+  /** Quote annotation currently hovered from a pin or composer chip. */
+  hoveredQuoteId?: string | null
+  onActiveQuoteChange?: (id: string | null) => void
+  onHoverQuoteChange?: (id: string | null) => void
+  onSaveQuoteComment?: (
+    id: string,
+    comment: string,
+    opts?: { focusComposer?: boolean }
+  ) => void
+  onRemoveQuote?: (id: string) => void
+  onActiveQuoteAnchorVisibleChange?: (visible: boolean) => void
   /**
    * Ask a question about a text selection made in this transcript: the
    * selection bubble's "ask" entry opens what this returns — the host's ask
@@ -1639,12 +1663,12 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
               />
             ) : null}
             <UserMessageCopyButton parts={group.parts} />
-            <MessageContent>
+            <MessageContent data-quote-turn-id={group.id}>
               <CollapsibleUserMessage parts={group.parts} />
             </MessageContent>
           </div>
         ) : (
-          <MessageContent>
+          <MessageContent data-quote-turn-id={group.id}>
             <CompletedTurnContent
               parts={group.parts}
               durationMs={group.duration_ms}
@@ -1843,6 +1867,14 @@ export const MessageListView = memo(function MessageListView({
   userTurnHeader = null,
   userTurnFooter = null,
   onQuoteSelection,
+  quoteAnnotations,
+  activeQuoteId = null,
+  hoveredQuoteId = null,
+  onActiveQuoteChange,
+  onHoverQuoteChange,
+  onSaveQuoteComment,
+  onRemoveQuote,
+  onActiveQuoteAnchorVisibleChange,
   renderAskComposer,
   checksOpenInDrawer = false,
   onSaveNoteSelection,
@@ -3130,6 +3162,26 @@ export const MessageListView = memo(function MessageListView({
             />
           </div>
         )}
+        {quoteAnnotations &&
+        quoteAnnotations.length > 0 &&
+        onActiveQuoteChange &&
+        onSaveQuoteComment &&
+        onRemoveQuote ? (
+          <TranscriptQuoteAnnotationsWithScroll
+            containerRef={selectionBoxRef}
+            scrollApiRef={scrollApiRef}
+            threadItemsRef={threadItemsRef}
+            isVisible={isVisible}
+            quotes={quoteAnnotations}
+            activeQuoteId={activeQuoteId}
+            hoveredQuoteId={hoveredQuoteId}
+            onActiveQuoteChange={onActiveQuoteChange}
+            onHoverQuoteChange={onHoverQuoteChange}
+            onSaveComment={onSaveQuoteComment}
+            onRemoveQuote={onRemoveQuote}
+            onActiveAnchorVisibleChange={onActiveQuoteAnchorVisibleChange}
+          />
+        ) : null}
         <CheckableSelectionBubble
           containerRef={selectionBoxRef}
           isVisible={isVisible}
@@ -3190,4 +3242,45 @@ function CheckableSelectionBubble({
     [check, resolveCheck]
   )
   return <SelectionActionBubble {...props} onCheck={onCheck} />
+}
+
+function TranscriptQuoteAnnotationsWithScroll({
+  scrollApiRef,
+  threadItemsRef,
+  ...props
+}: ComponentProps<typeof TranscriptQuoteAnnotations> & {
+  scrollApiRef: RefObject<MessageScrollContextValue | null>
+  threadItemsRef: RefObject<ThreadRenderItem[]>
+}) {
+  const { activeQuoteId, quotes, containerRef } = props
+
+  useEffect(() => {
+    if (!activeQuoteId) return
+    const item = quotes.find((q) => q.id === activeQuoteId)
+    const anchor = item?.anchor
+    if (!anchor) return
+    const container = containerRef.current
+    if (container) {
+      const range = resolveQuoteSelectionAnchor(anchor, container)
+      if (range && typeof range.getBoundingClientRect === "function") {
+        const rect = range.getBoundingClientRect()
+        const box = container.getBoundingClientRect()
+        if (
+          (rect.width > 0 || rect.height > 0) &&
+          rect.bottom >= box.top + 8 &&
+          rect.top <= box.bottom - 8
+        ) {
+          return
+        }
+      }
+    }
+    const idx = threadItemsRef.current.findIndex(
+      (entry) => entry.kind === "turn" && entry.group.id === anchor.turnId
+    )
+    if (idx >= 0) {
+      scrollApiRef.current?.scrollToIndex(idx, { align: "center" })
+    }
+  }, [activeQuoteId, containerRef, quotes, scrollApiRef, threadItemsRef])
+
+  return <TranscriptQuoteAnnotations {...props} />
 }
