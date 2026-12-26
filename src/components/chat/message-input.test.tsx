@@ -240,10 +240,7 @@ import type {
 import { MessageInput } from "./message-input"
 import { fakeVoice } from "./composer/voice/fake-voice"
 import { MobileUiProvider } from "@/contexts/mobile-ui-context"
-import {
-  COMPOSER_TEXT_LINE,
-  COMPOSER_TEXT_OPEN,
-} from "./composer/composer-frame"
+import { COMPOSER_TEXT_OPEN } from "./composer/composer-frame"
 
 const CAPS: PromptCapabilitiesInfo = {
   image: true,
@@ -3506,7 +3503,7 @@ describe("MessageInput right-click token selection", () => {
     return editor.state.doc.textBetween(from, to)
   }
 
-  it("leaves an empty box on its one line under its right-click menu", async () => {
+  it("keeps an empty box on its two-row open shape under its right-click menu", async () => {
     await mountWithEditor()
     const shape = () =>
       document
@@ -3515,15 +3512,14 @@ describe("MessageInput right-click token selection", () => {
     act(() => composerHandle.current!.focus())
     fireEvent.contextMenu(editingSurface(), { clientX: 40, clientY: 12 })
     const item = await screen.findByRole("menuitem", { name: "Select all" })
-    // The menu takes the focus: nothing for one line to make room for.
     act(() => item.focus())
     act(() => (editingSurface() as HTMLElement).blur())
-    expect(shape()).toBe("line")
+    expect(shape()).toBe("open")
     fireEvent.keyDown(item, { key: "Escape" })
     await waitFor(() =>
       expect(screen.queryByRole("menuitem", { name: "Select all" })).toBeNull()
     )
-    expect(shape()).toBe("line")
+    expect(shape()).toBe("open")
   })
 
   it("selects the address under the pointer and offers to write to it", async () => {
@@ -4108,7 +4104,7 @@ describe("MessageInput composer box sizing (#746)", () => {
   })
 })
 
-describe("MessageInput one line ⇄ open", () => {
+describe("MessageInput two-row layout", () => {
   afterEach(() => cleanup())
 
   const shapeOf = (container: HTMLElement) =>
@@ -4118,35 +4114,42 @@ describe("MessageInput one line ⇄ open", () => {
   const addButton = (container: HTMLElement) =>
     container.querySelector<HTMLElement>("[style*='grid-area: plus'] button")
 
-  it("folds to one line while empty and unfocused, with the + still there", async () => {
+  it("uses the open two-row shape while empty and unfocused, with + on the bottom bar", async () => {
     const { container } = renderInput({})
     await waitFor(() =>
       expect(composerHandle.current?.getEditor()).toBeTruthy()
     )
-    expect(shapeOf(container)).toBe("line")
+    expect(shapeOf(container)).toBe("open")
     expect(addButton(container)).not.toBeNull()
-    // The assistant's box's measure: the one line's text padding.
     const editorRoot = container.querySelector(".codeg-composer")!
-    expect(editorRoot.className).toContain(COMPOSER_TEXT_LINE)
+    expect(editorRoot.className).toContain(COMPOSER_TEXT_OPEN)
     expect(container.querySelector(".codeg-composer-pill")).not.toBeNull()
   })
 
-  it("stays one line on focus and with a short text, as the assistant's box", async () => {
-    const { container } = renderInput({})
+  it("keeps the two-row shape and full settings summary on focus and typing without remounting", async () => {
+    giveChipRoom()
+    const { container } = renderInput({ configOptions: [MODEL_OPTION] })
     await waitFor(() =>
       expect(composerHandle.current?.getEditor()).toBeTruthy()
     )
     const editorDom = composerHandle.current!.getEditor()!.view.dom
     const handle = composerHandle.current!
+    const summary = () =>
+      screen
+        .getByRole("button", { name: SETTINGS })
+        .querySelector('[data-slot="settings-summary"]')
+    expect(summary()).not.toHaveAttribute("hidden")
     act(() => handle.focus())
     act(() => handle.insertTextAtCursor("draft"))
-    expect(shapeOf(container)).toBe("line")
+    expect(shapeOf(container)).toBe("open")
+    expect(summary()).not.toHaveAttribute("hidden")
     act(() => (document.activeElement as HTMLElement | null)?.blur())
-    expect(shapeOf(container)).toBe("line")
+    expect(shapeOf(container)).toBe("open")
+    expect(summary()).not.toHaveAttribute("hidden")
     expect(composerHandle.current!.getEditor()!.view.dom).toBe(editorDom)
   })
 
-  it("opens for a queued message being edited, the text's padding the open one", async () => {
+  it("keeps the open two-row shape for a queued message being edited", async () => {
     const { container } = renderInput({
       isEditingQueueItem: true,
       editingItemId: "q1",
@@ -4162,7 +4165,7 @@ describe("MessageInput one line ⇄ open", () => {
     expect(editorRoot.className).toContain(COMPOSER_TEXT_OPEN)
   })
 
-  it("sits the settings chip between the extension buttons and send", async () => {
+  it("left-aligns the settings chip between the extension buttons and send", async () => {
     const { container } = renderInput({
       configOptions: [AUTO_APPROVE_OPTION],
       onConfigOptionChange: vi.fn(),
@@ -4174,6 +4177,8 @@ describe("MessageInput one line ⇄ open", () => {
       '[data-slot="settings-slot"]'
     )!
     expect(slot.style.gridArea).toContain("capsule")
+    expect(slot).toHaveClass("items-start")
+    expect(slot).not.toHaveClass("items-end")
     const send = container.querySelector<HTMLElement>(
       "[style*='grid-area: send']"
     )!
@@ -4233,16 +4238,18 @@ describe("MessageInput voice input", () => {
 
   it("shows nothing of it while it is off", async () => {
     const { parts, shape } = await mount()
-    expect(shape()).toBe("line")
+    expect(shape()).toBe("open")
     expect(parts()).toEqual(["editor", "plus", "ext", "capsule", "send"])
   })
 
-  it("has the microphone left of send, in either shape", async () => {
+  it("has the microphone left of send, whether idle, typed in, or editing a queue item", async () => {
     dictation.current = fakeVoice()
     const { parts, shape, areas, frame } = await mount()
     const all = ["editor", "plus", "ext", "capsule", "mic", "send"]
+    expect(shape()).toBe("open")
+    expect(parts()).toEqual(all)
     act(() => composerHandle.current!.insertTextAtCursor("typed"))
-    expect(shape()).toBe("line")
+    expect(shape()).toBe("open")
     expect(parts()).toEqual(all)
     expect(areas()).toContain("capsule mic send")
     expect(
@@ -4262,17 +4269,20 @@ describe("MessageInput voice input", () => {
     expect(open.areas()).toContain("capsule mic send")
   })
 
-  it("has the microphone in send's place while there is nothing to send", async () => {
+  it("keeps send disabled beside the microphone while there is nothing to send", async () => {
     dictation.current = fakeVoice()
     const { parts } = await mount({ promptSuggestion: "Run the tests" })
-    const empty = ["editor", "plus", "ext", "capsule", "mic"]
-    // A suggested reply is not in the box yet.
+    const all = ["editor", "plus", "ext", "capsule", "mic", "send"]
+    // A suggested reply is not in the box yet; send stays anchored and disabled.
     expect(screen.getByText("Run the tests")).toBeInTheDocument()
-    expect(parts()).toEqual(empty)
+    expect(parts()).toEqual(all)
+    expect(screen.getByTitle(MI.send)).toBeDisabled()
     act(() => composerHandle.current!.insertTextAtCursor("typed"))
     expect(screen.getByTitle(MI.send)).toBeEnabled()
+    expect(parts()).toEqual(all)
     act(() => composerHandle.current!.clear())
-    expect(parts()).toEqual(empty)
+    expect(parts()).toEqual(all)
+    expect(screen.getByTitle(MI.send)).toBeDisabled()
     fireEvent.paste(composerHandle.current!.getEditor()!.view.dom, {
       clipboardData: {
         files: [new File(["x"], "a.png", { type: "image/png" })],
@@ -4305,7 +4315,7 @@ describe("MessageInput voice input", () => {
     expect(handle.getEditor()!.view.dom).toBe(editorDom)
 
     show(fakeVoice())
-    expect(shape()).toBe("line")
+    expect(shape()).toBe("open")
     expect(editorDom.isConnected).toBe(true)
     expect(handle.getText()).toBe("typed")
   })
@@ -4313,7 +4323,7 @@ describe("MessageInput voice input", () => {
   it("can send while dictating into an empty box", async () => {
     dictation.current = fakeVoice()
     const { show } = await mount()
-    expect(screen.queryByTitle(MI.send)).toBeNull()
+    expect(screen.getByTitle(MI.send)).toBeDisabled()
     show(fakeVoice({ phase: "recording" }))
     expect(screen.getByTitle(MI.send)).toBeEnabled()
     // The send is under way: not a second one, and nothing changed under it.
@@ -4324,7 +4334,7 @@ describe("MessageInput voice input", () => {
     )
     // Nothing is to come any more.
     show(fakeVoice({ phase: "error", canRetry: true }))
-    expect(screen.queryByTitle(MI.send)).toBeNull()
+    expect(screen.getByTitle(MI.send)).toBeDisabled()
   })
 
   it("offers to queue mid-turn while dictating, where a text would", async () => {
@@ -4500,7 +4510,7 @@ describe("MessageInput predicted follow-up prompt", () => {
     )
   })
 
-  it("opens the box for a suggestion of more than one line, until it is gone", async () => {
+  it("renders a multi-line suggestion in the full-width open editor row until withdrawn", async () => {
     const shape = (container: HTMLElement) =>
       container
         .querySelector("[data-composer-shape]")!
@@ -4509,7 +4519,7 @@ describe("MessageInput predicted follow-up prompt", () => {
       promptSuggestion: "Run the tests\nReport failures",
     })
     await waitFor(() => expect(shape(container)).toBe("open"))
-    // Withdrawn: back on the one line.
+    expect(shownHint(container)).toHaveTextContent("Run the tests")
     rerender(
       <NextIntlClientProvider locale="en" messages={enMessages}>
         <MessageInput
@@ -4520,17 +4530,17 @@ describe("MessageInput predicted follow-up prompt", () => {
         />
       </NextIntlClientProvider>
     )
-    await waitFor(() => expect(shape(container)).toBe("line"))
-    expect(shownHint(container)).toBeNull()
+    await waitFor(() => expect(shownHint(container)).toBeNull())
+    expect(shape(container)).toBe("open")
   })
 
-  it("keeps a suggestion that fits on the one line", async () => {
+  it("renders a short suggestion in the open two-row layout as well", async () => {
     const { container } = await mounted({ promptSuggestion: "Run the tests" })
     expect(
       container
         .querySelector("[data-composer-shape]")!
         .getAttribute("data-composer-shape")
-    ).toBe("line")
+    ).toBe("open")
   })
 
   it("fills it in on Tab too", async () => {
@@ -4784,7 +4794,8 @@ describe("MessageInput on a phone", () => {
     )
   }
 
-  it("stays one line while typed in, the chip down to the agent's icon", async () => {
+  it("keeps the two-row layout and settings chip summary visible while typed in", async () => {
+    giveChipRoom()
     const { container } = renderPhone({ configOptions: [MODEL_OPTION] })
     const textbox = await waitFor(() => {
       const el = container.querySelector<HTMLElement>('[role="textbox"]')
@@ -4799,25 +4810,23 @@ describe("MessageInput on a phone", () => {
       screen
         .getByRole("button", { name: SETTINGS })
         .querySelector('[data-slot="settings-summary"]')
-    expect(shape()).toBe("line")
-    // Empty on one line: the model (and the effort) shown — focused or not.
+    expect(shape()).toBe("open")
     expect(summary()).not.toHaveAttribute("hidden")
     act(() => textbox.focus())
     fireEvent.focus(textbox)
     fireEvent.pointerDown(textbox)
     expect(summary()).not.toHaveAttribute("hidden")
-    // Text in it: the chip keeps its name (every value) but shows none, and
-    // the box its one line.
+    // Text in the top editor row never collapses the bottom-row settings chip.
     act(() => composerHandle.current!.setText("hi"))
-    await waitFor(() => expect(summary()).toHaveAttribute("hidden"))
-    expect(shape()).toBe("line")
+    expect(shape()).toBe("open")
+    expect(summary()).not.toHaveAttribute("hidden")
     expect(container.querySelector(".codeg-composer-pill")).not.toBeNull()
-    // Empty again: shown again.
     act(() => composerHandle.current!.clear())
-    await waitFor(() => expect(summary()).not.toHaveAttribute("hidden"))
+    expect(summary()).not.toHaveAttribute("hidden")
   })
 
-  it("keeps the chip to the agent's icon while a suggested reply is offered", async () => {
+  it("keeps the settings chip summary visible while a suggested reply is offered", async () => {
+    giveChipRoom()
     const { container } = renderPhone({
       configOptions: [MODEL_OPTION],
       promptSuggestion: "Run the tests",
@@ -4830,6 +4839,6 @@ describe("MessageInput on a phone", () => {
       screen
         .getByRole("button", { name: SETTINGS })
         .querySelector('[data-slot="settings-summary"]')
-    ).toHaveAttribute("hidden")
+    ).not.toHaveAttribute("hidden")
   })
 })

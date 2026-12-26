@@ -150,11 +150,9 @@ import {
   COMPOSER_PILL_ROUND,
   COMPOSER_HOVER_PILL,
   COMPOSER_TEXT_INSET,
-  COMPOSER_TEXT_LINE,
   COMPOSER_TEXT_OPEN,
   ComposerFrame,
   composerOpenShape,
-  useTextWrapped,
 } from "@/components/chat/composer/composer-frame"
 import {
   buildKnownInvocations,
@@ -429,27 +427,12 @@ const MODIFIER_ONLY_KEYS = new Set([
   "ScrollLock",
 ])
 
-/** The box's two shapes (see `ComposerFrame`). One line: "+", the
- *  extensions' buttons, the editor, the settings chip — as wide as the
- *  values it shows, which leave the editor its room (`textRef`) — the
- *  microphone and send. Open: the image strip (when there is one), the
- *  editor, then "+", the extensions' buttons, the chip (taking what room is
- *  left), the microphone and send. The extensions' buttons are in the same place in both, so they are on hand in
- *  either. Dictating, always open: the recording's bar in the place of the
- *  buttons, all but send. */
-const SHAPE_LINE = {
-  areas: '"plus ext editor capsule mic send"',
-  columns: "auto auto minmax(0,1fr) auto auto auto",
-}
-/** The same while the chip has no values to fit to the room (they are still
- *  loading, or it reads the agent's name): its column is capped instead, at
- *  what the "+", the microphone, send, their gaps (8rem) and the editor's
- *  4.75rem leave. */
-const SHAPE_LINE_NO_VALUES = {
-  ...SHAPE_LINE,
-  columns:
-    "auto auto minmax(0,1fr) fit-content(calc(100% - 12.75rem)) auto auto",
-}
+/** The box's permanent two-row layout (see `ComposerFrame`): optional quote
+ *  tiles and image strip at the top, full-width editor row above, and a
+ *  dedicated control bar below — "+" and extension actions with the left-aligned
+ *  settings chip on the start side, and microphone plus persistent send/stop
+ *  action on the end side. While dictating, the recording bar takes the control
+ *  row up to send. */
 const OPEN_COLUMNS = "auto auto minmax(0,1fr) auto auto"
 const OPEN_BUTTONS = "plus ext capsule mic send"
 const VOICE_BUTTONS = "voice voice voice voice send"
@@ -479,89 +462,24 @@ const SUGGESTION_PILL =
 /**
  * The predicted follow-up prompt over the empty editor, in the placeholder's
  * place and colour, with what takes it — a Space (or a Tab) — in a pill right
- * after it. In the editor's cell, over the editor (never in the way of a
- * click: the editor under it takes the focus), on its lines: on the one line
- * (`COMPOSER_TEXT_LINE`'s 2rem) in one line, and if it does not fit there —
- * too wide, or more than one line of its own — it says so (`onOverflow`, read
- * on the one line and as its width changes), for the box to open; open
- * (`COMPOSER_TEXT_OPEN`), wrapped over as many 1.375rem lines as it takes, the
- * pill at its end, the cell as tall as they are. Open, a change of its width
- * (the box resized) asks for it to be measured on the one line again
- * (`onRefit`): it may fit there now.
+ * after it. Sits in the editor's full-width cell over the editor (never in the
+ * way of a click: the editor under it takes focus), wrapped across as many
+ * 1.375rem lines as needed with the pill inline at the end.
  */
 function SuggestionHint({
   suggestion,
   hint,
-  open,
-  onOverflow,
-  onRefit,
 }: {
   suggestion: string
   hint: string
-  open: boolean
-  onOverflow: () => void
-  onRefit: () => void
 }) {
-  const textRef = useRef<HTMLSpanElement>(null)
-  const boxRef = useRef<HTMLDivElement>(null)
-  useLayoutEffect(() => {
-    if (open) return
-    const text = textRef.current
-    if (!text) return
-    // A line break of its own: never one line (the one line would run its
-    // lines together).
-    if (suggestion.includes("\n")) {
-      onOverflow()
-      return
-    }
-    // Layout px on both sides, so a zoomed canvas reads the same.
-    const read = () => {
-      if (text.scrollWidth > text.clientWidth + 1) onOverflow()
-    }
-    read()
-    if (typeof ResizeObserver === "undefined") return
-    const ro = new ResizeObserver(read)
-    ro.observe(text)
-    return () => ro.disconnect()
-  }, [open, suggestion, onOverflow])
-  useLayoutEffect(() => {
-    if (!open) return
-    const box = boxRef.current
-    if (!box || typeof ResizeObserver === "undefined") return
-    let width: number | null = null
-    const ro = new ResizeObserver(() => {
-      const now = box.offsetWidth
-      if (width !== null && now !== width) onRefit()
-      width = now
-    })
-    ro.observe(box)
-    return () => ro.disconnect()
-  }, [open, onRefit])
-
-  const tone =
-    "pointer-events-none z-10 text-base text-muted-foreground md:text-sm"
-  if (!open) {
-    return (
-      <div
-        aria-hidden
-        data-prompt-suggestion=""
-        className={cn(tone, "flex h-8 min-w-0 items-center gap-2")}
-      >
-        <span ref={textRef} className="min-w-0 truncate">
-          {suggestion}
-        </span>
-        <span className={cn(SUGGESTION_PILL, "shrink-0")}>{hint}</span>
-      </div>
-    )
-  }
   return (
     <div
-      ref={boxRef}
       aria-hidden
       data-prompt-suggestion=""
       // Inset as the open text is (`COMPOSER_TEXT_OPEN`).
       className={cn(
-        tone,
+        "pointer-events-none z-10 text-base text-muted-foreground md:text-sm",
         COMPOSER_TEXT_INSET,
         "min-w-0 pe-1 leading-[1.375rem] break-words whitespace-pre-wrap"
       )}
@@ -2860,67 +2778,15 @@ export function MessageInput({
   const hasImageAttachments = imageAttachments.length > 0
   const showDragActive = attach.isDragActive && !editingDisabled
 
-  // One line — "+", the text, the settings chip, send — until what it holds
-  // has no room there, as the assistant's box (on the desktop as on a
-  // phone): open (the text over its row of buttons) once the text takes a
-  // second line, until it fits on one again or is gone (`useTextWrapped`),
-  // and for an attachment, a queued message being edited, files dragged over
-  // it, or a dictation. The focus, a short text, a menu leave it one line.
-  // Same DOM in both shapes (see `ComposerFrame`), so the editor never
-  // remounts. No floor: opened, it is as tall as its text and its row of
-  // buttons, growing line by line from the one line.
-  //
-  // A suggested reply over the empty box is drawn as its text would be: on
-  // the one line while it fits there (with its "Space to use" pill), open
-  // once it does not (`SuggestionHint` says so, measured on the one line),
-  // wrapping over as many lines as it takes — until it is taken, typed over
-  // or withdrawn.
+  // Always two-row on both desktop and mobile: full-width text area on top,
+  // dedicated control bar below ("+" and model/settings chip on the left,
+  // microphone and persistent send/stop button on the right). No single-line
+  // collapse or model-chip icon folding, so typing never shifts controls.
   const suggestionShown = offeredSuggestion !== null && composerEmpty
   // `SuggestionHint` is drawn only (aria-hidden, and the placeholder it
   // replaces is empty): what a screen reader hears of it is this id's text,
   // the editor's description while it is shown.
   const suggestionDescriptionId = useId()
-  const [wideSuggestion, setWideSuggestion] = useState<string | null>(null)
-  // Gone (taken, typed over, withdrawn): forgotten, so one shown again is
-  // measured again.
-  if (!suggestionShown && wideSuggestion !== null) setWideSuggestion(null)
-  const suggestionOpen = suggestionShown && wideSuggestion === offeredSuggestion
-  const onSuggestionOverflow = useCallback(
-    () => setWideSuggestion(offeredSuggestion),
-    [offeredSuggestion]
-  )
-  // The box's width changed while it was open for the suggestion: measured
-  // on the one line again, where it may fit now.
-  const onSuggestionRefit = useCallback(() => setWideSuggestion(null), [])
-  const openAnyway =
-    hasQuotes ||
-    attachments.length > 0 ||
-    isEditingQueueItem ||
-    showDragActive ||
-    suggestionOpen ||
-    voiceUp
-  const isBlankNow = useCallback(() => {
-    const editor = editorRef.current?.getEditor()
-    return editor ? isComposerEmpty(editor) : true
-  }, [])
-  const wrapped = useTextWrapped(
-    editorRef,
-    effectiveComposerReady,
-    openAnyway,
-    {
-      drawn: composerEmpty,
-      now: isBlankNow,
-    }
-  )
-  const open = wrapped || openAnyway
-
-  // The settings chip on the one line: the model, the effort and the mode
-  // while the box is empty, as many as leave the text's cell its room
-  // (`textCellRef`) — the agent's icon only once it holds text or a suggested
-  // reply, which leaves the text the room. Whatever the focus. Open, every
-  // value that fits.
-  const textCellRef = useRef<HTMLDivElement | null>(null)
-  const chipIconOnly = !open && (!composerEmpty || suggestionShown)
   // Only the rows it has: an empty one would still take its gap.
   const shapeOpen = useMemo(
     () =>
@@ -2951,7 +2817,6 @@ export function MessageInput({
       t,
     ]
   )
-  const hasSettingValues = sessionSettings.some((setting) => setting.summary)
   const handleSessionSettingChange = useCallback(
     (target: SessionSettingTarget, value: string) => {
       if (target.type === "mode") handleModeSelect(value)
@@ -2964,8 +2829,8 @@ export function MessageInput({
   const keepCaret = dictating
     ? (event: React.MouseEvent) => event.preventDefault()
     : undefined
-  // With the microphone there, an empty box has nothing to send and no send
-  // button, which could only be disabled: the microphone has its place.
+  // Send stays anchored beside the microphone even while empty (disabled until
+  // there is content or dictation), so neither button shifts when typing starts.
   const actionButtons = isEditingQueueItem ? (
     <div className="flex items-center gap-1">
       <Button
@@ -3079,7 +2944,7 @@ export function MessageInput({
     >
       <Square className="size-4" />
     </Button>
-  ) : voice.visible && !hasSendableContent ? null : (
+  ) : (
     <div className="flex items-center gap-1">
       <Button
         onMouseDown={keepCaret}
@@ -3337,8 +3202,8 @@ export function MessageInput({
               {/* 0.5rem in from the border and between the parts, the text
                   included (see `COMPOSER_FRAME_PAD`). */}
               <ComposerFrame
-                open={open}
-                line={hasSettingValues ? SHAPE_LINE : SHAPE_LINE_NO_VALUES}
+                open
+                line={shapeOpen}
                 expanded={shapeOpen}
                 className={COMPOSER_FRAME_PAD}
               >
@@ -3375,11 +3240,7 @@ export function MessageInput({
                 {/* The editor and a suggested reply over it share one cell
                     (`SuggestionHint`): as tall as the taller. */}
                 <div
-                  ref={textCellRef}
-                  className={cn(
-                    "grid min-w-0 grid-cols-[minmax(0,1fr)] *:col-start-1 *:row-start-1",
-                    !open && COMPOSER_CELL_GAP
-                  )}
+                  className="grid min-w-0 grid-cols-[minmax(0,1fr)] *:col-start-1 *:row-start-1"
                   style={{ gridArea: "editor" }}
                 >
                   {suggestionShown && offeredSuggestion ? (
@@ -3387,9 +3248,6 @@ export function MessageInput({
                       <SuggestionHint
                         suggestion={offeredSuggestion}
                         hint={t("promptSuggestionHint")}
-                        open={open}
-                        onOverflow={onSuggestionOverflow}
-                        onRefit={onSuggestionRefit}
                       />
                       {/* Out of flow (`sr-only`), so the cell is sized as
                           before. */}
@@ -3404,7 +3262,7 @@ export function MessageInput({
                       className={cn(
                         "text-sm text-muted-foreground",
                         COMPOSER_EDITOR_MAX_HEIGHT,
-                        open ? COMPOSER_TEXT_OPEN : COMPOSER_TEXT_LINE
+                        COMPOSER_TEXT_OPEN
                       )}
                     />
                   ) : (
@@ -3444,11 +3302,10 @@ export function MessageInput({
                       onHistoryKeyDown={handleHistoryKeyDown}
                       // The box's old 15rem cap, less the action row and border,
                       // on the editor itself so it scrolls rather than being
-                      // clipped; the text's padding by the shape (see
-                      // `ComposerFrame`'s measure).
+                      // clipped; the text's padding matches the open two-row frame.
                       className={cn(
                         COMPOSER_EDITOR_MAX_HEIGHT,
-                        open ? COMPOSER_TEXT_OPEN : COMPOSER_TEXT_LINE
+                        COMPOSER_TEXT_OPEN
                       )}
                     />
                   )}
@@ -3482,14 +3339,11 @@ export function MessageInput({
                         }
                       />
                     </div>
-                    {/* Extension composer buttons (plan §8.5), in both shapes;
-                    nothing while extensions are off — the part then takes
-                    no room (`empty:hidden`, its gap a margin). */}
+                    {/* Extension composer buttons (plan §8.5); nothing while
+                    extensions are off — the part then takes no room
+                    (`empty:hidden`, its gap a margin). */}
                     <div
-                      className={cn(
-                        "flex min-w-0 items-center gap-1 empty:hidden",
-                        COMPOSER_CELL_GAP
-                      )}
+                      className="ms-1 flex min-w-0 items-center gap-1 empty:hidden"
                       style={{ gridArea: "ext" }}
                     >
                       <ExtensionComposerActions
@@ -3497,20 +3351,15 @@ export function MessageInput({
                         folderPath={defaultPath ?? null}
                         disabled={locked}
                         onInsertText={handleExtensionInsertText}
-                        // One line: one button, so the text keeps its room in a
-                        // narrow box (a canvas card).
-                        collapsed={!open}
                       />
                     </div>
                   </>
                 )}
                 {!voiceUp && (hasAnySelector || agentPicker) && (
-                  // Beside send, fitted to its room: values drop by
-                  // priority (model, then mode, then effort) rather than all
-                  // squeezing. On one line it reads the model, the effort and
-                  // the mode, as many as leave the text its room, the mode
-                  // dropped first — the agent's icon only while the box is
-                  // written in (`chipIconOnly`).
+                  // Left-aligned next to "+" and extension actions, fitted to
+                  // the remaining toolbar width: values drop by priority
+                  // (model kept last) only when the container itself is narrow,
+                  // never collapsing to icon-only when typing.
                   <SessionSettingsPicker
                     agentType={agentType ?? null}
                     settings={sessionSettings}
@@ -3530,10 +3379,7 @@ export function MessageInput({
                     // dropped, so its settings load instead of missing.
                     onOpen={onFocus}
                     fit
-                    brief={!open}
-                    textRef={open ? undefined : textCellRef}
-                    iconOnly={chipIconOnly}
-                    slotClassName={COMPOSER_CELL_GAP}
+                    slotClassName="ms-1"
                     slotStyle={{ gridArea: "capsule" }}
                   />
                 )}
