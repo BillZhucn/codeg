@@ -1,6 +1,7 @@
 "use client"
 
 import { useFolderTabsStore } from "@/stores/folder-tabs-store"
+import { createPortal } from "react-dom"
 import {
   memo,
   useCallback,
@@ -29,6 +30,7 @@ import {
   ChevronsUp,
   Download,
   ExternalLink,
+  Folder,
   FolderClosed,
   FolderGit2,
   FolderOpen,
@@ -133,8 +135,8 @@ import { createSidebarRelativeClock } from "./sidebar-relative-time"
 import { MoveConversationDialog } from "./move-conversation-dialog"
 import {
   applyLayoutMove,
+  areSidebarDropIndicatorsEqual,
   buildActivityRows,
-  buildDragSlots,
   buildOwnerHeaderIndex,
   buildRows,
   buildSidebarLayout,
@@ -152,6 +154,7 @@ import {
   layoutToEntries,
   locateEntry,
   reconcileLayout,
+  resolveSidebarDropTarget,
   computeStickyState,
   conversationRowTimestamp,
   flatIndexOfConversation,
@@ -162,7 +165,6 @@ import {
   localDayStart,
   mergeChildrenById,
   nextHeaderAfter,
-  pointerYToTargetIndex,
   RECENT_PAGE_SIZE,
   resolveRootConversationForId,
   reuseSelected,
@@ -173,14 +175,19 @@ import {
   selectRecentConversationsWithReuse,
   worktreeChildrenByParent,
   worktreeHeaderAlias,
-  type DragSlot,
   type RecentTimeGroupId,
   type SelectedConversationRef,
+  type SidebarDropIndicator,
+  type SidebarDropTarget,
   type SidebarEntry,
   type SidebarLayout,
   type SidebarRow,
   type SubsessionVisibilityContext,
 } from "./sidebar-conversation-grouping"
+import {
+  acquireDragSelectionGuard,
+  releaseDragSelectionGuard,
+} from "@/lib/drag-selection-guard"
 import { useRemoteWorkspaceConnections } from "@/hooks/use-remote-workspace-connections"
 import { useSubsessionSync } from "@/hooks/use-subsession-sync"
 import { useConversationAttentionIndex } from "@/hooks/use-conversation-attention"
@@ -546,7 +553,7 @@ const FolderHeader = memo(function FolderHeader({
           <div
             inert={suppressed || undefined}
             aria-hidden={suppressed || undefined}
-            className={cn("relative h-[2rem]", isDragging && "opacity-60")}
+            className={cn("relative h-[2rem]", isDragging && "opacity-50")}
           >
             <div
               onPointerDown={(e) => onGripPointerDown?.(folderId, e)}
@@ -765,6 +772,7 @@ const FolderHeader = memo(function FolderHeader({
               )}
               <button
                 type="button"
+                onPointerDown={(e) => e.stopPropagation()}
                 onClick={(e) => {
                   e.stopPropagation()
                   // Re-open the SAME context menu as right-click (single source of
@@ -800,6 +808,7 @@ const FolderHeader = memo(function FolderHeader({
               </button>
               <button
                 type="button"
+                onPointerDown={(e) => e.stopPropagation()}
                 onClick={(e) => {
                   e.stopPropagation()
                   onNewConversation(folderId)
@@ -1575,12 +1584,26 @@ export function SidebarConversationList({
   const [linksFolder, setLinksFolder] = useState<FolderDetail | null>(null)
   // What is being dragged: a folder or a whole group. `null` = no drag. Widened
   // from a bare folder id when groups arrived, since a group reorders as one
-  // unit (its members travel with it and never appear on the drag surface).
+  // unit. The virtualized list stays mounted in place during a drag so other
+  // sections and expanded conversations never collapse or jump.
   const [dragging, setDragging] = useState<SidebarEntry | null>(null)
+  const [dropIndicator, setDropIndicator] =
+    useState<SidebarDropIndicator | null>(null)
   const [reordering, setReordering] = useState(false)
-  // Optimistic layout while a drag is in flight; `null` = use the store's.
+  // Optimistic layout during the post-drop persistence window; `null` = use the
+  // store's (including while dragging, so rows stay stationary until drop).
   const [dragLayout, setDragLayout] = useState<SidebarLayout | null>(null)
   const pendingLayoutRef = useRef<SidebarLayout | null>(null)
+  const dropTargetRef = useRef<SidebarDropTarget | null>(null)
+  const dropIndicatorRef = useRef<SidebarDropIndicator | null>(null)
+  const dropLineRef = useRef<HTMLDivElement>(null)
+  const dragGhostRef = useRef<HTMLDivElement>(null)
+  const selectionGuardHeldRef = useRef(false)
+  const springExpandTimerRef = useRef<{
+    groupId: number
+    timer: ReturnType<typeof setTimeout>
+  } | null>(null)
+  const folderGroupExpandedRef = useRef(folderGroupExpanded)
 
   // Floating sticky folder header. `stickyFolderId` is the ONLY new render
   // state and changes solely when the scroll crosses into a different folder —
@@ -1598,12 +1621,12 @@ export function SidebarConversationList({
   // coexist with virtualization — see the perf plan). Refs are read by the
   // window pointer listeners so the public callbacks stay referentially stable
   // (the `FolderHeader` memo depends on a stable `onGripPointerDown`).
-  const dragSurfaceRef = useRef<HTMLDivElement>(null)
   const dragPointerRef = useRef<{
     entry: SidebarEntry
     pointerId: number
     startX: number
     startY: number
+    lastX: number
     lastY: number
     started: boolean
   } | null>(null)
@@ -1615,7 +1638,6 @@ export function SidebarConversationList({
   // the drop can reconcile against server truth rather than against its own
   // optimistic view. See `handleDragEnd`.
   const storeLayoutRef = useRef<SidebarLayout>(EMPTY_SIDEBAR_LAYOUT)
-  const dragSlotsRef = useRef<DragSlot[]>([])
   const reorderingRef = useRef(false)
 
   useEffect(() => {
@@ -2344,6 +2366,13 @@ export function SidebarConversationList({
     ]
   )
 
+  const showUngroupDropZone = useMemo(
+    () =>
+      dragging?.kind === "folder" &&
+      locateEntry(storeLayout, dragging)?.groupId != null,
+    [dragging, storeLayout]
+  )
+
   // Flat row model for windowing — the pinned section, the folders section, and
   // every conversation live in this ONE array fed to the single Virtualizer (no
   // separate, un-virtualized pinned list). Label refreshes run independently
@@ -2398,6 +2427,7 @@ export function SidebarConversationList({
       parentByConversationId,
       sessionRetainedChildIds,
       currentTime: recentDayStart,
+      showUngroupDropZone,
     })
   }, [
     listMode,
@@ -2434,6 +2464,7 @@ export function SidebarConversationList({
     layout,
     folderGroupExpanded,
     tagFilterActive,
+    showUngroupDropZone,
   ])
 
   // Containers whose "root" row is in the list: while tabs follow the folder,
@@ -2452,16 +2483,6 @@ export function SidebarConversationList({
   // scrollToActive read current values without being torn down and
   // re-subscribed.
   const rowsRef = useRef<SidebarRow[]>(rows)
-
-  // Drop-target rows for the in-flight drag, and the surface that renders them.
-  // Rebuilt from the (reconciled) layout on every render so a folder that
-  // appeared or vanished mid-drag is immediately a valid / invalid target — the
-  // slot array and what the user sees can never disagree, because they are the
-  // same array.
-  const dragSlots = useMemo<DragSlot[]>(
-    () => (dragging ? buildDragSlots(layout, dragging) : []),
-    [dragging, layout]
-  )
 
   // Sticky-overlay lookup tables, rebuilt only when the flat rows change
   // (folder add/remove/expand, not status events). Consumed exclusively by the
@@ -2491,7 +2512,7 @@ export function SidebarConversationList({
     layoutRef.current = layout
     storeLayoutRef.current = storeLayout
     reorderingRef.current = reordering
-    dragSlotsRef.current = dragSlots
+    folderGroupExpandedRef.current = folderGroupExpanded
     ownerHeaderIndexRef.current = ownerHeaderIndex
     stickyBoundaryIndicesRef.current = stickyBoundaryIndices
     listModeRef.current = listMode
@@ -3278,6 +3299,30 @@ export function SidebarConversationList({
     setStickyFolderId((prev) => (prev === nextFolderId ? prev : nextFolderId))
   }, [])
 
+  const syncDropLinePosition = useCallback(
+    (indicator: SidebarDropIndicator | null) => {
+      const lineEl = dropLineRef.current
+      if (!lineEl || !indicator || indicator.kind !== "line") return
+      const handle = virtualizerRef.current
+      const viewport = viewportRef.current
+      const scrollOffset =
+        (viewport ? viewport.scrollTop : 0) || (handle?.scrollOffset ?? 0)
+      const viewportHeight = viewport?.clientHeight || handle?.viewportSize || 0
+      const rawY = indicator.offsetPx - scrollOffset
+      const visible =
+        rawY >= -2 && (viewportHeight <= 0 || rawY <= viewportHeight + 2)
+      lineEl.style.opacity = visible ? "1" : "0"
+      const clampedY =
+        viewportHeight > 4
+          ? Math.max(1, Math.min(viewportHeight - 2, Math.round(rawY)))
+          : Math.round(rawY)
+      lineEl.style.transform = `translateY(${clampedY - 1}px)`
+    },
+    []
+  )
+
+  const recomputeDragOnScrollRef = useRef<() => void>(() => {})
+
   // virtua fires onScroll synchronously per scroll event; coalesce to one
   // recompute per frame and keep the DOM write frame-aligned.
   const handleVirtuaScroll = useCallback(() => {
@@ -3285,6 +3330,7 @@ export function SidebarConversationList({
     stickyRafRef.current = requestAnimationFrame(() => {
       stickyRafRef.current = null
       recomputeSticky()
+      recomputeDragOnScrollRef.current()
     })
   }, [recomputeSticky])
 
@@ -3801,50 +3847,59 @@ export function SidebarConversationList({
     [applySidebarLayout, t]
   )
 
-  const handleReorder = useCallback((next: SidebarLayout) => {
-    pendingLayoutRef.current = next
-    setDragLayout(next)
+  const clearSpringExpandTimer = useCallback(() => {
+    if (springExpandTimerRef.current !== null) {
+      clearTimeout(springExpandTimerRef.current.timer)
+      springExpandTimerRef.current = null
+    }
+  }, [])
+
+  const releaseSelectionGuardIfHeld = useCallback(() => {
+    if (selectionGuardHeldRef.current) {
+      selectionGuardHeldRef.current = false
+      releaseDragSelectionGuard()
+    }
   }, [])
 
   const handleDragEnd = useCallback(async () => {
-    setDragging(null)
+    const committedTarget = dropTargetRef.current
     const next = pendingLayoutRef.current
     pendingLayoutRef.current = null
+    dropTargetRef.current = null
+    dropIndicatorRef.current = null
+    draggingRef.current = null
+    setDropIndicator(null)
+    setDragging(null)
     if (!next) {
       setDragLayout(null)
       return
     }
+    if (committedTarget?.intoGroupHeader && committedTarget.groupId != null) {
+      expandFolderGroup(committedTarget.groupId)
+    }
+    // Reconcile ONE more time against the authoritative layout before writing:
+    // the snapshot was computed at the last pointermove, and another window or
+    // automation may have added or closed a folder between that move and the
+    // release. Holding `dragLayout` across `persistLayout` renders the dropped
+    // order immediately on release without a snap-back frame before the store
+    // write resolves.
+    const reconciled = reconcileLayout(next, storeLayoutRef.current)
+    setDragLayout(reconciled)
     try {
-      // Reconcile ONE more time against the authoritative layout before
-      // writing. The rendered layout is reconciled every render, but this
-      // snapshot was taken at the last pointermove — and the workspace can move
-      // between that move and the release (another window regrouping a folder,
-      // a task closing one, an automation opening a worktree). Persisting the
-      // pre-mutation view would let a drop silently overwrite a change the user
-      // never saw, because `apply_sidebar_layout` is authoritative for every row
-      // it names. Reconciling here keeps "what is written" equal to "what was on
-      // screen" — while still carrying the user's last move, which a plain read
-      // of the rendered layout could lose if no render flushed after it.
-      await persistLayout(reconcileLayout(next, storeLayoutRef.current))
+      await persistLayout(reconciled)
     } finally {
-      // Clear the optimistic override once the store has absorbed the new
-      // layout (or, on failure, once its rollback has restored the old one).
       setDragLayout(null)
     }
-  }, [persistLayout])
+  }, [persistLayout, expandFolderGroup])
 
-  // ── Custom folder-drag gesture ────────────────────────────────────────────
-  // Height of one folder header row (Tailwind `h-[2rem]`); the drag surface
-  // collapses every folder to just its header so the target slot is a simple
-  // `floor(pointerY / FOLDER_ROW_HEIGHT)`.
-  //
-  // Read off the zoom level rather than pinned at 32: the row is 2 *rem*, so it
-  // is 48px at 150%, and a fixed 32 would map the pointer to a slot a third too
-  // far down — a drop the gesture then persists as the new folder order.
+  // ── Custom in-place folder / group drag gesture ───────────────────────────
+  // Fallback height of one header row (`h-[2rem]`, scaled by `zoomLevel`) when
+  // virtua has not yet measured an off-screen row via ResizeObserver.
   const FOLDER_ROW_HEIGHT = 2 * ((16 * zoomLevel) / 100)
   const DRAG_THRESHOLD_PX = 6
   const AUTOSCROLL_EDGE_PX = 28
   const AUTOSCROLL_STEP_PX = 12
+  const SPRING_EXPAND_DELAY_MS = 450
 
   const stopAutoscroll = useCallback(() => {
     if (autoscrollRef.current != null) {
@@ -3854,10 +3909,8 @@ export function SidebarConversationList({
   }, [])
 
   // Suppress exactly one trailing click after a real drag so the gesture never
-  // also toggles a folder. The grip element that received `pointerdown` unmounts
-  // when the drag surface takes over, so a per-element guard would be unreliable;
-  // a one-shot capture listener is robust and self-cleans (the rAF drops it if
-  // the browser synthesizes no click, leaving later legitimate clicks intact).
+  // also toggles a folder or group. A one-shot window capture listener is
+  // self-cleaning (the rAF drops it if the browser synthesizes no click).
   const suppressNextClick = useCallback(() => {
     const onClick = (event: MouseEvent) => {
       event.preventDefault()
@@ -3869,51 +3922,102 @@ export function SidebarConversationList({
     })
   }, [])
 
-  // Reorder the grabbed folder to the slot under the pointer (optimistically,
-  // via the same `dragOrder` machinery the persisted reorder uses). Targeting is
-  // intentionally gated on the collapsed drag surface existing: until it mounts,
-  // the only available geometry is the *expanded* virtualized list, whose
-  // scrollTop/row mix would map the pointer to a bogus far index (and clamp it
-  // to the last folder). Skipping until the surface is up means a too-quick
-  // release simply leaves the order untouched.
+  // Hit-test the pointer against the stationary, non-collapsed virtualized list
+  // so other sections and expanded conversations stay in place without any
+  // layout jump or variable-height swap oscillation.
   const updateDragTarget = useCallback(
     (clientY: number) => {
       const state = dragPointerRef.current
-      const surface = dragSurfaceRef.current
-      if (!state || !surface) return
-      const slots = dragSlotsRef.current
-      // The surface's live rect already reflects scroll, so no scrollTop term.
-      const slotIndex = pointerYToTargetIndex(
-        clientY,
-        surface.getBoundingClientRect().top,
-        0,
-        FOLDER_ROW_HEIGHT,
-        slots.length
-      )
-      const slot = slots[slotIndex]
-      if (!slot) return
-      const current = layoutRef.current
-      // Skip the no-op: without this every pointermove would allocate a fresh
-      // layout object and re-render the whole surface at pointer frequency.
-      const at = locateEntry(current, state.entry)
-      if (
-        at &&
-        at.groupId === slot.target.groupId &&
-        at.index === slot.target.index
+      const viewport = viewportRef.current
+      const handle = virtualizerRef.current
+      if (!state || !state.started || !viewport || !handle) return
+      const scrollOffset = viewport.scrollTop || handle.scrollOffset
+      const pointerOffset =
+        clientY - viewport.getBoundingClientRect().top + scrollOffset
+      const currentLayout = storeLayoutRef.current
+      const resolution = resolveSidebarDropTarget({
+        rows: rowsRef.current,
+        layout: currentLayout,
+        dragged: state.entry,
+        pointerOffset,
+        getRowOffset: (idx) => handle.getItemOffset(idx),
+        getRowSize: (idx) => handle.getItemSize(idx) || FOLDER_ROW_HEIGHT,
+      })
+      const nextIndicator = resolution?.indicator ?? null
+      const nextTarget = nextIndicator ? (resolution?.target ?? null) : null
+      dropTargetRef.current = nextTarget
+      pendingLayoutRef.current = nextTarget
+        ? applyLayoutMove(
+            currentLayout,
+            state.entry,
+            nextTarget.groupId,
+            nextTarget.index
+          )
+        : null
+
+      const hoveredCollapsedGroupId =
+        state.entry.kind === "folder" &&
+        nextTarget?.intoGroupHeader &&
+        nextTarget.groupId != null &&
+        !(folderGroupExpandedRef.current[nextTarget.groupId] ?? true)
+          ? nextTarget.groupId
+          : null
+      if (hoveredCollapsedGroupId === null) {
+        clearSpringExpandTimer()
+      } else if (
+        springExpandTimerRef.current?.groupId !== hoveredCollapsedGroupId
       ) {
-        return
+        clearSpringExpandTimer()
+        springExpandTimerRef.current = {
+          groupId: hoveredCollapsedGroupId,
+          timer: setTimeout(() => {
+            springExpandTimerRef.current = null
+            if (draggingRef.current?.kind === "folder") {
+              expandFolderGroup(hoveredCollapsedGroupId)
+            }
+          }, SPRING_EXPAND_DELAY_MS),
+        }
       }
-      handleReorder(
-        applyLayoutMove(
-          current,
-          state.entry,
-          slot.target.groupId,
-          slot.target.index
-        )
-      )
+
+      if (
+        !areSidebarDropIndicatorsEqual(dropIndicatorRef.current, nextIndicator)
+      ) {
+        dropIndicatorRef.current = nextIndicator
+        setDropIndicator(nextIndicator)
+      }
+      syncDropLinePosition(nextIndicator)
     },
-    [handleReorder, FOLDER_ROW_HEIGHT]
+    [
+      FOLDER_ROW_HEIGHT,
+      clearSpringExpandTimer,
+      expandFolderGroup,
+      syncDropLinePosition,
+    ]
   )
+
+  useIsomorphicLayoutEffect(() => {
+    recomputeDragOnScrollRef.current = () => {
+      const state = dragPointerRef.current
+      if (!state?.started) return
+      updateDragTarget(state.lastY)
+    }
+  }, [updateDragTarget])
+
+  // Keep the drop indicator & floating ghost aligned when `dragging` mounts or
+  // when `rows` changes mid-drag (e.g. the ungroup row appending at the tail of
+  // Folders, or a spring-loaded collapsed group expanding).
+  useIsomorphicLayoutEffect(() => {
+    const state = dragPointerRef.current
+    if (!dragging || !state?.started) return
+    if (dragGhostRef.current) {
+      dragGhostRef.current.style.transform = `translate3d(${state.lastX + 12}px, ${state.lastY + 8}px, 0)`
+    }
+    updateDragTarget(state.lastY)
+  }, [dragging, rows, updateDragTarget])
+
+  useIsomorphicLayoutEffect(() => {
+    syncDropLinePosition(dropIndicator)
+  }, [dropIndicator, syncDropLinePosition])
 
   // While the pointer rests near a viewport edge, scroll and keep retargeting so
   // off-screen folders remain reachable as drop targets.
@@ -3951,12 +4055,18 @@ export function SidebarConversationList({
     dragCleanupRef.current?.()
     dragCleanupRef.current = null
     stopAutoscroll()
-  }, [stopAutoscroll])
+    clearSpringExpandTimer()
+    releaseSelectionGuardIfHeld()
+  }, [stopAutoscroll, clearSpringExpandTimer, releaseSelectionGuardIfHeld])
 
   const cancelDrag = useCallback(() => {
     teardownDragListeners()
     dragPointerRef.current = null
     pendingLayoutRef.current = null
+    dropTargetRef.current = null
+    dropIndicatorRef.current = null
+    draggingRef.current = null
+    setDropIndicator(null)
     setDragging(null)
     setDragLayout(null)
   }, [teardownDragListeners])
@@ -3966,9 +4076,9 @@ export function SidebarConversationList({
     const state = dragPointerRef.current
     dragPointerRef.current = null
     if (state?.started) {
-      // A real drag occurred → commit the optimistic order and swallow the
-      // trailing click so it doesn't also toggle a folder. A pointerup that
-      // never crossed the threshold falls through to the normal toggle click.
+      // A real drag occurred → commit the targeted order and swallow the
+      // trailing click so it doesn't also toggle a folder or group. A pointerup
+      // that never crossed the threshold falls through to the normal click.
       suppressNextClick()
       void handleDragEnd()
     }
@@ -3978,6 +4088,7 @@ export function SidebarConversationList({
     (event: PointerEvent) => {
       const state = dragPointerRef.current
       if (!state || event.pointerId !== state.pointerId) return
+      state.lastX = event.clientX
       state.lastY = event.clientY
       if (!state.started) {
         const moved = Math.hypot(
@@ -3986,10 +4097,15 @@ export function SidebarConversationList({
         )
         if (moved < DRAG_THRESHOLD_PX) return
         state.started = true
+        if (!selectionGuardHeldRef.current) {
+          selectionGuardHeldRef.current = true
+          acquireDragSelectionGuard()
+        }
+        draggingRef.current = state.entry
         setDragging(state.entry)
-        // Seed the optimistic layout from the current one so the drag surface
-        // has something to render before the first target update lands.
-        setDragLayout(layoutRef.current)
+      }
+      if (dragGhostRef.current) {
+        dragGhostRef.current.style.transform = `translate3d(${event.clientX + 12}px, ${event.clientY + 8}px, 0)`
       }
       updateDragTarget(event.clientY)
       maybeAutoscroll(event.clientY)
@@ -4034,6 +4150,7 @@ export function SidebarConversationList({
         pointerId: event.pointerId,
         startX: event.clientX,
         startY: event.clientY,
+        lastX: event.clientX,
         lastY: event.clientY,
         started: false,
       }
@@ -4449,8 +4566,33 @@ export function SidebarConversationList({
           themeColor={normalizeFolderThemeColor(group.color)}
           appThemeColor={appThemeColor}
           isDragging={dragging?.kind === "group" && dragging.id === row.groupId}
+          isDropTarget={
+            dropIndicator?.kind === "group" &&
+            dropIndicator.groupId === row.groupId
+          }
           onGripPointerDown={beginGroupDrag}
         />
+      )
+    }
+    if (row.kind === "folder-ungroup") {
+      const isOver = dropIndicator?.kind === "ungroup"
+      return (
+        <div className="h-[2rem]">
+          <div
+            data-folder-ungroup-drop=""
+            data-drop-over={isOver || undefined}
+            className={cn(
+              "flex h-[1.9375rem] items-center rounded-4xl",
+              "border border-dashed px-[0.75rem] text-[0.75rem] select-none",
+              "transition-colors duration-150",
+              isOver
+                ? "border-primary/55 bg-primary/10 text-sidebar-foreground"
+                : "border-sidebar-border text-muted-foreground/80"
+            )}
+          >
+            <span className="truncate">{t("folderGroup.dropToUngroup")}</span>
+          </div>
+        </div>
       )
     }
     if (row.kind === "group-empty") {
@@ -4929,6 +5071,7 @@ export function SidebarConversationList({
     if (row.kind === "assistants") return "assistants"
     if (row.kind === "folder-group") return `foldergroup-${row.groupId}`
     if (row.kind === "group-empty") return `groupempty-${row.groupId}`
+    if (row.kind === "folder-ungroup") return "folder-ungroup"
     if (row.kind === "folder") return `folder-${row.folderId}`
     if (row.kind === "root-group") return `rootgroup-${row.folderId}`
     if (row.kind === "empty") return `empty-${row.folderId}`
@@ -5009,96 +5152,7 @@ export function SidebarConversationList({
                   "[--conv-rail-axis:0.875rem]"
                 )}
               >
-                {dragging !== null ? (
-                  // Drag surface: one fixed-height row per DROP TARGET, so any
-                  // target (even one virtualized off-screen, or inside a group
-                  // that is collapsed in the real list) is reachable and the
-                  // `pointerYToTargetIndex` row math stays a plain divide.
-                  // Worktree children never appear — they aren't independently
-                  // reorderable, and an extra row would shift every slot below
-                  // it. Non-virtualized: folder counts are small.
-                  //
-                  // Every row is rendered at depth 0 (`flat`) and nesting is
-                  // shown with an explicit padding step instead, because the
-                  // depth machinery also drives connector rails that would
-                  // dangle off the collapsed surface.
-                  <div ref={dragSurfaceRef} className="flex flex-col">
-                    {dragSlots.map((slot, index) => {
-                      if (slot.render.kind === "ungroup") {
-                        return (
-                          <div
-                            key="ungroup"
-                            className={cn(
-                              "flex h-[2rem] items-center rounded-4xl",
-                              "border border-dashed border-sidebar-border",
-                              "px-[0.75rem] text-[0.75rem] text-muted-foreground/80"
-                            )}
-                          >
-                            <span className="truncate">
-                              {t("folderGroup.dropToUngroup")}
-                            </span>
-                          </div>
-                        )
-                      }
-                      if (slot.render.kind === "group") {
-                        const groupId = slot.render.id
-                        const group = folderGroups.find((g) => g.id === groupId)
-                        // The slot array and this surface must stay
-                        // row-for-row aligned — `pointerYToTargetIndex` is a
-                        // plain divide, so a slot that renders NOTHING would
-                        // silently shift every target below it by one row.
-                        // `layout` only ever names live groups, so this is
-                        // unreachable; it holds the row rather than vanishing
-                        // so the invariant is true by construction.
-                        if (!group)
-                          return (
-                            <div key={`g-${groupId}`} className="h-[2rem]" />
-                          )
-                        return (
-                          <div key={`g-${groupId}`}>
-                            <SidebarFolderGroupHeader
-                              presentation
-                              groupId={groupId}
-                              name={group.name}
-                              runningCount={groupRunningCount(groupId)}
-                              awaitingCount={groupAwaitingCount(groupId)}
-                              uncheckedCount={groupUncheckedCount(groupId)}
-                              expanded={false}
-                              themeColor={normalizeFolderThemeColor(
-                                group.color
-                              )}
-                              appThemeColor={appThemeColor}
-                              isDragging={
-                                dragging.kind === "group" &&
-                                dragging.id === groupId
-                              }
-                            />
-                          </div>
-                        )
-                      }
-                      const { id: folderId, depth } = slot.render
-                      return (
-                        <div
-                          key={`f-${folderId}-${index}`}
-                          style={
-                            depth > 0
-                              ? { paddingLeft: CONV_RAIL_DEPTH_STEP }
-                              : undefined
-                          }
-                        >
-                          {folderHeaderElement(folderId, {
-                            dragging:
-                              dragging.kind === "folder" &&
-                              dragging.id === folderId,
-                            collapsed: true,
-                            grip: false,
-                            flat: true,
-                          })}
-                        </div>
-                      )
-                    })}
-                  </div>
-                ) : viewportEl ? (
+                {viewportEl ? (
                   <Virtualizer
                     ref={virtualizerRef}
                     scrollRef={viewportRef}
@@ -5124,6 +5178,31 @@ export function SidebarConversationList({
                   </div>
                 )}
               </ScrollArea>
+              {dragging !== null && dropIndicator?.kind === "line" && (
+                <div
+                  ref={dropLineRef}
+                  aria-hidden
+                  data-sidebar-drop-line=""
+                  data-drop-depth={dropIndicator.depth}
+                  className="pointer-events-none absolute top-0 right-0 left-0 z-20 px-1.5 [--conv-rail-axis:0.875rem]"
+                  style={{ willChange: "transform" }}
+                >
+                  <div className="relative h-[2px]">
+                    <span
+                      className="absolute top-1/2 size-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-[1.5px] border-primary bg-sidebar"
+                      style={{
+                        left: `calc(var(--conv-rail-axis) + ${dropIndicator.depth} * ${CONV_RAIL_DEPTH_STEP})`,
+                      }}
+                    />
+                    <span
+                      className="absolute inset-y-0 right-2 rounded-full bg-primary"
+                      style={{
+                        left: `calc(var(--conv-rail-axis) + ${dropIndicator.depth} * ${CONV_RAIL_DEPTH_STEP} + 3px)`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
               {/*
                 Floating sticky folder header. Rendered AFTER ScrollArea so any
                 `[data-folder-id]` lookup still resolves the real in-list header
@@ -5378,6 +5457,65 @@ export function SidebarConversationList({
           folder={linksFolder}
         />
       )}
+      {dragging !== null &&
+        typeof document !== "undefined" &&
+        (() => {
+          if (dragging.kind === "group") {
+            const group = folderGroups.find((g) => g.id === dragging.id)
+            const tint = folderTitleTintVars(
+              normalizeFolderThemeColor(group?.color)
+            )
+            return createPortal(
+              <div
+                ref={dragGhostRef}
+                aria-hidden
+                data-sidebar-drag-ghost={`group:${dragging.id}`}
+                className="pointer-events-none fixed top-0 left-0 z-50 flex max-w-56 items-center gap-2 rounded-4xl border border-border bg-popover/95 px-3 py-1 text-[0.8125rem] text-popover-foreground shadow-lg backdrop-blur-xs"
+                style={{ willChange: "transform" }}
+              >
+                <Layers className="h-[0.875rem] w-[0.875rem] shrink-0 text-muted-foreground/80" />
+                <span
+                  style={tint}
+                  className={cn(
+                    "min-w-0 truncate font-normal",
+                    tint ? "folder-title-tint" : "text-popover-foreground"
+                  )}
+                >
+                  {group?.name ?? String(dragging.id)}
+                </span>
+              </div>,
+              document.body
+            )
+          }
+          const entry = folderIndex.get(dragging.id)
+          const tint = folderTitleTintVars(folderThemeColor(dragging.id))
+          const bracketClass = tint ? "text-current" : "text-popover-foreground"
+          return createPortal(
+            <div
+              ref={dragGhostRef}
+              aria-hidden
+              data-sidebar-drag-ghost={`folder:${dragging.id}`}
+              className="pointer-events-none fixed top-0 left-0 z-50 flex max-w-56 items-center gap-2 rounded-4xl border border-border bg-popover/95 px-3 py-1 text-[0.8125rem] text-popover-foreground shadow-lg backdrop-blur-xs"
+              style={{ willChange: "transform" }}
+            >
+              <Folder className="h-[0.875rem] w-[0.875rem] shrink-0 text-muted-foreground/80" />
+              <span
+                style={tint}
+                className={cn(
+                  "min-w-0 truncate font-normal",
+                  tint ? "folder-title-tint" : "text-popover-foreground/85"
+                )}
+              >
+                <FolderAliasLabel
+                  name={entry?.name ?? String(dragging.id)}
+                  alias={entry?.alias ?? null}
+                  bracketClassName={bracketClass}
+                />
+              </span>
+            </div>,
+            document.body
+          )
+        })()}
     </div>
   )
 

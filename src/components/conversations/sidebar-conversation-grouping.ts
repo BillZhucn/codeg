@@ -1460,6 +1460,16 @@ export interface AssistantsRow {
   kind: "assistants"
 }
 
+/**
+ * Trailing drop zone shown at the bottom of the "Folders" section while a
+ * grouped folder is being dragged ("Drop here to remove from group"). Rendered
+ * as an ordinary row inside the live virtualized list so no other section or
+ * expanded folder needs to unmount or collapse during a drag.
+ */
+export interface FolderUngroupRow {
+  kind: "folder-ungroup"
+}
+
 export type SidebarRow =
   | SectionHeaderRow
   | AssistantsRow
@@ -1467,6 +1477,7 @@ export type SidebarRow =
   | GroupEmptyRow
   | FolderHeaderRow
   | RootGroupHeaderRow
+  | FolderUngroupRow
   | ConversationRow
   | EmptyHintRow
   | ChatsEmptyRow
@@ -2917,6 +2928,9 @@ export function buildRows(args: {
   /** The instant the time groups are measured from; only its local calendar
    *  day matters. Defaults to `Date.now()`. */
   currentTime?: number
+  /** When true, appends a trailing `folder-ungroup` drop row at the end of an
+   *  expanded, non-empty "Folders" section (while dragging a grouped folder). */
+  showUngroupDropZone?: boolean
 }): SidebarRow[] {
   const {
     pinned,
@@ -2951,6 +2965,7 @@ export function buildRows(args: {
     parentByConversationId = EMPTY_PARENT_BY_ID,
     sessionRetainedChildIds = EMPTY_EXPANDED,
     currentTime = Date.now(),
+    showUngroupDropZone = false,
   } = args
   const rows: SidebarRow[] = []
   const subsessionCtx: SubsessionVisibilityContext = {
@@ -3142,7 +3157,11 @@ export function buildRows(args: {
     }
     // Nothing drawn under the header: no folders open at all, or — filtered —
     // none with a match. The renderer words the hint for each.
-    if (rows.length === rowsBefore) rows.push({ kind: "folders-empty" })
+    if (rows.length === rowsBefore) {
+      rows.push({ kind: "folders-empty" })
+    } else if (showUngroupDropZone) {
+      rows.push({ kind: "folder-ungroup" })
+    }
   }
 
   const pushChats = () => {
@@ -3409,6 +3428,425 @@ export function applyReorder<T>(
   return next
 }
 
+export interface SidebarDropTarget {
+  /** Destination container: `null` = top level, `number` = folder group id. */
+  groupId: number | null
+  /** Target index passed to {@link applyLayoutMove}. */
+  index: number
+  /**
+   * True when dropping onto a group container header / empty body (rather than
+   * an inter-folder gap), so a collapsed group can open on hover/drop.
+   */
+  intoGroupHeader?: boolean
+}
+
+export type SidebarDropIndicator =
+  | {
+      kind: "line"
+      /** Vertical offset in scroll-content pixels (Virtualizer coordinate space). */
+      offsetPx: number
+      /** `0` for top-level insertion, `1` for inside-group insertion. */
+      depth: 0 | 1
+    }
+  | {
+      kind: "group"
+      groupId: number
+    }
+  | {
+      kind: "ungroup"
+    }
+
+export interface SidebarDropResolution {
+  target: SidebarDropTarget
+  /** Visual indicator to show, or `null` when dropping here is a no-op. */
+  indicator: SidebarDropIndicator | null
+}
+
+export function areSidebarDropIndicatorsEqual(
+  a: SidebarDropIndicator | null,
+  b: SidebarDropIndicator | null
+): boolean {
+  if (a === b) return true
+  if (!a || !b || a.kind !== b.kind) return false
+  if (a.kind === "line" && b.kind === "line") {
+    return a.offsetPx === b.offsetPx && a.depth === b.depth
+  }
+  if (a.kind === "group" && b.kind === "group") {
+    return a.groupId === b.groupId
+  }
+  return true
+}
+
+/**
+ * Resolve where a folder or folder group dragged over the live, non-collapsed
+ * virtualized sidebar rows would land, plus the visual indicator to draw.
+ *
+ * Measuring against the stationary `rows` via `getRowOffset` / `getRowSize`
+ * keeps every sidebar section and every expanded folder's conversations mounted
+ * in place — eliminating the layout collapse and pointer jump caused by
+ * swapping in a separate collapsed drag surface, as well as variable-height
+ * live-swap oscillation.
+ */
+export function resolveSidebarDropTarget(args: {
+  rows: readonly SidebarRow[]
+  layout: SidebarLayout
+  dragged: SidebarEntry
+  pointerOffset: number
+  getRowOffset: (rowIndex: number) => number
+  getRowSize: (rowIndex: number) => number
+}): SidebarDropResolution | null {
+  const { rows, layout, dragged, pointerOffset, getRowOffset, getRowSize } =
+    args
+  const current = locateEntry(layout, dragged)
+  if (!current) return null
+
+  const sectionIdx = rows.findIndex(
+    (r) => r.kind === "section" && r.section === "folders"
+  )
+  if (sectionIdx >= 0) {
+    const header = rows[sectionIdx]
+    if (header.kind === "section" && !header.expanded) return null
+  }
+  const startIdx = sectionIdx >= 0 ? sectionIdx + 1 : 0
+  let endIdx = rows.length
+  for (let i = startIdx; i < rows.length; i++) {
+    if (rows[i].kind === "section") {
+      endIdx = i
+      break
+    }
+  }
+  if (startIdx >= endIdx) return null
+
+  const topFolderIndex = new Map<number, number>()
+  const topGroupIndex = new Map<number, number>()
+  const memberIndexByGroup = new Map<number, Map<number, number>>()
+  layout.top.forEach((entry, topIdx) => {
+    if (entry.kind === "folder") {
+      topFolderIndex.set(entry.id, topIdx)
+      return
+    }
+    topGroupIndex.set(entry.id, topIdx)
+    const memberMap = new Map<number, number>()
+    ;(layout.membersByGroup.get(entry.id) ?? []).forEach((memberId, mIdx) => {
+      memberMap.set(memberId, mIdx)
+    })
+    memberIndexByGroup.set(entry.id, memberMap)
+  })
+
+  type VisibleMemberBlock = {
+    folderId: number
+    memberIndex: number
+    topPx: number
+    bottomPx: number
+  }
+  type VisibleTopFolderBlock = {
+    kind: "folder"
+    folderId: number
+    topIndex: number
+    topPx: number
+    bottomPx: number
+  }
+  type VisibleTopGroupBlock = {
+    kind: "group"
+    groupId: number
+    topIndex: number
+    expanded: boolean
+    headerTopPx: number
+    headerBottomPx: number
+    topPx: number
+    bottomPx: number
+    members: VisibleMemberBlock[]
+  }
+  type VisibleTopBlock = VisibleTopFolderBlock | VisibleTopGroupBlock
+
+  const topBlocks: VisibleTopBlock[] = []
+  let currentFolder: VisibleTopFolderBlock | null = null
+  let currentGroup: VisibleTopGroupBlock | null = null
+  let currentMember: VisibleMemberBlock | null = null
+  let ungroupTopPx: number | null = null
+
+  for (let i = startIdx; i < endIdx; i++) {
+    const row = rows[i]
+    if (row.kind === "folders-empty") return null
+    const rowTop = getRowOffset(i)
+    const rowBottom = rowTop + Math.max(1, getRowSize(i))
+
+    if (row.kind === "folder-ungroup") {
+      ungroupTopPx = rowTop
+      currentFolder = null
+      currentGroup = null
+      currentMember = null
+      continue
+    }
+
+    if (row.kind === "folder-group") {
+      const topIndex = topGroupIndex.get(row.groupId)
+      if (topIndex !== undefined) {
+        const block: VisibleTopGroupBlock = {
+          kind: "group",
+          groupId: row.groupId,
+          topIndex,
+          expanded: row.expanded,
+          headerTopPx: rowTop,
+          headerBottomPx: rowBottom,
+          topPx: rowTop,
+          bottomPx: rowBottom,
+          members: [],
+        }
+        topBlocks.push(block)
+        currentGroup = block
+        currentFolder = null
+        currentMember = null
+        continue
+      }
+    }
+
+    if (row.kind === "folder") {
+      const topIndex = topFolderIndex.get(row.folderId)
+      if (topIndex !== undefined) {
+        const block: VisibleTopFolderBlock = {
+          kind: "folder",
+          folderId: row.folderId,
+          topIndex,
+          topPx: rowTop,
+          bottomPx: rowBottom,
+        }
+        topBlocks.push(block)
+        currentFolder = block
+        currentGroup = null
+        currentMember = null
+        continue
+      }
+      if (currentGroup !== null) {
+        const memberIndex = memberIndexByGroup
+          .get(currentGroup.groupId)
+          ?.get(row.folderId)
+        if (memberIndex !== undefined) {
+          const member: VisibleMemberBlock = {
+            folderId: row.folderId,
+            memberIndex,
+            topPx: rowTop,
+            bottomPx: rowBottom,
+          }
+          currentGroup.members.push(member)
+          currentGroup.bottomPx = rowBottom
+          currentMember = member
+          continue
+        }
+      }
+    }
+
+    if (currentMember) currentMember.bottomPx = rowBottom
+    if (currentGroup) currentGroup.bottomPx = rowBottom
+    if (currentFolder) currentFolder.bottomPx = rowBottom
+  }
+
+  if (topBlocks.length === 0) return null
+
+  const resolveTopGap = (visGap: number): SidebarDropResolution => {
+    const clampedVis = Math.max(0, Math.min(topBlocks.length, visGap))
+    const lineOffsetPx =
+      clampedVis === 0
+        ? topBlocks[0].topPx
+        : clampedVis >= topBlocks.length
+          ? topBlocks[topBlocks.length - 1].bottomPx
+          : topBlocks[clampedVis].topPx
+    if (current.groupId === null) {
+      const draggedVis = topBlocks.findIndex((b) =>
+        dragged.kind === "group"
+          ? b.kind === "group" && b.groupId === dragged.id
+          : b.kind === "folder" && b.folderId === dragged.id
+      )
+      if (
+        draggedVis >= 0 &&
+        (clampedVis === draggedVis || clampedVis === draggedVis + 1)
+      ) {
+        return {
+          target: { groupId: null, index: current.index },
+          indicator: null,
+        }
+      }
+    }
+    const layoutGap =
+      clampedVis === 0
+        ? topBlocks[0].topIndex
+        : clampedVis >= topBlocks.length
+          ? topBlocks[topBlocks.length - 1].topIndex + 1
+          : topBlocks[clampedVis].topIndex
+    if (current.groupId === null) {
+      if (layoutGap === current.index || layoutGap === current.index + 1) {
+        return {
+          target: { groupId: null, index: current.index },
+          indicator: null,
+        }
+      }
+      return {
+        target: {
+          groupId: null,
+          index: layoutGap < current.index ? layoutGap : layoutGap - 1,
+        },
+        indicator: { kind: "line", offsetPx: lineOffsetPx, depth: 0 },
+      }
+    }
+    return {
+      target: { groupId: null, index: layoutGap },
+      indicator: { kind: "line", offsetPx: lineOffsetPx, depth: 0 },
+    }
+  }
+
+  const resolveMemberGap = (
+    groupBlock: VisibleTopGroupBlock,
+    visGap: number
+  ): SidebarDropResolution => {
+    const { members, groupId, headerBottomPx } = groupBlock
+    const clampedVis = Math.max(0, Math.min(members.length, visGap))
+    const lineOffsetPx =
+      members.length === 0
+        ? headerBottomPx
+        : clampedVis === 0
+          ? members[0].topPx
+          : clampedVis >= members.length
+            ? members[members.length - 1].bottomPx
+            : members[clampedVis].topPx
+    if (current.groupId === groupId) {
+      const draggedVis = members.findIndex((m) => m.folderId === dragged.id)
+      if (
+        draggedVis >= 0 &&
+        (clampedVis === draggedVis || clampedVis === draggedVis + 1)
+      ) {
+        return {
+          target: { groupId, index: current.index },
+          indicator: null,
+        }
+      }
+    }
+    const layoutGap =
+      members.length === 0
+        ? 0
+        : clampedVis === 0
+          ? members[0].memberIndex
+          : clampedVis >= members.length
+            ? members[members.length - 1].memberIndex + 1
+            : members[clampedVis].memberIndex
+    if (current.groupId === groupId) {
+      if (layoutGap === current.index || layoutGap === current.index + 1) {
+        return {
+          target: { groupId, index: current.index },
+          indicator: null,
+        }
+      }
+      return {
+        target: {
+          groupId,
+          index: layoutGap < current.index ? layoutGap : layoutGap - 1,
+        },
+        indicator: { kind: "line", offsetPx: lineOffsetPx, depth: 1 },
+      }
+    }
+    return {
+      target: { groupId, index: layoutGap },
+      indicator: { kind: "line", offsetPx: lineOffsetPx, depth: 1 },
+    }
+  }
+
+  if (dragged.kind === "group") {
+    for (let v = 0; v < topBlocks.length; v++) {
+      const mid = (topBlocks[v].topPx + topBlocks[v].bottomPx) / 2
+      if (pointerOffset < mid) return resolveTopGap(v)
+    }
+    return resolveTopGap(topBlocks.length)
+  }
+
+  if (ungroupTopPx !== null && pointerOffset >= ungroupTopPx) {
+    return {
+      target: { groupId: null, index: layout.top.length },
+      indicator: { kind: "ungroup" },
+    }
+  }
+
+  if (pointerOffset < topBlocks[0].topPx) {
+    return resolveTopGap(0)
+  }
+
+  let blockIdx = topBlocks.length - 1
+  for (let v = 0; v < topBlocks.length; v++) {
+    if (pointerOffset < topBlocks[v].bottomPx) {
+      blockIdx = v
+      break
+    }
+  }
+  const block = topBlocks[blockIdx]
+
+  if (block.kind === "folder") {
+    const mid = (block.topPx + block.bottomPx) / 2
+    return resolveTopGap(pointerOffset < mid ? blockIdx : blockIdx + 1)
+  }
+
+  const headerH = Math.max(1, block.headerBottomPx - block.headerTopPx)
+  const edgeBand = headerH * 0.25
+  if (pointerOffset < block.headerTopPx + edgeBand) {
+    return resolveTopGap(blockIdx)
+  }
+
+  const resolveIntoGroupHeader = (): SidebarDropResolution => {
+    const isNoop = current.groupId === block.groupId && current.index === 0
+    return {
+      target: {
+        groupId: block.groupId,
+        index: 0,
+        intoGroupHeader: true,
+      },
+      indicator: isNoop ? null : { kind: "group", groupId: block.groupId },
+    }
+  }
+
+  if (!block.expanded) {
+    if (pointerOffset >= block.headerBottomPx - edgeBand) {
+      return resolveTopGap(blockIdx + 1)
+    }
+    return resolveIntoGroupHeader()
+  }
+
+  if (block.members.length === 0) {
+    if (pointerOffset >= block.bottomPx - edgeBand) {
+      return resolveTopGap(blockIdx + 1)
+    }
+    return resolveIntoGroupHeader()
+  }
+
+  // Trailing top-level escape zone when an expanded non-empty group is the very
+  // last item in the Folders section (with no ungroup drop row below it), so an
+  // ungrouped folder can still be placed after the group at the top level.
+  if (
+    blockIdx === topBlocks.length - 1 &&
+    ungroupTopPx === null &&
+    pointerOffset >= block.bottomPx - edgeBand
+  ) {
+    return resolveTopGap(blockIdx + 1)
+  }
+
+  if (pointerOffset < block.headerBottomPx) {
+    if (current.groupId !== block.groupId) {
+      return resolveIntoGroupHeader()
+    }
+    return resolveMemberGap(block, 0)
+  }
+
+  let memberIdx = block.members.length - 1
+  for (let m = 0; m < block.members.length; m++) {
+    if (pointerOffset < block.members[m].bottomPx) {
+      memberIdx = m
+      break
+    }
+  }
+  const member = block.members[memberIdx]
+  const memberMid = (member.topPx + member.bottomPx) / 2
+  return resolveMemberGap(
+    block,
+    pointerOffset < memberMid ? memberIdx : memberIdx + 1
+  )
+}
+
 // ── Sticky folder header (floating overlay) ─────────────────────────────────
 // virtua renders every row as `position:absolute; top:<offset>` inside a
 // `contain:strict` container and unmounts off-screen rows, so CSS
@@ -3441,7 +3879,12 @@ export function buildOwnerHeaderIndex(rows: readonly SidebarRow[]): Int32Array {
   for (let i = 0; i < rows.length; i++) {
     const kind = rows[i].kind
     if (kind === "folder") current = i
-    else if (kind === "section" || kind === "folder-group") current = -1
+    else if (
+      kind === "section" ||
+      kind === "folder-group" ||
+      kind === "folder-ungroup"
+    )
+      current = -1
     out[i] = current
   }
   return out
@@ -3469,7 +3912,12 @@ export function stickyBoundaryFlatIndices(
   const indices: number[] = []
   for (let i = 0; i < rows.length; i++) {
     const kind = rows[i].kind
-    if (kind === "folder" || kind === "folder-group" || kind === "section") {
+    if (
+      kind === "folder" ||
+      kind === "folder-group" ||
+      kind === "folder-ungroup" ||
+      kind === "section"
+    ) {
       indices.push(i)
     }
   }

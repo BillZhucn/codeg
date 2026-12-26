@@ -15,6 +15,7 @@ import {
   layoutToEntries,
   locateEntry,
   reconcileLayout,
+  resolveSidebarDropTarget,
   type SidebarLayout,
 } from "./sidebar-conversation-grouping"
 
@@ -593,5 +594,229 @@ describe("buildOwnerHeaderIndex with folder groups", () => {
     expect(owners[groupRowIndex]).toBe(-1)
     // The member folder's own header takes over immediately after.
     expect(owners[groupRowIndex + 1]).toBe(groupRowIndex + 1)
+  })
+})
+
+describe("resolveSidebarDropTarget (in-place virtualized drag)", () => {
+  const ROW_H = 32
+  const rowOffset = (i: number) => i * ROW_H
+  const rowSize = () => ROW_H
+
+  const baseArgs = {
+    pinned: [],
+    pinnedExpanded: true,
+    folderExpanded: {},
+    folderTotalCounts: new Map<number, number>(),
+    foldersExpanded: true,
+    chatConversations: [],
+    chatsExpanded: true,
+  }
+
+  it("treats the dragged folder's own expanded span and adjacent boundary as a no-op, and targets between variable-height siblings", () => {
+    // Layout: F1 (3 convs → 4 rows = 128px), F2 (1 conv → 2 rows = 64px), F3 (empty → 2 rows = 64px)
+    // Row 0: section:assistants? No assistants passed → Row 0: section:folders (0..32)
+    // F1: rows 1..4 (32..160, mid=96)
+    // F2: rows 5..6 (160..224, mid=192)
+    // F3: rows 7..8 (224..288, mid=256)
+    const layout = buildSidebarLayout({
+      folders: [
+        folder(1, { sort_order: 1 }),
+        folder(2, { sort_order: 2 }),
+        folder(3, { sort_order: 3 }),
+      ],
+      groups: [],
+    })
+    const rows = buildRows({
+      ...baseArgs,
+      orderedFolderIds: [1, 2, 3],
+      byFolder: new Map([
+        [1, [conv(11, 1), conv(12, 1), conv(13, 1)]],
+        [2, [conv(21, 2)]],
+      ]),
+      layout,
+    })
+
+    // Inside F1's own expanded conversations (y=120) → no-op
+    expect(
+      resolveSidebarDropTarget({
+        rows,
+        layout,
+        dragged: { kind: "folder", id: 1 },
+        pointerOffset: 120,
+        getRowOffset: rowOffset,
+        getRowSize: rowSize,
+      })?.indicator
+    ).toBeNull()
+
+    // Upper half of F2 (y=170 < 192) is right after F1 → also no-op
+    expect(
+      resolveSidebarDropTarget({
+        rows,
+        layout,
+        dragged: { kind: "folder", id: 1 },
+        pointerOffset: 170,
+        getRowOffset: rowOffset,
+        getRowSize: rowSize,
+      })?.indicator
+    ).toBeNull()
+
+    // Lower half of F2 (y=205 >= 192) → between F2 and F3 (line at y=224, depth 0)
+    const midMove = resolveSidebarDropTarget({
+      rows,
+      layout,
+      dragged: { kind: "folder", id: 1 },
+      pointerOffset: 205,
+      getRowOffset: rowOffset,
+      getRowSize: rowSize,
+    })
+    expect(midMove).toEqual({
+      target: { groupId: null, index: 1 },
+      indicator: { kind: "line", offsetPx: 224, depth: 0 },
+    })
+    expect(
+      topOf(
+        applyLayoutMove(
+          layout,
+          { kind: "folder", id: 1 },
+          midMove!.target.groupId,
+          midMove!.target.index
+        )
+      )
+    ).toEqual(["folder:2", "folder:1", "folder:3"])
+  })
+
+  it("supports reordering inside an expanded group, dropping above/between/after groups, and ungrouping", () => {
+    // top: [group:7, group:8]; group 7: [5 (1 conv), 6 (1 conv)]; group 8: collapsed ([9])
+    const layout = buildSidebarLayout({
+      folders: [
+        folder(5, { sort_order: 1, group_id: 7 }),
+        folder(6, { sort_order: 2, group_id: 7 }),
+        folder(9, { sort_order: 1, group_id: 8 }),
+      ],
+      groups: [group(7, 1), group(8, 2)],
+    })
+    const rows = buildRows({
+      ...baseArgs,
+      orderedFolderIds: [5, 6, 9],
+      byFolder: new Map([
+        [5, [conv(51, 5)]],
+        [6, [conv(61, 6)]],
+        [9, [conv(91, 9)]],
+      ]),
+      layout,
+      groupExpanded: { 7: true, 8: false },
+      showUngroupDropZone: true,
+    })
+    // Rows:
+    // 0 (0..32): section:folders
+    // 1 (32..64): folder-group:7
+    // 2..3 (64..128): folder:5 + conv:51 (mid=96)
+    // 4..5 (128..192): folder:6 + conv:61 (mid=160)
+    // 6 (192..224): folder-group:8 (collapsed)
+    // 7 (224..256): folder-ungroup
+
+    // 1) Drag member 6 up onto member 5's header (y=70 < 96) → depth-1 line at 64, [6, 5]
+    const reorderInGroup = resolveSidebarDropTarget({
+      rows,
+      layout,
+      dragged: { kind: "folder", id: 6 },
+      pointerOffset: 70,
+      getRowOffset: rowOffset,
+      getRowSize: rowSize,
+    })
+    expect(reorderInGroup).toEqual({
+      target: { groupId: 7, index: 0 },
+      indicator: { kind: "line", offsetPx: 64, depth: 1 },
+    })
+
+    // 2) Drag member 6 to the top 25% of group 7's header (y=35 < 40) → top-level before group 7
+    const aboveFirstGroup = resolveSidebarDropTarget({
+      rows,
+      layout,
+      dragged: { kind: "folder", id: 6 },
+      pointerOffset: 35,
+      getRowOffset: rowOffset,
+      getRowSize: rowSize,
+    })
+    expect(aboveFirstGroup).toEqual({
+      target: { groupId: null, index: 0 },
+      indicator: { kind: "line", offsetPx: 32, depth: 0 },
+    })
+
+    // 3) Drag member 6 to top 25% of collapsed group 8 (y=195 < 200) → top-level between group 7 & 8
+    const betweenGroups = resolveSidebarDropTarget({
+      rows,
+      layout,
+      dragged: { kind: "folder", id: 6 },
+      pointerOffset: 195,
+      getRowOffset: rowOffset,
+      getRowSize: rowSize,
+    })
+    expect(betweenGroups).toEqual({
+      target: { groupId: null, index: 1 },
+      indicator: { kind: "line", offsetPx: 192, depth: 0 },
+    })
+
+    // 4) Drag member 6 onto middle 50% of collapsed group 8 (y=208) → into group 8 header
+    const intoCollapsedGroup = resolveSidebarDropTarget({
+      rows,
+      layout,
+      dragged: { kind: "folder", id: 6 },
+      pointerOffset: 208,
+      getRowOffset: rowOffset,
+      getRowSize: rowSize,
+    })
+    expect(intoCollapsedGroup).toEqual({
+      target: { groupId: 8, index: 0, intoGroupHeader: true },
+      indicator: { kind: "group", groupId: 8 },
+    })
+
+    // 5) Drag member 6 onto the trailing ungroup drop zone (y=235 >= 224) → ungroup at end of top
+    const ontoUngroup = resolveSidebarDropTarget({
+      rows,
+      layout,
+      dragged: { kind: "folder", id: 6 },
+      pointerOffset: 235,
+      getRowOffset: rowOffset,
+      getRowSize: rowSize,
+    })
+    expect(ontoUngroup).toEqual({
+      target: { groupId: null, index: 2 },
+      indicator: { kind: "ungroup" },
+    })
+  })
+
+  it("reorders whole groups across expanded folders without collapsing them", () => {
+    const layout = buildSidebarLayout({
+      folders: [
+        folder(1, { sort_order: 1 }),
+        folder(5, { sort_order: 1, group_id: 7 }),
+      ],
+      groups: [group(7, 2)],
+    })
+    const rows = buildRows({
+      ...baseArgs,
+      orderedFolderIds: [1, 5],
+      byFolder: new Map([
+        [1, [conv(11, 1), conv(12, 1)]],
+        [5, [conv(51, 5)]],
+      ]),
+      layout,
+    })
+    // Row 0 (0..32): section:folders
+    // Rows 1..3 (32..128, mid=80): folder:1 + 2 convs
+    // Rows 4..6 (128..224, mid=176): group:7 + folder:5 + conv:51
+    const moveGroupUp = resolveSidebarDropTarget({
+      rows,
+      layout,
+      dragged: { kind: "group", id: 7 },
+      pointerOffset: 50,
+      getRowOffset: rowOffset,
+      getRowSize: rowSize,
+    })
+    expect(moveGroupUp).toEqual({
+      target: { groupId: null, index: 0 },
+      indicator: { kind: "line", offsetPx: 32, depth: 0 },
+    })
   })
 })
