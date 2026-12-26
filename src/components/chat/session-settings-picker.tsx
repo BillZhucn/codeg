@@ -183,7 +183,7 @@ function useSummaryFit(
         overheadRef,
         trigger.offsetWidth - summary.offsetWidth
       )
-      let room = slot.clientWidth
+      let room = slot.clientWidth || slot.offsetWidth
       if (text) {
         const rem =
           parseFloat(getComputedStyle(document.documentElement).fontSize) || 16
@@ -296,7 +296,7 @@ export function SessionSettingsPicker({
     return fit ? (
       <div
         data-slot="settings-slot"
-        className={cn("flex min-w-0 flex-col items-end", slotClassName)}
+        className={cn("flex min-w-0 flex-col items-start", slotClassName)}
         style={slotStyle}
       >
         {placeholder}
@@ -572,9 +572,9 @@ function SettingsChip({
       <PopoverContent
         ref={contentRef}
         side="top"
-        // In the composer the chip's end stays put, next to send, while its
+        // In the composer the chip's start stays put, next to "+", while its
         // width follows the values: aligned there, so does the panel.
-        align={fit ? "end" : "start"}
+        align="start"
         collisionPadding={8}
         aria-label={t("agentSettings")}
         tabIndex={-1}
@@ -756,7 +756,10 @@ function SettingsChip({
     <div
       ref={slotRef}
       data-slot="settings-slot"
-      className={cn("relative flex min-w-0 flex-col items-end", slotClassName)}
+      className={cn(
+        "relative flex min-w-0 flex-col items-start",
+        slotClassName
+      )}
       style={
         fitting?.maxWidth != null
           ? { ...slotStyle, maxWidth: fitting.maxWidth }

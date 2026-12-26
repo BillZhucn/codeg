@@ -385,6 +385,28 @@ describe("SessionSettingsPicker — the chip", () => {
     expect(value("High")).toHaveClass("opacity-75")
     expect(value("Opus 5.5")).not.toHaveClass("opacity-75")
   })
+
+  it("aligns the fitted slot to the start edge for the composer toolbar", () => {
+    const { container } = render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SessionSettingsPicker
+          agentType="claude_code"
+          settings={buildSessionSettings({
+            configOptions: CLAUDE,
+            modes: [],
+            currentModeId: null,
+            modeTitle: MSGS.modeLabel,
+          })}
+          loadingLabel={null}
+          onChange={vi.fn()}
+          fit
+        />
+      </NextIntlClientProvider>
+    )
+    const slot = container.querySelector('[data-slot="settings-slot"]')
+    expect(slot).toHaveClass("items-start")
+    expect(slot).not.toHaveClass("items-end")
+  })
 })
 
 describe("SessionSettingsPicker — the popover", () => {
