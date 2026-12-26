@@ -173,7 +173,7 @@
 - **草稿归属与引用**：`src/lib/message-input-draft.ts`、`src/components/chat/composer/{legacy-draft-recovery.tsx,add-to-draft.ts}`、`src/components/chat/message-input.tsx`。桌面区分本机和远端连接及地址。升级前的旧草稿没有来源信息，在对应会话的空输入框确认后才取回，写入新位置成功后再清旧键。共用来源的嵌入式中继页面只保留内存草稿，关闭前请先保存。原生手机使用每台电脑独立的回环来源。
 - **更新失败恢复**：`src-tauri/windows/installer-hooks.nsh` 与 `src-tauri/src/update/install.rs`。Windows x64 安装包先保留旧语音目录，失败或取消时恢复。服务器升级用同目录待提交备份，覆盖连续升级失败后再回滚。复测需包含旧版本 A、当前版本 B 和失败的版本 C。
 - **账号开关**：`src-tauri/src/srn/mod.rs`、`src-tauri/src/commands/srn.rs`、`src-tauri/src/web/handlers/srn_account.rs`。个人版在命令和 Web 处理层拒绝实例账号登录及在线检查，保留取消和退出。
-- **隔离索引勾选提交（防未选暂存误提）**：`src-tauri/crates/codeg-core/src/git_repo.rs`（`ScratchIndex`、`prepare_selective_commit_index`、`sync_real_index_after_selective_commit`）、`src-tauri/crates/codeg-core/src/commands/folders.rs`（`git_commit_core`）、`src-tauri/crates/codeg-work/src/commit_message/scope.rs`、`src-tauri/crates/codeg-work/src/work_task/git.rs`、`src/components/layout/commit-dialog.tsx`。勾选提交与提交信息生成共用基于 `HEAD` 的隔离 `GIT_INDEX_FILE`，仅提交所选路径并在提交成功后按路径同步真实 `.git/index`，保持未勾选文件的既有暂存与部分暂存状态不变，钩子拒绝时不污染真实暂存区。
+- **隔离索引勾选提交（防未选暂存误提）**：`src-tauri/crates/codeg-core/src/git_repo.rs`（`ScratchIndex`、`prepare_selective_commit_index`、`verify_selective_commit_baseline`、`execute_selective_commit_plan`、`sync_real_index_after_selective_commit`）、`src-tauri/crates/codeg-core/src/commands/folders.rs`（`git_commit_core`）、`src-tauri/crates/codeg-work/src/commit_message/scope.rs`、`src-tauri/crates/codeg-work/src/work_task/git.rs`、`src/components/layout/commit-dialog.tsx`。勾选提交与提交信息生成共用绑定精确 `HEAD` 基线 OID 的隔离 `GIT_INDEX_FILE`，提交前后双重校验 `HEAD` 基线/父提交（中途遇外部并发提交时 CAS 回退拒绝以防覆盖外部未选改动），成功后仅按实际提交路径同步真实 `.git/index`，完整保护未选文件的暂存与部分暂存状态。
 
 ## 9. 上游同步防回归与去重检查清单
 

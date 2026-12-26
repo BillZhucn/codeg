@@ -20,7 +20,10 @@ use std::{
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, LazyLock, Mutex,
+    },
 };
 
 use crate::{app_error::AppCommandError, commands::folders::git_command_error};
@@ -300,13 +303,41 @@ impl ScratchIndex {
 
 /// Isolated commit index prepared for an explicit selection of `files`, leaving
 /// unselected staged / partially-staged entries in the real `.git/index` out of
-/// the commit and untouched on disk.
+/// the commit and untouched on disk, and pinning the exact `HEAD` baseline so a
+/// concurrent commit cannot have its unselected changes silently reverted.
 pub struct SelectiveCommitIndex {
     pub scratch: ScratchIndex,
     pub repo_root: String,
+    pub git_dir_path: PathBuf,
     pub has_head: bool,
+    pub head_symref: Option<String>,
+    pub head_oid: Option<String>,
     pub merge_in_progress: bool,
+    pub merge_head_oid: Option<String>,
     pub selected_repo_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeadBaseline {
+    symref: Option<String>,
+    oid: Option<String>,
+    merge_in_progress: bool,
+    merge_head_oid: Option<String>,
+}
+
+static REPO_COMMIT_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Per-worktree/repository async mutex serializing in-process `git_commit_core`
+/// calls targeting the same git directory.
+pub fn per_repo_commit_mutex(git_dir_path: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    let key = fs::canonicalize(git_dir_path).unwrap_or_else(|_| git_dir_path.to_path_buf());
+    let mut map = REPO_COMMIT_LOCKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.entry(key)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
 }
 
 struct RealIndexFacts {
@@ -352,6 +383,36 @@ async fn repo_root_and_prefix(path: &str) -> Result<(String, String), AppCommand
 async fn run_git_stdout_ok(path: &str, args: &[&str]) -> Option<Vec<u8>> {
     let out = run_git_raw(path, args).await.ok()?;
     out.status.success().then_some(out.stdout)
+}
+
+async fn run_git_trimmed_line_ok(path: &str, args: &[&str]) -> Option<String> {
+    let stdout = run_git_stdout_ok(path, args).await?;
+    let trimmed = String::from_utf8_lossy(&stdout)
+        .trim_end_matches(['\r', '\n'])
+        .to_string();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+async fn read_head_baseline(repo_root: &str, git_dir_path: &Path) -> HeadBaseline {
+    let symref = run_git_trimmed_line_ok(repo_root, &["symbolic-ref", "-q", "HEAD"]).await;
+    let oid =
+        run_git_trimmed_line_ok(repo_root, &["rev-parse", "-q", "--verify", "HEAD^{commit}"]).await;
+    let merge_in_progress = git_dir_path.join("MERGE_HEAD").exists();
+    let merge_head_oid = if merge_in_progress {
+        run_git_trimmed_line_ok(
+            repo_root,
+            &["rev-parse", "-q", "--verify", "MERGE_HEAD^{commit}"],
+        )
+        .await
+    } else {
+        None
+    };
+    HeadBaseline {
+        symref,
+        oid,
+        merge_in_progress,
+        merge_head_oid,
+    }
 }
 
 async fn read_real_index_facts(
@@ -503,11 +564,9 @@ pub async fn prepare_selective_commit_index(
 ) -> Result<SelectiveCommitIndex, AppCommandError> {
     let git_dir_path = git_dir(path).await?;
     let (repo_root, prefix) = repo_root_and_prefix(path).await?;
-    let has_head = run_git_raw(&repo_root, &["rev-parse", "-q", "--verify", "HEAD^{commit}"])
-        .await?
-        .status
-        .success();
-    let merge_in_progress = git_dir_path.join("MERGE_HEAD").exists();
+    let baseline = read_head_baseline(&repo_root, &git_dir_path).await;
+    let has_head = baseline.oid.is_some();
+    let merge_in_progress = baseline.merge_in_progress;
     let facts = read_real_index_facts(&repo_root, &git_dir_path, has_head, merge_in_progress).await;
 
     let new_to_old: HashMap<&str, &str> = facts
@@ -611,11 +670,11 @@ pub async fn prepare_selective_commit_index(
     }
 
     let scratch = if merge_in_progress {
-        ScratchIndex::copy_of(&repo_root, has_head.then_some("HEAD")).await?
+        ScratchIndex::copy_of(&repo_root, baseline.oid.as_deref()).await?
     } else {
         let s = ScratchIndex::empty_in(&git_dir_path);
-        if has_head {
-            let out = run_git_with_index(&repo_root, &s.path, &["read-tree", "HEAD"]).await?;
+        if let Some(ref head_sha) = baseline.oid {
+            let out = run_git_with_index(&repo_root, &s.path, &["read-tree", head_sha]).await?;
             if !out.status.success() {
                 return Err(git_command_error("read-tree", &out.stderr));
             }
@@ -670,19 +729,179 @@ pub async fn prepare_selective_commit_index(
     Ok(SelectiveCommitIndex {
         scratch,
         repo_root,
+        git_dir_path,
         has_head,
+        head_symref: baseline.symref,
+        head_oid: baseline.oid,
         merge_in_progress,
+        merge_head_oid: baseline.merge_head_oid,
         selected_repo_paths: selected_set.into_iter().collect(),
     })
 }
 
-/// After a commit against [`SelectiveCommitIndex::scratch`] lands on `HEAD`,
-/// bring ONLY the committed paths in the repository's real `.git/index` in sync
-/// with the new `HEAD` so unselected staged / partially-staged entries remain
-/// untouched.
-pub async fn sync_real_index_after_selective_commit(plan: &SelectiveCommitIndex) {
+/// Verify that `HEAD` (symbolic target, commit OID, and merge state) still
+/// matches the exact baseline [`SelectiveCommitIndex`] was seeded from.
+pub async fn verify_selective_commit_baseline(
+    plan: &SelectiveCommitIndex,
+) -> Result<(), AppCommandError> {
+    let now = read_head_baseline(&plan.repo_root, &plan.git_dir_path).await;
+    if now.symref != plan.head_symref
+        || now.oid != plan.head_oid
+        || now.merge_in_progress != plan.merge_in_progress
+        || now.merge_head_oid != plan.merge_head_oid
+    {
+        return Err(AppCommandError::external_command(
+            "git commit aborted",
+            "Repository HEAD changed concurrently while preparing selective commit; please retry",
+        ));
+    }
+    Ok(())
+}
+
+/// Execute `git commit` against [`SelectiveCommitIndex::scratch`] with pre- and
+/// post-commit baseline guards, atomically rolling back via CAS `update-ref` if
+/// another process advanced `HEAD` while hooks were running, and synchronizing
+/// ONLY the committed paths into the real `.git/index` upon success.
+pub async fn execute_selective_commit_plan(
+    plan: &SelectiveCommitIndex,
+    run_path: &str,
+    message: &str,
+    author_override: Option<&(String, String)>,
+) -> Result<String, AppCommandError> {
+    verify_selective_commit_baseline(plan).await?;
+
+    let mut commit_cmd = crate::process::tokio_command("git");
+    commit_cmd.args(["-c", "core.splitIndex=false"]);
+    if let Some((name, email)) = author_override {
+        commit_cmd.args([
+            "-c",
+            &format!("user.name={name}"),
+            "-c",
+            &format!("user.email={email}"),
+        ]);
+    }
+    commit_cmd
+        .args(["commit", "-m", message])
+        .current_dir(run_path)
+        .env("GIT_INDEX_FILE", &plan.scratch.path);
+
+    let commit_output = commit_cmd.output().await.map_err(AppCommandError::io)?;
+    if !commit_output.status.success() {
+        return Err(git_command_error("commit", &commit_output.stderr));
+    }
+
+    // Verify that `git commit` actually parented onto `plan.head_oid` on the
+    // expected ref (catching an external commit that landed mid-hook).
+    let after_symref =
+        run_git_trimmed_line_ok(&plan.repo_root, &["symbolic-ref", "-q", "HEAD"]).await;
+    let actual_ref = after_symref.as_deref().unwrap_or("HEAD");
+    let Some(landed_oid) = run_git_trimmed_line_ok(
+        &plan.repo_root,
+        &[
+            "rev-parse",
+            "-q",
+            "--verify",
+            &format!("{actual_ref}^{{commit}}"),
+        ],
+    )
+    .await
+    else {
+        return Err(AppCommandError::external_command(
+            "git commit failed",
+            "Failed to resolve newly created commit SHA",
+        ));
+    };
+
+    let first_parent = run_git_trimmed_line_ok(
+        &plan.repo_root,
+        &["rev-parse", "-q", "--verify", &format!("{landed_oid}^1")],
+    )
+    .await;
+    let second_parent = if plan.merge_in_progress {
+        run_git_trimmed_line_ok(
+            &plan.repo_root,
+            &["rev-parse", "-q", "--verify", &format!("{landed_oid}^2")],
+        )
+        .await
+    } else {
+        None
+    };
+
+    let raced = after_symref != plan.head_symref
+        || first_parent != plan.head_oid
+        || (plan.merge_in_progress && second_parent != plan.merge_head_oid);
+    if raced {
+        let rollback_reason = "codeg: roll back selective commit after concurrent HEAD change";
+        let rollback_res = match first_parent.as_deref() {
+            Some(parent_sha) => {
+                run_git_raw(
+                    &plan.repo_root,
+                    &[
+                        "update-ref",
+                        "-m",
+                        rollback_reason,
+                        actual_ref,
+                        parent_sha,
+                        &landed_oid,
+                    ],
+                )
+                .await
+            }
+            None => {
+                run_git_raw(
+                    &plan.repo_root,
+                    &[
+                        "update-ref",
+                        "-m",
+                        rollback_reason,
+                        "-d",
+                        actual_ref,
+                        &landed_oid,
+                    ],
+                )
+                .await
+            }
+        };
+        match rollback_res {
+            Ok(out) if !out.status.success() => {
+                tracing::warn!(
+                    target: "codeg_lib::git_repo",
+                    "[git_repo] CAS rollback after concurrent HEAD race failed in {}: {}",
+                    plan.repo_root,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            _ => {}
+        }
+        return Err(AppCommandError::external_command(
+            "git commit aborted",
+            "Repository HEAD changed concurrently during commit; rolled back to preserve intervening changes",
+        ));
+    }
+
+    sync_real_index_after_selective_commit(plan, &landed_oid).await;
+    Ok(landed_oid)
+}
+
+/// After a verified commit `landed_oid` against [`SelectiveCommitIndex::scratch`]
+/// lands on top of `plan.head_oid`, bring ONLY the committed paths in the
+/// repository's real `.git/index` in sync with `landed_oid` so unselected
+/// staged / partially-staged entries remain untouched.
+pub async fn sync_real_index_after_selective_commit(
+    plan: &SelectiveCommitIndex,
+    landed_oid: &str,
+) {
+    let current_head = run_git_trimmed_line_ok(
+        &plan.repo_root,
+        &["rev-parse", "-q", "--verify", "HEAD^{commit}"],
+    )
+    .await;
+    if current_head.as_deref() != Some(landed_oid) {
+        return;
+    }
+
     if plan.merge_in_progress {
-        match run_git_raw(&plan.repo_root, &["reset", "-q", "HEAD"]).await {
+        match run_git_raw(&plan.repo_root, &["reset", "-q", landed_oid]).await {
             Ok(out) if !out.status.success() => {
                 tracing::warn!(
                     target: "codeg_lib::git_repo",
@@ -699,32 +918,32 @@ pub async fn sync_real_index_after_selective_commit(plan: &SelectiveCommitIndex)
     }
 
     let mut sync_paths: BTreeSet<String> = plan.selected_repo_paths.iter().cloned().collect();
-    let diff_args: &[&str] = if plan.has_head {
-        &[
-            "-c",
-            "core.quotePath=false",
-            "diff-tree",
-            "--no-commit-id",
-            "--name-only",
-            "-r",
-            "-z",
-            "HEAD~1",
-            "HEAD",
-        ]
-    } else {
-        &[
-            "-c",
-            "core.quotePath=false",
-            "diff-tree",
-            "--no-commit-id",
-            "--name-only",
-            "-r",
-            "--root",
-            "-z",
-            "HEAD",
-        ]
+    let diff_args: Vec<String> = match plan.head_oid.as_deref() {
+        Some(base_oid) => vec![
+            "-c".to_string(),
+            "core.quotePath=false".to_string(),
+            "diff-tree".to_string(),
+            "--no-commit-id".to_string(),
+            "--name-only".to_string(),
+            "-r".to_string(),
+            "-z".to_string(),
+            base_oid.to_string(),
+            landed_oid.to_string(),
+        ],
+        None => vec![
+            "-c".to_string(),
+            "core.quotePath=false".to_string(),
+            "diff-tree".to_string(),
+            "--no-commit-id".to_string(),
+            "--name-only".to_string(),
+            "-r".to_string(),
+            "--root".to_string(),
+            "-z".to_string(),
+            landed_oid.to_string(),
+        ],
     };
-    if let Some(stdout) = run_git_stdout_ok(&plan.repo_root, diff_args).await {
+    let diff_arg_refs: Vec<&str> = diff_args.iter().map(String::as_str).collect();
+    if let Some(stdout) = run_git_stdout_ok(&plan.repo_root, &diff_arg_refs).await {
         for p in String::from_utf8_lossy(&stdout)
             .split('\0')
             .filter(|s| !s.is_empty())
@@ -738,7 +957,7 @@ pub async fn sync_real_index_after_selective_commit(plan: &SelectiveCommitIndex)
         let mut args = vec![
             "reset".to_string(),
             "-q".to_string(),
-            "HEAD".to_string(),
+            landed_oid.to_string(),
             "--".to_string(),
         ];
         args.extend(chunk.iter().map(|p| top_literal_pathspec(p)));

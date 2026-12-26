@@ -3099,38 +3099,38 @@ pub async fn git_commit_core(
     message: &str,
     files: &[String],
 ) -> Result<GitCommitResult, AppCommandError> {
-    let prepared = crate::git_repo::prepare_selective_commit_index(path, files).await?;
+    let git_dir_path = crate::git_repo::git_dir(path).await?;
+    let commit_mutex = crate::git_repo::per_repo_commit_mutex(&git_dir_path);
+    let _commit_guard = commit_mutex.lock().await;
 
-    // Resolve commit author from matching account (e.g. GitHub username)
+    // Resolve commit author before snapshotting `HEAD` into the scratch index
+    // so the database lookup does not widen the baseline window.
     let author_override = crate::git_credential::resolve_commit_author(path, conn).await;
 
-    // Commit against the isolated scratch index so unselected staged or
-    // partially-staged entries in the real `.git/index` neither leak into the
-    // commit nor get dirtied when a hook refuses.
-    let mut commit_cmd = crate::process::tokio_command("git");
-    commit_cmd.args(["-c", "core.splitIndex=false"]);
-    if let Some((ref name, ref email)) = author_override {
-        commit_cmd.args([
-            "-c",
-            &format!("user.name={name}"),
-            "-c",
-            &format!("user.email={email}"),
-        ]);
-    }
-    commit_cmd
-        .args(["commit", "-m", message])
-        .current_dir(path)
-        .env("GIT_INDEX_FILE", &prepared.scratch.path);
-
-    let commit_output = commit_cmd.output().await.map_err(AppCommandError::io)?;
-
-    if !commit_output.status.success() {
-        return Err(git_command_error("commit", &commit_output.stderr));
+    let mut prepared = crate::git_repo::prepare_selective_commit_index(path, files).await?;
+    if crate::git_repo::verify_selective_commit_baseline(&prepared)
+        .await
+        .is_err()
+    {
+        let rebuilt = crate::git_repo::prepare_selective_commit_index(path, files).await?;
+        if rebuilt.head_symref != prepared.head_symref {
+            return Err(AppCommandError::external_command(
+                "git commit aborted",
+                "Active Git branch changed concurrently while preparing selective commit; please retry",
+            ));
+        }
+        prepared = rebuilt;
     }
 
-    crate::git_repo::sync_real_index_after_selective_commit(&prepared).await;
+    let landed_oid = crate::git_repo::execute_selective_commit_plan(
+        &prepared,
+        path,
+        message,
+        author_override.as_ref(),
+    )
+    .await?;
 
-    let committed_files = count_files_in_commit(path, "HEAD")
+    let committed_files = count_files_in_commit(path, &landed_oid)
         .await
         .unwrap_or(files.len());
 
@@ -7598,6 +7598,116 @@ mod tests {
             git_capture(root, &["diff", "--cached", "--name-only"]),
             "unselected_staged.txt"
         );
+    }
+
+    /// If another process commits `b.txt` after a selective commit plan for
+    /// `a.txt` was prepared (or mid-flight while `pre-commit` runs), executing
+    /// the stale plan must abort rather than parenting the stale tree onto the
+    /// new `HEAD` and silently reverting `b.txt`.
+    #[tokio::test]
+    async fn selective_commit_guards_against_concurrent_head_changes_before_and_during_commit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let path = root.to_str().unwrap();
+        git_run(root, &["init", "-q", "-b", "main"]);
+        git_run(root, &["config", "core.autocrlf", "false"]);
+        git_run(root, &["config", "user.name", "t"]);
+        git_run(root, &["config", "user.email", "t@example.com"]);
+        git_run(root, &["config", "commit.gpgsign", "false"]);
+
+        std::fs::write(root.join("a.txt"), "a1\n").unwrap();
+        std::fs::write(root.join("b.txt"), "b1\n").unwrap();
+        git_run(root, &["add", "-A"]);
+        git_run(root, &["commit", "-q", "-m", "base"]);
+
+        // 1. Prepare a selective plan for `a.txt` at `base`, then advance `HEAD`
+        // externally by committing `b.txt = b2`.
+        std::fs::write(root.join("a.txt"), "a2\n").unwrap();
+        let stale_plan =
+            crate::git_repo::prepare_selective_commit_index(path, &["a.txt".to_string()])
+                .await
+                .expect("prepare plan");
+
+        std::fs::write(root.join("b.txt"), "b2\n").unwrap();
+        git_run(root, &["add", "b.txt"]);
+        git_run(root, &["commit", "-q", "-m", "external b2"]);
+        let b2_head = git_capture(root, &["rev-parse", "HEAD"]);
+
+        let stale_err = crate::git_repo::execute_selective_commit_plan(
+            &stale_plan,
+            path,
+            "feat: stale a",
+            None,
+        )
+        .await
+        .expect_err("stale baseline must be rejected");
+        assert!(
+            stale_err
+                .detail
+                .as_deref()
+                .unwrap_or(&stale_err.message)
+                .contains("HEAD changed concurrently"),
+            "{stale_err:?}"
+        );
+        assert_eq!(git_capture(root, &["rev-parse", "HEAD"]), b2_head);
+        assert_eq!(git_capture(root, &["show", "HEAD:b.txt"]), "b2");
+
+        // 2. Simulate an external commit landing *during* `pre-commit` hook
+        // execution: `git_commit_core` must detect the parent mismatch, CAS-roll
+        // `HEAD` back to the intervening commit `b3`, and preserve `b3`.
+        let hooks = root.join(".race-hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-commit");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\nunset GIT_INDEX_FILE\nprintf 'b3\\n' > b.txt\ngit add b.txt\ngit commit --no-verify -q -m 'concurrent b3'\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        git_run(root, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+
+        let db = fresh_in_memory_db().await;
+        let race_err = git_commit_core(
+            &EventEmitter::Noop,
+            None,
+            &db.conn,
+            path,
+            "feat: raced a2",
+            &["a.txt".to_string()],
+        )
+        .await
+        .expect_err("mid-hook concurrent commit must abort");
+        assert!(
+            race_err
+                .detail
+                .as_deref()
+                .unwrap_or(&race_err.message)
+                .contains("HEAD"),
+            "{race_err:?}"
+        );
+        assert_eq!(git_capture(root, &["show", "HEAD:b.txt"]), "b3");
+        assert_eq!(git_capture(root, &["show", "HEAD:a.txt"]), "a1");
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "a2\n");
+
+        // Remove the racing hook and retry: `a.txt = a2` now lands cleanly on
+        // top of `b3` without reverting `b.txt`.
+        std::fs::remove_file(&hook).unwrap();
+        git_commit_core(
+            &EventEmitter::Noop,
+            None,
+            &db.conn,
+            path,
+            "feat: retry a2",
+            &["a.txt".to_string()],
+        )
+        .await
+        .expect("retry succeeds cleanly on new baseline");
+        assert_eq!(git_capture(root, &["show", "HEAD:a.txt"]), "a2");
+        assert_eq!(git_capture(root, &["show", "HEAD:b.txt"]), "b3");
     }
 
     /// Below the repository root, what goes back is what the add actually
