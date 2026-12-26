@@ -208,6 +208,58 @@ describe("useMobileNavigator", () => {
     drawer.unmount()
   })
 
+  it("defers a push issued while an unwind history.go is in flight so neither the push nor the base replace is lost", async () => {
+    const { result } = renderHook(useMobileNavigator, { wrapper })
+    act(() => result.current.push({ v: "new", folderId: 3, chat: false }))
+    const drawer = renderHook(
+      ({ open }: { open: boolean }) => useHistoryBackDismiss(open, () => {}),
+      { initialProps: { open: true } }
+    )
+    drawer.rerender({ open: false })
+    act(() => result.current.replace({ v: "conv", id: 9 }))
+
+    // Advance one `setTimeout(..., 0)` tick so `scheduleUnwind` has called
+    // `window.history.go(-1)`, while jsdom's second tick has not yet fired
+    // `popstate`.
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 0))
+    })
+    act(() => result.current.push({ v: "conv", id: 10 }))
+
+    // Let the in-flight unwind land, rewrite the base entry to `id=9`, and
+    // apply the deferred push of `id=10`.
+    await settleHistory()
+    expect(address()).toBe("/mobile?tab=conversations&v=conv&id=10")
+
+    // First back lands on `id=9` (never `v=new`); second back lands on root.
+    await browserBack()
+    expect(address()).toBe("/mobile?tab=conversations&v=conv&id=9")
+    await browserBack()
+    expect(address()).toBe("/mobile?tab=conversations")
+    drawer.unmount()
+  })
+
+  it("preserves the pending base replace when a push arrives before the unwind timer fires", async () => {
+    const { result } = renderHook(useMobileNavigator, { wrapper })
+    act(() => result.current.push({ v: "new", folderId: 3, chat: false }))
+    const drawer = renderHook(
+      ({ open }: { open: boolean }) => useHistoryBackDismiss(open, () => {}),
+      { initialProps: { open: true } }
+    )
+    drawer.rerender({ open: false })
+    act(() => {
+      result.current.replace({ v: "conv", id: 9 })
+      result.current.push({ v: "conv", id: 10 })
+    })
+    expect(address()).toBe("/mobile?tab=conversations&v=conv&id=10")
+
+    await browserBack()
+    expect(address()).toBe("/mobile?tab=conversations&v=conv&id=9")
+    await browserBack()
+    expect(address()).toBe("/mobile?tab=conversations")
+    drawer.unmount()
+  })
+
   it("rewrites the base entry when a draft binds while a drawer is still open", async () => {
     const { result } = renderHook(useMobileNavigator, { wrapper })
     act(() => result.current.push({ v: "new", folderId: 3, chat: false }))
