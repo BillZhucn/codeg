@@ -3219,6 +3219,41 @@ impl ConnectionManager {
                     )
                 })?;
 
+            let wt_ctx = self
+                .resolve_conversation_worktree_context(
+                    &db.conn,
+                    Some(conn_id),
+                    target_conv_id,
+                    launch_dir.as_deref(),
+                )
+                .await;
+            let (prepared_restore, exclusive_wt_for_branch) = if target.restore_files {
+                let (wt_folder_id, wt_path) = match wt_ctx {
+                    None => {
+                        return Err(AcpError::RewindRefused(
+                            "checkpoint_unavailable".to_string(),
+                        ));
+                    }
+                    Some((_, _, true)) => {
+                        return Err(AcpError::RewindRefused("worktree_shared".to_string()));
+                    }
+                    Some((fid, path, false)) => (fid, path),
+                };
+                let prepared = crate::worktree_checkpoint::prepare_checkpoint_restore(
+                    &db.conn,
+                    target_conv_id,
+                    Some(&current_ext_id),
+                    plan.fork_user_index(),
+                    &wt_path,
+                )
+                .await
+                .map_err(AcpError::RewindRefused)?;
+                (Some((wt_folder_id, prepared)), None)
+            } else {
+                let exclusive_path = wt_ctx.and_then(|(_, path, shared)| (!shared).then_some(path));
+                (None, exclusive_path)
+            };
+
             let committed_launch =
                 crate::acp::ext_launch::commit_fork(branch_fork_launch.expect("built above"))?;
             admission_in_flight =
@@ -3380,6 +3415,55 @@ impl ConnectionManager {
                         target_conv_id,
                     )
                     .await;
+
+                    if let Some((wt_folder_id, prepared)) = prepared_restore {
+                        if crate::db::service::conversation_checkpoint_service::has_other_in_progress_root_conversation(
+                            &db_conn,
+                            wt_folder_id,
+                            target_conv_id,
+                        )
+                        .await
+                        .unwrap_or(false)
+                        {
+                            task_state.write().await.rewind_hold = None;
+                            return Err(AcpError::RewindRefused("worktree_shared".to_string()));
+                        }
+                        if let Err(e) = crate::worktree_checkpoint::execute_checkpoint_restore(
+                            &db_conn,
+                            &prepared,
+                            Some(&new_sid),
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                target: "codeg_lib::acp::manager",
+                                conversation_id = target_conv_id,
+                                error = %e,
+                                "[manager] worktree checkpoint restore failed during branch edit"
+                            );
+                            task_state.write().await.rewind_hold = None;
+                            return Err(AcpError::RewindRefused(
+                                "checkpoint_restore_failed".to_string(),
+                            ));
+                        }
+                    } else if let Some(wt_path) = exclusive_wt_for_branch {
+                        if let Err(e) = crate::worktree_checkpoint::capture_pre_turn_checkpoint(
+                            &db_conn,
+                            target_conv_id,
+                            Some(&new_sid),
+                            fork_user_index,
+                            &wt_path,
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                target: "codeg_lib::acp::manager",
+                                conversation_id = target_conv_id,
+                                error = %e,
+                                "[manager] pre-turn worktree checkpoint capture failed on new branch"
+                            );
+                        }
+                    }
 
                     if let Err(e) = conversation_service::update_status(
                         &db_conn,
@@ -3936,6 +4020,55 @@ impl ConnectionManager {
             if delegation.is_none() {
                 if let Some(inj) = self.delegation_snapshot() {
                     inj.broker.invalidate_completed_for_child(cid).await;
+                }
+            }
+            if delegation.is_none() && rewind.is_none() {
+                if let Some((_, wt_path, false)) = self
+                    .resolve_conversation_worktree_context(
+                        &db.conn,
+                        Some(conn_id),
+                        cid,
+                        launch_dir.as_deref(),
+                    )
+                    .await
+                {
+                    let user_index = if !already_linked && conversation_id.is_none() {
+                        0usize
+                    } else {
+                        Box::pin(
+                            crate::commands::conversation_ops::get_folder_conversation_with_text(
+                                &db.conn,
+                                cid,
+                                crate::parsers::codex::CodexText::Display,
+                            ),
+                        )
+                        .await
+                        .map(|(d, _)| {
+                            d.turns
+                                .iter()
+                                .filter(|t| matches!(t.role, crate::models::message::TurnRole::User))
+                                .count()
+                        })
+                        .unwrap_or(0)
+                    };
+                    let current_ext = state_arc.read().await.external_id.clone();
+                    if let Err(e) = crate::worktree_checkpoint::capture_pre_turn_checkpoint(
+                        &db.conn,
+                        cid,
+                        current_ext.as_deref(),
+                        user_index,
+                        &wt_path,
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            target: "codeg_lib::acp::manager",
+                            conversation_id = cid,
+                            user_index,
+                            error = %e,
+                            "[manager] pre-turn worktree checkpoint capture failed"
+                        );
+                    }
                 }
             }
         }
@@ -5021,6 +5154,48 @@ impl ConnectionManager {
             &target.agent_message_id,
             &target.text,
         )?;
+        let rewind_user_index = detail
+            .turns
+            .iter()
+            .filter(|t| matches!(t.role, crate::models::message::TurnRole::User))
+            .position(|t| t.agent_message_id.as_deref() == Some(target.agent_message_id.as_str()));
+        let current_ext = state_arc
+            .read()
+            .await
+            .external_id
+            .clone()
+            .or_else(|| detail.summary.external_id.clone());
+        let wt_ctx = self
+            .resolve_conversation_worktree_context(&db.conn, Some(conn_id), conversation_id, None)
+            .await;
+        let prepared_restore = if target.restore_files {
+            let u_idx = rewind_user_index
+                .ok_or_else(|| AcpError::RewindRefused("checkpoint_unavailable".to_string()))?;
+            let wt_path = match wt_ctx.as_ref() {
+                None => {
+                    return Err(AcpError::RewindRefused(
+                        "checkpoint_unavailable".to_string(),
+                    ));
+                }
+                Some((_, _, true)) => {
+                    return Err(AcpError::RewindRefused("worktree_shared".to_string()));
+                }
+                Some((_, path, false)) => path.as_str(),
+            };
+            Some(
+                crate::worktree_checkpoint::prepare_checkpoint_restore(
+                    &db.conn,
+                    conversation_id,
+                    current_ext.as_deref(),
+                    u_idx,
+                    wt_path,
+                )
+                .await
+                .map_err(AcpError::RewindRefused)?,
+            )
+        } else {
+            None
+        };
 
         // Capacity first: the stop check, the hold and the enqueue below are
         // one critical section under the session's write guard.
@@ -5051,6 +5226,36 @@ impl ConnectionManager {
             .and_then(|r| r);
         if !matches!(outcome, Ok(ref o) if o.rewound) {
             state_arc.write().await.rewind_hold = None;
+            return outcome.map(Some);
+        }
+        if let Some(prepared) = prepared_restore {
+            if let Err(e) = crate::worktree_checkpoint::execute_checkpoint_restore(
+                &db.conn,
+                &prepared,
+                current_ext.as_deref(),
+            )
+            .await
+            {
+                tracing::warn!(
+                    target: "codeg_lib::acp::manager",
+                    conversation_id,
+                    error = %e,
+                    "[manager] worktree checkpoint restore failed after rewind"
+                );
+                state_arc.write().await.rewind_hold = None;
+                return Err(AcpError::RewindRefused(
+                    "checkpoint_restore_failed".to_string(),
+                ));
+            }
+        } else if let (Some((_, wt_path, false)), Some(u_idx)) = (wt_ctx, rewind_user_index) {
+            let _ = crate::worktree_checkpoint::capture_pre_turn_checkpoint(
+                &db.conn,
+                conversation_id,
+                current_ext.as_deref(),
+                u_idx,
+                &wt_path,
+            )
+            .await;
         }
         outcome.map(Some)
     }
@@ -9714,6 +9919,90 @@ impl ConnectionManager {
             .await
     }
 
+    /// Return `true` when any other non-terminal ACP connection is currently
+    /// attached to `dir` for a conversation other than `conversation_id`.
+    #[codeg_macros::boxed_async]
+    pub async fn has_other_live_connection_in_dir(
+        &self,
+        exclude_conn_id: Option<&str>,
+        conversation_id: i32,
+        dir: &str,
+    ) -> bool {
+        let snapshots = {
+            let connections = self.connections.lock().await;
+            connections
+                .iter()
+                .filter(|(cid, _)| exclude_conn_id != Some(cid.as_str()))
+                .map(|(_, conn)| conn.state.clone())
+                .collect::<Vec<_>>()
+        };
+        for state_arc in snapshots {
+            let s = state_arc.read().await;
+            if matches!(
+                s.status,
+                ConnectionStatus::Disconnected | ConnectionStatus::Error
+            ) {
+                continue;
+            }
+            if s.conversation_id == Some(conversation_id)
+                || s.selection_conversation_id == Some(conversation_id)
+            {
+                continue;
+            }
+            if launch_dir_matches(s.working_dir.as_deref(), dir) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Resolve `(folder_id, worktree_path, is_shared)` when `conversation_id` is
+    /// a root conversation backed by a linked Git worktree. Returns `None` for
+    /// main repositories, non-git folders, and child/delegated conversations.
+    pub(crate) async fn resolve_conversation_worktree_context(
+        &self,
+        db_conn: &DatabaseConnection,
+        exclude_conn_id: Option<&str>,
+        conversation_id: i32,
+        fallback_dir: Option<&str>,
+    ) -> Option<(i32, String, bool)> {
+        let row = conversation_service::get_by_id(db_conn, conversation_id)
+            .await
+            .ok()?;
+        if row.parent_id.is_some() {
+            return None;
+        }
+        let folder_path = match crate::db::service::folder_service::get_folder_by_id(
+            db_conn,
+            row.folder_id,
+        )
+        .await
+        .ok()
+        .flatten()
+        {
+            Some(f) if f.kind != crate::models::FolderKind::Chat => f.path,
+            _ => fallback_dir?.to_string(),
+        };
+        if !crate::worktree_checkpoint::is_linked_worktree_dir(std::path::Path::new(&folder_path)) {
+            return None;
+        }
+        let live_shared = self
+            .has_other_live_connection_in_dir(exclude_conn_id, conversation_id, &folder_path)
+            .await;
+        let db_shared = if live_shared {
+            true
+        } else {
+            crate::db::service::conversation_checkpoint_service::has_other_in_progress_root_conversation(
+                db_conn,
+                row.folder_id,
+                conversation_id,
+            )
+            .await
+            .unwrap_or(false)
+        };
+        Some((row.folder_id, folder_path, db_shared))
+    }
+
     /// Snapshot live conversation-bound connections without holding the
     /// `connections` map lock across per-session `SessionState` reads.
     /// Used by `DbSessionMessaging` to report live/busy status in
@@ -13126,6 +13415,7 @@ mod tests {
                 crate::acp::rewind::RewindTarget {
                     agent_message_id: "u2".into(),
                     text: "original".into(),
+                    restore_files: false,
                 },
             )
             .await

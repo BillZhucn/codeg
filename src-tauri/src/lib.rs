@@ -103,6 +103,7 @@ mod window_drag;
 pub use codeg_work::work_task;
 pub mod workspace_state;
 pub use codeg_core::workspace_transfer;
+pub use codeg_core::worktree_checkpoint;
 
 /// Sweep stale ACP binary cache trash created by the rename-aside fallback in
 /// `acp::binary_cache::clear_agent_cache`. Safe to call any time; intended to

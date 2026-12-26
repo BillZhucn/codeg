@@ -27,6 +27,7 @@ pub mod runtime_lock;
 pub mod voice;
 pub mod web;
 pub mod workspace_transfer;
+pub mod worktree_checkpoint;
 
 pub use codeg_history::acp_transcript;
 pub use codeg_base::appimage_env;
