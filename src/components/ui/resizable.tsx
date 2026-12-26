@@ -2,6 +2,7 @@
 
 import * as React from "react"
 import * as ResizablePrimitive from "react-resizable-panels"
+import { useOverlayHostHidden } from "@/components/ui/overlay-host-hidden"
 import { cn } from "@/lib/utils"
 
 function ResizablePanelGroup({
@@ -63,11 +64,18 @@ export const RESIZE_HANDLE_CLASS =
  * dragged, a small grip — a 0.25rem × 2rem capsule — shows in its middle
  * (`--gap-hover` / `--gap-drag`, globals.css); the gap itself stays canvas,
  * as a line or a tinted strip down it would sit oddly between two rounded
- * islands. The grab area reaches a little into both islands (12px in all),
- * as the gap itself is only 4–8px.
+ * islands.
+ *
+ * Unlike the 1px `line` variant, the gap box itself already spans 4–8px, so
+ * its hit-area margins are kept tight (`RESIZE_GAP_HIT_AREA_MARGINS`: 2px fine,
+ * 4px coarse) instead of the library's 5px / 15px defaults — staying clear of
+ * neighbouring `px-1.5` sidebar / panel items even at 80% app zoom or on
+ * Windows touch-capable devices where `(pointer:coarse)` latches at startup.
  */
+const RESIZE_GAP_HIT_AREA_MARGINS = { fine: 2, coarse: 4 } as const
+
 const RESIZE_GAP_HANDLE_CLASS =
-  "resize-gap relative z-20 flex shrink-0 items-center justify-center overflow-visible focus-visible:outline-none after:absolute after:inset-y-0 after:left-1/2 after:w-3 after:-translate-x-1/2 before:pointer-events-none before:absolute before:top-1/2 before:left-1/2 before:h-8 before:w-1 before:-translate-x-1/2 before:-translate-y-1/2 before:rounded-4xl before:bg-transparent before:transition-colors before:duration-150 before:ease-out data-[resize-handle-state=hover]:before:bg-[var(--gap-hover)] data-[resize-handle-state=drag]:before:bg-[var(--gap-drag)] focus-visible:before:bg-[var(--gap-drag)] data-[panel-group-direction=vertical]:w-full data-[panel-group-direction=vertical]:before:h-1 data-[panel-group-direction=vertical]:before:w-8 data-[panel-group-direction=vertical]:after:inset-x-0 data-[panel-group-direction=vertical]:after:top-1/2 data-[panel-group-direction=vertical]:after:h-3 data-[panel-group-direction=vertical]:after:w-full data-[panel-group-direction=vertical]:after:-translate-y-1/2 data-[panel-group-direction=vertical]:after:translate-x-0"
+  "resize-gap relative z-20 flex shrink-0 items-center justify-center overflow-visible focus-visible:outline-none after:pointer-events-none after:absolute after:inset-y-0 after:left-1/2 after:w-3 after:-translate-x-1/2 before:pointer-events-none before:absolute before:top-1/2 before:left-1/2 before:h-8 before:w-1 before:-translate-x-1/2 before:-translate-y-1/2 before:rounded-4xl before:bg-transparent before:transition-colors before:duration-150 before:ease-out data-[resize-handle-state=hover]:before:bg-[var(--gap-hover)] data-[resize-handle-state=drag]:before:bg-[var(--gap-drag)] focus-visible:before:bg-[var(--gap-drag)] data-[panel-group-direction=vertical]:w-full data-[panel-group-direction=vertical]:before:h-1 data-[panel-group-direction=vertical]:before:w-8 data-[panel-group-direction=vertical]:after:inset-x-0 data-[panel-group-direction=vertical]:after:top-1/2 data-[panel-group-direction=vertical]:after:h-3 data-[panel-group-direction=vertical]:after:w-full data-[panel-group-direction=vertical]:after:-translate-y-1/2 data-[panel-group-direction=vertical]:after:translate-x-0"
 
 /** The gap's size along the group's axis: `--island-gap`, or nothing. */
 const RESIZE_GAP_OPEN_CLASS =
@@ -83,7 +91,7 @@ const RESIZE_GAP_COLLAPSED_CLASS =
  * it and the break moves the window like the rest of the row.
  *
  * The library hit-tests the handle's own box (not its `::after`), grown on
- * every side by its default `hitAreaMargins` — 5px for a fine pointer, 15px
+ * every side by `RESIZE_GAP_HIT_AREA_MARGINS` — 2px for a fine pointer, 4px
  * for a coarse one (its own `(pointer:coarse)` query, the one Tailwind's
  * `pointer-coarse:` uses) — so the box starts that much lower again, and
  * the grab area begins right at the islands' top edge either way. The drag
@@ -91,15 +99,17 @@ const RESIZE_GAP_COLLAPSED_CLASS =
  * is the window's, not the handle's.
  */
 const RESIZE_GAP_BELOW_CHROME_CLASS =
-  "mt-[calc(2.5rem+5px)] pointer-coarse:mt-[calc(2.5rem+15px)]"
+  "mt-[calc(2.5rem+2px)] pointer-coarse:mt-[calc(2.5rem+4px)]"
 const GAP_CHROME_DRAG_CLASS =
-  "absolute inset-x-0 bottom-full h-[calc(2.5rem+5px)] pointer-coarse:h-[calc(2.5rem+15px)]"
+  "absolute inset-x-0 bottom-full h-[calc(2.5rem+2px)] pointer-coarse:h-[calc(2.5rem+4px)]"
 
 function ResizableHandle({
   withHandle,
   variant = "line",
   collapsed = false,
   belowChrome = false,
+  disabled,
+  hitAreaMargins,
   className,
   children,
   ...props
@@ -113,11 +123,24 @@ function ResizableHandle({
   belowChrome?: boolean
 }) {
   void withHandle
-  const chromeInset = variant === "gap" && belowChrome
+  // `react-resizable-panels` registers every active handle in a module-global
+  // `document.body` capture listener that hit-tests `getBoundingClientRect()`
+  // without checking `visibility: hidden`, `opacity: 0`, `pointer-events: none`
+  // or `inert`. Unregister whenever an enclosing keep-alive surface is hidden
+  // (or a gap is collapsed) so hidden handles never hijack cursor/clicks.
+  const hostHidden = useOverlayHostHidden()
+  const isGap = variant === "gap"
+  const chromeInset = isGap && belowChrome
+  const effectiveDisabled =
+    Boolean(disabled) || hostHidden || (isGap && collapsed)
+  const effectiveHitAreaMargins =
+    hitAreaMargins ?? (isGap ? RESIZE_GAP_HIT_AREA_MARGINS : undefined)
   return (
     <ResizablePrimitive.PanelResizeHandle
+      disabled={effectiveDisabled}
+      hitAreaMargins={effectiveHitAreaMargins}
       className={cn(
-        variant === "gap"
+        isGap
           ? [
               RESIZE_GAP_HANDLE_CLASS,
               collapsed ? RESIZE_GAP_COLLAPSED_CLASS : RESIZE_GAP_OPEN_CLASS,
