@@ -111,6 +111,12 @@ import { WelcomeHero, WelcomeTip } from "@/components/chat/welcome-hero"
 import { useMobileUi } from "@/contexts/mobile-ui-context"
 import { CHAT_DOCK_PX } from "@/lib/chat-content-width"
 import type { ComposerInjectContent } from "@/components/chat/message-input"
+import type {
+  ComposerQuoteActions,
+  ComposerQuoteCommentsBinding,
+  ComposerQuoteItem,
+} from "@/components/chat/composer/composer-quote-tiles"
+import type { QuoteSelectionAnchor } from "@/lib/selection-quote-anchor"
 import { TileScrollContainer } from "@/components/conversations/tile-scroll-container"
 import { stableTabViewOrder } from "@/lib/tab-view-order"
 import { GroupSplitHandle } from "@/components/conversations/group-split-handle"
@@ -3418,14 +3424,97 @@ export const ConversationTabView = memo(function ConversationTabView({
     setComposerInject(null)
   }, [])
 
-  // Quote a transcript selection as a detached Quote Tile above the editor. A
-  // fresh object every time so quoting the same passage twice still re-fires
-  // the composer's inject effect.
-  const handleQuoteSelection = useCallback((selected: string) => {
-    const normalized = normalizeQuotedText(selected)
-    if (!normalized) return
-    setComposerInject({ quote: normalized })
+  const quoteActionsRef = useRef<ComposerQuoteActions | null>(null)
+  const [transcriptQuotes, setTranscriptQuotes] = useState<ComposerQuoteItem[]>(
+    []
+  )
+  const [activeQuoteId, setActiveQuoteId] = useState<string | null>(null)
+  const [hoveredQuoteId, setHoveredQuoteId] = useState<string | null>(null)
+  const [transcriptAnchorVisible, setTranscriptAnchorVisible] = useState(false)
+
+  const handleQuotesChange = useCallback((next: ComposerQuoteItem[]) => {
+    setTranscriptQuotes(next)
+    setActiveQuoteId((prev) =>
+      prev && next.some((item) => item.id === prev) ? prev : null
+    )
+    setHoveredQuoteId((prev) =>
+      prev && next.some((item) => item.id === prev) ? prev : null
+    )
   }, [])
+
+  const handleRegisterQuoteActions = useCallback(
+    (actions: ComposerQuoteActions | null) => {
+      quoteActionsRef.current = actions
+    },
+    []
+  )
+
+  const handleSaveQuoteComment = useCallback(
+    (id: string, comment: string, opts?: { focusComposer?: boolean }) => {
+      quoteActionsRef.current?.saveComment(id, comment, opts)
+    },
+    []
+  )
+
+  const handleRemoveTranscriptQuote = useCallback((id: string) => {
+    quoteActionsRef.current?.removeQuote(id)
+  }, [])
+
+  const handleActiveQuoteChange = useCallback((id: string | null) => {
+    if (!id) setTranscriptAnchorVisible(false)
+    setActiveQuoteId(id)
+  }, [])
+
+  const quoteCommentsBinding = useMemo<ComposerQuoteCommentsBinding>(
+    () => ({
+      activeQuoteId,
+      hoveredQuoteId,
+      transcriptAnchorVisible,
+      onQuotesChange: handleQuotesChange,
+      onActiveQuoteChange: handleActiveQuoteChange,
+      onHoverQuoteChange: setHoveredQuoteId,
+      onRegisterActions: handleRegisterQuoteActions,
+    }),
+    [
+      activeQuoteId,
+      hoveredQuoteId,
+      transcriptAnchorVisible,
+      handleQuotesChange,
+      handleActiveQuoteChange,
+      handleRegisterQuoteActions,
+    ]
+  )
+
+  // Pin a transcript selection on the message with a numbered blue badge +
+  // inline highlight, attach its chip to the composer, and open the floating
+  // "添加可选评论..." popover right at the selection (P2).
+  const handleQuoteSelection = useCallback(
+    (selected: string, anchor?: QuoteSelectionAnchor) => {
+      const normalized = normalizeQuotedText(selected)
+      if (!normalized) return
+      const id = randomUUID()
+      const actions = quoteActionsRef.current
+      if (actions) {
+        actions.addQuote(
+          {
+            id,
+            text: normalized,
+            ...(anchor ? { anchor } : {}),
+          },
+          { focusComposer: false }
+        )
+      } else {
+        setComposerInject({
+          quote: normalized,
+          id,
+          ...(anchor ? { anchor } : {}),
+          focusComposer: false,
+        })
+      }
+      setActiveQuoteId(id)
+    },
+    []
+  )
 
   /**
    * "Ask about this selection": the selection bubble opens this conversation's
@@ -3970,6 +4059,14 @@ export const ConversationTabView = memo(function ConversationTabView({
             onQuoteSelection={
               composerAvailable ? handleQuoteSelection : undefined
             }
+            quoteAnnotations={transcriptQuotes}
+            activeQuoteId={activeQuoteId}
+            hoveredQuoteId={hoveredQuoteId}
+            onActiveQuoteChange={handleActiveQuoteChange}
+            onHoverQuoteChange={setHoveredQuoteId}
+            onSaveQuoteComment={handleSaveQuoteComment}
+            onRemoveQuote={handleRemoveTranscriptQuote}
+            onActiveQuoteAnchorVisibleChange={setTranscriptAnchorVisible}
             // Asking opens its own conversation, so it needs a folder to open it in
             // rather than a usable composer here — a transcript whose composer is
             // blocked (session/load failure) can still spawn the question elsewhere.
@@ -4052,6 +4149,12 @@ export const ConversationTabView = memo(function ConversationTabView({
       handleOpenNewSession,
       composerAvailable,
       handleQuoteSelection,
+      transcriptQuotes,
+      activeQuoteId,
+      hoveredQuoteId,
+      handleActiveQuoteChange,
+      handleSaveQuoteComment,
+      handleRemoveTranscriptQuote,
       canAskSelection,
       renderAskComposer,
       conn.supportsFork,
@@ -4418,6 +4521,7 @@ export const ConversationTabView = memo(function ConversationTabView({
       hideInput={inlineWelcomeComposer || Boolean(acpLoadError)}
       injectContent={composerInject}
       onInjectConsumed={handleComposerInjectConsumed}
+      quoteComments={quoteCommentsBinding}
       conversationId={dbConversationId}
       composerBanner={acpLoadErrorBanner}
       feedbackList={feedbackList}
@@ -4553,6 +4657,7 @@ export const ConversationTabView = memo(function ConversationTabView({
                   feedbackAddDisabled={!feedback.canSubmit}
                   injectContent={composerInject}
                   onInjectConsumed={handleComposerInjectConsumed}
+                  quoteComments={quoteCommentsBinding}
                   conversationId={dbConversationId}
                   flush
                   lazyMountComposer={!shouldMountComposer}

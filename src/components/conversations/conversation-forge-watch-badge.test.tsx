@@ -93,6 +93,11 @@ describe("ConversationForgeWatchBadge", () => {
     fireEvent.click(trigger)
 
     expect(await screen.findByText("BillZhucn/codeg#80")).toBeInTheDocument()
+    const title = screen.getByText("Active watches for this session")
+    expect(title).not.toHaveClass("mb-1.5")
+    const popoverContent = title.closest("[data-slot='popover-content']")
+    expect(popoverContent).toHaveClass("gap-1.5")
+    expect(popoverContent).not.toHaveClass("gap-4")
     expect(screen.getByText(/merge when green/)).toBeInTheDocument()
     expect(screen.getByText(/rate limited/)).toBeInTheDocument()
   })
