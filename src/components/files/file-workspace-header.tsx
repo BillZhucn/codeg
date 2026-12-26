@@ -28,7 +28,6 @@ import {
   isLocalDesktop,
   isRemoteDesktopWindow,
   openLocalFile,
-  openPath,
   revealItemInDir,
 } from "@/lib/platform"
 import { isHtmlPreviewable } from "@/lib/language-detect"
@@ -284,9 +283,9 @@ export function FileWorkspaceHeader() {
     (activeFileTab.language === "markdown" ||
       isHtmlPreviewable(activeFileTab.path))
   const canOpenInBrowser =
+    localDesktop &&
     activeFileTab.kind === "file" &&
-    isHtmlPreviewable(activeFileTab.path) &&
-    !remoteDesktop
+    isHtmlPreviewable(activeFileTab.path)
   const isPreviewActive =
     canPreview && activeFileTabId
       ? previewFileTabIds.has(activeFileTabId)
@@ -686,7 +685,11 @@ export function FileWorkspaceHeader() {
               {canOpenInBrowser && path && (
                 <DropdownMenuItem
                   onSelect={() => {
-                    openPath(path).catch(() => {})
+                    void openLocalFile(path).catch((error) => {
+                      toast.error(t("openExternalFailed"), {
+                        description: toErrorMessage(error),
+                      })
+                    })
                   }}
                 >
                   <ExternalLink />
