@@ -675,7 +675,10 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
                         "relative min-w-0 max-w-max flex-1 truncate text-[0.875rem]",
                         isUnchecked
                           ? "font-medium text-sidebar-foreground"
-                          : cn("font-normal", isOpenInTab && "text-primary")
+                          : cn(
+                              "font-normal",
+                              isOpenInTab && "sidebar-conv-open-tab"
+                            )
                       )}
                     >
                       {formatConversationTitle(conversation.title) ||
