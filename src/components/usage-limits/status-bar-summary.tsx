@@ -1,6 +1,6 @@
 "use client"
 
-import { ChevronRight, Gauge, RefreshCw } from "lucide-react"
+import { CalendarClock, ChevronRight, Gauge, RefreshCw } from "lucide-react"
 import { useLocale, useTranslations } from "next-intl"
 import { useEffect, useMemo, useState } from "react"
 import { toast } from "sonner"
@@ -40,7 +40,14 @@ import { useNow } from "@/lib/usage-limits/use-now"
 import { useUsageViewPrefs } from "@/lib/usage-limits/view-prefs"
 import { STATUS_BAR_LABEL } from "@/components/layout/status-bar-layout"
 import { cn } from "@/lib/utils"
+import { useCodexResetStore } from "@/stores/codex-reset-store"
 import { useUsageLimitsStore } from "@/stores/usage-limits-store"
+import {
+  CodexScheduledResetCallout,
+  pendingScheduledResetOf,
+  useCodexResetStatusBarBadge,
+  type CodexResetStatusBarBadgeInfo,
+} from "./codex-reset-tracker"
 import {
   TONE_BAR,
   TONE_TEXT,
@@ -113,6 +120,7 @@ interface PillItem {
   metrics: PillWindowMetric[]
   balanceText: string | null
   extraCredits: string | null
+  codexResetBadge: CodexResetStatusBarBadgeInfo | null
   tone: "ok" | "warn" | "danger"
   stale: boolean
 }
@@ -232,6 +240,9 @@ export function UsageLimitsStatusSummary() {
   const ensure = useUsageLimitsStore((s) => s.ensure)
   const watch = useUsageLimitsStore((s) => s.watch)
   const offer = useUsageLimitsStore((s) => s.offer)
+  const codexResetStatus = useCodexResetStore((s) => s.status)
+  const watchCodexReset = useCodexResetStore((s) => s.watch)
+  const fetchCodexReset = useCodexResetStore((s) => s.fetch)
   const readout = useUsageViewPrefs((s) => s.readout)
   const setReadout = useUsageViewPrefs((s) => s.setReadout)
   const { setRoute } = useWorkbenchRoute()
@@ -241,6 +252,7 @@ export function UsageLimitsStatusSummary() {
   const paceMarkerTitle = usePaceMarkerTitle()
   const headlineBalance = useHeadlineBalance()
   const reportTitle = useReportTitle()
+  const codexResetBadgeOf = useCodexResetStatusBarBadge()
   const now = useNow(30_000)
   const { refresh, isPending } = useUsageLimitsRefresh()
 
@@ -272,16 +284,52 @@ export function UsageLimitsStatusSummary() {
       agents.length > 0 ? agents.map((a) => a.agent_type) : AGENT_DISPLAY_ORDER
     return reportsInAgentOrder(snapshot.reports, order, reportIconAgent)
   }, [snapshot, agents])
+  const hasCodexReport = useMemo(
+    () => reports.some((r) => r.source === "codex"),
+    [reports]
+  )
+  const codexResetEnabled = Boolean(
+    on && (snapshot?.settings.codex_reset_tracker ?? true) && hasCodexReport
+  )
+  useEffect(
+    () => (codexResetEnabled ? watchCodexReset(locale) : undefined),
+    [codexResetEnabled, locale, watchCodexReset]
+  )
 
   if (!on) return null
+
+  const pendingCodexReset = codexResetEnabled
+    ? pendingScheduledResetOf(codexResetStatus, now)
+    : null
 
   // Each account with figures (including cached stale figures on transient errors)
   // renders a compact Orca-style capsule distinguishing 5h session vs weekly
   // limits clearly so neither window hides the other.
   const tight = reports.flatMap<PillItem>((report) => {
     const figures = figuresOf(report.state)
-    if (!figures) return []
     const stale = report.state.kind === "unavailable"
+    const label = shortPillLabel(report, reportTitle(report))
+    const codexResetBadge =
+      report.source === "codex"
+        ? codexResetBadgeOf(pendingCodexReset, figures?.windows ?? [], now)
+        : null
+    if (!figures) {
+      return codexResetBadge
+        ? [
+            {
+              id: report.id,
+              report,
+              label,
+              metrics: [],
+              balanceText: null,
+              extraCredits: null,
+              codexResetBadge,
+              tone: "ok",
+              stale,
+            },
+          ]
+        : []
+    }
     const credits = compactCreditsText(figures)
     const buildPill = (
       pillId: string,
@@ -345,12 +393,12 @@ export function UsageLimitsStatusSummary() {
         metrics,
         balanceText: null,
         extraCredits,
+        codexResetBadge,
         tone: worstTone(metrics.map((m) => m.tone)),
         stale,
       }
     }
 
-    const label = shortPillLabel(report, reportTitle(report))
     if (report.source === "antigravity") {
       const pools = groupAntigravityPools(figures.windows)
       if (pools) {
@@ -365,7 +413,7 @@ export function UsageLimitsStatusSummary() {
     if (singlePill) return [singlePill]
 
     const balance = headlineBalance(figures)
-    return balance
+    return balance || codexResetBadge
       ? [
           {
             id: report.id,
@@ -374,6 +422,7 @@ export function UsageLimitsStatusSummary() {
             metrics: [],
             balanceText: balance,
             extraCredits: null,
+            codexResetBadge,
             tone: "ok",
             stale,
           },
@@ -383,6 +432,9 @@ export function UsageLimitsStatusSummary() {
 
   const refreshAll = () => {
     setManualRefreshing(true)
+    if (codexResetEnabled) {
+      void fetchCodexReset(locale, true)
+    }
     usageLimitsRefresh({ manual: true })
       .then((next) => {
         offer(next)
@@ -461,13 +513,18 @@ export function UsageLimitsStatusSummary() {
                     metrics,
                     balanceText,
                     extraCredits,
+                    codexResetBadge,
                     tone,
                     stale,
                   },
                   index
                 ) => {
                   const indicatorTone =
-                    tone === "ok" ? "bg-emerald-500" : TONE_BAR[tone]
+                    metrics.length === 0 && !balanceText && codexResetBadge
+                      ? "bg-sky-500"
+                      : tone === "ok"
+                        ? "bg-emerald-500"
+                        : TONE_BAR[tone]
                   return (
                     <span
                       key={id}
@@ -566,6 +623,19 @@ export function UsageLimitsStatusSummary() {
                         {metrics.length === 0 && balanceText ? (
                           <span className="truncate font-medium tabular-nums">
                             {balanceText}
+                          </span>
+                        ) : null}
+                        {codexResetBadge ? (
+                          <span
+                            data-testid="status-bar-codex-scheduled-reset"
+                            title={codexResetBadge.title}
+                            className="inline-flex h-4 shrink-0 items-center gap-0.5 rounded border border-sky-500/30 bg-sky-500/12 px-1 text-[0.625rem] leading-none font-semibold text-sky-700 dark:text-sky-300 tabular-nums"
+                          >
+                            <CalendarClock
+                              className="size-2.5 shrink-0"
+                              aria-hidden="true"
+                            />
+                            <span>{codexResetBadge.label}</span>
                           </span>
                         ) : null}
                       </span>
@@ -722,6 +792,16 @@ export function UsageLimitsStatusSummary() {
                   <p className="mt-1.5 line-clamp-2 text-[0.6875rem] text-muted-foreground">
                     {note}
                   </p>
+                ) : null}
+                {report.source === "codex" && pendingCodexReset ? (
+                  <CodexScheduledResetCallout
+                    record={pendingCodexReset}
+                    windows={figures?.windows ?? []}
+                    now={now}
+                    compact
+                    testId="status-bar-codex-scheduled-reset-callout"
+                    className="mt-2"
+                  />
                 ) : null}
               </div>
             )

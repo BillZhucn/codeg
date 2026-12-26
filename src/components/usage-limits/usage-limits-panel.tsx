@@ -47,6 +47,7 @@ export function UsageLimitsPanel() {
   const codexResetStatus = useCodexResetStore((s) => s.status)
   const codexResetLoading = useCodexResetStore((s) => s.loading)
   const fetchCodexReset = useCodexResetStore((s) => s.fetch)
+  const watchCodexReset = useCodexResetStore((s) => s.watch)
   const readout = useUsageViewPrefs((s) => s.readout)
   const setReadout = useUsageViewPrefs((s) => s.setReadout)
   const { agents } = useAcpAgents()
@@ -79,29 +80,10 @@ export function UsageLimitsPanel() {
     hasCodex
   )
 
-  useEffect(() => {
-    if (!codexResetEnabled) return
-    const refreshIfVisible = () => {
-      if (
-        typeof document !== "undefined" &&
-        document.visibilityState === "hidden"
-      ) {
-        return
-      }
-      void fetchCodexReset(locale, false)
-    }
-    refreshIfVisible()
-    const timer = window.setInterval(refreshIfVisible, 60_000)
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", refreshIfVisible)
-    }
-    return () => {
-      window.clearInterval(timer)
-      if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", refreshIfVisible)
-      }
-    }
-  }, [codexResetEnabled, locale, fetchCodexReset])
+  useEffect(
+    () => (codexResetEnabled ? watchCodexReset(locale) : undefined),
+    [codexResetEnabled, locale, watchCodexReset]
+  )
 
   const toastRefreshWait = (waitMs: number) => {
     if (waitMs <= 0) return

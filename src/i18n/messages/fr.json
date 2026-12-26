@@ -14975,7 +14975,10 @@
       "unavailable": "Impossible de charger les infos publiques : {message}",
       "disclaimer": "Les annonces publiques diffèrent de vos fenêtres 5h/7d personnelles. Requêtes en lecture seule sans identifiants.",
       "cardTitle": "Reset public programmé",
-      "beforeWeeklyBadge": "Avant le reset hebdomadaire"
+      "beforeWeeklyBadge": "Avant le reset hebdomadaire",
+      "statusBarScheduled": "Reset public {time}",
+      "statusBarSoon": "Reset public imminent",
+      "statusBarPending": "Reset public"
     }
   },
   "extensions": {

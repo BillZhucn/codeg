@@ -5,14 +5,21 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import { resetAcpAgentsStore } from "@/hooks/use-acp-agents"
 import en from "@/i18n/messages/en.json"
-import type { UsageLimitsSnapshot, UsageReport, UsageWindow } from "@/lib/types"
+import type {
+  CodexResetStatus,
+  UsageLimitsSnapshot,
+  UsageReport,
+  UsageWindow,
+} from "@/lib/types"
 import { useUsageViewPrefs } from "@/lib/usage-limits/view-prefs"
+import { useCodexResetStore } from "@/stores/codex-reset-store"
 import { useUsageLimitsStore } from "@/stores/usage-limits-store"
 import { UsageLimitsStatusSummary } from "./status-bar-summary"
 
 const h = vi.hoisted(() => ({
   snapshot: vi.fn(),
   refresh: vi.fn(),
+  codexReset: vi.fn(),
   setRoute: vi.fn(),
   agents: vi.fn(),
   info: vi.fn(),
@@ -24,6 +31,7 @@ vi.mock("sonner", () => ({ toast: { info: h.info, error: h.error } }))
 vi.mock("@/lib/api", () => ({
   usageLimitsSnapshot: h.snapshot,
   usageLimitsRefresh: h.refresh,
+  usageLimitsCodexResetStatus: h.codexReset,
   acpListAgents: h.agents,
 }))
 vi.mock("@/lib/platform", () => ({
@@ -104,8 +112,20 @@ describe("UsageLimitsStatusSummary", () => {
     vi.clearAllMocks()
     resetAcpAgentsStore()
     h.agents.mockResolvedValue([])
+    h.codexReset.mockResolvedValue({
+      state: {
+        kind: "available",
+        latest_global: null,
+        latest_banked: null,
+        next_scheduled: null,
+      },
+      fetched_at: null,
+      next_read_at: null,
+      retry_at: null,
+    } satisfies CodexResetStatus)
     localStorage.clear()
     useUsageLimitsStore.setState({ snapshot: null })
+    useCodexResetStore.setState({ status: null, lang: null, loading: false })
     useUsageViewPrefs.setState({ readout: "used" })
   })
 
@@ -687,5 +707,245 @@ describe("UsageLimitsStatusSummary", () => {
         manual: true,
       })
     )
+  })
+
+  it("shows pending Codex public reset in both the bottom bar and popover, and refreshes it on manual refresh", async () => {
+    const now = Date.now()
+    const weeklyResetsAt = new Date(now + 5 * 24 * 60 * 60_000).toISOString()
+    const scheduledAt = new Date(now + 150 * 60_000).toISOString()
+    const codexSnap: UsageLimitsSnapshot = {
+      ...snapshotWith(true),
+      reports: [
+        report("codex:1", "codex", [
+          {
+            ...win("weekly", 77),
+            kind: "weekly",
+            label: "Weekly",
+            duration_mins: 10080,
+            resets_at: weeklyResetsAt,
+          },
+        ]),
+        report("claude:1", "claude", [win("five_hour", 30)]),
+      ],
+    }
+    const pendingStatus: CodexResetStatus = {
+      state: {
+        kind: "available",
+        latest_global: null,
+        latest_banked: null,
+        next_scheduled: {
+          id: "sched-1",
+          kind: "reset_scheduled",
+          reset_type: "global",
+          announced_at: new Date(now - 30 * 60_000).toISOString(),
+          effective_at: scheduledAt,
+          completed_at: null,
+          text: "Second reset landing by 4pm PST.",
+          translated_text: null,
+          author_name: "Tibo",
+          author_handle: "thsottiaux",
+          source_url: "https://x.com/thsottiaux/status/1",
+          detail_url: "https://didcodexreset.com/history/1",
+          schedule_state: "pending",
+          schedule_constraint: "deadline",
+          schedule_timezone: "PST",
+        },
+      },
+      fetched_at: new Date(now).toISOString(),
+      next_read_at: new Date(now + 60_000).toISOString(),
+      retry_at: null,
+    }
+    h.snapshot.mockResolvedValue(codexSnap)
+    h.refresh.mockResolvedValue(codexSnap)
+    h.codexReset.mockResolvedValue(pendingStatus)
+
+    renderSummary()
+    const summary = await screen.findByTestId("usage-limits-status-summary")
+    const badge = await screen.findByTestId("status-bar-codex-scheduled-reset")
+    expect(badge).toHaveTextContent(/Public reset 2h(29|30)m/)
+    expect(badge.getAttribute("title")).toContain("Before weekly reset")
+    expect(badge.getAttribute("title")).toContain(
+      "Second reset landing by 4pm PST."
+    )
+    expect(h.codexReset).toHaveBeenCalledWith({ lang: "en", manual: false })
+
+    // Only attached to the Codex pill, not Claude.
+    const items = screen.getAllByTestId("usage-limits-summary-item")
+    expect(items).toHaveLength(2)
+    expect(
+      within(items[0]).getByTestId("status-bar-codex-scheduled-reset")
+    ).toBeInTheDocument()
+    expect(
+      within(items[1]).queryByTestId("status-bar-codex-scheduled-reset")
+    ).not.toBeInTheDocument()
+
+    await userEvent.click(summary)
+    const accounts = screen.getAllByTestId("usage-limits-summary-account")
+    const callout = within(accounts[0]).getByTestId(
+      "status-bar-codex-scheduled-reset-callout"
+    )
+    expect(callout).toHaveTextContent("Public reset scheduled")
+    expect(callout).toHaveTextContent("Before weekly reset")
+    expect(callout).toHaveTextContent("Second reset landing by 4pm PST.")
+    expect(
+      within(callout).getByRole("link", { name: "Details" })
+    ).toHaveAttribute("href", "https://didcodexreset.com/history/1")
+    expect(
+      within(accounts[1]).queryByTestId(
+        "status-bar-codex-scheduled-reset-callout"
+      )
+    ).not.toBeInTheDocument()
+
+    h.codexReset.mockClear()
+    await userEvent.click(screen.getByTestId("usage-limits-summary-refresh"))
+    await waitFor(() =>
+      expect(h.codexReset).toHaveBeenCalledWith({ lang: "en", manual: true })
+    )
+  })
+
+  it("omits Codex public reset UI from both bar and popover when no schedule is pending", async () => {
+    const codexSnap: UsageLimitsSnapshot = {
+      ...snapshotWith(true),
+      reports: [report("codex:1", "codex", [win("five_hour", 40)])],
+    }
+    h.snapshot.mockResolvedValue(codexSnap)
+    h.refresh.mockResolvedValue(codexSnap)
+    renderSummary()
+
+    const summary = await screen.findByTestId("usage-limits-status-summary")
+    await waitFor(() => expect(h.codexReset).toHaveBeenCalled())
+    expect(
+      screen.queryByTestId("status-bar-codex-scheduled-reset")
+    ).not.toBeInTheDocument()
+
+    await userEvent.click(summary)
+    expect(
+      screen.queryByTestId("status-bar-codex-scheduled-reset-callout")
+    ).not.toBeInTheDocument()
+  })
+
+  it("does not fetch or render Codex public reset when the tracker setting is disabled or Codex is absent", async () => {
+    const now = Date.now()
+    useCodexResetStore.setState({
+      status: {
+        state: {
+          kind: "available",
+          latest_global: null,
+          latest_banked: null,
+          next_scheduled: {
+            id: "sched-cached",
+            kind: "reset_scheduled",
+            reset_type: "global",
+            announced_at: null,
+            effective_at: new Date(now + 60 * 60_000).toISOString(),
+            completed_at: null,
+            text: "Cached pending reset.",
+            translated_text: null,
+            author_name: null,
+            author_handle: null,
+            source_url: null,
+            detail_url: null,
+            schedule_state: "pending",
+            schedule_constraint: null,
+            schedule_timezone: null,
+          },
+        },
+        fetched_at: new Date(now).toISOString(),
+        next_read_at: null,
+        retry_at: null,
+      },
+      lang: "en",
+      loading: false,
+    })
+    const disabledSnap: UsageLimitsSnapshot = {
+      ...snapshotWith(true),
+      settings: {
+        ...snapshotWith(true).settings,
+        codex_reset_tracker: false,
+      },
+      reports: [report("codex:1", "codex", [win("five_hour", 40)])],
+    }
+    h.snapshot.mockResolvedValue(disabledSnap)
+    h.refresh.mockResolvedValue(disabledSnap)
+
+    const { unmount } = renderSummary()
+    const summary = await screen.findByTestId("usage-limits-status-summary")
+    await waitFor(() => expect(h.refresh).toHaveBeenCalled())
+    expect(h.codexReset).not.toHaveBeenCalled()
+    expect(
+      screen.queryByTestId("status-bar-codex-scheduled-reset")
+    ).not.toBeInTheDocument()
+    await userEvent.click(summary)
+    expect(
+      screen.queryByTestId("status-bar-codex-scheduled-reset-callout")
+    ).not.toBeInTheDocument()
+    unmount()
+
+    const noCodexSnap: UsageLimitsSnapshot = {
+      ...snapshotWith(true),
+      reports: [report("claude:1", "claude", [win("five_hour", 40)])],
+    }
+    useUsageLimitsStore.setState({ snapshot: null })
+    h.snapshot.mockResolvedValue(noCodexSnap)
+    h.refresh.mockResolvedValue(noCodexSnap)
+    renderSummary()
+    await screen.findByTestId("usage-limits-status-summary")
+    await waitFor(() => expect(h.refresh).toHaveBeenCalled())
+    expect(h.codexReset).not.toHaveBeenCalled()
+  })
+
+  it("still shows a pending Codex reset pill and callout when Codex has no quota figures yet", async () => {
+    const now = Date.now()
+    const unavailableCodex: UsageReport = {
+      ...report("codex:1", "codex", []),
+      state: {
+        kind: "unavailable",
+        problem: { kind: "failed", message: "timeout" },
+        last: null,
+      },
+    }
+    const snap: UsageLimitsSnapshot = {
+      ...snapshotWith(true),
+      reports: [unavailableCodex],
+    }
+    h.snapshot.mockResolvedValue(snap)
+    h.refresh.mockResolvedValue(snap)
+    h.codexReset.mockResolvedValue({
+      state: {
+        kind: "available",
+        latest_global: null,
+        latest_banked: null,
+        next_scheduled: {
+          id: "sched-no-time",
+          kind: "reset_scheduled",
+          reset_type: "global",
+          announced_at: null,
+          effective_at: null,
+          completed_at: null,
+          text: "Reset scheduled soon.",
+          translated_text: null,
+          author_name: null,
+          author_handle: null,
+          source_url: null,
+          detail_url: null,
+          schedule_state: "pending",
+          schedule_constraint: null,
+          schedule_timezone: null,
+        },
+      },
+      fetched_at: new Date(now).toISOString(),
+      next_read_at: null,
+      retry_at: null,
+    } satisfies CodexResetStatus)
+
+    renderSummary()
+    const summary = await screen.findByTestId("usage-limits-status-summary")
+    const badge = await screen.findByTestId("status-bar-codex-scheduled-reset")
+    expect(badge).toHaveTextContent("Public reset")
+
+    await userEvent.click(summary)
+    expect(
+      screen.getByTestId("status-bar-codex-scheduled-reset-callout")
+    ).toHaveTextContent("Reset scheduled soon.")
   })
 })

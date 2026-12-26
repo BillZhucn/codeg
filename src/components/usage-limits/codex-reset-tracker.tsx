@@ -10,6 +10,7 @@ import type {
   CodexResetRecord,
   CodexResetSnapshotData,
   CodexResetStatus,
+  UsageWindow,
 } from "@/lib/types"
 import { resetClock, resetPhrase, timeAgo } from "@/lib/usage-limits/format"
 import { cn } from "@/lib/utils"
@@ -42,12 +43,35 @@ export function codexResetDataOf(
 export function isPendingScheduledReset(
   record: CodexResetRecord | null | undefined,
   now: number
-): boolean {
+): record is CodexResetRecord {
   if (!record) return false
   if (record.schedule_state === "pending") return true
   if (!record.effective_at) return false
   const at = Date.parse(record.effective_at)
   return !Number.isNaN(at) && at > now
+}
+
+export function pendingScheduledResetOf(
+  status: CodexResetStatus | null,
+  now: number
+): CodexResetRecord | null {
+  const next = codexResetDataOf(status)?.next_scheduled ?? null
+  return isPendingScheduledReset(next, now) ? next : null
+}
+
+export function isResetBeforeWeekly(
+  record: CodexResetRecord | null | undefined,
+  windows: readonly UsageWindow[]
+): boolean {
+  if (!record?.effective_at) return false
+  const resetMs = Date.parse(record.effective_at)
+  if (Number.isNaN(resetMs)) return false
+  const weekly =
+    windows.find((w) => w.kind === "weekly" && !w.scope_label && w.resets_at) ??
+    windows.find((w) => w.kind === "weekly" && w.resets_at)
+  if (!weekly?.resets_at) return false
+  const weeklyMs = Date.parse(weekly.resets_at)
+  return !Number.isNaN(weeklyMs) && resetMs < weeklyMs
 }
 
 export function codexResetWaitMs(
@@ -66,6 +90,149 @@ function formatRecordClock(iso: string | null, now: number, locale: string) {
   const ms = Date.parse(iso)
   if (Number.isNaN(ms)) return null
   return resetClock(ms, now, locale)
+}
+
+export interface CodexResetStatusBarBadgeInfo {
+  label: string
+  title: string
+}
+
+export function useCodexResetStatusBarBadge() {
+  const t = useTranslations("UsageLimits")
+  const locale = useLocale()
+  return (
+    record: CodexResetRecord | null,
+    windows: readonly UsageWindow[],
+    now: number
+  ): CodexResetStatusBarBadgeInfo | null => {
+    if (!record) return null
+    const phrase = record.effective_at
+      ? resetPhrase(record.effective_at, now, locale)
+      : null
+    let label: string
+    let countdown: string | null = null
+    let clock: string | null = null
+    if (!phrase) {
+      label = t("codexReset.statusBarPending")
+    } else if (phrase.kind === "at") {
+      label = t("codexReset.statusBarScheduled", { time: phrase.text })
+      countdown = t("resetAt", { time: phrase.text })
+    } else if (phrase.hours === 0 && phrase.minutes === 0) {
+      label = t("codexReset.statusBarSoon")
+      countdown = t("resetSoon")
+      clock = formatRecordClock(record.effective_at, now, locale)
+    } else {
+      const compactSpan =
+        phrase.hours > 0
+          ? phrase.minutes > 0
+            ? `${phrase.hours}h${phrase.minutes}m`
+            : `${phrase.hours}h`
+          : `${phrase.minutes}m`
+      label = t("codexReset.statusBarScheduled", { time: compactSpan })
+      countdown =
+        phrase.hours > 0
+          ? t("resetInHours", {
+              hours: phrase.hours,
+              minutes: phrase.minutes,
+            })
+          : t("resetInMinutes", { minutes: phrase.minutes })
+      clock = formatRecordClock(record.effective_at, now, locale)
+    }
+
+    const beforeWeekly = isResetBeforeWeekly(record, windows)
+    const headerParts = [
+      t("codexReset.cardTitle"),
+      beforeWeekly ? t("codexReset.beforeWeeklyBadge") : null,
+      countdown ? (clock ? `${countdown} · ${clock}` : countdown) : null,
+    ].filter(Boolean)
+    const quote = record.translated_text?.trim() || record.text.trim()
+    const title = quote
+      ? `${headerParts.join(" · ")}\n${quote}`
+      : headerParts.join(" · ")
+    return { label, title }
+  }
+}
+
+export function CodexScheduledResetCallout({
+  record,
+  windows,
+  now,
+  compact = false,
+  testId = "codex-card-scheduled-reset",
+  className,
+}: {
+  record: CodexResetRecord
+  windows: readonly UsageWindow[]
+  now: number
+  compact?: boolean
+  testId?: string
+  className?: string
+}) {
+  const t = useTranslations("UsageLimits")
+  const locale = useLocale()
+  const beforeWeekly = isResetBeforeWeekly(record, windows)
+  const phrase = record.effective_at
+    ? resetPhrase(record.effective_at, now, locale)
+    : null
+  const countdown = (() => {
+    if (!phrase) return null
+    if (phrase.kind === "at") return t("resetAt", { time: phrase.text })
+    if (phrase.hours === 0 && phrase.minutes === 0) return t("resetSoon")
+    return phrase.hours > 0
+      ? t("resetInHours", { hours: phrase.hours, minutes: phrase.minutes })
+      : t("resetInMinutes", { minutes: phrase.minutes })
+  })()
+  const clock =
+    phrase?.kind === "in"
+      ? formatRecordClock(record.effective_at, now, locale)
+      : null
+  const quote = record.translated_text?.trim() || record.text.trim()
+
+  return (
+    <div
+      data-testid={testId}
+      className={cn(
+        "border border-sky-500/25 bg-sky-500/8 text-xs",
+        compact ? "rounded-md px-2.5 py-1.5" : "rounded-lg px-3 py-2",
+        className
+      )}
+    >
+      <div className="flex flex-wrap items-center gap-1.5">
+        <CalendarClock
+          className="size-3.5 shrink-0 text-sky-600 dark:text-sky-400"
+          aria-hidden="true"
+        />
+        <span className="font-medium text-sky-800 dark:text-sky-200">
+          {t("codexReset.cardTitle")}
+        </span>
+        {beforeWeekly ? (
+          <span className="rounded bg-sky-500/15 px-1.5 py-px text-[0.625rem] font-semibold text-sky-700 dark:text-sky-300">
+            {t("codexReset.beforeWeeklyBadge")}
+          </span>
+        ) : null}
+        {countdown ? (
+          <span className="ms-auto text-[0.6875rem] font-medium text-sky-700 dark:text-sky-300 tabular-nums">
+            {countdown}
+            {clock ? ` · ${clock}` : ""}
+          </span>
+        ) : null}
+      </div>
+      {quote ? (
+        <p className="mt-1 line-clamp-2 text-[0.6875rem] leading-relaxed text-muted-foreground">
+          {quote}
+        </p>
+      ) : null}
+      <div className="mt-1">
+        <BrowserLink
+          href={record.detail_url ?? didCodexResetSiteUrl(locale)}
+          className="inline-flex items-center gap-0.5 text-[0.6875rem] text-sky-700 hover:underline dark:text-sky-300"
+        >
+          <span>{t("codexReset.details")}</span>
+          <ExternalLink className="size-2.5" aria-hidden="true" />
+        </BrowserLink>
+      </div>
+    </div>
+  )
 }
 
 export function CodexResetTrackerSection({

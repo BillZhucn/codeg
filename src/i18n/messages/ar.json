@@ -14975,7 +14975,10 @@
       "unavailable": "تعذر تحميل معلومات التصفير العام: {message}",
       "disclaimer": "الإعلانات العامة تختلف عن نوافذ 5h/7d الشخصية. طلبات قراءة فقط بدون إرسال أي بيانات اعتماد.",
       "cardTitle": "تصفير عام مجدول",
-      "beforeWeeklyBadge": "قبل التصفير الأسبوعي"
+      "beforeWeeklyBadge": "قبل التصفير الأسبوعي",
+      "statusBarScheduled": "تصفير عام {time}",
+      "statusBarSoon": "تصفير عام قريبًا",
+      "statusBarPending": "تصفير عام مجدول"
     }
   },
   "extensions": {

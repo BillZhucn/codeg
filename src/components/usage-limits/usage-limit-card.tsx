@@ -1,6 +1,6 @@
 "use client"
 
-import { CalendarClock, ExternalLink, Puzzle, Wallet } from "lucide-react"
+import { Puzzle, Wallet } from "lucide-react"
 import { useLocale, useTranslations } from "next-intl"
 import { useCallback } from "react"
 
@@ -10,7 +10,6 @@ import {
   useEnabledExtensions,
   useExtensionName,
 } from "@/components/extensions/use-extension-ui"
-import { BrowserLink } from "@/components/ui/browser-link"
 import { getAgentLabel } from "@/lib/custom-agents"
 import { useExtensionText } from "@/lib/extensions/text"
 import type {
@@ -34,7 +33,6 @@ import {
   latestTimestamp,
   maskAccount,
   orderWindows,
-  resetClock,
   resetPhrase,
   shownPercent,
   timeAgo,
@@ -52,9 +50,8 @@ import {
 import type { LimitsReadout } from "@/lib/usage-limits/view-prefs"
 import { cn } from "@/lib/utils"
 import {
-  codexResetDataOf,
-  didCodexResetSiteUrl,
-  isPendingScheduledReset,
+  CodexScheduledResetCallout,
+  pendingScheduledResetOf,
 } from "./codex-reset-tracker"
 import { UsageReportRefreshButton } from "./usage-refresh"
 
@@ -668,37 +665,7 @@ export function UsageLimitCard({
   const windows = figures ? orderWindows(figures.windows) : []
   const extra = figures?.balances.find((b) => b.id === "extra_usage")
   const pendingCodexReset =
-    report.source === "codex"
-      ? (() => {
-          const next = codexResetDataOf(codexReset)?.next_scheduled
-          return isPendingScheduledReset(next, now) ? next : null
-        })()
-      : null
-  const pendingBeforeWeekly = (() => {
-    if (!pendingCodexReset?.effective_at) return false
-    const weekly = windows.find((w) => w.kind === "weekly" && w.resets_at)
-    if (!weekly?.resets_at) return false
-    const resetMs = Date.parse(pendingCodexReset.effective_at)
-    const weeklyMs = Date.parse(weekly.resets_at)
-    return (
-      !Number.isNaN(resetMs) && !Number.isNaN(weeklyMs) && resetMs < weeklyMs
-    )
-  })()
-  const pendingCountdown = (() => {
-    if (!pendingCodexReset?.effective_at) return null
-    const phrase = resetPhrase(pendingCodexReset.effective_at, now, locale)
-    if (!phrase) return null
-    if (phrase.kind === "at") return t("resetAt", { time: phrase.text })
-    if (phrase.hours === 0 && phrase.minutes === 0) return t("resetSoon")
-    return phrase.hours > 0
-      ? t("resetInHours", { hours: phrase.hours, minutes: phrase.minutes })
-      : t("resetInMinutes", { minutes: phrase.minutes })
-  })()
-  const pendingClock = (() => {
-    if (!pendingCodexReset?.effective_at) return null
-    const ms = Date.parse(pendingCodexReset.effective_at)
-    return Number.isNaN(ms) ? null : resetClock(ms, now, locale)
-  })()
+    report.source === "codex" ? pendingScheduledResetOf(codexReset, now) : null
   const busy = report.fetching || pending
 
   let note: { text: string; tone: "amber" | "gray" } | null = null
@@ -849,49 +816,11 @@ export function UsageLimitCard({
       ) : null}
 
       {pendingCodexReset ? (
-        <div
-          data-testid="codex-card-scheduled-reset"
-          className="rounded-lg border border-sky-500/25 bg-sky-500/8 px-3 py-2 text-xs"
-        >
-          <div className="flex flex-wrap items-center gap-1.5">
-            <CalendarClock
-              className="size-3.5 shrink-0 text-sky-600 dark:text-sky-400"
-              aria-hidden="true"
-            />
-            <span className="font-medium text-sky-800 dark:text-sky-200">
-              {t("codexReset.cardTitle")}
-            </span>
-            {pendingBeforeWeekly ? (
-              <span className="rounded bg-sky-500/15 px-1.5 py-px text-[0.625rem] font-semibold text-sky-700 dark:text-sky-300">
-                {t("codexReset.beforeWeeklyBadge")}
-              </span>
-            ) : null}
-            {pendingCountdown ? (
-              <span className="ms-auto text-[0.6875rem] font-medium text-sky-700 dark:text-sky-300 tabular-nums">
-                {pendingCountdown}
-                {pendingClock ? ` · ${pendingClock}` : ""}
-              </span>
-            ) : null}
-          </div>
-          {pendingCodexReset.translated_text?.trim() ||
-          pendingCodexReset.text.trim() ? (
-            <p className="mt-1 line-clamp-2 text-[0.6875rem] leading-relaxed text-muted-foreground">
-              {pendingCodexReset.translated_text?.trim() ||
-                pendingCodexReset.text.trim()}
-            </p>
-          ) : null}
-          <div className="mt-1">
-            <BrowserLink
-              href={
-                pendingCodexReset.detail_url ?? didCodexResetSiteUrl(locale)
-              }
-              className="inline-flex items-center gap-0.5 text-[0.6875rem] text-sky-700 hover:underline dark:text-sky-300"
-            >
-              <span>{t("codexReset.details")}</span>
-              <ExternalLink className="size-2.5" aria-hidden="true" />
-            </BrowserLink>
-          </div>
-        </div>
+        <CodexScheduledResetCallout
+          record={pendingCodexReset}
+          windows={windows}
+          now={now}
+        />
       ) : null}
     </article>
   )
