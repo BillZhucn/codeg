@@ -160,13 +160,79 @@ describe("usage-limits trends helpers", () => {
     expect(activeSeg.x1Ms).toBe(cycle2Start)
 
     // Usage plan and forecast guide are generated for the active 5h cycle.
+    // Sample is at NOW - 1h (2h into the 5h cycle) with 30% used (15%/h),
+    // so both summary and forecast endpoint consistently project 75% used (25% left) at reset.
     expect(model.primaryGuide).not.toBeNull()
     expect(model.primaryGuide!.cycleStartMs).toBe(cycle2Start)
     expect(model.primaryGuide!.cycleEndMs).toBe(cycle2End)
     expect(model.primaryGuide!.planSegment).not.toBeNull()
     expect(model.primaryGuide!.forecastSegment).not.toBeNull()
-    // 30% used in 3h (10%/h) -> 50% used (50% left) at 5h reset.
-    expect(model.primaryGuide!.projectedLeftAtReset).toBeCloseTo(50, 1)
+    expect(model.primaryGuide!.projectedLeftAtReset).toBeCloseTo(25, 1)
+    expect(model.primaryGuide!.forecastSegment!.y2).toBeCloseTo(25, 1)
+
+    // With a live window observed at NOW (3h elapsed, 30% used -> 10%/h),
+    // both summary and forecast endpoint project 50% left at reset.
+    const liveModel = buildQuotaTrendModel(history, "24h", NOW, "left", {
+      liveWindows: [
+        {
+          id: "five_hour",
+          kind: "session",
+          label: "5h window",
+          scope_label: null,
+          used_percent: 30,
+          resets_at: iso(cycle2End),
+          duration_mins: 300,
+          model_scope: [],
+        },
+      ],
+    })
+    expect(liveModel.primaryGuide!.projectedLeftAtReset).toBeCloseTo(50, 1)
+    expect(liveModel.primaryGuide!.forecastSegment!.y2).toBeCloseTo(50, 1)
+
+    // Back-to-back 5h cycles with samples within 1 minute of reset must never bleed across episodes.
+    const resetBoundary = NOW - 3600_000
+    const backToBackHistory: UsageReportHistory = {
+      ...history,
+      points: [
+        {
+          at: iso(resetBoundary - 60_000),
+          windows: [
+            {
+              id: "five_hour",
+              kind: "session",
+              used_percent: 90,
+              resets_at: iso(resetBoundary),
+              duration_mins: 300,
+            },
+          ],
+          balances: [],
+          reset_credits: null,
+        },
+        {
+          at: iso(resetBoundary + 30_000),
+          windows: [
+            {
+              id: "five_hour",
+              kind: "session",
+              used_percent: 1,
+              resets_at: iso(resetBoundary + FIVE_HOUR_MS),
+              duration_mins: 300,
+            },
+          ],
+          balances: [],
+          reset_credits: null,
+        },
+      ],
+    }
+    const b2bModel = buildQuotaTrendModel(backToBackHistory, "24h", NOW, "left")
+    const b2bFive = b2bModel.series.find((s) => s.id === "five_hour")!
+    expect(b2bFive.fiveHourEpisodes).toHaveLength(2)
+    expect(
+      b2bFive.fiveHourEpisodes[0].points.map((p) => p.usedPercent)
+    ).toEqual([0, 90])
+    expect(
+      b2bFive.fiveHourEpisodes[1].points.map((p) => p.usedPercent)
+    ).toEqual([1])
 
     // Multi-week resets split cycleEpisodes cleanly instead of drawing vertical reset cliffs.
     const multiWeekHistory: UsageReportHistory = {
@@ -388,7 +454,7 @@ describe("usage-limits trends helpers", () => {
       account_label: "dev@example.com",
       points: [
         {
-          at: iso(NOW - 2 * 3600_000),
+          at: iso(NOW - 3600_000),
           windows: [
             {
               id: "agy:claude-gpt-5h",
@@ -502,10 +568,13 @@ describe("usage-limits trends helpers", () => {
     const usedZoomed = buildQuotaTrendModel(history, "24h", NOW, "used", {
       scopeFilter: "Claude and GPT",
     })
-    // Claude and GPT used is 15%..20% (projected ~33% at reset) -> [0, 20, 40].
-    expect(usedZoomed.yDomain.min).toBe(0)
-    expect(usedZoomed.yDomain.max).toBeLessThan(100)
-    expect(usedZoomed.yDomain.isZoomed).toBe(true)
+    // Claude and GPT used is 15%..20% at 2h elapsed (projected 50% at reset) -> [0, 30, 60].
+    expect(usedZoomed.yDomain).toEqual({
+      min: 0,
+      max: 60,
+      ticks: [0, 30, 60],
+      isZoomed: true,
+    })
   })
 
   it("builds credits series from balances and reset_credits", () => {

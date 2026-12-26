@@ -519,6 +519,38 @@ function toDisplayPercent(
   return readout === "left" ? 100 - clamped : clamped
 }
 
+function assignPointToCycleIndex(
+  pt: QuotaSeriesPoint,
+  cycles: FiveHourSpan[]
+): number {
+  const rawResetMs = pt.resetsAt ? Date.parse(pt.resetsAt) : Number.NaN
+  if (Number.isFinite(rawResetMs)) {
+    let bestIdx = -1
+    let bestDiff = RESET_MATCH_TOLERANCE_MS
+    for (let i = 0; i < cycles.length; i += 1) {
+      const diff = Math.abs(cycles[i].endMs - rawResetMs)
+      if (diff <= bestDiff) {
+        bestDiff = diff
+        bestIdx = i
+      }
+    }
+    return bestIdx
+  }
+
+  for (let i = 0; i < cycles.length; i += 1) {
+    const c = cycles[i]
+    const nextStart = i + 1 < cycles.length ? cycles[i + 1].startMs : Infinity
+    const endExclusive = nextStart <= c.endMs + 60_000
+    if (
+      pt.ms >= c.startMs &&
+      (endExclusive ? pt.ms < c.endMs : pt.ms <= c.endMs)
+    ) {
+      return i
+    }
+  }
+  return -1
+}
+
 /**
  * Builds self-contained curve episodes for each activated 5-hour cycle,
  * avoiding false `100%` horizontal clutter lines during unactivated idle gaps
@@ -535,15 +567,23 @@ function buildFiveHourEpisodes(
 ): QuotaFiveHourEpisode[] {
   const episodes: QuotaFiveHourEpisode[] = []
   const freshStartValue = toDisplayPercent(0, readout)
+  const byCycleIndex = new Map<number, QuotaSeriesPoint[]>()
+
+  for (const pt of fullPoints) {
+    if (pt.usedPercent <= ACTIVE_USED_EPS) continue
+    const cycleIdx = assignPointToCycleIndex(pt, cycles)
+    if (cycleIdx === -1) continue
+    let list = byCycleIndex.get(cycleIdx)
+    if (!list) {
+      list = []
+      byCycleIndex.set(cycleIdx, list)
+    }
+    list.push(pt)
+  }
 
   cycles.forEach((cycle, idx) => {
     if (cycle.endMs <= domainStartMs || cycle.startMs >= domainEndMs) return
-    const inCycle = fullPoints.filter(
-      (pt) =>
-        pt.usedPercent > ACTIVE_USED_EPS &&
-        pt.ms >= cycle.startMs - 60_000 &&
-        pt.ms <= cycle.endMs + 60_000
-    )
+    const inCycle = byCycleIndex.get(idx) ?? []
     if (inCycle.length === 0) return
 
     const rawPts: { ms: number; value: number; usedPercent: number }[] = []
@@ -760,15 +800,16 @@ function computeRawSeriesGuide(
     : resolveWindowDurationMs(syntheticWindow, resetsAtMs)
   if (!totalMs || totalMs <= 0) return null
 
-  const pacing = computeWindowPacing(syntheticWindow, nowMs)
-  if (!pacing) return null
-
   const cycleStartMs = resetsAtMs - totalMs
   const cycleEndMs = resetsAtMs
   const anchorMs = liveWin
     ? nowMs
     : Math.min(nowMs, Math.max(cycleStartMs, lastPt.ms))
-  const elapsedAtNow = Math.max(1, nowMs - cycleStartMs)
+
+  const pacing = computeWindowPacing(syntheticWindow, anchorMs)
+  if (!pacing) return null
+
+  const elapsedAtAnchor = Math.max(1, anchorMs - cycleStartMs)
 
   let projectedUsedAtReset: number | null = null
   let projectedLeftAtReset: number | null = null
@@ -779,10 +820,10 @@ function computeRawSeriesGuide(
       projectedUsedAtReset = usedPercent
       projectedLeftAtReset = 100 - usedPercent
     } else {
-      const ratePerMs = usedPercent / elapsedAtNow
-      const rawAtReset = usedPercent + ratePerMs * (cycleEndMs - nowMs)
+      const ratePerMs = usedPercent / elapsedAtAnchor
+      const rawAtReset = usedPercent + ratePerMs * (cycleEndMs - anchorMs)
       if (rawAtReset > 100.1 && usedPercent < 100) {
-        exhaustAtMs = nowMs + (100 - usedPercent) / ratePerMs
+        exhaustAtMs = anchorMs + (100 - usedPercent) / ratePerMs
         projectedUsedAtReset = 100
         projectedLeftAtReset = 0
       } else {
@@ -815,7 +856,6 @@ function finalizeGuide(
   raw: RawSeriesGuide,
   domainStartMs: number,
   domainEndMs: number,
-  nowMs: number,
   readout: "used" | "left"
 ): QuotaSeriesGuide {
   const totalMs = Math.max(1, raw.cycleEndMs - raw.cycleStartMs)
@@ -846,9 +886,9 @@ function finalizeGuide(
     const fStart = Math.max(domainStartMs, raw.anchorMs)
     const fEnd = Math.min(domainEndMs, targetEnd)
     if (fEnd > fStart) {
-      const elapsedAtNow = Math.max(1, nowMs - raw.cycleStartMs)
+      const elapsedAtAnchor = Math.max(1, raw.anchorMs - raw.cycleStartMs)
       const ratePerMs =
-        raw.pacing.burnRatePerUnit <= 0 ? 0 : raw.usedPercent / elapsedAtNow
+        raw.pacing.burnRatePerUnit <= 0 ? 0 : raw.usedPercent / elapsedAtAnchor
       const usedAt = (ms: number) =>
         Math.max(
           0,
@@ -1271,7 +1311,7 @@ export function buildQuotaTrendModel(
 
   const finalizedByKey = new Map<string, QuotaSeriesGuide>()
   const guides = rawGuides.map((raw) => {
-    const fin = finalizeGuide(raw, domainStartMs, domainEndMs, nowMs, readout)
+    const fin = finalizeGuide(raw, domainStartMs, domainEndMs, readout)
     finalizedByKey.set(fin.seriesKey, fin)
     return fin
   })
