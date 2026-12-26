@@ -17,7 +17,10 @@ const UNTRUSTED_PREAMBLE =
 const UNTRUSTED_OPEN_TAG = "<untrusted-forge-content>"
 const UNTRUSTED_CLOSE_TAG = "</untrusted-forge-content>"
 const ESCAPED_UNTRUSTED_CLOSE_RE = /<\\\/untrusted-forge-content>/g
+const ESCAPED_RESERVED_LINE_RE =
+  /^\\(\\*\[(?:comment|line comment|review|Codeg Watch Update).*)$/gm
 const REMINDER_NOTE_PREFIX = "Reminder note: "
+const LEGACY_TRUNCATED_WAKE_MIN_CHARS = 14_000
 
 const FEEDBACK_HEADER_RE =
   /^\[(review \(approved\)|review \(changes requested\)|review \(dismissed\)|review|line comment|comment)( \(edited\))?\] (.+):$/
@@ -122,14 +125,14 @@ export function sanitizeForgeHttpUrl(
 }
 
 /**
- * Strip machine HTML comments (`<!-- ... -->`) outside fenced/inline code spans
- * and unescape `<\/untrusted-forge-content>` sentinel escapes.
+ * Reverse `poll.rs` untrusted body escapes (`<\/untrusted-forge-content>` and
+ * backslash-prefixed `[review ...]`, `[comment ...]`, `[line comment ...]`,
+ * `[Codeg Watch Update ...]`), then strip machine HTML comments outside code.
  */
 export function cleanUntrustedForgeMarkdown(markdown: string): string {
-  const unescaped = markdown.replace(
-    ESCAPED_UNTRUSTED_CLOSE_RE,
-    UNTRUSTED_CLOSE_TAG
-  )
+  const unescaped = markdown
+    .replace(ESCAPED_UNTRUSTED_CLOSE_RE, UNTRUSTED_CLOSE_TAG)
+    .replace(ESCAPED_RESERVED_LINE_RE, "$1")
   const stripped = unescaped.replace(
     CODE_OR_HTML_COMMENT_RE,
     (
@@ -222,6 +225,29 @@ function splitBatchedWakeChunks(normalized: string): string[] {
         continue
       }
     }
+    // Recover batched notifications appended after a legacy pre-fix wake chunk
+    // that hit `WAKE_MESSAGE_CHAR_CAP` (14,000 chars + trailing `…`) before
+    // `</untrusted-forge-content>` could be written. A single wake message never
+    // exceeds 14,001 code points, so text following a 14,000+ code-point prefix
+    // ending in `…` can only come from `try_flush_wake_now` batching.
+    if (inUntrusted && i > chunkStart && trimmed === "---") {
+      const boundary = findNextBatchBoundary(lines, i)
+      if (boundary && boundary.sepStart <= i) {
+        const candidateChunk = lines
+          .slice(chunkStart, boundary.sepStart)
+          .join("\n")
+        if (
+          candidateChunk.endsWith("…") &&
+          Array.from(candidateChunk).length >= LEGACY_TRUNCATED_WAKE_MIN_CHARS
+        ) {
+          chunks.push(candidateChunk)
+          chunkStart = boundary.nextHeaderIdx
+          inUntrusted = false
+          i = boundary.nextHeaderIdx + 1
+          continue
+        }
+      }
+    }
     i += 1
   }
 
@@ -296,12 +322,37 @@ function parseFeedbackHeaderMeta(rawMeta: string): {
 
 type FeedbackHeaderDraft = Omit<ForgeWatchFeedbackEntry, "body">
 
+const FENCE_LINE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/
+
+function updateFenceState(
+  inFence: { char: string; len: number } | null,
+  line: string
+): { char: string; len: number } | null {
+  const match = FENCE_LINE_RE.exec(line)
+  if (!match) return inFence
+  const marker = match[1]
+  const rest = match[2]
+  if (!inFence) {
+    if (marker[0] === "`" && rest.includes("`")) return null
+    return { char: marker[0], len: marker.length }
+  }
+  if (
+    marker[0] === inFence.char &&
+    marker.length >= inFence.len &&
+    rest.trim() === ""
+  ) {
+    return null
+  }
+  return inFence
+}
+
 function parseFeedbackItems(rawContent: string): ForgeWatchFeedbackEntry[] {
   const lines = rawContent.split("\n")
   const entries: ForgeWatchFeedbackEntry[] = []
 
   let currentHeader: FeedbackHeaderDraft | null = null
   let bodyLines: string[] = []
+  let inFence: { char: string; len: number } | null = null
 
   const flush = () => {
     if (!currentHeader) return
@@ -311,13 +362,15 @@ function parseFeedbackItems(rawContent: string): ForgeWatchFeedbackEntry[] {
     })
     currentHeader = null
     bodyLines = []
+    inFence = null
   }
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]
     const canStartItem: boolean =
-      currentHeader === null ||
-      (bodyLines.length > 0 && bodyLines[bodyLines.length - 1].trim() === "")
+      inFence === null &&
+      (currentHeader === null ||
+        (bodyLines.length > 0 && bodyLines[bodyLines.length - 1].trim() === ""))
     const match: RegExpExecArray | null = canStartItem
       ? FEEDBACK_HEADER_RE.exec(line)
       : null
@@ -347,6 +400,7 @@ function parseFeedbackItems(rawContent: string): ForgeWatchFeedbackEntry[] {
       }
     }
     bodyLines.push(line)
+    inFence = updateFenceState(inFence, line)
   }
 
   flush()
