@@ -1,14 +1,13 @@
 //! What a commit is going to contain, read the way the commit will read it.
 //!
-//! `git_commit_core` stages the chosen files and then commits WITHOUT a
-//! pathspec, so a commit carries the chosen files and everything that was
-//! already staged. The message has to describe exactly that, so it is measured
-//! on a throwaway copy of the real index ([`ScratchIndex::copy_of`]) staged by
-//! the same rules: the user's own index is never touched.
+//! `git_commit_core` builds an isolated [`ScratchIndex`] seeded from `HEAD`
+//! and stages ONLY the chosen `files` into it, leaving unselected staged or
+//! partially-staged entries in the user's real `.git/index` untouched. The
+//! commit message prompt measures that exact same isolated index.
 
 use crate::app_error::AppCommandError;
-use crate::commands::folders::{git_command_error, to_git_literal_pathspec};
-use crate::work_task::git::{run_git_with_index, ScratchIndex};
+use crate::commands::folders::git_command_error;
+use crate::git_repo::{prepare_selective_commit_index, run_git_with_index, ScratchIndex};
 
 /// Most characters of patch text a prompt carries, across all files. The
 /// share left after the small files goes in equal parts to the large ones,
@@ -81,47 +80,18 @@ pub struct CommitScope {
 
 /// Read what committing `files` in the repository at `path` would record.
 pub async fn read(path: &str, files: &[String]) -> Result<CommitScope, AppCommandError> {
-    let scratch = ScratchIndex::copy_of(path, None).await?;
-    let index = scratch.path.as_path();
-
-    // The same staging `git_commit_core` does: a file already staged for
-    // deletion is skipped (`git add` fails on it), everything else is added
-    // by literal pathspec.
-    let deleted = git(
-        path,
-        index,
-        &["diff", "--cached", "--name-only", "--diff-filter=D", "-z"],
-    )
-    .await?;
-    let staged_deletions: std::collections::HashSet<&str> =
-        deleted.split('\0').filter(|s| !s.is_empty()).collect();
-    let to_add: Vec<String> = files
-        .iter()
-        .filter(|f| !staged_deletions.contains(f.as_str()))
-        .map(|f| to_git_literal_pathspec(f))
-        .collect();
-    if !to_add.is_empty() {
-        let mut args = vec!["add".to_string(), "--".to_string()];
-        args.extend(to_add);
-        let out = run_git_with_index(
-            path,
-            index,
-            &args.iter().map(String::as_str).collect::<Vec<_>>(),
-        )
-        .await?;
-        if !out.status.success() {
-            return Err(git_command_error("add", &out.stderr));
-        }
-    }
+    let prepared = prepare_selective_commit_index(path, files).await?;
+    let index = prepared.scratch.path.as_path();
+    let repo_root = prepared.repo_root.as_str();
 
     let name_status = git(
-        path,
+        repo_root,
         index,
         &["diff", "--cached", "--find-renames", "--name-status", "-z"],
     )
     .await?;
     let numstat = git(
-        path,
+        repo_root,
         index,
         &["diff", "--cached", "--find-renames", "--numstat", "-z"],
     )
@@ -153,7 +123,7 @@ pub async fn read(path: &str, files: &[String]) -> Result<CommitScope, AppComman
         .collect();
         args.extend(exclusions(&files));
         let full = git(
-            path,
+            repo_root,
             index,
             &args.iter().map(String::as_str).collect::<Vec<_>>(),
         )
@@ -561,9 +531,10 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
-    /// The scope is what `git_commit_core` would commit: the chosen files plus
-    /// whatever was already staged — not an unchosen edit, not an untracked
-    /// file — and the user's own index is left exactly as it was.
+    /// The scope is strictly what `git_commit_core` commits: ONLY the chosen
+    /// files — excluding unchosen pre-staged files, unchosen unstaged edits,
+    /// and unchosen untracked files — while leaving the user's real index
+    /// completely untouched.
     #[tokio::test]
     async fn the_scope_is_the_commit_and_the_real_index_is_untouched() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -589,9 +560,9 @@ mod tests {
             .await
             .expect("scope");
         let paths: Vec<&str> = scope.files.iter().map(|f| f.path.as_str()).collect();
-        assert_eq!(paths, vec!["Cargo.lock", "chosen.txt", "staged.txt"]);
+        assert_eq!(paths, vec!["Cargo.lock", "chosen.txt"]);
         assert!(scope.patch.contains("+two"));
-        assert!(scope.patch.contains("+staged"));
+        assert!(!scope.patch.contains("+staged"));
         assert!(!scope.patch.contains("not chosen"));
         // The lockfile is listed with its counts, never quoted.
         let lock = scope.files.iter().find(|f| f.path == "Cargo.lock").unwrap();
@@ -618,8 +589,9 @@ mod tests {
         assert!(leftovers.is_empty(), "the scratch index is removed");
     }
 
-    /// A lockfile that moved is still left out whole: excluding only its new
-    /// name would let git report the old one as a deletion of every line.
+    /// A selected lockfile that moved is still left out whole: excluding only
+    /// its new name would let git report the old one as a deletion of every
+    /// line; when unselected, the staged rename is excluded from scope too.
     #[tokio::test]
     async fn a_renamed_lockfile_is_left_out_on_both_sides() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -637,18 +609,29 @@ mod tests {
         git_run(root, &["mv", "yarn.lock", "web/yarn.lock"]);
         std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
 
-        let scope = read(path, &["a.txt".to_string()]).await.expect("scope");
-        let moved = scope
-            .files
-            .iter()
-            .find(|f| f.path == "web/yarn.lock")
-            .unwrap();
-        assert_eq!(moved.status, 'R');
-        assert_eq!(moved.from.as_deref(), Some("yarn.lock"));
-        assert_eq!(moved.omitted, Some(Omitted::Generated));
-        assert!(scope.patch.contains("+two"));
-        assert!(!scope.patch.contains("dep-"), "{}", scope.patch);
-        assert!(!scope.patch.contains("yarn.lock"), "{}", scope.patch);
+        // Unselected rename stays out of the scope altogether.
+        let without_rename = read(path, &["a.txt".to_string()]).await.expect("scope");
+        assert_eq!(without_rename.files.len(), 1);
+        assert_eq!(without_rename.files[0].path, "a.txt");
+
+        // Selected rename (either normalized destination path or porcelain
+        // `old -> new`) is included in `files` as `R` and omitted from patch.
+        for rename_arg in ["web/yarn.lock", "yarn.lock -> web/yarn.lock"] {
+            let scope = read(path, &["a.txt".to_string(), rename_arg.to_string()])
+                .await
+                .expect("scope");
+            let moved = scope
+                .files
+                .iter()
+                .find(|f| f.path == "web/yarn.lock")
+                .unwrap();
+            assert_eq!(moved.status, 'R');
+            assert_eq!(moved.from.as_deref(), Some("yarn.lock"));
+            assert_eq!(moved.omitted, Some(Omitted::Generated));
+            assert!(scope.patch.contains("+two"));
+            assert!(!scope.patch.contains("dep-"), "{}", scope.patch);
+            assert!(!scope.patch.contains("yarn.lock"), "{}", scope.patch);
+        }
     }
 
     #[test]
