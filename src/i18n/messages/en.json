@@ -3014,7 +3014,24 @@
       "switchToSession": "Switch to session",
       "keepCurrentSessionFiles": "Keep current session",
       "closeSessionFilesMenu": "Close session files ({count})",
-      "closeOtherSessionFilesMenu": "Close other sessions' files ({count})"
+      "closeOtherSessionFilesMenu": "Close other sessions' files ({count})",
+      "showChanges": "Show changes",
+      "hideChanges": "Hide changes",
+      "noChanges": "No uncommitted changes",
+      "uncommittedChangesStat": "Uncommitted changes: +{additions} -{deletions}",
+      "viewSource": "View source",
+      "renderedPreview": "Rendered preview",
+      "viewModeMenu": "View options",
+      "wordWrap": "Word wrap",
+      "findInFile": "Find in file",
+      "open": "Open",
+      "openWithApp": "Open in {app}",
+      "defaultApp": "Default app",
+      "builtinTerminal": "Built-in terminal",
+      "revealInFolder": "Reveal in folder",
+      "copyRelativePath": "Copy relative path",
+      "toggleFileTree": "File tree",
+      "openExternalFailed": "Failed to open"
     },
     "terminal": {
       "rename": "Rename",
@@ -3174,7 +3191,12 @@
       "officeWatchFailed": "Couldn't start the live preview",
       "officeWatchRetry": "Retry",
       "officeServerInstallHint": "OfficeCLI must be installed on the server host. Run this command there, then retry:",
-      "officeRemoteDesktopUnsupported": "Live preview isn't available in a remote-desktop window. Open this workspace in the server's web UI to preview Office files."
+      "officeRemoteDesktopUnsupported": "Live preview isn't available in a remote-desktop window. Open this workspace in the server's web UI to preview Office files.",
+      "copyFileContent": "Copy file content",
+      "copiedFileContent": "Copied file content",
+      "diffSplit": "Split",
+      "diffInline": "Inline",
+      "closeFind": "Close find"
     },
     "fileViewer": {
       "title": "File preview",

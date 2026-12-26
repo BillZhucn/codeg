@@ -4828,6 +4828,26 @@ export async function openInCode(path: string): Promise<void> {
   return getTransport().call("open_in_code", { path })
 }
 
+/** List external editors and terminals detected on the workspace host. */
+export async function listExternalOpenApps(
+  refresh = false
+): Promise<import("./types").DetectedExternalApp[]> {
+  return getTransport().call("list_external_open_apps", { refresh })
+}
+
+/** Open a file or directory in a detected external editor or terminal on the workspace host. */
+export async function openInExternalApp(
+  appId: string,
+  path: string,
+  line?: number
+): Promise<void> {
+  return getTransport().call("open_in_external_app", {
+    appId,
+    path,
+    ...(line !== undefined ? { line } : {}),
+  })
+}
+
 /**
  * Run a shell command detached on THIS desktop machine, even from a
  * remote-desktop window — hence the shell transport. `folderPath` (the folder's

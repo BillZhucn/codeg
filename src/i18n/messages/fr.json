@@ -3014,7 +3014,24 @@
       "switchToSession": "Basculer vers cette session",
       "keepCurrentSessionFiles": "Garder uniquement cette session",
       "closeSessionFilesMenu": "Fermer les fichiers de la session ({count})",
-      "closeOtherSessionFilesMenu": "Fermer les fichiers des autres sessions ({count})"
+      "closeOtherSessionFilesMenu": "Fermer les fichiers des autres sessions ({count})",
+      "showChanges": "Afficher les modifications",
+      "hideChanges": "Masquer les modifications",
+      "noChanges": "Aucune modification non validée",
+      "uncommittedChangesStat": "Modifications non validées : +{additions} -{deletions}",
+      "viewSource": "Voir le code source",
+      "renderedPreview": "Aperçu rendu",
+      "viewModeMenu": "Options d’affichage",
+      "wordWrap": "Retour automatique à la ligne",
+      "findInFile": "Rechercher dans le fichier",
+      "open": "Ouvrir",
+      "openWithApp": "Ouvrir dans {app}",
+      "defaultApp": "Application par défaut",
+      "builtinTerminal": "Terminal intégré",
+      "revealInFolder": "Afficher dans le dossier",
+      "copyRelativePath": "Copier le chemin relatif",
+      "toggleFileTree": "Arborescence",
+      "openExternalFailed": "Échec de l’ouverture"
     },
     "terminal": {
       "rename": "Renommer",
@@ -3174,7 +3191,12 @@
       "officeWatchFailed": "Impossible de démarrer l'aperçu en direct",
       "officeWatchRetry": "Réessayer",
       "officeServerInstallHint": "OfficeCLI doit être installé sur l'hôte du serveur. Exécutez cette commande là-bas, puis réessayez :",
-      "officeRemoteDesktopUnsupported": "L'aperçu en direct n'est pas disponible dans une fenêtre de bureau à distance. Ouvrez cet espace de travail dans l'interface web du serveur pour prévisualiser les fichiers Office."
+      "officeRemoteDesktopUnsupported": "L'aperçu en direct n'est pas disponible dans une fenêtre de bureau à distance. Ouvrez cet espace de travail dans l'interface web du serveur pour prévisualiser les fichiers Office.",
+      "copyFileContent": "Copier le contenu du fichier",
+      "copiedFileContent": "Contenu copié",
+      "diffSplit": "Côte à côte",
+      "diffInline": "En ligne",
+      "closeFind": "Fermer la recherche"
     },
     "fileViewer": {
       "title": "Aperçu du fichier",

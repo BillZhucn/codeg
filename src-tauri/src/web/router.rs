@@ -481,6 +481,14 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
         .route("/open_folder", post(handlers::folders::open_folder))
         .route("/open_in_code", post(handlers::folders::open_in_code))
         .route(
+            "/list_external_open_apps",
+            post(handlers::folders::list_external_open_apps),
+        )
+        .route(
+            "/open_in_external_app",
+            post(handlers::folders::open_in_external_app),
+        )
+        .route(
             "/open_worktree_folder",
             post(handlers::folders::open_worktree_folder),
         )

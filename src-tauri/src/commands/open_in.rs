@@ -1,9 +1,99 @@
+use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::app_error::AppCommandError;
 use crate::process::tokio_command;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ExternalAppKind {
+    Editor,
+    Terminal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedExternalApp {
+    pub id: String,
+    pub label: String,
+    pub kind: ExternalAppKind,
+    pub supports_line: bool,
+}
+
+const DETECTED_APPS_CACHE_TTL: Duration = Duration::from_secs(60);
+
+static DETECTED_APPS_CACHE: OnceLock<Mutex<Option<(Instant, Vec<DetectedExternalApp>)>>> =
+    OnceLock::new();
+
+fn read_cached_detected_apps() -> Option<Vec<DetectedExternalApp>> {
+    let cache = DETECTED_APPS_CACHE.get_or_init(|| Mutex::new(None));
+    let guard = cache.lock().ok()?;
+    let (at, apps) = guard.as_ref()?;
+    (at.elapsed() < DETECTED_APPS_CACHE_TTL).then(|| apps.clone())
+}
+
+/// List external editors and terminals detected on the workspace host.
+///
+/// Results are cached in memory for 60 seconds so opening the file toolbar
+/// dropdown or switching tabs never triggers repeated filesystem probes.
+pub async fn list_external_open_apps_core(
+    refresh: bool,
+) -> Result<Vec<DetectedExternalApp>, AppCommandError> {
+    if let Some(cached) = (!refresh).then(read_cached_detected_apps).flatten() {
+        return Ok(cached);
+    }
+
+    let detected = tokio::task::spawn_blocking(detect_installed_external_apps)
+        .await
+        .map_err(|err| {
+            AppCommandError::external_command(
+                "Failed to detect installed applications",
+                err.to_string(),
+            )
+        })?;
+
+    let cache = DETECTED_APPS_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), detected.clone()));
+    }
+    Ok(detected)
+}
+
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn list_external_open_apps(
+    refresh: Option<bool>,
+) -> Result<Vec<DetectedExternalApp>, AppCommandError> {
+    list_external_open_apps_core(refresh.unwrap_or(false)).await
+}
+
+/// Open a file or directory in a known external editor or terminal on this host.
+pub async fn open_in_external_app_core(
+    app_id: String,
+    path: String,
+    line: Option<u32>,
+) -> Result<(), AppCommandError> {
+    let app = ExternalAppId::from_id(app_id.trim()).ok_or_else(|| {
+        AppCommandError::invalid_input(format!("unsupported external application: {app_id}"))
+    })?;
+    let target = validate_open_in_code_path(&path)?;
+    let launch = resolve_external_app_launch(app).ok_or_else(|| {
+        AppCommandError::dependency_missing(app.missing_dependency_message())
+    })?;
+    spawn_external_app(app, &launch, &target, line)
+}
+
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn open_in_external_app(
+    app_id: String,
+    path: String,
+    line: Option<u32>,
+) -> Result<(), AppCommandError> {
+    open_in_external_app_core(app_id, path, line).await
+}
 
 /// Open a file or directory in Visual Studio Code.
 ///
@@ -642,7 +732,936 @@ fn validate_open_in_code_path(path: &str) -> Result<PathBuf, AppCommandError> {
             "path does not exist: {trimmed}"
         )));
     }
-    Ok(target)
+    if target.is_absolute() {
+        Ok(std::path::absolute(&target).unwrap_or(target))
+    } else {
+        Ok(target)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExternalAppId {
+    VsCode,
+    VsCodeInsiders,
+    Cursor,
+    Windsurf,
+    Antigravity,
+    Zed,
+    Trae,
+    Sublime,
+    RustRover,
+    IntelliJIdea,
+    WebStorm,
+    PyCharm,
+    GoLand,
+    Typora,
+    #[cfg(windows)]
+    NotepadPlusPlus,
+    #[cfg(windows)]
+    WindowsTerminal,
+    #[cfg(windows)]
+    PowerShell7,
+    #[cfg(windows)]
+    WindowsPowerShell,
+    #[cfg(target_os = "macos")]
+    ITerm2,
+    #[cfg(target_os = "macos")]
+    Ghostty,
+    #[cfg(target_os = "macos")]
+    Warp,
+    #[cfg(target_os = "macos")]
+    MacTerminal,
+    #[cfg(all(unix, not(target_os = "macos")))]
+    GnomeTerminal,
+    #[cfg(all(unix, not(target_os = "macos")))]
+    Konsole,
+    #[cfg(all(unix, not(target_os = "macos")))]
+    Kitty,
+    Alacritty,
+    WezTerm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchTargetStyle {
+    VsCodeGoto,
+    ColonLine,
+    JetBrainsLine,
+    #[cfg(windows)]
+    NotepadPlusPlusLine,
+    PlainTarget,
+    #[cfg(windows)]
+    WindowsTerminalDir,
+    #[cfg(windows)]
+    ConsoleShellInDir,
+    WorkingDirectoryFlag,
+    #[cfg(all(unix, not(target_os = "macos")))]
+    WorkingDirectoryEqFlag,
+    #[cfg(all(unix, not(target_os = "macos")))]
+    WorkdirFlag,
+    #[cfg(all(unix, not(target_os = "macos")))]
+    DirectoryFlag,
+    WezTermDir,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExternalLaunch {
+    program: PathBuf,
+    args_prefix: Vec<OsString>,
+    style: LaunchTargetStyle,
+}
+
+impl ExternalLaunch {
+    fn from_binary(
+        program: PathBuf,
+        gui_exe_name: Option<&str>,
+        style: LaunchTargetStyle,
+    ) -> Self {
+        Self {
+            program: prefer_gui_binary_named(program, gui_exe_name),
+            args_prefix: Vec::new(),
+            style,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_open_app(app_name: &str) -> Self {
+        Self {
+            program: PathBuf::from("open"),
+            args_prefix: vec![OsString::from("-a"), OsString::from(app_name)],
+            style: LaunchTargetStyle::PlainTarget,
+        }
+    }
+}
+
+impl ExternalAppId {
+    fn all() -> &'static [Self] {
+        &[
+            Self::VsCode,
+            Self::VsCodeInsiders,
+            Self::Cursor,
+            Self::Windsurf,
+            Self::Antigravity,
+            Self::Zed,
+            Self::Trae,
+            Self::Sublime,
+            Self::RustRover,
+            Self::IntelliJIdea,
+            Self::WebStorm,
+            Self::PyCharm,
+            Self::GoLand,
+            Self::Typora,
+            #[cfg(windows)]
+            Self::NotepadPlusPlus,
+            #[cfg(windows)]
+            Self::WindowsTerminal,
+            #[cfg(windows)]
+            Self::PowerShell7,
+            #[cfg(windows)]
+            Self::WindowsPowerShell,
+            #[cfg(target_os = "macos")]
+            Self::ITerm2,
+            #[cfg(target_os = "macos")]
+            Self::Ghostty,
+            #[cfg(target_os = "macos")]
+            Self::Warp,
+            #[cfg(target_os = "macos")]
+            Self::MacTerminal,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            Self::GnomeTerminal,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            Self::Konsole,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            Self::Kitty,
+            Self::Alacritty,
+            Self::WezTerm,
+        ]
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::VsCode => "vscode",
+            Self::VsCodeInsiders => "vscode-insiders",
+            Self::Cursor => "cursor",
+            Self::Windsurf => "windsurf",
+            Self::Antigravity => "antigravity",
+            Self::Zed => "zed",
+            Self::Trae => "trae",
+            Self::Sublime => "sublime",
+            Self::RustRover => "rustrover",
+            Self::IntelliJIdea => "idea",
+            Self::WebStorm => "webstorm",
+            Self::PyCharm => "pycharm",
+            Self::GoLand => "goland",
+            Self::Typora => "typora",
+            #[cfg(windows)]
+            Self::NotepadPlusPlus => "notepadpp",
+            #[cfg(windows)]
+            Self::WindowsTerminal => "wt",
+            #[cfg(windows)]
+            Self::PowerShell7 => "pwsh",
+            #[cfg(windows)]
+            Self::WindowsPowerShell => "powershell",
+            #[cfg(target_os = "macos")]
+            Self::ITerm2 => "iterm2",
+            #[cfg(target_os = "macos")]
+            Self::Ghostty => "ghostty",
+            #[cfg(target_os = "macos")]
+            Self::Warp => "warp",
+            #[cfg(target_os = "macos")]
+            Self::MacTerminal => "terminal-app",
+            #[cfg(all(unix, not(target_os = "macos")))]
+            Self::GnomeTerminal => "gnome-terminal",
+            #[cfg(all(unix, not(target_os = "macos")))]
+            Self::Konsole => "konsole",
+            #[cfg(all(unix, not(target_os = "macos")))]
+            Self::Kitty => "kitty",
+            Self::Alacritty => "alacritty",
+            Self::WezTerm => "wezterm",
+        }
+    }
+
+    fn from_id(raw: &str) -> Option<Self> {
+        Self::all().iter().copied().find(|app| app.id() == raw)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::VsCode => "VS Code",
+            Self::VsCodeInsiders => "VS Code Insiders",
+            Self::Cursor => "Cursor",
+            Self::Windsurf => "Windsurf",
+            Self::Antigravity => "Antigravity",
+            Self::Zed => "Zed",
+            Self::Trae => "Trae",
+            Self::Sublime => "Sublime Text",
+            Self::RustRover => "RustRover",
+            Self::IntelliJIdea => "IntelliJ IDEA",
+            Self::WebStorm => "WebStorm",
+            Self::PyCharm => "PyCharm",
+            Self::GoLand => "GoLand",
+            Self::Typora => "Typora",
+            #[cfg(windows)]
+            Self::NotepadPlusPlus => "Notepad++",
+            #[cfg(windows)]
+            Self::WindowsTerminal => "Windows Terminal",
+            #[cfg(windows)]
+            Self::PowerShell7 => "PowerShell 7",
+            #[cfg(windows)]
+            Self::WindowsPowerShell => "Windows PowerShell",
+            #[cfg(target_os = "macos")]
+            Self::ITerm2 => "iTerm2",
+            #[cfg(target_os = "macos")]
+            Self::Ghostty => "Ghostty",
+            #[cfg(target_os = "macos")]
+            Self::Warp => "Warp",
+            #[cfg(target_os = "macos")]
+            Self::MacTerminal => "Terminal",
+            #[cfg(all(unix, not(target_os = "macos")))]
+            Self::GnomeTerminal => "GNOME Terminal",
+            #[cfg(all(unix, not(target_os = "macos")))]
+            Self::Konsole => "Konsole",
+            #[cfg(all(unix, not(target_os = "macos")))]
+            Self::Kitty => "Kitty",
+            Self::Alacritty => "Alacritty",
+            Self::WezTerm => "WezTerm",
+        }
+    }
+
+    fn kind(self) -> ExternalAppKind {
+        match self {
+            Self::VsCode
+            | Self::VsCodeInsiders
+            | Self::Cursor
+            | Self::Windsurf
+            | Self::Antigravity
+            | Self::Zed
+            | Self::Trae
+            | Self::Sublime
+            | Self::RustRover
+            | Self::IntelliJIdea
+            | Self::WebStorm
+            | Self::PyCharm
+            | Self::GoLand
+            | Self::Typora => ExternalAppKind::Editor,
+            #[cfg(windows)]
+            Self::NotepadPlusPlus => ExternalAppKind::Editor,
+            #[cfg(windows)]
+            Self::WindowsTerminal | Self::PowerShell7 | Self::WindowsPowerShell => {
+                ExternalAppKind::Terminal
+            }
+            #[cfg(target_os = "macos")]
+            Self::ITerm2 | Self::Ghostty | Self::Warp | Self::MacTerminal => {
+                ExternalAppKind::Terminal
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            Self::GnomeTerminal | Self::Konsole | Self::Kitty => ExternalAppKind::Terminal,
+            Self::Alacritty | Self::WezTerm => ExternalAppKind::Terminal,
+        }
+    }
+
+    fn supports_line(self) -> bool {
+        match self {
+            Self::VsCode
+            | Self::VsCodeInsiders
+            | Self::Cursor
+            | Self::Windsurf
+            | Self::Antigravity
+            | Self::Zed
+            | Self::Trae
+            | Self::Sublime
+            | Self::RustRover
+            | Self::IntelliJIdea
+            | Self::WebStorm
+            | Self::PyCharm
+            | Self::GoLand => true,
+            #[cfg(windows)]
+            Self::NotepadPlusPlus => true,
+            Self::Typora | Self::Alacritty | Self::WezTerm => false,
+            #[cfg(windows)]
+            Self::WindowsTerminal | Self::PowerShell7 | Self::WindowsPowerShell => false,
+            #[cfg(target_os = "macos")]
+            Self::ITerm2 | Self::Ghostty | Self::Warp | Self::MacTerminal => false,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            Self::GnomeTerminal | Self::Konsole | Self::Kitty => false,
+        }
+    }
+
+    fn missing_dependency_message(self) -> String {
+        if self == Self::VsCode {
+            return "Visual Studio Code was not found. Install it or add the `code` command to PATH."
+                .to_string();
+        }
+        format!("{} was not found on this machine.", self.label())
+    }
+}
+
+fn detect_installed_external_apps() -> Vec<DetectedExternalApp> {
+    let mut detected = Vec::new();
+    for &app in ExternalAppId::all() {
+        if let Some(launch) = resolve_external_app_launch(app) {
+            let supports_line =
+                app.supports_line() && launch.style != LaunchTargetStyle::PlainTarget;
+            detected.push(DetectedExternalApp {
+                id: app.id().to_string(),
+                label: app.label().to_string(),
+                kind: app.kind(),
+                supports_line,
+            });
+        }
+    }
+    detected
+}
+
+fn resolve_cli_or_known(
+    cli_names: &[&str],
+    gui_exe_name: Option<&str>,
+    known_paths: Vec<PathBuf>,
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] macos_app: Option<&str>,
+    style: LaunchTargetStyle,
+) -> Option<ExternalLaunch> {
+    for cli in cli_names {
+        if let Some(path) = crate::commands::acp::resolve_command_on_path(cli) {
+            return Some(ExternalLaunch::from_binary(path, gui_exe_name, style));
+        }
+    }
+    for candidate in known_paths {
+        if candidate.is_file() {
+            return Some(ExternalLaunch::from_binary(candidate, gui_exe_name, style));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(app_name) = macos_app {
+        let bundle = format!("{app_name}.app");
+        let mut candidates = vec![PathBuf::from("/Applications").join(&bundle)];
+        if let Some(home) = dirs::home_dir() {
+            candidates.push(home.join("Applications").join(&bundle));
+        }
+        if candidates.iter().any(|dir| dir.is_dir()) {
+            return Some(ExternalLaunch::macos_open_app(app_name));
+        }
+    }
+    None
+}
+
+fn known_install_paths(
+    #[cfg_attr(not(windows), allow(unused_variables))] win_rel_paths: &[(&str, &str)],
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] mac_paths: &[&str],
+    #[cfg_attr(
+        not(all(unix, not(target_os = "macos"))),
+        allow(unused_variables)
+    )]
+    linux_paths: &[&str],
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+
+    #[cfg(windows)]
+    {
+        for &(env_key, rel) in win_rel_paths {
+            if let Some(base) = std::env::var_os(env_key) {
+                paths.push(PathBuf::from(base).join(rel));
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        for raw in mac_paths {
+            if let Some(rest) = raw.strip_prefix("~/") {
+                if let Some(home) = dirs::home_dir() {
+                    paths.push(home.join(rest));
+                }
+            } else {
+                paths.push(PathBuf::from(raw));
+            }
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for raw in linux_paths {
+            if let Some(rest) = raw.strip_prefix("~/") {
+                if let Some(home) = dirs::home_dir() {
+                    paths.push(home.join(rest));
+                }
+            } else {
+                paths.push(PathBuf::from(raw));
+            }
+        }
+    }
+
+    paths
+}
+
+fn resolve_external_app_launch(app: ExternalAppId) -> Option<ExternalLaunch> {
+    match app {
+        ExternalAppId::VsCode => resolve_vscode_launch().map(|v| {
+            let style = if v.args_prefix.is_empty() {
+                LaunchTargetStyle::VsCodeGoto
+            } else {
+                LaunchTargetStyle::PlainTarget
+            };
+            ExternalLaunch {
+                program: v.program,
+                args_prefix: v.args_prefix,
+                style,
+            }
+        }),
+        ExternalAppId::VsCodeInsiders => resolve_cli_or_known(
+            &["code-insiders"],
+            Some("Code - Insiders.exe"),
+            known_install_paths(
+                &[
+                    (
+                        "LOCALAPPDATA",
+                        r"Programs\Microsoft VS Code Insiders\Code - Insiders.exe",
+                    ),
+                    (
+                        "ProgramFiles",
+                        r"Microsoft VS Code Insiders\Code - Insiders.exe",
+                    ),
+                ],
+                &[
+                    "/Applications/Visual Studio Code - Insiders.app/Contents/Resources/app/bin/code",
+                    "~/Applications/Visual Studio Code - Insiders.app/Contents/Resources/app/bin/code",
+                ],
+                &[
+                    "/usr/bin/code-insiders",
+                    "/usr/share/code-insiders/bin/code-insiders",
+                    "/snap/bin/code-insiders",
+                ],
+            ),
+            Some("Visual Studio Code - Insiders"),
+            LaunchTargetStyle::VsCodeGoto,
+        ),
+        ExternalAppId::Cursor => resolve_cli_or_known(
+            &["cursor"],
+            Some("Cursor.exe"),
+            known_install_paths(
+                &[
+                    ("LOCALAPPDATA", r"Programs\cursor\Cursor.exe"),
+                    ("LOCALAPPDATA", r"Programs\Cursor\Cursor.exe"),
+                    ("ProgramFiles", r"Cursor\Cursor.exe"),
+                ],
+                &[
+                    "/Applications/Cursor.app/Contents/Resources/app/bin/cursor",
+                    "~/Applications/Cursor.app/Contents/Resources/app/bin/cursor",
+                ],
+                &[
+                    "/usr/bin/cursor",
+                    "~/.local/bin/cursor",
+                    "/opt/Cursor/cursor",
+                ],
+            ),
+            Some("Cursor"),
+            LaunchTargetStyle::VsCodeGoto,
+        ),
+        ExternalAppId::Windsurf => resolve_cli_or_known(
+            &["windsurf"],
+            Some("Windsurf.exe"),
+            known_install_paths(
+                &[
+                    ("LOCALAPPDATA", r"Programs\Windsurf\Windsurf.exe"),
+                    ("ProgramFiles", r"Windsurf\Windsurf.exe"),
+                ],
+                &[
+                    "/Applications/Windsurf.app/Contents/Resources/app/bin/windsurf",
+                    "~/Applications/Windsurf.app/Contents/Resources/app/bin/windsurf",
+                ],
+                &["/usr/bin/windsurf", "~/.local/bin/windsurf"],
+            ),
+            Some("Windsurf"),
+            LaunchTargetStyle::VsCodeGoto,
+        ),
+        ExternalAppId::Antigravity => resolve_cli_or_known(
+            &["antigravity"],
+            Some("Antigravity.exe"),
+            known_install_paths(
+                &[
+                    ("LOCALAPPDATA", r"Programs\Antigravity\Antigravity.exe"),
+                    ("ProgramFiles", r"Antigravity\Antigravity.exe"),
+                ],
+                &[
+                    "/Applications/Antigravity.app/Contents/Resources/app/bin/antigravity",
+                    "~/Applications/Antigravity.app/Contents/Resources/app/bin/antigravity",
+                ],
+                &["/usr/bin/antigravity", "~/.local/bin/antigravity"],
+            ),
+            Some("Antigravity"),
+            LaunchTargetStyle::VsCodeGoto,
+        ),
+        ExternalAppId::Zed => resolve_cli_or_known(
+            &["zed", "zeditor"],
+            Some("Zed.exe"),
+            known_install_paths(
+                &[
+                    ("LOCALAPPDATA", r"Programs\Zed\Zed.exe"),
+                    ("ProgramFiles", r"Zed\Zed.exe"),
+                ],
+                &[
+                    "/Applications/Zed.app/Contents/MacOS/cli",
+                    "~/Applications/Zed.app/Contents/MacOS/cli",
+                ],
+                &["/usr/bin/zed", "/usr/bin/zeditor", "~/.local/bin/zed"],
+            ),
+            Some("Zed"),
+            LaunchTargetStyle::ColonLine,
+        ),
+        ExternalAppId::Trae => resolve_cli_or_known(
+            &["trae"],
+            Some("Trae.exe"),
+            known_install_paths(
+                &[
+                    ("LOCALAPPDATA", r"Programs\Trae\Trae.exe"),
+                    ("ProgramFiles", r"Trae\Trae.exe"),
+                ],
+                &[
+                    "/Applications/Trae.app/Contents/Resources/app/bin/trae",
+                    "~/Applications/Trae.app/Contents/Resources/app/bin/trae",
+                ],
+                &["/usr/bin/trae", "~/.local/bin/trae"],
+            ),
+            Some("Trae"),
+            LaunchTargetStyle::VsCodeGoto,
+        ),
+        ExternalAppId::Sublime => resolve_cli_or_known(
+            &["subl"],
+            Some("sublime_text.exe"),
+            known_install_paths(
+                &[
+                    ("ProgramFiles", r"Sublime Text\sublime_text.exe"),
+                    ("ProgramFiles(x86)", r"Sublime Text\sublime_text.exe"),
+                ],
+                &[
+                    "/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl",
+                    "~/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl",
+                ],
+                &[
+                    "/usr/bin/subl",
+                    "/opt/sublime_text/sublime_text",
+                    "/snap/bin/subl",
+                ],
+            ),
+            Some("Sublime Text"),
+            LaunchTargetStyle::ColonLine,
+        ),
+        ExternalAppId::RustRover => resolve_cli_or_known(
+            &["rustrover"],
+            Some("rustrover64.exe"),
+            known_install_paths(
+                &[
+                    ("LOCALAPPDATA", r"Programs\RustRover\bin\rustrover64.exe"),
+                    ("LOCALAPPDATA", r"JetBrains\Toolbox\scripts\rustrover.cmd"),
+                ],
+                &[
+                    "/Applications/RustRover.app/Contents/MacOS/rustrover",
+                    "~/Applications/RustRover.app/Contents/MacOS/rustrover",
+                ],
+                &["/usr/bin/rustrover", "/snap/bin/rustrover", "~/.local/bin/rustrover"],
+            ),
+            Some("RustRover"),
+            LaunchTargetStyle::JetBrainsLine,
+        ),
+        ExternalAppId::IntelliJIdea => resolve_cli_or_known(
+            &["idea"],
+            Some("idea64.exe"),
+            known_install_paths(
+                &[
+                    ("LOCALAPPDATA", r"Programs\IntelliJ IDEA Ultimate\bin\idea64.exe"),
+                    ("LOCALAPPDATA", r"Programs\IntelliJ IDEA Community Edition\bin\idea64.exe"),
+                    ("LOCALAPPDATA", r"Programs\IntelliJ IDEA\bin\idea64.exe"),
+                    ("LOCALAPPDATA", r"JetBrains\Toolbox\scripts\idea.cmd"),
+                ],
+                &[
+                    "/Applications/IntelliJ IDEA.app/Contents/MacOS/idea",
+                    "/Applications/IntelliJ IDEA CE.app/Contents/MacOS/idea",
+                    "~/Applications/IntelliJ IDEA.app/Contents/MacOS/idea",
+                ],
+                &[
+                    "/usr/bin/idea",
+                    "/snap/bin/intellij-idea-ultimate",
+                    "/snap/bin/intellij-idea-community",
+                    "~/.local/bin/idea",
+                ],
+            ),
+            Some("IntelliJ IDEA"),
+            LaunchTargetStyle::JetBrainsLine,
+        ),
+        ExternalAppId::WebStorm => resolve_cli_or_known(
+            &["webstorm"],
+            Some("webstorm64.exe"),
+            known_install_paths(
+                &[
+                    ("LOCALAPPDATA", r"Programs\WebStorm\bin\webstorm64.exe"),
+                    ("LOCALAPPDATA", r"JetBrains\Toolbox\scripts\webstorm.cmd"),
+                ],
+                &[
+                    "/Applications/WebStorm.app/Contents/MacOS/webstorm",
+                    "~/Applications/WebStorm.app/Contents/MacOS/webstorm",
+                ],
+                &["/usr/bin/webstorm", "/snap/bin/webstorm", "~/.local/bin/webstorm"],
+            ),
+            Some("WebStorm"),
+            LaunchTargetStyle::JetBrainsLine,
+        ),
+        ExternalAppId::PyCharm => resolve_cli_or_known(
+            &["pycharm"],
+            Some("pycharm64.exe"),
+            known_install_paths(
+                &[
+                    ("LOCALAPPDATA", r"Programs\PyCharm Professional\bin\pycharm64.exe"),
+                    ("LOCALAPPDATA", r"Programs\PyCharm Community\bin\pycharm64.exe"),
+                    ("LOCALAPPDATA", r"Programs\PyCharm\bin\pycharm64.exe"),
+                    ("LOCALAPPDATA", r"JetBrains\Toolbox\scripts\pycharm.cmd"),
+                ],
+                &[
+                    "/Applications/PyCharm.app/Contents/MacOS/pycharm",
+                    "/Applications/PyCharm CE.app/Contents/MacOS/pycharm",
+                    "~/Applications/PyCharm.app/Contents/MacOS/pycharm",
+                ],
+                &[
+                    "/usr/bin/pycharm",
+                    "/snap/bin/pycharm-professional",
+                    "/snap/bin/pycharm-community",
+                    "~/.local/bin/pycharm",
+                ],
+            ),
+            Some("PyCharm"),
+            LaunchTargetStyle::JetBrainsLine,
+        ),
+        ExternalAppId::GoLand => resolve_cli_or_known(
+            &["goland"],
+            Some("goland64.exe"),
+            known_install_paths(
+                &[
+                    ("LOCALAPPDATA", r"Programs\GoLand\bin\goland64.exe"),
+                    ("LOCALAPPDATA", r"JetBrains\Toolbox\scripts\goland.cmd"),
+                ],
+                &[
+                    "/Applications/GoLand.app/Contents/MacOS/goland",
+                    "~/Applications/GoLand.app/Contents/MacOS/goland",
+                ],
+                &["/usr/bin/goland", "/snap/bin/goland", "~/.local/bin/goland"],
+            ),
+            Some("GoLand"),
+            LaunchTargetStyle::JetBrainsLine,
+        ),
+        ExternalAppId::Typora => resolve_cli_or_known(
+            &["typora"],
+            Some("Typora.exe"),
+            known_install_paths(
+                &[
+                    ("LOCALAPPDATA", r"Programs\Typora\Typora.exe"),
+                    ("ProgramFiles", r"Typora\Typora.exe"),
+                    ("ProgramFiles(x86)", r"Typora\Typora.exe"),
+                ],
+                &[],
+                &["/usr/bin/typora", "/snap/bin/typora"],
+            ),
+            Some("Typora"),
+            LaunchTargetStyle::PlainTarget,
+        ),
+        #[cfg(windows)]
+        ExternalAppId::NotepadPlusPlus => resolve_cli_or_known(
+            &["notepad++"],
+            Some("notepad++.exe"),
+            known_install_paths(
+                &[
+                    ("ProgramFiles", r"Notepad++\notepad++.exe"),
+                    ("ProgramFiles(x86)", r"Notepad++\notepad++.exe"),
+                ],
+                &[],
+                &[],
+            ),
+            None,
+            LaunchTargetStyle::NotepadPlusPlusLine,
+        ),
+        #[cfg(windows)]
+        ExternalAppId::WindowsTerminal => resolve_cli_or_known(
+            &["wt"],
+            None,
+            known_install_paths(&[("LOCALAPPDATA", r"Microsoft\WindowsApps\wt.exe")], &[], &[]),
+            None,
+            LaunchTargetStyle::WindowsTerminalDir,
+        ),
+        #[cfg(windows)]
+        ExternalAppId::PowerShell7 => resolve_cli_or_known(
+            &["pwsh"],
+            None,
+            known_install_paths(&[("ProgramFiles", r"PowerShell\7\pwsh.exe")], &[], &[]),
+            None,
+            LaunchTargetStyle::ConsoleShellInDir,
+        ),
+        #[cfg(windows)]
+        ExternalAppId::WindowsPowerShell => resolve_cli_or_known(
+            &["powershell"],
+            None,
+            known_install_paths(
+                &[(
+                    "SystemRoot",
+                    r"System32\WindowsPowerShell\v1.0\powershell.exe",
+                )],
+                &[],
+                &[],
+            ),
+            None,
+            LaunchTargetStyle::ConsoleShellInDir,
+        ),
+        #[cfg(target_os = "macos")]
+        ExternalAppId::ITerm2 => {
+            resolve_cli_or_known(&[], None, Vec::new(), Some("iTerm"), LaunchTargetStyle::PlainTarget)
+        }
+        #[cfg(target_os = "macos")]
+        ExternalAppId::Ghostty => resolve_cli_or_known(
+            &[],
+            None,
+            Vec::new(),
+            Some("Ghostty"),
+            LaunchTargetStyle::PlainTarget,
+        ),
+        #[cfg(target_os = "macos")]
+        ExternalAppId::Warp => {
+            resolve_cli_or_known(&[], None, Vec::new(), Some("Warp"), LaunchTargetStyle::PlainTarget)
+        }
+        #[cfg(target_os = "macos")]
+        ExternalAppId::MacTerminal => {
+            if Path::new("/System/Applications/Utilities/Terminal.app").is_dir()
+                || Path::new("/Applications/Utilities/Terminal.app").is_dir()
+            {
+                Some(ExternalLaunch::macos_open_app("Terminal"))
+            } else {
+                None
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        ExternalAppId::GnomeTerminal => resolve_cli_or_known(
+            &["gnome-terminal"],
+            None,
+            known_install_paths(&[], &[], &["/usr/bin/gnome-terminal"]),
+            None,
+            LaunchTargetStyle::WorkingDirectoryEqFlag,
+        ),
+        #[cfg(all(unix, not(target_os = "macos")))]
+        ExternalAppId::Konsole => resolve_cli_or_known(
+            &["konsole"],
+            None,
+            known_install_paths(&[], &[], &["/usr/bin/konsole"]),
+            None,
+            LaunchTargetStyle::WorkdirFlag,
+        ),
+        #[cfg(all(unix, not(target_os = "macos")))]
+        ExternalAppId::Kitty => resolve_cli_or_known(
+            &["kitty"],
+            None,
+            known_install_paths(&[], &[], &["/usr/bin/kitty", "~/.local/bin/kitty"]),
+            None,
+            LaunchTargetStyle::DirectoryFlag,
+        ),
+        ExternalAppId::Alacritty => resolve_cli_or_known(
+            &["alacritty"],
+            Some("alacritty.exe"),
+            known_install_paths(
+                &[("ProgramFiles", r"Alacritty\alacritty.exe")],
+                &[
+                    "/Applications/Alacritty.app/Contents/MacOS/alacritty",
+                    "~/Applications/Alacritty.app/Contents/MacOS/alacritty",
+                ],
+                &["/usr/bin/alacritty", "~/.local/bin/alacritty"],
+            ),
+            None,
+            LaunchTargetStyle::WorkingDirectoryFlag,
+        ),
+        ExternalAppId::WezTerm => resolve_cli_or_known(
+            &["wezterm-gui", "wezterm"],
+            Some("wezterm-gui.exe"),
+            known_install_paths(
+                &[("ProgramFiles", r"WezTerm\wezterm-gui.exe")],
+                &[
+                    "/Applications/WezTerm.app/Contents/MacOS/wezterm-gui",
+                    "~/Applications/WezTerm.app/Contents/MacOS/wezterm-gui",
+                ],
+                &["/usr/bin/wezterm-gui", "/usr/bin/wezterm"],
+            ),
+            None,
+            LaunchTargetStyle::WezTermDir,
+        ),
+    }
+}
+
+fn terminal_working_dir(target: &Path, is_file: bool) -> &Path {
+    if is_file {
+        target.parent().unwrap_or(target)
+    } else {
+        target
+    }
+}
+
+fn build_external_launch_args(
+    kind: ExternalAppKind,
+    style: LaunchTargetStyle,
+    target: &Path,
+    is_file: bool,
+    line: Option<u32>,
+) -> Vec<OsString> {
+    let file_line = if is_file {
+        line.filter(|&n| n >= 1)
+    } else {
+        None
+    };
+    let effective_target = if kind == ExternalAppKind::Terminal {
+        terminal_working_dir(target, is_file)
+    } else {
+        target
+    };
+    match style {
+        LaunchTargetStyle::VsCodeGoto => match file_line {
+            Some(line) => vec![
+                OsString::from("--goto"),
+                OsString::from(format!("{}:{line}", effective_target.display())),
+            ],
+            None => vec![effective_target.as_os_str().to_os_string()],
+        },
+        LaunchTargetStyle::ColonLine => match file_line {
+            Some(line) => vec![OsString::from(format!(
+                "{}:{line}",
+                effective_target.display()
+            ))],
+            None => vec![effective_target.as_os_str().to_os_string()],
+        },
+        LaunchTargetStyle::JetBrainsLine => match file_line {
+            Some(line) => vec![
+                OsString::from("--line"),
+                OsString::from(line.to_string()),
+                effective_target.as_os_str().to_os_string(),
+            ],
+            None => vec![effective_target.as_os_str().to_os_string()],
+        },
+        #[cfg(windows)]
+        LaunchTargetStyle::NotepadPlusPlusLine => match file_line {
+            Some(line) => vec![
+                OsString::from(format!("-n{line}")),
+                effective_target.as_os_str().to_os_string(),
+            ],
+            None => vec![effective_target.as_os_str().to_os_string()],
+        },
+        LaunchTargetStyle::PlainTarget => vec![effective_target.as_os_str().to_os_string()],
+        #[cfg(windows)]
+        LaunchTargetStyle::WindowsTerminalDir => vec![
+            OsString::from("-d"),
+            effective_target.as_os_str().to_os_string(),
+        ],
+        #[cfg(windows)]
+        LaunchTargetStyle::ConsoleShellInDir => Vec::new(),
+        LaunchTargetStyle::WorkingDirectoryFlag => vec![
+            OsString::from("--working-directory"),
+            effective_target.as_os_str().to_os_string(),
+        ],
+        #[cfg(all(unix, not(target_os = "macos")))]
+        LaunchTargetStyle::WorkingDirectoryEqFlag => {
+            let mut arg = OsString::from("--working-directory=");
+            arg.push(effective_target.as_os_str());
+            vec![arg]
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        LaunchTargetStyle::WorkdirFlag => vec![
+            OsString::from("--workdir"),
+            effective_target.as_os_str().to_os_string(),
+        ],
+        #[cfg(all(unix, not(target_os = "macos")))]
+        LaunchTargetStyle::DirectoryFlag => vec![
+            OsString::from("--directory"),
+            effective_target.as_os_str().to_os_string(),
+        ],
+        LaunchTargetStyle::WezTermDir => vec![
+            OsString::from("start"),
+            OsString::from("--cwd"),
+            effective_target.as_os_str().to_os_string(),
+        ],
+    }
+}
+
+fn spawn_external_app(
+    app: ExternalAppId,
+    launch: &ExternalLaunch,
+    target: &Path,
+    line: Option<u32>,
+) -> Result<(), AppCommandError> {
+    let is_file = target.is_file();
+
+    #[cfg(windows)]
+    if launch.style == LaunchTargetStyle::ConsoleShellInDir {
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        let working_dir = terminal_working_dir(target, is_file);
+        let mut command = tokio::process::Command::new(&launch.program);
+        command.creation_flags(CREATE_NEW_CONSOLE);
+        command.current_dir(working_dir);
+        return command.spawn().map(|_| ()).map_err(|err| {
+            AppCommandError::external_command(
+                format!("Failed to launch {}", app.label()),
+                format!("{}: {err}", launch.program.display()),
+            )
+        });
+    }
+
+    let mut command = tokio_command(&launch.program);
+    for arg in &launch.args_prefix {
+        command.arg(arg);
+    }
+    for arg in build_external_launch_args(app.kind(), launch.style, target, is_file, line) {
+        command.arg(arg);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    let error_title = if app == ExternalAppId::VsCode {
+        "Failed to launch Visual Studio Code".to_string()
+    } else {
+        format!("Failed to launch {}", app.label())
+    };
+    command.spawn().map(|_| ()).map_err(|err| {
+        AppCommandError::external_command(error_title, format!("{}: {err}", launch.program.display()))
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -669,25 +1688,33 @@ impl VsCodeLaunch {
     }
 }
 
-/// Prefer `Code.exe` next to a `bin/code.cmd` shim so we spawn a GUI binary
-/// instead of a console wrapper.
-fn prefer_gui_binary(path: PathBuf) -> PathBuf {
+/// Prefer a native GUI `.exe` next to a `bin/*.cmd` or `resources/app/bin/*.cmd`
+/// shim so we spawn the GUI binary directly instead of a console wrapper.
+fn prefer_gui_binary_named(
+    path: PathBuf,
+    #[cfg_attr(not(windows), allow(unused_variables))] gui_exe_name: Option<&str>,
+) -> PathBuf {
     #[cfg(windows)]
-    {
-        if let Some(parent) = path.parent() {
-            let same_dir = parent.join("Code.exe");
-            if same_dir.is_file() {
-                return same_dir;
+    if let Some(exe_name) = gui_exe_name {
+        let mut cursor = path.parent();
+        for _ in 0..4 {
+            let Some(dir) = cursor else {
+                break;
+            };
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                return candidate;
             }
-            if let Some(install_dir) = parent.parent() {
-                let exe = install_dir.join("Code.exe");
-                if exe.is_file() {
-                    return exe;
-                }
-            }
+            cursor = dir.parent();
         }
     }
     path
+}
+
+/// Prefer `Code.exe` next to a `bin/code.cmd` shim so we spawn a GUI binary
+/// instead of a console wrapper.
+fn prefer_gui_binary(path: PathBuf) -> PathBuf {
+    prefer_gui_binary_named(path, Some("Code.exe"))
 }
 
 fn known_vscode_binaries() -> Vec<PathBuf> {
@@ -977,6 +2004,106 @@ mod tests {
             .await
             .expect_err("missing path");
         assert!(err.message.contains("does not exist"), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn open_in_external_app_rejects_unknown_app_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = open_in_external_app_core(
+            "unknown-editor".into(),
+            dir.path().to_string_lossy().into_owned(),
+            None,
+        )
+        .await
+        .expect_err("unknown app");
+        assert!(err.message.contains("unsupported external application"), "{err:?}");
+    }
+
+    #[test]
+    fn external_launch_args_format_line_targets_and_terminal_dirs() {
+        let file = Path::new("/repo/src/main.rs");
+        let dir = Path::new("/repo/src");
+
+        assert_eq!(
+            build_external_launch_args(
+                ExternalAppKind::Editor,
+                LaunchTargetStyle::VsCodeGoto,
+                file,
+                true,
+                Some(42),
+            ),
+            vec![OsString::from("--goto"), OsString::from("/repo/src/main.rs:42")]
+        );
+        assert_eq!(
+            build_external_launch_args(
+                ExternalAppKind::Editor,
+                LaunchTargetStyle::VsCodeGoto,
+                dir,
+                false,
+                Some(42),
+            ),
+            vec![OsString::from("/repo/src")]
+        );
+        assert_eq!(
+            build_external_launch_args(
+                ExternalAppKind::Editor,
+                LaunchTargetStyle::ColonLine,
+                file,
+                true,
+                Some(12),
+            ),
+            vec![OsString::from("/repo/src/main.rs:12")]
+        );
+        assert_eq!(
+            build_external_launch_args(
+                ExternalAppKind::Editor,
+                LaunchTargetStyle::JetBrainsLine,
+                file,
+                true,
+                Some(7),
+            ),
+            vec![
+                OsString::from("--line"),
+                OsString::from("7"),
+                OsString::from("/repo/src/main.rs"),
+            ]
+        );
+        // Terminal launches against a file path resolve to its parent directory.
+        assert_eq!(
+            build_external_launch_args(
+                ExternalAppKind::Terminal,
+                LaunchTargetStyle::WorkingDirectoryFlag,
+                file,
+                true,
+                Some(99),
+            ),
+            vec![
+                OsString::from("--working-directory"),
+                OsString::from("/repo/src"),
+            ]
+        );
+        assert_eq!(
+            build_external_launch_args(
+                ExternalAppKind::Terminal,
+                LaunchTargetStyle::WezTermDir,
+                file,
+                true,
+                None,
+            ),
+            vec![
+                OsString::from("start"),
+                OsString::from("--cwd"),
+                OsString::from("/repo/src"),
+            ]
+        );
+    }
+
+    #[test]
+    fn external_app_catalog_ids_round_trip() {
+        for &app in ExternalAppId::all() {
+            assert_eq!(ExternalAppId::from_id(app.id()), Some(app));
+            assert!(!app.label().is_empty());
+        }
     }
 
     #[test]

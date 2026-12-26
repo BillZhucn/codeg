@@ -3014,7 +3014,24 @@
       "switchToSession": "切换到此会话",
       "keepCurrentSessionFiles": "仅保留当前会话",
       "closeSessionFilesMenu": "关闭同会话文件（{count}）",
-      "closeOtherSessionFilesMenu": "关闭其它会话文件（{count}）"
+      "closeOtherSessionFilesMenu": "关闭其它会话文件（{count}）",
+      "showChanges": "显示更改",
+      "hideChanges": "隐藏更改",
+      "noChanges": "暂无未提交更改",
+      "uncommittedChangesStat": "未提交更改：+{additions} -{deletions}",
+      "viewSource": "查看源代码",
+      "renderedPreview": "渲染预览",
+      "viewModeMenu": "视图选项",
+      "wordWrap": "自动换行",
+      "findInFile": "在文件中查找",
+      "open": "打开",
+      "openWithApp": "使用 {app} 打开",
+      "defaultApp": "默认应用",
+      "builtinTerminal": "内置终端",
+      "revealInFolder": "打开所在文件夹",
+      "copyRelativePath": "复制相对路径",
+      "toggleFileTree": "文件树",
+      "openExternalFailed": "打开失败"
     },
     "terminal": {
       "rename": "重命名",
@@ -3174,7 +3191,12 @@
       "officeWatchFailed": "无法启动实时预览",
       "officeWatchRetry": "重试",
       "officeServerInstallHint": "OfficeCLI 需安装在服务器主机上。请在服务器上运行以下命令后重试：",
-      "officeRemoteDesktopUnsupported": "远程桌面窗口暂不支持实时预览。请在服务器的 Web 界面中打开此工作区来预览 Office 文件。"
+      "officeRemoteDesktopUnsupported": "远程桌面窗口暂不支持实时预览。请在服务器的 Web 界面中打开此工作区来预览 Office 文件。",
+      "copyFileContent": "复制全文",
+      "copiedFileContent": "已复制全文",
+      "diffSplit": "双栏",
+      "diffInline": "内联",
+      "closeFind": "关闭查找"
     },
     "fileViewer": {
       "title": "文件预览",

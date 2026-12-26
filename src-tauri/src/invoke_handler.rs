@@ -397,6 +397,8 @@ mod group_08 {
 /// `crate::commands::workspace_file_search`
 mod group_09 {
     command_group! {
+        crate::commands::open_in::list_external_open_apps,
+        crate::commands::open_in::open_in_external_app,
         crate::commands::open_in::open_in_code,
         crate::commands::open_in::open_local_file,
         crate::commands::folder_links::list_folder_links,

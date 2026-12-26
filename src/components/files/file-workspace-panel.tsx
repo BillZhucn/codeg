@@ -9,7 +9,14 @@ import {
   type RefObject,
 } from "react"
 import dynamic from "next/dynamic"
-import { ChevronDown, ChevronRight, FileCode2, FileIcon } from "lucide-react"
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  FileCode2,
+  FileIcon,
+} from "lucide-react"
 import type {
   editor as MonacoEditorNs,
   IDisposable,
@@ -70,6 +77,14 @@ import { useZoomLevel, useEditorFont } from "@/hooks/use-appearance"
 import { useImeSafeEditorValue } from "@/hooks/use-ime-safe-editor-value"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { useOverlayHostHidden } from "@/components/ui/overlay-host-hidden"
+import {
+  toggleInPlaceDiffActive,
+  useInPlaceDiffActive,
+  usePublishFilePanelControls,
+  type FileDiffStats,
+  type FilePanelControls,
+} from "@/components/files/file-panel-controls"
+import { cn, copyTextFromMenu } from "@/lib/utils"
 import {
   getAddToChatPillPlacement,
   type AddToChatPillPlacement,
@@ -610,6 +625,84 @@ function appendLineRange(
   for (let index = startIndexInclusive; index < endIndexExclusive; index += 1) {
     target.push(index + 1)
   }
+}
+
+function trimTrailingEmptyLine(lines: string[]): string[] {
+  return lines.length > 0 && lines[lines.length - 1] === ""
+    ? lines.slice(0, -1)
+    : lines
+}
+
+function computeGitDiffStats(
+  baseContent: string,
+  currentContent: string
+): FileDiffStats | null {
+  const MAX_TOTAL_LINES = 20_000
+  if (baseContent === currentContent) return null
+  if (
+    normalizeLineEndings(baseContent) === normalizeLineEndings(currentContent)
+  ) {
+    return null
+  }
+  const baseLines = trimTrailingEmptyLine(splitDiffLines(baseContent))
+  const currentLines = trimTrailingEmptyLine(splitDiffLines(currentContent))
+  if (baseLines.length + currentLines.length > MAX_TOTAL_LINES) return null
+  const matches = computeLcsMatches(baseLines, currentLines)
+  if (matches === null) return null
+  const additions = Math.max(0, currentLines.length - matches.length)
+  const deletions = Math.max(0, baseLines.length - matches.length)
+  if (additions === 0 && deletions === 0) return null
+  return { additions, deletions }
+}
+
+function FloatingCopyContentButton({
+  content,
+  label,
+  copiedLabel,
+  className,
+}: {
+  content: string
+  label: string
+  copiedLabel: string
+  className?: string
+}) {
+  const [copied, setCopied] = useState(false)
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(
+    () => () => {
+      if (timerRef.current) clearTimeout(timerRef.current)
+    },
+    []
+  )
+
+  if (!content) return null
+
+  return (
+    <button
+      type="button"
+      aria-label={copied ? copiedLabel : label}
+      title={copied ? copiedLabel : label}
+      onClick={() => {
+        void copyTextFromMenu(content).then((ok) => {
+          if (!ok) return
+          setCopied(true)
+          if (timerRef.current) clearTimeout(timerRef.current)
+          timerRef.current = setTimeout(() => setCopied(false), 1500)
+        })
+      }}
+      className={cn(
+        "absolute top-2.5 right-3.5 z-10 inline-flex h-7 w-7 items-center justify-center rounded-lg border border-border/65 bg-background/75 text-muted-foreground opacity-80 backdrop-blur-sm transition-all hover:border-border hover:bg-muted/90 hover:text-foreground hover:opacity-100",
+        className
+      )}
+    >
+      {copied ? (
+        <Check className="h-3.5 w-3.5 text-emerald-500" />
+      ) : (
+        <Copy className="h-3.5 w-3.5" />
+      )}
+    </button>
+  )
 }
 
 function computeGitGutterLineMarkers(
@@ -1274,6 +1367,118 @@ function FileWorkspacePanelBody({
     return computeGitGutterLineMarkers(gitBaseContent, renderedContent)
   }, [gitBaseContent, hasGitBaseSnapshot, renderedContent])
 
+  const gitDiffStats = useMemo(() => {
+    if (!hasGitBaseSnapshot) return null
+    return computeGitDiffStats(gitBaseContent, renderedContent)
+  }, [gitBaseContent, hasGitBaseSnapshot, renderedContent])
+
+  const isTextFileTab =
+    Boolean(isFileTab && activeFileTab) &&
+    activeFileTab?.language !== "image" &&
+    activeFileTab?.language !== "pdf" &&
+    (!activeFileTab || !isOfficeFileTab(activeFileTab))
+
+  const inPlaceDiffRequested = useInPlaceDiffActive(activeFileTab?.id ?? null)
+  const isShowingInPlaceDiff =
+    isTextFileTab && hasGitBaseSnapshot && inPlaceDiffRequested
+
+  const isMarkdownPreviewActive =
+    Boolean(
+      isFileTab &&
+      activeFileTab &&
+      previewFileTabIds.has(activeFileTab.id) &&
+      activeFileTab.language === "markdown"
+    ) && !isShowingInPlaceDiff
+
+  const isHtmlPreviewActive =
+    Boolean(
+      isFileTab &&
+      activeFileTab &&
+      previewFileTabIds.has(activeFileTab.id) &&
+      isHtmlPreviewable(activeFileTab.path)
+    ) && !isShowingInPlaceDiff
+
+  const isMonacoRendered =
+    Boolean(activeFileTab) &&
+    !isShowingInPlaceDiff &&
+    !isMarkdownPreviewActive &&
+    !isHtmlPreviewActive &&
+    !extensionViewer &&
+    (isTextFileTab ||
+      (activeFileTab?.kind === "diff" &&
+        !activeFileTab.id.startsWith("diff:session:") &&
+        !diffListContext))
+
+  const triggerMonacoFind = useCallback(() => {
+    const editorInstance = editorRef.current
+    if (!editorInstance) return
+    editorInstance.focus()
+    const action = editorInstance.getAction("actions.find")
+    if (action) {
+      void action.run()
+    } else {
+      editorInstance.trigger("header", "actions.find", null)
+    }
+  }, [])
+
+  const panelControls = useMemo<FilePanelControls | null>(() => {
+    if (!activeFileTab) return null
+    const tabId = activeFileTab.id
+    const hasChanges = Boolean(
+      gitDiffStats && (gitDiffStats.additions > 0 || gitDiffStats.deletions > 0)
+    )
+
+    let changesToggle: FilePanelControls["changesToggle"] = null
+    if (isTextFileTab && hasGitBaseSnapshot) {
+      changesToggle = {
+        active: isShowingInPlaceDiff,
+        available: hasChanges || isShowingInPlaceDiff,
+        toggle: () => toggleInPlaceDiffActive(tabId),
+      }
+    } else if (activeFileTab.kind === "rich-diff") {
+      const parsed = parseFileTabId(tabId)
+      if (parsed?.kind === "diff-working" && activeFileTab.path) {
+        const targetPath = activeFileTab.path
+        const folderId = activeFileTab.folderId ?? undefined
+        changesToggle = {
+          active: true,
+          available: true,
+          toggle: () => {
+            void openFilePreview(targetPath, { folderId })
+          },
+        }
+      }
+    }
+
+    return {
+      cursorLine: isMonacoRendered && isTextFileTab ? cursorLine : null,
+      gitDiffStats: isTextFileTab ? gitDiffStats : null,
+      changesToggle,
+      find: isMonacoRendered
+        ? { active: false, trigger: triggerMonacoFind }
+        : null,
+      wordWrap: isTextFileTab
+        ? {
+            on: editorWordWrap,
+            toggle: () => setEditorWordWrap(!editorWordWrap),
+          }
+        : null,
+    }
+  }, [
+    activeFileTab,
+    cursorLine,
+    editorWordWrap,
+    gitDiffStats,
+    hasGitBaseSnapshot,
+    isMonacoRendered,
+    isShowingInPlaceDiff,
+    isTextFileTab,
+    openFilePreview,
+    setEditorWordWrap,
+    triggerMonacoFind,
+  ])
+  usePublishFilePanelControls(activeFileTab?.id ?? null, panelControls)
+
   const applyGitChangeDecorations = useCallback(() => {
     const editorInstance = editorRef.current
     if (!editorInstance) return
@@ -1829,11 +2034,16 @@ function FileWorkspacePanelBody({
         ) : (
           <DiffViewer
             key={activeFileTab.id}
+            tabId={activeFileTab.id}
             original={activeFileTab.originalContent ?? ""}
             modified={activeFileTab.modifiedContent ?? ""}
             originalLabel={origLabel}
             modifiedLabel={modLabel}
             language={activeFileTab.language}
+            splitLabel={t("diffSplit")}
+            inlineLabel={t("diffInline")}
+            prevLabel={t("prev")}
+            nextLabel={t("next")}
             className="h-full"
           />
         )}
@@ -1850,9 +2060,16 @@ function FileWorkspacePanelBody({
     return (
       <div className="h-full relative">
         {activeFileTab.loading && (
-          <div className="absolute top-2 right-3 z-10 rounded-md bg-background/70 px-2 py-1 text-2xs text-muted-foreground backdrop-blur-sm">
+          <div className="absolute top-2 right-12 z-10 rounded-md bg-background/70 px-2 py-1 text-2xs text-muted-foreground backdrop-blur-sm">
             {t("loading")}
           </div>
+        )}
+        {!sessionDiffColdLoad && (
+          <FloatingCopyContentButton
+            content={activeFileTab.content}
+            label={t("copyFileContent")}
+            copiedLabel={t("copiedFileContent")}
+          />
         )}
         {sessionDiffColdLoad ? (
           <div className="h-full flex items-center justify-center text-xs text-muted-foreground">
@@ -1868,12 +2085,35 @@ function FileWorkspacePanelBody({
     )
   }
 
+  if (isShowingInPlaceDiff && activeFileTab) {
+    return (
+      <div className="h-full relative">
+        <FloatingCopyContentButton
+          content={renderedContent}
+          label={t("copyFileContent")}
+          copiedLabel={t("copiedFileContent")}
+          className="top-11 right-4"
+        />
+        <DiffViewer
+          key={`inplace-diff:${activeFileTab.id}`}
+          tabId={activeFileTab.id}
+          original={gitBaseContent}
+          modified={renderedContent}
+          originalLabel={t("head")}
+          modifiedLabel={fileIsDirty ? t("unsaved") : t("workingTree")}
+          language={activeFileTab.language}
+          splitLabel={t("diffSplit")}
+          inlineLabel={t("diffInline")}
+          prevLabel={t("prev")}
+          nextLabel={t("next")}
+          className="h-full"
+        />
+      </div>
+    )
+  }
+
   // Preview mode for markdown files
-  const isPreviewMode =
-    isFileTab &&
-    activeFileTab &&
-    previewFileTabIds.has(activeFileTab.id) &&
-    activeFileTab.language === "markdown"
+  const isPreviewMode = isMarkdownPreviewActive
 
   // Diff overview list view (commit / directory)
   if (diffListContext && diffOutline) {
@@ -2005,9 +2245,17 @@ function FileWorkspacePanelBody({
     return (
       <div className="h-full relative">
         {activeFileTab.loading && (
-          <div className="absolute top-2 right-3 z-10 rounded-md bg-background/70 px-2 py-1 text-2xs text-muted-foreground backdrop-blur-sm">
+          <div className="absolute top-2 right-12 z-10 rounded-md bg-background/70 px-2 py-1 text-2xs text-muted-foreground backdrop-blur-sm">
             {t("loading")}
           </div>
+        )}
+        {!markdownColdLoad && (
+          <FloatingCopyContentButton
+            content={renderedContent}
+            label={t("copyFileContent")}
+            copiedLabel={t("copiedFileContent")}
+            className="top-3 right-3.5"
+          />
         )}
         {markdownColdLoad ? (
           <div className="h-full flex items-center justify-center text-xs text-muted-foreground">
@@ -2015,6 +2263,7 @@ function FileWorkspacePanelBody({
           </div>
         ) : (
           <MarkdownDocumentPreview
+            tabId={activeFileTab.id}
             content={renderedContent}
             // The tab path is absolute, so the document directory is too —
             // every local reference resolves to an absolute filesystem path.
@@ -2030,9 +2279,17 @@ function FileWorkspacePanelBody({
   return (
     <div className="h-full relative">
       {activeFileTab.loading && (
-        <div className="absolute top-2 right-3 z-10 rounded-md bg-background/70 px-2 py-1 text-2xs text-muted-foreground backdrop-blur-sm">
+        <div className="absolute top-2 right-12 z-10 rounded-md bg-background/70 px-2 py-1 text-2xs text-muted-foreground backdrop-blur-sm">
           {t("loading")}
         </div>
+      )}
+      {hasTabContent(activeFileTab) && (
+        <FloatingCopyContentButton
+          content={renderedContent}
+          label={t("copyFileContent")}
+          copiedLabel={t("copiedFileContent")}
+          className="top-2.5 right-4"
+        />
       )}
       <div className="h-full flex flex-col min-h-0">
         {diffOutline && (

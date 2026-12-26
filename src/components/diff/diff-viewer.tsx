@@ -9,10 +9,11 @@ import {
   useState,
 } from "react"
 import dynamic from "next/dynamic"
-import { ChevronLeft, ChevronRight } from "lucide-react"
+import { ChevronLeft, ChevronRight, Columns2, Rows2 } from "lucide-react"
 import { useMonaco } from "@monaco-editor/react"
 import type { DiffOnMount } from "@monaco-editor/react"
 import type { editor as MonacoEditorNs } from "monaco-editor"
+import { usePublishFileTabFind } from "@/components/files/file-panel-controls"
 import {
   defineMonacoThemes,
   MONACO_UNICODE_HIGHLIGHT_OPTIONS,
@@ -38,6 +39,20 @@ const MonacoDiffEditor = dynamic(
 const useIsomorphicLayoutEffect =
   typeof window !== "undefined" ? useLayoutEffect : useEffect
 
+const DIFF_SIDE_BY_SIDE_KEY = "codeg:diff-side-by-side:v1"
+
+function readStoredSideBySide(): boolean {
+  if (typeof window === "undefined") return true
+  try {
+    const raw = window.localStorage.getItem(DIFF_SIDE_BY_SIDE_KEY)
+    if (raw === "false") return false
+    if (raw === "true") return true
+  } catch {
+    // Ignore storage read failures.
+  }
+  return true
+}
+
 export interface DiffViewerProps {
   original: string
   modified: string
@@ -45,6 +60,12 @@ export interface DiffViewerProps {
   modifiedLabel?: string
   language?: string
   className?: string
+  /** Optional tab id so the header's find button can trigger Monaco Diff find. */
+  tabId?: string | null
+  splitLabel?: string
+  inlineLabel?: string
+  prevLabel?: string
+  nextLabel?: string
 }
 
 export function DiffViewer({
@@ -54,6 +75,11 @@ export function DiffViewer({
   modifiedLabel = "Modified",
   language = "plaintext",
   className,
+  tabId = null,
+  splitLabel = "Split",
+  inlineLabel = "Inline",
+  prevLabel = "Prev",
+  nextLabel = "Next",
 }: DiffViewerProps) {
   // Conditionally mounted (only when a diff is shown), so useMonaco() here is
   // already lazy — Monaco is loading for this editor anyway.
@@ -69,9 +95,43 @@ export function DiffViewer({
     []
   )
   const [currentChangeIndex, setCurrentChangeIndex] = useState(-1)
+  const [sideBySide, setSideBySide] = useState<boolean>(readStoredSideBySide)
   // Initial diff read, deferred because the first computation lands after
   // mount. Cancelled on unmount so it can never poke a disposed widget.
   const initialDiffReadRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const toggleSideBySide = useCallback(() => {
+    setSideBySide((prev) => {
+      const next = !prev
+      if (typeof window !== "undefined") {
+        try {
+          window.localStorage.setItem(DIFF_SIDE_BY_SIDE_KEY, String(next))
+        } catch {
+          // Ignore storage write failures.
+        }
+      }
+      return next
+    })
+  }, [])
+
+  const findControl = useMemo(
+    () => ({
+      active: false,
+      trigger: () => {
+        const modifiedEditor = diffEditorRef.current?.getModifiedEditor()
+        if (!modifiedEditor) return
+        modifiedEditor.focus?.()
+        const action = modifiedEditor.getAction?.("actions.find")
+        if (action) {
+          void action.run()
+        } else {
+          modifiedEditor.trigger?.("header", "actions.find", null)
+        }
+      },
+    }),
+    []
+  )
+  usePublishFileTabFind(tabId, tabId ? findControl : null)
 
   const handleEditorMount: DiffOnMount = useCallback((editor) => {
     diffEditorRef.current = editor
@@ -166,7 +226,7 @@ export function DiffViewer({
   const diffOptions = useMemo<MonacoEditorNs.IDiffEditorConstructionOptions>(
     () => ({
       readOnly: true,
-      renderSideBySide: true,
+      renderSideBySide: sideBySide,
       renderSideBySideInlineBreakpoint: 0,
       automaticLayout: true,
       fontSize: (editorFontSize * zoomLevel) / 100,
@@ -182,6 +242,7 @@ export function DiffViewer({
       originalEditable: false,
     }),
     [
+      sideBySide,
       zoomLevel,
       editorFontStack,
       editorFontSize,
@@ -214,45 +275,71 @@ export function DiffViewer({
 
   return (
     <div className={cn("flex h-full flex-col", className)}>
-      <div className="flex items-center gap-3 border-b bg-muted/50 px-3 py-1.5 text-xs text-muted-foreground">
-        <span className="font-medium">{originalLabel}</span>
+      <div className="flex items-center gap-2.5 border-b border-border/60 bg-muted/35 px-3 py-1.5 text-xs text-muted-foreground">
+        <span className="truncate font-medium text-foreground/85">
+          {originalLabel}
+        </span>
         <span className="text-muted-foreground/60">↔</span>
-        <span className="font-medium">{modifiedLabel}</span>
+        <span className="truncate font-medium text-foreground/85">
+          {modifiedLabel}
+        </span>
         {diffChanges.length > 0 && (
           <>
-            <span className="ml-2 font-mono text-tone-success">
+            <span className="ml-1 font-mono text-tone-success">
               +{additions}
             </span>
             <span className="font-mono text-tone-danger">-{deletions}</span>
-            <span>
-              {diffChanges.length}{" "}
-              {diffChanges.length === 1 ? "change" : "changes"}
-            </span>
-            <div className="ml-auto flex items-center gap-1">
+          </>
+        )}
+        <div className="ml-auto flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={toggleSideBySide}
+            aria-pressed={!sideBySide}
+            className="inline-flex h-6 items-center gap-1 rounded-full border border-border/70 bg-background/80 px-2.5 text-3xs font-medium text-foreground/85 transition-colors hover:bg-muted"
+          >
+            {sideBySide ? (
+              <>
+                <Columns2 className="h-3 w-3 text-muted-foreground" />
+                {splitLabel}
+              </>
+            ) : (
+              <>
+                <Rows2 className="h-3 w-3 text-muted-foreground" />
+                {inlineLabel}
+              </>
+            )}
+          </button>
+          {diffChanges.length > 0 && (
+            <div className="inline-flex h-6 items-center gap-0.5 rounded-full border border-border/70 bg-background/80 px-1 text-3xs">
               <button
                 type="button"
                 onClick={handlePrevChange}
                 disabled={currentChangeIndex <= 0}
-                className="rounded border border-border bg-background px-2 py-0.5 text-3xs disabled:opacity-40 hover:bg-muted transition-colors inline-flex items-center gap-1"
+                aria-label={prevLabel}
+                title={prevLabel}
+                className="inline-flex h-4.5 items-center gap-0.5 rounded-full px-1.5 transition-colors hover:bg-muted disabled:opacity-40"
               >
                 <ChevronLeft className="h-3 w-3" />
-                Prev
+                <span>{prevLabel}</span>
               </button>
-              <span className="tabular-nums text-3xs">
+              <span className="px-1 font-mono text-3xs tabular-nums">
                 {currentChangeIndex + 1} / {diffChanges.length}
               </span>
               <button
                 type="button"
                 onClick={handleNextChange}
                 disabled={currentChangeIndex >= diffChanges.length - 1}
-                className="rounded border border-border bg-background px-2 py-0.5 text-3xs disabled:opacity-40 hover:bg-muted transition-colors inline-flex items-center gap-1"
+                aria-label={nextLabel}
+                title={nextLabel}
+                className="inline-flex h-4.5 items-center gap-0.5 rounded-full px-1.5 transition-colors hover:bg-muted disabled:opacity-40"
               >
-                Next
+                <span>{nextLabel}</span>
                 <ChevronRight className="h-3 w-3" />
               </button>
             </div>
-          </>
-        )}
+          )}
+        </div>
       </div>
       <div className="min-h-0 flex-1">
         <MonacoDiffEditor
