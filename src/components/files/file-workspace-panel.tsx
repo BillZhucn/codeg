@@ -78,10 +78,13 @@ import { useImeSafeEditorValue } from "@/hooks/use-ime-safe-editor-value"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { useOverlayHostHidden } from "@/components/ui/overlay-host-hidden"
 import {
+  computeGitDiffStats,
+  computeLcsMatches,
+  normalizeLineEndings,
+  splitDiffLines,
   toggleInPlaceDiffActive,
   useInPlaceDiffActive,
   usePublishFilePanelControls,
-  type FileDiffStats,
   type FilePanelControls,
 } from "@/components/files/file-panel-controls"
 import { cn, copyTextFromMenu } from "@/lib/utils"
@@ -517,89 +520,6 @@ const MonacoEditor = dynamic(async () => import("@monaco-editor/react"), {
   ssr: false,
 })
 
-function normalizeLineEndings(text: string): string {
-  return text.replace(/\r\n/g, "\n")
-}
-
-function splitDiffLines(text: string): string[] {
-  if (!text) return []
-  return normalizeLineEndings(text).split("\n")
-}
-
-function lowerBound(values: number[], target: number): number {
-  let lo = 0
-  let hi = values.length
-
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1
-    if (values[mid] < target) {
-      lo = mid + 1
-    } else {
-      hi = mid
-    }
-  }
-
-  return lo
-}
-
-function computeLcsMatches(
-  baseLines: string[],
-  currentLines: string[]
-): Array<{ baseIndex: number; currentIndex: number }> | null {
-  const MAX_MATCHES_PER_LINE = 256
-  const MAX_TOKENS = 200_000
-  const basePositions = new Map<string, number[]>()
-
-  for (const [index, line] of baseLines.entries()) {
-    const positions = basePositions.get(line)
-    if (positions) {
-      positions.push(index)
-    } else {
-      basePositions.set(line, [index])
-    }
-  }
-
-  const tokens: Array<{ baseIndex: number; currentIndex: number }> = []
-  for (const [currentIndex, line] of currentLines.entries()) {
-    const positions = basePositions.get(line)
-    if (!positions) continue
-    if (positions.length > MAX_MATCHES_PER_LINE) continue
-    for (let pos = positions.length - 1; pos >= 0; pos -= 1) {
-      tokens.push({ baseIndex: positions[pos], currentIndex })
-      if (tokens.length > MAX_TOKENS) return null
-    }
-  }
-
-  if (tokens.length === 0) return []
-
-  const tails: number[] = []
-  const tailsTokenIndex: number[] = []
-  const prevTokenIndex = Array<number>(tokens.length).fill(-1)
-
-  for (const [tokenIndex, token] of tokens.entries()) {
-    const len = lowerBound(tails, token.baseIndex)
-    tails[len] = token.baseIndex
-    tailsTokenIndex[len] = tokenIndex
-    if (len > 0) {
-      prevTokenIndex[tokenIndex] = tailsTokenIndex[len - 1]
-    }
-  }
-
-  const matches: Array<{ baseIndex: number; currentIndex: number }> = []
-  let cursor = tailsTokenIndex[tails.length - 1]
-  while (cursor >= 0) {
-    const token = tokens[cursor]
-    matches.push({
-      baseIndex: token.baseIndex,
-      currentIndex: token.currentIndex,
-    })
-    cursor = prevTokenIndex[cursor]
-  }
-
-  matches.reverse()
-  return matches
-}
-
 interface GitGutterLineMarkers {
   added: number[]
   modified: number[]
@@ -625,34 +545,6 @@ function appendLineRange(
   for (let index = startIndexInclusive; index < endIndexExclusive; index += 1) {
     target.push(index + 1)
   }
-}
-
-function trimTrailingEmptyLine(lines: string[]): string[] {
-  return lines.length > 0 && lines[lines.length - 1] === ""
-    ? lines.slice(0, -1)
-    : lines
-}
-
-function computeGitDiffStats(
-  baseContent: string,
-  currentContent: string
-): FileDiffStats | null {
-  const MAX_TOTAL_LINES = 20_000
-  if (baseContent === currentContent) return null
-  if (
-    normalizeLineEndings(baseContent) === normalizeLineEndings(currentContent)
-  ) {
-    return null
-  }
-  const baseLines = trimTrailingEmptyLine(splitDiffLines(baseContent))
-  const currentLines = trimTrailingEmptyLine(splitDiffLines(currentContent))
-  if (baseLines.length + currentLines.length > MAX_TOTAL_LINES) return null
-  const matches = computeLcsMatches(baseLines, currentLines)
-  if (matches === null) return null
-  const additions = Math.max(0, currentLines.length - matches.length)
-  const deletions = Math.max(0, baseLines.length - matches.length)
-  if (additions === 0 && deletions === 0) return null
-  return { additions, deletions }
 }
 
 function FloatingCopyContentButton({
