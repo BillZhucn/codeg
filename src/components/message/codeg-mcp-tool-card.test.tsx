@@ -740,4 +740,43 @@ describe("CodegMcpToolCard", () => {
       "Options for codex"
     )
   })
+
+  it("renders watch_pull_request and unwatch_pull_request cards with reminder note", () => {
+    const { unmount } = renderWithIntl(
+      <CodegMcpToolCard
+        tool="watch_pull_request"
+        input={JSON.stringify({
+          repository: "BillZhucn/codeg",
+          number: 103,
+          note: "Trigger Codex review once CI passes",
+        })}
+        output={envelope(
+          "PR BillZhucn/codeg#103 (watch_id=fw_1)\nWatch is active.",
+          { ok: true }
+        )}
+        state="output-available"
+      />
+    )
+    expect(
+      screen.getByText("Watching PR BillZhucn/codeg#103")
+    ).toBeInTheDocument()
+    fireEvent.click(screen.getByRole("button"))
+    expect(screen.getByText("Reminder note")).toBeInTheDocument()
+    expect(
+      screen.getByText("Trigger Codex review once CI passes")
+    ).toBeInTheDocument()
+    unmount()
+
+    renderWithIntl(
+      <CodegMcpToolCard
+        tool="unwatch_pull_request"
+        input={JSON.stringify({ all: true })}
+        output={envelope("Stopped 1 watch(es); 0 active watch(es) remain.", {
+          ok: true,
+        })}
+        state="output-available"
+      />
+    )
+    expect(screen.getByText("Stopping all PR watches")).toBeInTheDocument()
+  })
 })

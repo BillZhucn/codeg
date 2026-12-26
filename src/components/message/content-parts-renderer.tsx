@@ -14,6 +14,7 @@ import type { MessageRole } from "@/lib/types"
 import { buildActivity } from "@/lib/activity/build-activity"
 import type { ActivityModel } from "@/lib/activity/types"
 import { contextCompactionSummary } from "@/lib/context-compaction"
+import { parseForgeWatchWakeEnvelope } from "@/lib/forge-watch-wake-envelope"
 import { parseSessionMessageEnvelope } from "@/lib/session-message-envelope"
 import {
   findHtmlFileMentions,
@@ -31,6 +32,7 @@ import {
   isContextCompactionMeta,
 } from "./context-compaction-card"
 import { GeneratedImagesBlock } from "./generated-images-block"
+import { ForgeWatchWakeBubble } from "./forge-watch-wake-bubble"
 import { HtmlFilePreviews } from "./html-file-previews"
 import { PlainTextWithBadges } from "./plain-text-with-badges"
 import { PlanMarkdownCard } from "./plan-mode-card"
@@ -66,6 +68,11 @@ const TextPart = memo(function TextPart({
     () => (isUser ? parseSessionMessageEnvelope(text) : null),
     [isUser, text]
   )
+  const forgeWatchEnvelope = useMemo(
+    () =>
+      isUser && !sessionEnvelope ? parseForgeWatchWakeEnvelope(text) : null,
+    [isUser, sessionEnvelope, text]
+  )
   const quoteLabels = useMemo(
     () => ({ showMore: tList("showMore"), showLess: tList("showLess") }),
     [tList]
@@ -73,6 +80,9 @@ const TextPart = memo(function TextPart({
   if (isUser) {
     if (sessionEnvelope) {
       return <SessionMessageBubble envelope={sessionEnvelope} />
+    }
+    if (forgeWatchEnvelope) {
+      return <ForgeWatchWakeBubble envelope={forgeWatchEnvelope} />
     }
     return (
       <div className="break-words text-sm">
