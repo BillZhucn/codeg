@@ -1,4 +1,10 @@
-import { render, screen, waitFor } from "@testing-library/react"
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { NextIntlClientProvider } from "next-intl"
 import { beforeEach, describe, expect, it, vi } from "vitest"
@@ -135,20 +141,91 @@ describe("UsageLimitsTrendsSection", () => {
       expect(screen.getByTestId("five-hour-range-band")).toBeInTheDocument()
     )
     const quotaCard = screen.getByTestId("usage-quota-trend-card")
+    const quotaSvg = within(quotaCard).getByRole("img")
     expect(
-      quotaCard.querySelector('[data-five-hour-segment="outside"]')
+      quotaSvg.querySelector('[data-five-hour-segment="outside"]')
     ).not.toBeNull()
     expect(
-      quotaCard.querySelector('[data-five-hour-segment="inside"]')
+      quotaSvg.querySelector('[data-five-hour-segment="inside"]')
     ).not.toBeNull()
+    expect(quotaSvg.querySelectorAll("circle")).toHaveLength(0)
+
+    fireEvent.mouseMove(quotaSvg, { clientX: 480 })
+    expect(quotaSvg.querySelectorAll("circle")).toHaveLength(1)
+    fireEvent.mouseLeave(quotaSvg)
+    expect(quotaSvg.querySelectorAll("circle")).toHaveLength(0)
 
     const switchBtn = screen.getByRole("button", { name: /Codex/i })
     await user.click(switchBtn)
-    await waitFor(() =>
-      expect(
-        screen.getByTestId("usage-credits-trend-card").querySelector("svg")
-      ).not.toBeNull()
+    const creditsCard = screen.getByTestId("usage-credits-trend-card")
+    const creditsSvg = await within(creditsCard).findByRole("img")
+    // Single-sample series retain a lone fallback dot so 1-point history stays visible.
+    expect(creditsSvg.querySelectorAll("circle")).toHaveLength(2)
+  })
+
+  it("omits static dots on multi-point credits series and only renders an active dot on hover", async () => {
+    h.history.mockResolvedValueOnce({
+      reports: [
+        {
+          report_id: "codex:1",
+          source: "codex",
+          provider_name: null,
+          account_label: "bob@example.com",
+          points: [
+            {
+              at: iso(NOW - 4 * 3600_000),
+              windows: [],
+              balances: [
+                {
+                  id: "credits",
+                  label: "Credits",
+                  unit: { kind: "credits" },
+                  used: null,
+                  remaining: 50,
+                  limit: null,
+                },
+              ],
+              reset_credits: null,
+            },
+            {
+              at: iso(NOW - 3600_000),
+              windows: [],
+              balances: [
+                {
+                  id: "credits",
+                  label: "Credits",
+                  unit: { kind: "credits" },
+                  used: null,
+                  remaining: 42.5,
+                  limit: null,
+                },
+              ],
+              reset_credits: null,
+            },
+          ],
+        },
+      ],
+    })
+
+    render(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <UsageLimitsTrendsSection
+          reports={[codexReport]}
+          readout="used"
+          now={NOW}
+        />
+      </NextIntlClientProvider>
     )
+
+    const creditsCard = await screen.findByTestId("usage-credits-trend-card")
+    const creditsSvg = await within(creditsCard).findByRole("img")
+    expect(creditsSvg.querySelectorAll("path")).toHaveLength(1)
+    expect(creditsSvg.querySelectorAll("circle")).toHaveLength(0)
+
+    fireEvent.mouseMove(creditsSvg, { clientX: 480 })
+    expect(creditsSvg.querySelectorAll("circle")).toHaveLength(1)
+    fireEvent.mouseLeave(creditsSvg)
+    expect(creditsSvg.querySelectorAll("circle")).toHaveLength(0)
   })
 
   it("refetches and drops stale cached history when a non-latest report loses its account identity", async () => {

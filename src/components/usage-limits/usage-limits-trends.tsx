@@ -135,6 +135,45 @@ function findNearestTimestamp(
   return best
 }
 
+function buildQuotaRuns(segments: QuotaSeries["segments"]) {
+  const runs: {
+    inFiveHour: boolean
+    points: { ms: number; value: number }[]
+  }[] = []
+  for (const seg of segments) {
+    const last = runs[runs.length - 1]
+    const tail = last?.points[last.points.length - 1]
+    if (
+      !last ||
+      last.inFiveHour !== seg.inFiveHour ||
+      !tail ||
+      tail.ms !== seg.x1Ms ||
+      tail.value !== seg.y1
+    ) {
+      runs.push({
+        inFiveHour: seg.inFiveHour,
+        points: [
+          { ms: seg.x1Ms, value: seg.y1 },
+          { ms: seg.x2Ms, value: seg.y2 },
+        ],
+      })
+    } else {
+      last.points.push({ ms: seg.x2Ms, value: seg.y2 })
+    }
+  }
+  return runs
+}
+
+function toLinePath(
+  points: ReadonlyArray<{ ms: number; value: number }>,
+  xOf: (ms: number) => number,
+  yOf: (value: number) => number
+): string {
+  return points
+    .map((pt, idx) => `${idx === 0 ? "M" : "L"}${xOf(pt.ms)},${yOf(pt.value)}`)
+    .join(" ")
+}
+
 function useWindowLabel() {
   const t = useTranslations("UsageLimits")
   return useCallback(
@@ -613,76 +652,79 @@ function QuotaTrendCard({
                 )
               })}
 
-              {model.series.map((s) => (
-                <g key={s.key}>
-                  {s.segments.map((seg, idx) => {
-                    const stroke =
-                      s.isFiveHour && !seg.inFiveHour
-                        ? PRE_FIVE_HOUR_COLOR
-                        : s.color
-                    const dashed = s.isFiveHour && !seg.inFiveHour
-                    return (
-                      <line
-                        key={`${s.key}-seg-${idx}`}
-                        x1={xScale(
-                          seg.x1Ms,
-                          model.domainStartMs,
-                          model.domainEndMs,
-                          plotWidth
-                        )}
-                        y1={yPos(seg.y1)}
-                        x2={xScale(
-                          seg.x2Ms,
-                          model.domainStartMs,
-                          model.domainEndMs,
-                          plotWidth
-                        )}
-                        y2={yPos(seg.y2)}
-                        stroke={stroke}
-                        strokeWidth={s.isFiveHour && seg.inFiveHour ? 2.5 : 1.8}
-                        strokeDasharray={dashed ? "4 3" : undefined}
-                        strokeLinecap="round"
-                        data-five-hour-segment={
-                          s.isFiveHour
-                            ? seg.inFiveHour
-                              ? "inside"
-                              : "outside"
-                            : undefined
-                        }
-                      />
-                    )
-                  })}
-                  {s.points.map((pt, idx) => {
-                    const inside =
-                      s.isFiveHour &&
-                      model.fiveHourSpan !== null &&
-                      pt.ms >= model.fiveHourSpan.startMs &&
-                      pt.ms <= model.fiveHourSpan.endMs
-                    const fill =
-                      s.isFiveHour && !inside ? PRE_FIVE_HOUR_COLOR : s.color
-                    return (
+              {hoverX !== null ? (
+                <line
+                  x1={hoverX}
+                  y1={PAD_TOP}
+                  x2={hoverX}
+                  y2={PAD_TOP + plotHeight}
+                  stroke="currentColor"
+                  strokeOpacity={0.3}
+                  strokeDasharray="2 2"
+                />
+              ) : null}
+
+              {model.series.map((s) => {
+                const xOf = (ms: number) =>
+                  xScale(ms, model.domainStartMs, model.domainEndMs, plotWidth)
+                const runs = buildQuotaRuns(s.segments)
+                const markerPt =
+                  s.points.length === 1
+                    ? s.points[0]
+                    : hoverMs !== null
+                      ? s.points.find((pt) => pt.ms === hoverMs)
+                      : undefined
+                const markerInside =
+                  markerPt !== undefined &&
+                  s.isFiveHour &&
+                  model.fiveHourSpan !== null &&
+                  markerPt.ms >= model.fiveHourSpan.startMs &&
+                  markerPt.ms <= model.fiveHourSpan.endMs
+                const markerFill =
+                  s.isFiveHour && !markerInside ? PRE_FIVE_HOUR_COLOR : s.color
+                return (
+                  <g key={s.key}>
+                    {runs.map((run, idx) => {
+                      const stroke =
+                        s.isFiveHour && !run.inFiveHour
+                          ? PRE_FIVE_HOUR_COLOR
+                          : s.color
+                      const dashed = s.isFiveHour && !run.inFiveHour
+                      return (
+                        <path
+                          key={`${s.key}-run-${idx}`}
+                          d={toLinePath(run.points, xOf, yPos)}
+                          fill="none"
+                          stroke={stroke}
+                          strokeWidth={
+                            s.isFiveHour && run.inFiveHour ? 2.25 : 1.75
+                          }
+                          strokeDasharray={dashed ? "4 3" : undefined}
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          data-five-hour-segment={
+                            s.isFiveHour
+                              ? run.inFiveHour
+                                ? "inside"
+                                : "outside"
+                              : undefined
+                          }
+                        />
+                      )
+                    })}
+                    {markerPt ? (
                       <circle
-                        key={`${s.key}-pt-${idx}`}
-                        cx={xScale(
-                          pt.ms,
-                          model.domainStartMs,
-                          model.domainEndMs,
-                          plotWidth
-                        )}
-                        cy={yPos(pt.value)}
-                        r={
-                          hoverMs === pt.ms
-                            ? 4
-                            : s.isFiveHour && inside
-                              ? 3
-                              : 2.25
-                        }
-                        fill={fill}
+                        cx={xOf(markerPt.ms)}
+                        cy={yPos(markerPt.value)}
+                        r={hoverMs === markerPt.ms ? 3.5 : 2.5}
+                        fill={markerFill}
+                        stroke="var(--card)"
+                        strokeWidth={1.5}
                       />
-                    )
-                  })}
-                </g>
-              ))}
+                    ) : null}
+                  </g>
+                )
+              })}
 
               <text
                 x={PAD_LEFT}
@@ -703,18 +745,6 @@ function QuotaTrendCard({
               >
                 {formatAxisTime(model.domainEndMs, range, locale)}
               </text>
-
-              {hoverX !== null ? (
-                <line
-                  x1={hoverX}
-                  y1={PAD_TOP}
-                  x2={hoverX}
-                  y2={PAD_TOP + plotHeight}
-                  stroke="currentColor"
-                  strokeOpacity={0.3}
-                  strokeDasharray="2 2"
-                />
-              ) : null}
             </svg>
 
             {hoverMs !== null && hoverRows.length > 0 && hoverX !== null ? (
@@ -948,49 +978,52 @@ function CreditsTrendCard({
                 )
               })}
 
-              {model.series.map((s) => (
-                <g key={s.key}>
-                  {s.points.slice(1).map((pt, idx) => {
-                    const prev = s.points[idx]
-                    return (
-                      <line
-                        key={`${s.key}-seg-${idx}`}
-                        x1={xScale(
-                          prev.ms,
-                          model.domainStartMs,
-                          model.domainEndMs,
-                          plotWidth
-                        )}
-                        y1={yPos(prev.value)}
-                        x2={xScale(
-                          pt.ms,
-                          model.domainStartMs,
-                          model.domainEndMs,
-                          plotWidth
-                        )}
-                        y2={yPos(pt.value)}
+              {hoverX !== null ? (
+                <line
+                  x1={hoverX}
+                  y1={PAD_TOP}
+                  x2={hoverX}
+                  y2={PAD_TOP + plotHeight}
+                  stroke="currentColor"
+                  strokeOpacity={0.3}
+                  strokeDasharray="2 2"
+                />
+              ) : null}
+
+              {model.series.map((s) => {
+                const xOf = (ms: number) =>
+                  xScale(ms, model.domainStartMs, model.domainEndMs, plotWidth)
+                const markerPt =
+                  s.points.length === 1
+                    ? s.points[0]
+                    : hoverMs !== null
+                      ? s.points.find((pt) => pt.ms === hoverMs)
+                      : undefined
+                return (
+                  <g key={s.key}>
+                    {s.points.length > 1 ? (
+                      <path
+                        d={toLinePath(s.points, xOf, yPos)}
+                        fill="none"
                         stroke={s.color}
                         strokeWidth={2}
                         strokeLinecap="round"
+                        strokeLinejoin="round"
                       />
-                    )
-                  })}
-                  {s.points.map((pt, idx) => (
-                    <circle
-                      key={`${s.key}-pt-${idx}`}
-                      cx={xScale(
-                        pt.ms,
-                        model.domainStartMs,
-                        model.domainEndMs,
-                        plotWidth
-                      )}
-                      cy={yPos(pt.value)}
-                      r={hoverMs === pt.ms ? 4 : 2.5}
-                      fill={s.color}
-                    />
-                  ))}
-                </g>
-              ))}
+                    ) : null}
+                    {markerPt ? (
+                      <circle
+                        cx={xOf(markerPt.ms)}
+                        cy={yPos(markerPt.value)}
+                        r={hoverMs === markerPt.ms ? 3.5 : 2.5}
+                        fill={s.color}
+                        stroke="var(--card)"
+                        strokeWidth={1.5}
+                      />
+                    ) : null}
+                  </g>
+                )
+              })}
 
               <text
                 x={PAD_LEFT}
@@ -1011,18 +1044,6 @@ function CreditsTrendCard({
               >
                 {formatAxisTime(model.domainEndMs, range, locale)}
               </text>
-
-              {hoverX !== null ? (
-                <line
-                  x1={hoverX}
-                  y1={PAD_TOP}
-                  x2={hoverX}
-                  y2={PAD_TOP + plotHeight}
-                  stroke="currentColor"
-                  strokeOpacity={0.3}
-                  strokeDasharray="2 2"
-                />
-              ) : null}
             </svg>
 
             {hoverMs !== null && hoverRows.length > 0 && hoverX !== null ? (
