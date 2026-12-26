@@ -758,10 +758,98 @@ pub async fn verify_selective_commit_baseline(
     Ok(())
 }
 
+async fn resolve_created_commit_oid(
+    repo_root: &str,
+    scratch_index: &Path,
+    commit_stdout: &[u8],
+) -> Option<String> {
+    let tree_out = run_git_with_index(repo_root, scratch_index, &["write-tree"])
+        .await
+        .ok()
+        .filter(|o| o.status.success())?;
+    let expected_tree = String::from_utf8_lossy(&tree_out.stdout)
+        .trim_end_matches(['\r', '\n'])
+        .to_string();
+    if expected_tree.is_empty() {
+        return None;
+    }
+
+    // 1. Parse candidate abbreviated OIDs from `git commit`'s summary header
+    // (`[<branch> <oid>] <subject>` or `[<branch> (root-commit) <oid>] <subject>`).
+    // Git's `print_commit_summary` formats the exact `commit_oid` created by
+    // this invocation even if a `post-commit` hook advances `HEAD` further.
+    let first_line = String::from_utf8_lossy(commit_stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    for (idx, _) in first_line.match_indices(']') {
+        let prefix = &first_line[..idx];
+        let Some(hex_token) = prefix.rsplit(' ').next() else {
+            continue;
+        };
+        let is_hex_oid =
+            (7..=40).contains(&hex_token.len()) && hex_token.bytes().all(|b| b.is_ascii_hexdigit());
+        if !is_hex_oid {
+            continue;
+        }
+        let Some(full_oid) = run_git_trimmed_line_ok(
+            repo_root,
+            &[
+                "rev-parse",
+                "-q",
+                "--verify",
+                &format!("{hex_token}^{{commit}}"),
+            ],
+        )
+        .await
+        else {
+            continue;
+        };
+        let tree = run_git_trimmed_line_ok(
+            repo_root,
+            &["rev-parse", "-q", "--verify", &format!("{full_oid}^{{tree}}")],
+        )
+        .await;
+        if tree.as_deref() == Some(expected_tree.as_str()) {
+            return Some(full_oid);
+        }
+    }
+
+    // 2. Fallback: scan recent commits reachable from HEAD matching the exact
+    // scratch index tree OID.
+    let rev_list = run_git_stdout_ok(repo_root, &["rev-list", "-n", "16", "HEAD"]).await?;
+    for cand in String::from_utf8_lossy(&rev_list)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let tree = run_git_trimmed_line_ok(
+            repo_root,
+            &["rev-parse", "-q", "--verify", &format!("{cand}^{{tree}}")],
+        )
+        .await;
+        if tree.as_deref() == Some(expected_tree.as_str()) {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
+async fn is_commit_on_ref(repo_root: &str, commit_oid: &str, target_ref: &str) -> bool {
+    run_git_raw(
+        repo_root,
+        &["merge-base", "--is-ancestor", commit_oid, target_ref],
+    )
+    .await
+    .is_ok_and(|out| out.status.success())
+}
+
 /// Execute `git commit` against [`SelectiveCommitIndex::scratch`] with pre- and
-/// post-commit baseline guards, atomically rolling back via CAS `update-ref` if
-/// another process advanced `HEAD` while hooks were running, and synchronizing
-/// ONLY the committed paths into the real `.git/index` upon success.
+/// post-commit baseline guards, identifying the exact commit created by this
+/// invocation and atomically rolling back ONLY that commit via CAS `update-ref`
+/// if another process advanced `HEAD` before it landed (never rolling back a
+/// follow-up commit made afterwards, e.g. by a `post-commit` hook).
 pub async fn execute_selective_commit_plan(
     plan: &SelectiveCommitIndex,
     run_path: &str,
@@ -783,55 +871,58 @@ pub async fn execute_selective_commit_plan(
     commit_cmd
         .args(["commit", "-m", message])
         .current_dir(run_path)
-        .env("GIT_INDEX_FILE", &plan.scratch.path);
+        .env("GIT_INDEX_FILE", &plan.scratch.path)
+        .env("LC_ALL", "C")
+        .env("LANG", "C");
 
     let commit_output = commit_cmd.output().await.map_err(AppCommandError::io)?;
     if !commit_output.status.success() {
         return Err(git_command_error("commit", &commit_output.stderr));
     }
 
-    // Verify that `git commit` actually parented onto `plan.head_oid` on the
-    // expected ref (catching an external commit that landed mid-hook).
-    let after_symref =
-        run_git_trimmed_line_ok(&plan.repo_root, &["symbolic-ref", "-q", "HEAD"]).await;
-    let actual_ref = after_symref.as_deref().unwrap_or("HEAD");
-    let Some(landed_oid) = run_git_trimmed_line_ok(
-        &plan.repo_root,
-        &[
-            "rev-parse",
-            "-q",
-            "--verify",
-            &format!("{actual_ref}^{{commit}}"),
-        ],
-    )
-    .await
+    let Some(our_oid) =
+        resolve_created_commit_oid(&plan.repo_root, &plan.scratch.path, &commit_output.stdout)
+            .await
     else {
         return Err(AppCommandError::external_command(
             "git commit failed",
-            "Failed to resolve newly created commit SHA",
+            "Failed to resolve commit SHA created by selective commit",
         ));
     };
 
     let first_parent = run_git_trimmed_line_ok(
         &plan.repo_root,
-        &["rev-parse", "-q", "--verify", &format!("{landed_oid}^1")],
+        &["rev-parse", "-q", "--verify", &format!("{our_oid}^1")],
     )
     .await;
     let second_parent = if plan.merge_in_progress {
         run_git_trimmed_line_ok(
             &plan.repo_root,
-            &["rev-parse", "-q", "--verify", &format!("{landed_oid}^2")],
+            &["rev-parse", "-q", "--verify", &format!("{our_oid}^2")],
         )
         .await
     } else {
         None
     };
 
-    let raced = after_symref != plan.head_symref
+    let expected_ref = plan.head_symref.as_deref().unwrap_or("HEAD");
+    let landed_on_expected_ref = is_commit_on_ref(&plan.repo_root, &our_oid, expected_ref).await;
+
+    let raced = !landed_on_expected_ref
         || first_parent != plan.head_oid
         || (plan.merge_in_progress && second_parent != plan.merge_head_oid);
     if raced {
+        let after_symref =
+            run_git_trimmed_line_ok(&plan.repo_root, &["symbolic-ref", "-q", "HEAD"]).await;
+        let rollback_ref = if landed_on_expected_ref {
+            expected_ref
+        } else {
+            after_symref.as_deref().unwrap_or("HEAD")
+        };
         let rollback_reason = "codeg: roll back selective commit after concurrent HEAD change";
+        // CAS `<old-val>` is strictly `&our_oid` — Git refuses the update if
+        // another commit has already been added on top of `our_oid`, so a later
+        // commit belonging to another process can never be removed.
         let rollback_res = match first_parent.as_deref() {
             Some(parent_sha) => {
                 run_git_raw(
@@ -840,9 +931,9 @@ pub async fn execute_selective_commit_plan(
                         "update-ref",
                         "-m",
                         rollback_reason,
-                        actual_ref,
+                        rollback_ref,
                         parent_sha,
-                        &landed_oid,
+                        &our_oid,
                     ],
                 )
                 .await
@@ -855,8 +946,8 @@ pub async fn execute_selective_commit_plan(
                         "-m",
                         rollback_reason,
                         "-d",
-                        actual_ref,
-                        &landed_oid,
+                        rollback_ref,
+                        &our_oid,
                     ],
                 )
                 .await
@@ -866,7 +957,7 @@ pub async fn execute_selective_commit_plan(
             Ok(out) if !out.status.success() => {
                 tracing::warn!(
                     target: "codeg_lib::git_repo",
-                    "[git_repo] CAS rollback after concurrent HEAD race failed in {}: {}",
+                    "[git_repo] CAS rollback skipped or failed after concurrent HEAD race in {}: {}",
                     plan.repo_root,
                     String::from_utf8_lossy(&out.stderr)
                 );
@@ -879,8 +970,8 @@ pub async fn execute_selective_commit_plan(
         ));
     }
 
-    sync_real_index_after_selective_commit(plan, &landed_oid).await;
-    Ok(landed_oid)
+    sync_real_index_after_selective_commit(plan, &our_oid).await;
+    Ok(our_oid)
 }
 
 /// After a verified commit `landed_oid` against [`SelectiveCommitIndex::scratch`]

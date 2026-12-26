@@ -7708,6 +7708,44 @@ mod tests {
         .expect("retry succeeds cleanly on new baseline");
         assert_eq!(git_capture(root, &["show", "HEAD:a.txt"]), "a2");
         assert_eq!(git_capture(root, &["show", "HEAD:b.txt"]), "b3");
+
+        // 3. A `post-commit` hook (or external process) that creates another
+        // commit AFTER our selective commit landed must NOT be misidentified as
+        // a pre-commit race or rolled back.
+        std::fs::write(root.join("a.txt"), "a3\n").unwrap();
+        let post_hook = hooks.join("post-commit");
+        std::fs::write(
+            &post_hook,
+            "#!/bin/sh\nunset GIT_INDEX_FILE\ngit reset -q HEAD\nprintf 'b4_from_post_commit\\n' > b.txt\ngit add b.txt\ngit -c core.hooksPath=.no-hooks commit -q -m 'post-commit b4'\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&post_hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::create_dir_all(root.join(".no-hooks")).unwrap();
+
+        let post_res = git_commit_core(
+            &EventEmitter::Noop,
+            None,
+            &db.conn,
+            path,
+            "feat: a3 with post-commit hook",
+            &["a.txt".to_string()],
+        )
+        .await
+        .expect("post-commit follow-up commit must succeed without rollback");
+        assert_eq!(post_res.committed_files, 1);
+        assert_eq!(
+            git_capture(root, &["log", "-2", "--pretty=%s"]),
+            "post-commit b4\nfeat: a3 with post-commit hook"
+        );
+        assert_eq!(git_capture(root, &["show", "HEAD:a.txt"]), "a3");
+        assert_eq!(
+            git_capture(root, &["show", "HEAD:b.txt"]),
+            "b4_from_post_commit"
+        );
     }
 
     /// Below the repository root, what goes back is what the add actually
