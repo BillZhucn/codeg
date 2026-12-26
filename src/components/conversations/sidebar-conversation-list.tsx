@@ -2373,6 +2373,45 @@ export function SidebarConversationList({
     [dragging, storeLayout]
   )
 
+  // Reset a folder's "Show more" expansion automatically whenever the folder
+  // itself or an enclosing group / repo container / section collapses, so
+  // re-expanding opens back on the compact preview without hunting for "Show less".
+  if (folderShowAll.size > 0) {
+    let pruned: Set<number> | null = null
+    for (const id of folderShowAll) {
+      const parentRepoId = childToParent.get(id) ?? null
+      const topFolderId = parentRepoId ?? id
+      let owningGroupId: number | null = null
+      for (const [groupId, members] of storeLayout.membersByGroup) {
+        if (members.includes(topFolderId)) {
+          owningGroupId = groupId
+          break
+        }
+      }
+      const hidden =
+        !foldersExpanded ||
+        !openFolderIds.has(id) ||
+        (!showWorktrees && parentRepoId !== null) ||
+        !(folderExpanded[id] ?? true) ||
+        (parentRepoId !== null && !(folderExpanded[parentRepoId] ?? true)) ||
+        (showWorktrees &&
+          containerRepoIds.has(id) &&
+          rootGroupCollapsed.has(id)) ||
+        (owningGroupId !== null &&
+          !(folderGroupExpanded[owningGroupId] ?? true))
+      if (hidden) {
+        pruned = pruned ?? new Set(folderShowAll)
+        pruned.delete(id)
+      }
+    }
+    if (pruned !== null) {
+      setFolderShowAll(pruned)
+    }
+  }
+  if (recentLimit > RECENT_PAGE_SIZE && !recentExpanded) {
+    setRecentLimit(RECENT_PAGE_SIZE)
+  }
+
   // Flat row model for windowing — the pinned section, the folders section, and
   // every conversation live in this ONE array fed to the single Virtualizer (no
   // separate, un-virtualized pinned list). Label refreshes run independently
