@@ -36,7 +36,11 @@ export interface ComposerQuoteActions {
     item: ComposerQuoteItem,
     opts?: { focusComposer?: boolean }
   ) => void
-  saveComment: (id: string, comment: string) => void
+  saveComment: (
+    id: string,
+    comment: string,
+    opts?: { focusComposer?: boolean }
+  ) => void
   removeQuote: (id: string) => void
 }
 
@@ -53,7 +57,11 @@ export interface ComposerQuoteCommentsBinding {
 interface ComposerQuoteTilesProps {
   quotes: readonly ComposerQuoteItem[]
   onRemove: (id: string) => void
-  onSaveComment?: (id: string, comment: string) => void
+  onSaveComment?: (
+    id: string,
+    comment: string,
+    opts?: { focusComposer?: boolean }
+  ) => void
   activeQuoteId?: string | null
   hoveredQuoteId?: string | null
   onActiveQuoteChange?: (id: string | null) => void
@@ -98,7 +106,7 @@ function QuoteChip({
   removeLabel: string
   onActivate: () => void
   onHoverChange?: (hovered: boolean) => void
-  onSaveComment?: (comment: string) => void
+  onSaveComment?: (comment: string, opts?: { focusComposer?: boolean }) => void
   onRemove: () => void
   onClosePopover: () => void
 }) {
@@ -118,7 +126,7 @@ function QuoteChip({
     if (pending == null) return
     pendingDraftRef.current = null
     if (pending.trim() !== (quoteCommentRef.current ?? "").trim()) {
-      onSaveCommentRef.current?.(pending)
+      onSaveCommentRef.current?.(pending, { focusComposer: false })
     }
   }, [])
 
@@ -314,7 +322,10 @@ export function ComposerQuoteTiles({
             }
             onSaveComment={
               onSaveComment
-                ? (comment) => onSaveComment(quote.id, comment)
+                ? (comment, opts) =>
+                    opts
+                      ? onSaveComment(quote.id, comment, opts)
+                      : onSaveComment(quote.id, comment)
                 : undefined
             }
             onRemove={() => onRemove(quote.id)}

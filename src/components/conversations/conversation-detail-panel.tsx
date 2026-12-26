@@ -3449,9 +3449,12 @@ export const ConversationTabView = memo(function ConversationTabView({
     []
   )
 
-  const handleSaveQuoteComment = useCallback((id: string, comment: string) => {
-    quoteActionsRef.current?.saveComment(id, comment)
-  }, [])
+  const handleSaveQuoteComment = useCallback(
+    (id: string, comment: string, opts?: { focusComposer?: boolean }) => {
+      quoteActionsRef.current?.saveComment(id, comment, opts)
+    },
+    []
+  )
 
   const handleRemoveTranscriptQuote = useCallback((id: string) => {
     quoteActionsRef.current?.removeQuote(id)

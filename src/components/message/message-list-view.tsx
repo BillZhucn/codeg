@@ -262,7 +262,11 @@ interface MessageListViewProps {
   hoveredQuoteId?: string | null
   onActiveQuoteChange?: (id: string | null) => void
   onHoverQuoteChange?: (id: string | null) => void
-  onSaveQuoteComment?: (id: string, comment: string) => void
+  onSaveQuoteComment?: (
+    id: string,
+    comment: string,
+    opts?: { focusComposer?: boolean }
+  ) => void
   onRemoveQuote?: (id: string) => void
   onActiveQuoteAnchorVisibleChange?: (visible: boolean) => void
   /**

@@ -242,7 +242,11 @@ interface TranscriptQuoteAnnotationsProps {
   hoveredQuoteId?: string | null
   onActiveQuoteChange: (id: string | null) => void
   onHoverQuoteChange?: (id: string | null) => void
-  onSaveComment: (id: string, comment: string) => void
+  onSaveComment: (
+    id: string,
+    comment: string,
+    opts?: { focusComposer?: boolean }
+  ) => void
   onRemoveQuote: (id: string) => void
   onActiveAnchorVisibleChange?: (visible: boolean) => void
   disabled?: boolean
@@ -299,7 +303,9 @@ export function TranscriptQuoteAnnotations({
     const target = quotesRef.current.find((item) => item.id === pending.id)
     if (!target) return
     if (pending.text.trim() !== (target.comment ?? "").trim()) {
-      onSaveCommentRef.current(target.id, pending.text)
+      onSaveCommentRef.current(target.id, pending.text, {
+        focusComposer: false,
+      })
     }
   }, [])
 
@@ -493,10 +499,15 @@ export function TranscriptQuoteAnnotations({
   const activeMeasured = activeQuoteId
     ? (measured.find((item) => item.id === activeQuoteId) ?? null)
     : null
+  const hasActiveMeasured = activeMeasured !== null
 
   useLayoutEffect(() => {
-    onActiveAnchorVisibleChange?.(activeMeasured !== null)
-  }, [activeMeasured, onActiveAnchorVisibleChange])
+    onActiveAnchorVisibleChange?.(hasActiveMeasured)
+    if (!hasActiveMeasured) return
+    return () => {
+      commitPendingIfDirty()
+    }
+  }, [commitPendingIfDirty, hasActiveMeasured, onActiveAnchorVisibleChange])
 
   useLayoutEffect(
     () => () => {

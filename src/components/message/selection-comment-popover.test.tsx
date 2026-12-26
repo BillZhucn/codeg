@@ -1,5 +1,5 @@
 import { useRef } from "react"
-import { fireEvent, render, screen } from "@testing-library/react"
+import { fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { NextIntlClientProvider } from "next-intl"
 import { describe, expect, it, vi } from "vitest"
 
@@ -76,7 +76,7 @@ function Harness({
 }
 
 describe("TranscriptQuoteAnnotations", () => {
-  it("paints inline highlights, numbered pins (1, 2), and saves or deletes via the floating comment popover", () => {
+  it("paints inline highlights, numbered pins (1, 2), and saves or deletes via the floating comment popover", async () => {
     const origGetClientRects = Range.prototype.getClientRects
     const origGetBoundingClientRect = Range.prototype.getBoundingClientRect
     Range.prototype.getClientRects = () =>
@@ -171,7 +171,31 @@ describe("TranscriptQuoteAnnotations", () => {
       )
       expect(onSaveComment).toHaveBeenCalledWith(
         "q2",
-        "unsaved comment before switching pins"
+        "unsaved comment before switching pins",
+        { focusComposer: false }
+      )
+
+      // Wheel-scrolling the active selection out of view commits the pending draft so remounting retains it.
+      onSaveComment.mockClear()
+      fireEvent.change(screen.getByTestId("selection-comment-input"), {
+        target: { value: "draft typed before scrolling offscreen" },
+      })
+      const offscreenRect = {
+        ...RANGE_RECT,
+        top: -60,
+        bottom: -38,
+        y: -60,
+      } as DOMRect
+      Range.prototype.getClientRects = () =>
+        [offscreenRect] as unknown as DOMRectList
+      Range.prototype.getBoundingClientRect = () => offscreenRect
+      fireEvent.scroll(box)
+      await waitFor(() =>
+        expect(onSaveComment).toHaveBeenCalledWith(
+          "q1",
+          "draft typed before scrolling offscreen",
+          { focusComposer: false }
+        )
       )
     } finally {
       Range.prototype.getClientRects = origGetClientRects

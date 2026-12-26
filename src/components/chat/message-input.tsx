@@ -1523,7 +1523,7 @@ export function MessageInput({
     [updateQuotedItems, writeDraftNow]
   )
   const handleSaveQuoteComment = useCallback(
-    (id: string, rawComment: string) => {
+    (id: string, rawComment: string, opts?: { focusComposer?: boolean }) => {
       setFirstSend((prev) => (prev ? null : prev))
       if (historyIndexRef.current !== null) {
         historyIndexRef.current = null
@@ -1543,7 +1543,9 @@ export function MessageInput({
         })
       )
       writeDraftNow()
-      editorRef.current?.focusProgrammatic("end")
+      if (opts?.focusComposer !== false) {
+        editorRef.current?.focusProgrammatic("end")
+      }
     },
     [updateQuotedItems, writeDraftNow]
   )
