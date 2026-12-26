@@ -1,6 +1,14 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
 
@@ -13,6 +21,7 @@ import {
 } from "@/contexts/acp-connections-context"
 import { useElementWidth } from "@/hooks/use-element-width"
 import { personalAgentConversationTarget } from "@/lib/api"
+import { blurFocusedDescendant } from "@/lib/blur-focused-element"
 import { remPx } from "@/lib/root-rem"
 import { leafIds } from "@/lib/tab-group-layout"
 import { subscribeTabQueuedWork, tabHasQueuedWork } from "@/lib/tab-queued-work"
@@ -476,14 +485,7 @@ export function MobileConversationHost({
               (f) => f.id === tab.folderId
             )?.path
             return (
-              <div
-                key={tab.id}
-                className={cn(
-                  visible
-                    ? "h-full"
-                    : "conversation-tab-hidden pointer-events-none invisible absolute inset-0"
-                )}
-              >
+              <ConversationTabSlot key={tab.id} visible={visible}>
                 <OverlayHostHiddenProvider hidden={!visible}>
                   <ConversationTabView
                     tabId={tab.id}
@@ -502,7 +504,7 @@ export function MobileConversationHost({
                     />
                   ) : null}
                 </OverlayHostHiddenProvider>
-              </div>
+              </ConversationTabSlot>
             )
           })}
         </div>
@@ -515,6 +517,32 @@ export function MobileConversationHost({
           onClose={() => setPinned(false)}
         />
       ) : null}
+    </div>
+  )
+}
+
+function ConversationTabSlot({
+  visible,
+  children,
+}: {
+  visible: boolean
+  children: ReactNode
+}) {
+  const ref = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    if (!visible) blurFocusedDescendant(ref.current)
+  }, [visible])
+  return (
+    <div
+      ref={ref}
+      inert={!visible || undefined}
+      className={cn(
+        visible
+          ? "h-full"
+          : "conversation-tab-hidden pointer-events-none invisible absolute inset-0"
+      )}
+    >
+      {children}
     </div>
   )
 }

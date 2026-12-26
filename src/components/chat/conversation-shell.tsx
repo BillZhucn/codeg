@@ -36,6 +36,7 @@ import type {
 } from "@/components/chat/message-input"
 import type { ComposerQuoteCommentsBinding } from "@/components/chat/composer/composer-quote-tiles"
 import { PermissionDialog } from "@/components/chat/permission-dialog"
+import { BlockingPromptScrollArea } from "@/components/chat/blocking-prompt-scroll-area"
 import { QuestionDialog } from "@/components/chat/question-dialog"
 import { AskQuestionCard } from "@/components/chat/ask-question-card"
 import { PlanApprovalCard } from "@/components/chat/plan-approval-card"
@@ -271,6 +272,13 @@ export const ConversationShell = memo(function ConversationShell({
   lazyMountComposer = false,
   webReconnecting = false,
 }: ConversationShellProps) {
+  const hasBlockingPrompt = Boolean(
+    pendingPermission ||
+    pendingQuestion ||
+    (pendingAskQuestion && pendingAskQuestion.questions.length > 0) ||
+    pendingPlanApproval
+  )
+
   return (
     // The gutter keeps the chat column (transcript and composer alike) off
     // the window edge, so its width handles stay grabbable at any width. It
@@ -301,7 +309,12 @@ export const ConversationShell = memo(function ConversationShell({
         />
       )}
 
-      <div className={cn("flex-1 min-h-0", resizableWidth && "relative")}>
+      <div
+        className={cn(
+          "flex-1 min-h-0 overflow-hidden",
+          resizableWidth && "relative"
+        )}
+      >
         {children}
         {resizableWidth && <ChatWidthHandles />}
       </div>
@@ -309,71 +322,89 @@ export const ConversationShell = memo(function ConversationShell({
       {/* Composer dock. Blocking prompt cards (permission, question,
           ask-question, plan-approval) sit in normal flow just above the
           feedback list and input so they shrink the message list instead of
-          covering it, while staying aligned to the chat column width. */}
-      <div>
-        {pendingPermission && (
-          <div className="mx-auto w-full chat-content-w px-4 pb-3">
-            {/* Below the transcript, so outside its image scope: a request or a
-                plan names local images the way a reply does, against the same
-                folder. */}
-            <MarkdownImageProvider rootPath={defaultPath ?? null}>
-              <PermissionDialog
-                permission={pendingPermission}
-                onRespond={onRespondPermission}
-                onRejectWithNote={onRejectPermissionWithNote}
-                agentType={agentType}
-                connectionId={connectionId}
-                workspacePath={defaultPath ?? null}
-              />
-            </MarkdownImageProvider>
-          </div>
-        )}
-        {pendingQuestion && (
-          <div className="mx-auto w-full chat-content-w px-4 pb-3">
-            <QuestionDialog
-              question={pendingQuestion}
-              onAnswer={onAnswerQuestion}
-            />
-          </div>
-        )}
-        {pendingAskQuestion && pendingAskQuestion.questions.length > 0 && (
-          <div className={cn("mx-auto w-full chat-content-w", CHAT_DOCK_PX)}>
-            <AskQuestionCard
-              question={pendingAskQuestion}
-              onAnswer={onAnswerAskQuestion}
-            />
-          </div>
-        )}
-        {pendingPlanApproval && (
-          <div className={cn("mx-auto w-full chat-content-w", CHAT_DOCK_PX)}>
-            {/* key on approval_id so the card always remounts (fresh in-flight /
-                feedback state) if the slot is ever reused for a new approval. */}
-            <MarkdownImageProvider rootPath={defaultPath ?? null}>
-              <PlanApprovalCard
-                key={pendingPlanApproval.approval_id}
-                approval={pendingPlanApproval}
-                onAnswer={onAnswerPlanApproval}
-              />
-            </MarkdownImageProvider>
-          </div>
+          covering it, while staying aligned to the chat column width. When the
+          mobile keyboard shrinks the shell, the prompt region scrolls instead
+          of clipping focused inputs or pushing the composer off screen. */}
+      <div className="flex min-h-0 flex-col">
+        {hasBlockingPrompt && (
+          <BlockingPromptScrollArea>
+            {pendingPermission && (
+              <div className="mx-auto w-full chat-content-w px-4 pb-3">
+                {/* Below the transcript, so outside its image scope: a request or a
+                    plan names local images the way a reply does, against the same
+                    folder. */}
+                <MarkdownImageProvider rootPath={defaultPath ?? null}>
+                  <PermissionDialog
+                    permission={pendingPermission}
+                    onRespond={onRespondPermission}
+                    onRejectWithNote={onRejectPermissionWithNote}
+                    agentType={agentType}
+                    connectionId={connectionId}
+                    workspacePath={defaultPath ?? null}
+                  />
+                </MarkdownImageProvider>
+              </div>
+            )}
+            {pendingQuestion && (
+              <div className="mx-auto w-full chat-content-w px-4 pb-3">
+                <QuestionDialog
+                  question={pendingQuestion}
+                  onAnswer={onAnswerQuestion}
+                />
+              </div>
+            )}
+            {pendingAskQuestion && pendingAskQuestion.questions.length > 0 && (
+              <div
+                className={cn("mx-auto w-full chat-content-w", CHAT_DOCK_PX)}
+              >
+                <AskQuestionCard
+                  question={pendingAskQuestion}
+                  onAnswer={onAnswerAskQuestion}
+                />
+              </div>
+            )}
+            {pendingPlanApproval && (
+              <div
+                className={cn("mx-auto w-full chat-content-w", CHAT_DOCK_PX)}
+              >
+                {/* key on approval_id so the card always remounts (fresh in-flight /
+                    feedback state) if the slot is ever reused for a new approval. */}
+                <MarkdownImageProvider rootPath={defaultPath ?? null}>
+                  <PlanApprovalCard
+                    key={pendingPlanApproval.approval_id}
+                    approval={pendingPlanApproval}
+                    onAnswer={onAnswerPlanApproval}
+                  />
+                </MarkdownImageProvider>
+              </div>
+            )}
+          </BlockingPromptScrollArea>
         )}
 
         {composerBanner && (
           <div
-            className={cn("mx-auto w-full chat-content-w pb-2", CHAT_DOCK_PX)}
+            className={cn(
+              "mx-auto w-full shrink-0 chat-content-w pb-2",
+              CHAT_DOCK_PX
+            )}
           >
             {composerBanner}
           </div>
         )}
 
         {!hideInput && feedbackList && (
-          <div className={cn("mx-auto w-full chat-content-w", CHAT_DOCK_PX)}>
+          <div
+            className={cn(
+              "mx-auto w-full shrink-0 chat-content-w",
+              CHAT_DOCK_PX
+            )}
+          >
             {feedbackList}
           </div>
         )}
 
         {!hideInput && (
-          <div className="mx-auto w-full chat-content-w">
+          <div className="mx-auto w-full shrink-0 chat-content-w">
             <ChatInput
               status={status}
               firstSendState={firstSendState}

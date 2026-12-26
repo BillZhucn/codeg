@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest"
+import { act, renderHook } from "@testing-library/react"
+import { describe, expect, it, vi } from "vitest"
 
-import { readKeyboardInset } from "./use-keyboard-inset"
+import { readKeyboardInset, useKeyboardInset } from "./use-keyboard-inset"
 
 function win(extra: Record<string, unknown>): Window {
   return {
@@ -37,5 +38,35 @@ describe("readKeyboardInset", () => {
         })
       )
     ).toBe(292)
+  })
+})
+
+describe("useKeyboardInset", () => {
+  it("resets stray window scroll on focusout once no editable field holds focus", () => {
+    const frames: FrameRequestCallback[] = []
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      frames.push(cb)
+      return frames.length
+    })
+    const scrollTo = vi.spyOn(window, "scrollTo").mockImplementation(() => {})
+    Object.defineProperty(window, "scrollY", { value: 48, configurable: true })
+
+    const input = document.createElement("input")
+    document.body.appendChild(input)
+    const { unmount } = renderHook(() => useKeyboardInset())
+    try {
+      input.focus()
+      input.blur()
+      document.dispatchEvent(new FocusEvent("focusout", { bubbles: true }))
+      act(() => {
+        for (const cb of frames.splice(0)) cb(16)
+      })
+      expect(scrollTo).toHaveBeenCalledWith(0, 0)
+    } finally {
+      unmount()
+      input.remove()
+      Object.defineProperty(window, "scrollY", { value: 0, configurable: true })
+      vi.restoreAllMocks()
+    }
   })
 })
