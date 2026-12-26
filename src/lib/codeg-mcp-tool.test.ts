@@ -286,4 +286,49 @@ describe("parseCodegMcpToolCall: list_sessions & send_session_message", () => {
     })
     expect(send.optionSummary).toBe("gpt-5.4 · high · plan")
   })
+
+  it("parses forge watch and unwatch companion calls", () => {
+    const watchPr = parseCodegMcpToolCall({
+      tool: "watch_pull_request",
+      input: JSON.stringify({
+        url: "https://github.com/BillZhucn/codeg/pull/103",
+        note: "wait for CI",
+      }),
+      output: JSON.stringify({
+        content: [
+          {
+            type: "text",
+            text: "PR BillZhucn/codeg#103 (watch_id=fw_1)\nWatch is active.",
+          },
+        ],
+        isError: false,
+      }),
+      state: "output-available",
+    })
+    expect(watchPr.detail).toBe("BillZhucn/codeg#103")
+    expect(watchPr.watchNote).toBe("wait for CI")
+
+    const watchRunAuto = parseCodegMcpToolCall({
+      tool: "watch_workflow_run",
+      input: JSON.stringify({}),
+      output: JSON.stringify({
+        content: [
+          {
+            type: "text",
+            text: "Workflow run BillZhucn/codeg#8899 (watch_id=fw_2)\nWatch is active.",
+          },
+        ],
+        isError: false,
+      }),
+      state: "output-available",
+    })
+    expect(watchRunAuto.detail).toBe("BillZhucn/codeg #8899")
+
+    const unwatchAll = parseCodegMcpToolCall({
+      tool: "unwatch_pull_request",
+      input: JSON.stringify({ all: true }),
+      state: "output-available",
+    })
+    expect(unwatchAll.unwatchAll).toBe(true)
+  })
 })

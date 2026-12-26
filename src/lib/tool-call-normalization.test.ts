@@ -583,6 +583,19 @@ describe("inferLiveToolName meta.claudeCode.toolName override", () => {
         },
       })
     ).toBe("send_session_message")
+    // `{ url }` on forge-watch tools must not fall through to input-shape `webfetch`.
+    expect(
+      inferLiveToolName({
+        title: "mcp__codeg-mcp__watch_pull_request",
+        kind: "other",
+        rawInput: JSON.stringify({
+          url: "https://github.com/BillZhucn/codeg/pull/103",
+        }),
+        meta: {
+          claudeCode: { toolName: "mcp__codeg-mcp__watch_pull_request" },
+        },
+      })
+    ).toBe("watch_pull_request")
     // Siblings stay correct too.
     expect(
       inferLiveToolName({

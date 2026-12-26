@@ -27,6 +27,10 @@ import { useVisibleRuntimeSession } from "@/hooks/use-visible-runtime-session"
 import { useWebLinkDown } from "@/hooks/use-web-link"
 import { useDocumentVisible } from "@/lib/document-visibility"
 import { isWindowedDetail } from "@/lib/turn-window"
+import {
+  extractForgeWatchWakeDisplayText,
+  parseForgeWatchWakeEnvelope,
+} from "@/lib/forge-watch-wake-envelope"
 import { parseSessionMessageEnvelope } from "@/lib/session-message-envelope"
 import { CompletedTurnContent } from "./completed-turn-content"
 import { ContextCompactionCard } from "./context-compaction-card"
@@ -1221,7 +1225,12 @@ const UserMessageCopyButton = memo(function UserMessageCopyButton({
     // the user sees. Assistant copies (TurnStats below) keep the raw Markdown.
     const raw = extractTextFromParts(parts)
     const envelope = parseSessionMessageEnvelope(raw)
-    const text = envelope ? envelope.body : unescapeComposerText(raw)
+    const watchEnvelope = envelope ? null : parseForgeWatchWakeEnvelope(raw)
+    const text = envelope
+      ? envelope.body
+      : watchEnvelope
+        ? extractForgeWatchWakeDisplayText(raw)
+        : unescapeComposerText(raw)
     if (!text) return
     const ok = await copyTextToClipboard(text)
     if (!ok) return
@@ -1257,7 +1266,11 @@ const UserMessageTaskButton = memo(function UserMessageTaskButton({
   const getText = useCallback(() => {
     const raw = extractTextFromParts(parts)
     const envelope = parseSessionMessageEnvelope(raw)
-    return envelope ? envelope.body : unescapeComposerText(raw)
+    if (envelope) return envelope.body
+    if (parseForgeWatchWakeEnvelope(raw)) {
+      return extractForgeWatchWakeDisplayText(raw)
+    }
+    return unescapeComposerText(raw)
   }, [parts])
   const createTask = useCreateTaskFromMessage(getText)
   return (

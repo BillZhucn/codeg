@@ -46,6 +46,10 @@ export const CODEG_MCP_WORKBENCH_TOOLS = [
   "get_agent_options",
   "list_sessions",
   "send_session_message",
+  "watch_pull_request",
+  "unwatch_pull_request",
+  "watch_workflow_run",
+  "unwatch_workflow_run",
   "task_progress",
   "task_complete",
   "create_automation",
@@ -134,6 +138,13 @@ export interface CodegMcpToolModel {
    */
   reason: string | null
   /**
+   * Optional `note` reminder passed to `watch_pull_request` / `watch_workflow_run`.
+   * Surfaced in the expanded panel because the tool result does not echo it.
+   */
+  watchNote: string | null
+  /** True when `unwatch_pull_request` / `unwatch_workflow_run` set `all: true`. */
+  unwatchAll: boolean
+  /**
    * `task_progress` / `task_complete` only: the ack, read from whichever half
    * of the result the host kept. `null` for every other tool, while the call is
    * in flight, for a failed call, and when the result is not an ack at all —
@@ -160,6 +171,63 @@ function str(obj: Record<string, unknown>, key: string): string | null {
   if (typeof value !== "string") return null
   const trimmed = value.trim()
   return trimmed ? trimmed : null
+}
+
+function posIntStr(obj: Record<string, unknown>, key: string): string | null {
+  const raw = obj[key]
+  if (typeof raw === "number" && Number.isInteger(raw) && raw > 0) {
+    return String(raw)
+  }
+  if (typeof raw === "string" && /^[1-9]\d*$/.test(raw.trim())) {
+    return raw.trim()
+  }
+  return null
+}
+
+function formatPrWatchTarget(args: Record<string, unknown>): string | null {
+  const repo = str(args, "repository")
+  const num = posIntStr(args, "number")
+  const url = str(args, "url")
+  const host = str(args, "host")
+  const isGitlab =
+    Boolean(host && host.toLowerCase().includes("gitlab")) ||
+    Boolean(url && url.includes("merge_requests"))
+  const sigil = isGitlab ? "!" : "#"
+
+  if (repo && num) return `${repo}${sigil}${num}`
+  if (num) return `${sigil}${num}`
+  if (url) {
+    const ghMatch = /^https?:\/\/[^/]+\/([^/]+\/[^/]+)\/pulls?\/(\d+)/i.exec(
+      url
+    )
+    if (ghMatch) return `${ghMatch[1]}#${ghMatch[2]}`
+    const glMatch =
+      /^https?:\/\/[^/]+\/(.+?)\/(?:-\/)?merge_requests\/(\d+)/i.exec(url)
+    if (glMatch) return `${glMatch[1]}!${glMatch[2]}`
+    return url
+  }
+  const watchId = str(args, "watch_id")
+  if (watchId) return watchId
+  return repo
+}
+
+function formatWorkflowRunTarget(args: Record<string, unknown>): string | null {
+  const repo = str(args, "repository")
+  const runId = posIntStr(args, "run_id")
+  const url = str(args, "url")
+  if (repo && runId) return `${repo} #${runId}`
+  if (runId) return `#${runId}`
+  if (url) {
+    const runMatch =
+      /^https?:\/\/[^/]+\/([^/]+\/[^/]+)\/actions\/runs\/(\d+)/i.exec(url)
+    if (runMatch) return `${runMatch[1]} #${runMatch[2]}`
+    return url
+  }
+  const parts = [repo, str(args, "workflow"), str(args, "branch")].filter(
+    (v): v is string => v !== null
+  )
+  if (parts.length > 0) return parts.join(" · ")
+  return str(args, "watch_id")
 }
 
 /** `create_work_task`'s `attachments`, read the way the companion reads them:
@@ -282,6 +350,39 @@ const ARG_SPECS: Record<
   send_session_message: {
     fields: ["session_id", "sessionId", "message"],
     detail: (args) => str(args, "message"),
+  },
+  watch_pull_request: {
+    fields: [
+      "url",
+      "repository",
+      "number",
+      "host",
+      "include_bot_comments",
+      "wait_for_checks",
+      "wait_for_reviews",
+      "note",
+    ],
+    detail: formatPrWatchTarget,
+  },
+  unwatch_pull_request: {
+    fields: ["all", "watch_id", "url", "repository", "number", "host"],
+    detail: formatPrWatchTarget,
+  },
+  watch_workflow_run: {
+    fields: [
+      "url",
+      "repository",
+      "run_id",
+      "branch",
+      "workflow",
+      "host",
+      "note",
+    ],
+    detail: formatWorkflowRunTarget,
+  },
+  unwatch_workflow_run: {
+    fields: ["all", "watch_id", "url", "repository", "run_id", "host"],
+    detail: formatWorkflowRunTarget,
   },
   task_progress: {
     fields: ["message"],
@@ -456,6 +557,24 @@ function readTaskAck(value: unknown, depth = 0): TaskReportAck | null {
     : null
 }
 
+function readWatchTargetFromResultText(
+  tool: CodegMcpWorkbenchTool,
+  resultText: string | null
+): string | null {
+  if (!resultText) return null
+  if (tool === "watch_pull_request") {
+    const match = /^PR\s+([^\s(]+)\s+\(watch_id=/m.exec(resultText)
+    return match ? match[1] : null
+  }
+  if (tool === "watch_workflow_run") {
+    const match = /^Workflow run\s+([^\s(]+)#(\d+)\s+\(watch_id=/m.exec(
+      resultText
+    )
+    return match ? `${match[1]} #${match[2]}` : null
+  }
+  return null
+}
+
 /**
  * Resolve everything `CodegMcpToolCard` renders from a tool call's raw input,
  * raw output and lifecycle state.
@@ -480,10 +599,18 @@ export function parseCodegMcpToolCall(params: {
 
   const authoring =
     params.tool === "create_automation" || params.tool === "create_work_task"
+  const watching =
+    params.tool === "watch_pull_request" || params.tool === "watch_workflow_run"
+  const unwatching =
+    params.tool === "unwatch_pull_request" ||
+    params.tool === "unwatch_workflow_run"
   const reporting =
     params.tool === "task_progress" || params.tool === "task_complete"
   const ack = reporting && !isError ? readTaskAck(params.output) : null
   const resultText = ack ? null : parseResultText(params.output)
+  const argDetail = args ? spec.detail(args) : null
+  const detail =
+    argDetail ?? readWatchTargetFromResultText(params.tool, resultText)
 
   const targetSession = (() => {
     if (params.tool !== "send_session_message" || !args) return null
@@ -510,7 +637,7 @@ export function parseCodegMcpToolCall(params: {
   })()
 
   return {
-    detail: args ? spec.detail(args) : null,
+    detail,
     targetSession,
     model:
       params.tool === "get_agent_options" && args ? str(args, "model") : null,
@@ -521,6 +648,8 @@ export function parseCodegMcpToolCall(params: {
       params.tool === "create_work_task" && args ? attachmentPaths(args) : [],
     reason:
       params.tool === "resume_delegation" && args ? str(args, "reason") : null,
+    watchNote: watching && args ? str(args, "note") : null,
+    unwatchAll: Boolean(unwatching && args && args.all === true),
     ack,
     resultText: isError ? (params.errorText?.trim() ?? resultText) : resultText,
     status: isError
