@@ -287,6 +287,8 @@ import {
   resolveActiveSessionDetailsFromSnapshot,
 } from "./active-session-details"
 import { ConversationDetailHeader } from "./conversation-detail-header"
+import { ConversationHandoffBanner } from "./conversation-handoff-banner"
+import { PortableHandoffDialog } from "./portable-handoff-dialog"
 import { SessionDetailsDialog } from "./session-details-dialog"
 
 const EMPTY_OPTIMISTIC_TURNS: readonly MessageTurn[] = []
@@ -3389,6 +3391,12 @@ export const ConversationTabView = memo(function ConversationTabView({
     () => setComposerDiagnosticsOpen(true),
     []
   )
+  const [handoffDialogOpen, setHandoffDialogOpen] = useState(false)
+  const openHandoffDialog = useCallback(() => {
+    if (dbConvIdRef.current != null) {
+      setHandoffDialogOpen(true)
+    }
+  }, [])
   //
   // No error for a conversation its agent is answering in, whatever the
   // registry says about that agent since.
@@ -3406,6 +3414,8 @@ export const ConversationTabView = memo(function ConversationTabView({
       noneEnabled: noAgentEnabled,
       onOpenAgentsSettings: handleOpenAgentsSettings,
       onDiagnose: selectedAgentNotInstalled ? openDiagnostics : undefined,
+      onHandoff: dbConversationId != null ? openHandoffDialog : undefined,
+      handoffDisabled: connStatus === "prompting",
     }),
     [
       handleAgentSelect,
@@ -3416,6 +3426,9 @@ export const ConversationTabView = memo(function ConversationTabView({
       handleOpenAgentsSettings,
       selectedAgentNotInstalled,
       openDiagnostics,
+      dbConversationId,
+      openHandoffDialog,
+      connStatus,
     ]
   )
 
@@ -4429,9 +4442,10 @@ export const ConversationTabView = memo(function ConversationTabView({
           agentType={selectedAgent}
           workingDir={workingDirForConnection}
         />
+        <ConversationHandoffBanner conversationId={dbConversationId} />
       </>
     ),
-    [tabId, selectedAgent, workingDirForConnection]
+    [tabId, selectedAgent, workingDirForConnection, dbConversationId]
   )
 
   const feedbackList = useMemo(
@@ -4696,6 +4710,17 @@ export const ConversationTabView = memo(function ConversationTabView({
         onOpenChange={setComposerDiagnosticsOpen}
         agentType={selectedAgent}
       />
+      {dbConversationId != null ? (
+        <PortableHandoffDialog
+          open={handoffDialogOpen}
+          onOpenChange={setHandoffDialogOpen}
+          sourceConversationId={dbConversationId}
+          sourceAgentType={selectedAgent}
+          sourceTitle={ownTab?.title ?? null}
+          workingDir={workingDirForConnection ?? null}
+          sourceBusy={connStatus === "prompting"}
+        />
+      ) : null}
     </ConversationShell>
   )
 })

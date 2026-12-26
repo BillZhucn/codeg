@@ -677,3 +677,67 @@ pub async fn move_conversations(
     .await?;
     Ok(Json(result))
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewConversationHandoffParams {
+    pub source_conversation_id: i32,
+    pub budget_chars: Option<usize>,
+}
+
+pub async fn preview_conversation_handoff(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<PreviewConversationHandoffParams>,
+) -> Result<Json<crate::commands::portable_handoff::PortableHandoffPreview>, AppCommandError> {
+    let preview = crate::commands::portable_handoff::preview_conversation_handoff_core(
+        &state.db.conn,
+        &state.connection_manager,
+        params.source_conversation_id,
+        params.budget_chars,
+    )
+    .await?;
+    Ok(Json(preview))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateConversationHandoffParams {
+    pub input: crate::commands::portable_handoff::CreateConversationHandoffInput,
+}
+
+pub async fn create_conversation_handoff(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<CreateConversationHandoffParams>,
+) -> Result<Json<crate::commands::portable_handoff::CreateConversationHandoffResult>, AppCommandError>
+{
+    let created = crate::commands::portable_handoff::create_conversation_handoff_core(
+        &state.db.conn,
+        &state.emitter,
+        &state.connection_manager,
+        &state.data_dir,
+        params.input,
+    )
+    .await?;
+    Ok(Json(created))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetConversationHandoffsParams {
+    pub conversation_id: i32,
+}
+
+pub async fn get_conversation_handoffs(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<GetConversationHandoffsParams>,
+) -> Result<
+    Json<crate::db::service::conversation_handoff_service::ConversationHandoffTrail>,
+    AppCommandError,
+> {
+    let trail = crate::commands::portable_handoff::get_conversation_handoffs_core(
+        &state.db.conn,
+        params.conversation_id,
+    )
+    .await?;
+    Ok(Json(trail))
+}

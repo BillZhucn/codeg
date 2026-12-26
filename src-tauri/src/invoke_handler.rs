@@ -180,6 +180,9 @@ mod group_02 {
         crate::commands::conversations::mark_conversation_read,
         crate::commands::conversations::delete_conversation,
         crate::commands::conversations::move_conversations,
+        crate::commands::portable_handoff::preview_conversation_handoff,
+        crate::commands::portable_handoff::create_conversation_handoff,
+        crate::commands::portable_handoff::get_conversation_handoffs,
         crate::commands::assistants::assistant_list,
     }
 }

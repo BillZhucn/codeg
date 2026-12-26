@@ -7,6 +7,7 @@ import { ChevronDown, ChevronUp } from "lucide-react"
 import { cn } from "@/lib/utils"
 import type { AdaptedContentPart } from "@/lib/adapters/ai-elements-adapter"
 import { useCollapsibleOverflow } from "@/hooks/use-collapsible-overflow"
+import { parsePortableHandoffEnvelope } from "@/lib/portable-handoff-envelope"
 
 import { ContentPartsRenderer } from "./content-parts-renderer"
 
@@ -25,6 +26,21 @@ export const CollapsibleUserMessage = memo(function CollapsibleUserMessage({
   const t = useTranslations("Folder.chat.messageList")
   const { contentRef, contentId, isOverflowing, expanded, toggle } =
     useCollapsibleOverflow<HTMLDivElement>(parts)
+
+  // PortableHandoffBubble manages its own collapsible context preview drawer;
+  // don't double-clip it when the user expands the handoff context inside it.
+  const isPortableHandoff =
+    parts.length === 1 &&
+    parts[0].type === "text" &&
+    parsePortableHandoffEnvelope(parts[0].text) != null
+
+  if (isPortableHandoff) {
+    return (
+      <div className="min-w-0">
+        <ContentPartsRenderer parts={parts} role="user" />
+      </div>
+    )
+  }
 
   const clipped = !expanded
 

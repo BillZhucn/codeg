@@ -31,6 +31,10 @@ export interface ComposerAgentPicker {
   onOpenAgentsSettings?: () => void
   /** Offered beside the error when there is something to diagnose. */
   onDiagnose?: () => void
+  /** Launch a mid-thread portable handoff into a linked continuation session
+   *  with another agent while this conversation's own agent is locked. */
+  onHandoff?: () => void
+  handoffDisabled?: boolean
 }
 
 /**

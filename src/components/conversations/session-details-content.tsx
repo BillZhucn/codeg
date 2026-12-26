@@ -29,6 +29,7 @@ import {
 } from "@/components/message/delegation-identity"
 import { BotAvatar } from "@/components/personal-agent/bot-avatar"
 import { ConversationStatusDot } from "./conversation-status-dot"
+import { SessionDetailsHandoffSection } from "./conversation-handoff-banner"
 
 interface SessionDetailsContentProps {
   summary: DbConversationSummary
@@ -54,6 +55,7 @@ interface SessionDetailsContentProps {
    * dialog passes its `open` flag. Defaults to `true`.
    */
   active?: boolean
+  onNavigated?: () => void
 }
 
 function isKnownStatus(value: string): value is ConversationStatus {
@@ -681,6 +683,7 @@ export function SessionDetailsContent({
   stats: statsProp,
   model: modelProp,
   active = true,
+  onNavigated,
 }: SessionDetailsContentProps) {
   const t = useTranslations("Folder.sessionDetails")
   const locale = useLocale()
@@ -920,6 +923,12 @@ export function SessionDetailsContent({
           <div className="text-muted-foreground">{t("noStats")}</div>
         )}
       </section>
+
+      <SessionDetailsHandoffSection
+        conversationId={summary.id}
+        active={active}
+        onNavigated={onNavigated}
+      />
 
       <section className="min-w-0 space-y-3 border-t pt-4">
         <h3 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">

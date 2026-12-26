@@ -454,6 +454,18 @@ pub enum FolderGroupChange {
 /// it shares that channel's ordering and reconnect refetch.
 pub const CONVERSATION_TAG_CHANGED_EVENT: &str = "conversation-tag://changed";
 
+/// Side-channel broadcast when a portable cross-agent handoff links a source
+/// conversation to a newly created continuation conversation.
+pub const CONVERSATION_HANDOFF_CHANGED_EVENT: &str = "conversation-handoff://changed";
+
+/// Payload for [`CONVERSATION_HANDOFF_CHANGED_EVENT`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationHandoffChanged {
+    pub source_conversation_id: i32,
+    pub target_conversation_id: i32,
+}
+
 /// Payload for [`CONVERSATION_TAG_CHANGED_EVENT`].
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
