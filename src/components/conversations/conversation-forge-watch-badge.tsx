@@ -158,8 +158,8 @@ export const ConversationForgeWatchBadge = memo(
             <span className="max-w-28 truncate">{label}</span>
           </button>
         </PopoverTrigger>
-        <PopoverContent align="end" className="w-80 p-2">
-          <div className="mb-1.5 px-1.5 text-xs font-medium text-muted-foreground">
+        <PopoverContent align="end" className="w-80 gap-1.5 p-2">
+          <div className="px-1.5 text-xs font-medium text-muted-foreground">
             {t("popoverTitle")}
           </div>
           <ul className="space-y-1.5">
