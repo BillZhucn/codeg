@@ -5,6 +5,11 @@ import * as ResizablePrimitive from "react-resizable-panels"
 import { useOverlayHostHidden } from "@/components/ui/overlay-host-hidden"
 import { cn } from "@/lib/utils"
 
+// v2 otherwise injects "* { cursor: … !important }" on mere hover, forcing
+// a document-wide restyle until the next body pointermove. Let the browser
+// hit-test the cursor locally instead (including while crossing into a pane).
+ResizablePrimitive.disableGlobalCursorStyles()
+
 function ResizablePanelGroup({
   className,
   style,
@@ -74,8 +79,10 @@ export const RESIZE_HANDLE_CLASS =
  */
 const RESIZE_GAP_HIT_AREA_MARGINS = { fine: 2, coarse: 4 } as const
 
+// Match the native cursor target (::after) to those same margins. Inherit
+// pointer-events so a panel blocked by an outer drag stays blocked.
 const RESIZE_GAP_HANDLE_CLASS =
-  "resize-gap relative z-20 flex shrink-0 items-center justify-center overflow-visible focus-visible:outline-none after:pointer-events-none after:absolute after:inset-y-0 after:left-1/2 after:w-3 after:-translate-x-1/2 before:pointer-events-none before:absolute before:top-1/2 before:left-1/2 before:h-8 before:w-1 before:-translate-x-1/2 before:-translate-y-1/2 before:rounded-4xl before:bg-transparent before:transition-colors before:duration-150 before:ease-out data-[resize-handle-state=hover]:before:bg-[var(--gap-hover)] data-[resize-handle-state=drag]:before:bg-[var(--gap-drag)] focus-visible:before:bg-[var(--gap-drag)] data-[panel-group-direction=vertical]:w-full data-[panel-group-direction=vertical]:before:h-1 data-[panel-group-direction=vertical]:before:w-8 data-[panel-group-direction=vertical]:after:inset-x-0 data-[panel-group-direction=vertical]:after:top-1/2 data-[panel-group-direction=vertical]:after:h-3 data-[panel-group-direction=vertical]:after:w-full data-[panel-group-direction=vertical]:after:-translate-y-1/2 data-[panel-group-direction=vertical]:after:translate-x-0"
+  "resize-gap relative z-20 flex shrink-0 items-center justify-center overflow-visible focus-visible:outline-none after:absolute after:-inset-[2px] pointer-coarse:after:-inset-[4px] data-[panel-resize-handle-enabled=false]:after:pointer-events-none before:pointer-events-none before:absolute before:top-1/2 before:left-1/2 before:h-8 before:w-1 before:-translate-x-1/2 before:-translate-y-1/2 before:rounded-4xl before:bg-transparent before:transition-colors before:duration-150 before:ease-out data-[resize-handle-state=hover]:before:bg-[var(--gap-hover)] data-[resize-handle-state=drag]:before:bg-[var(--gap-drag)] focus-visible:before:bg-[var(--gap-drag)] data-[panel-group-direction=vertical]:w-full data-[panel-group-direction=vertical]:before:h-1 data-[panel-group-direction=vertical]:before:w-8"
 
 /** The gap's size along the group's axis: `--island-gap`, or nothing. */
 const RESIZE_GAP_OPEN_CLASS =
@@ -101,7 +108,7 @@ const RESIZE_GAP_COLLAPSED_CLASS =
 const RESIZE_GAP_BELOW_CHROME_CLASS =
   "mt-[calc(2.5rem+2px)] pointer-coarse:mt-[calc(2.5rem+4px)]"
 const GAP_CHROME_DRAG_CLASS =
-  "absolute inset-x-0 bottom-full h-[calc(2.5rem+2px)] pointer-coarse:h-[calc(2.5rem+4px)]"
+  "absolute inset-x-0 bottom-full h-[calc(2.5rem+2px)] cursor-default pointer-coarse:h-[calc(2.5rem+4px)]"
 
 function ResizableHandle({
   withHandle,

@@ -42,6 +42,7 @@ import { islandGapPx } from "@/lib/island-gap"
 import { Island } from "@/components/layout/island"
 import { useHistoryBackDismiss } from "@/hooks/use-history-back-dismiss"
 import { useGeometrySettleGuard } from "@/hooks/use-geometry-settle-guard"
+import { usePanelWidthPreview } from "@/hooks/use-panel-width-preview"
 import { FILL_MODE_STYLE } from "@/lib/workspace-background"
 import { FocusSessionTopBar } from "@/components/tabs/focus-session-top-bar"
 import { AskConversationDrawer } from "@/components/conversations/ask-conversation-drawer"
@@ -742,19 +743,39 @@ function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
   const {
     isOpen: sidebarOpen,
     restored: sidebarRestored,
-    width: sidebarWidth,
+    width: savedSidebarWidth,
     minWidth: sidebarMinWidth,
     maxWidth: sidebarMaxWidth,
-    setWidth: setSidebarWidth,
+    setWidth: saveSidebarWidth,
   } = useSidebarContext()
   const {
     isOpen: auxOpenRequested,
     restored: auxRestored,
-    width: auxWidth,
+    width: savedAuxWidth,
     minWidth: auxMinWidth,
     maxWidth: auxMaxWidth,
-    setWidth: setAuxWidth,
+    setWidth: saveAuxWidth,
   } = useAuxPanelContext()
+  const {
+    width: sidebarWidth,
+    setWidth: setSidebarWidth,
+    onDragging: onSidebarDragging,
+    hasPendingFrame: sidebarFramePending,
+  } = usePanelWidthPreview(savedSidebarWidth, saveSidebarWidth)
+  const {
+    width: auxWidth,
+    setWidth: setAuxWidth,
+    onDragging: onAuxDragging,
+    hasPendingFrame: auxFramePending,
+  } = usePanelWidthPreview(savedAuxWidth, saveAuxWidth)
+  // Either handle can move both side panels once the center reaches its limit.
+  const onShellDragging = useCallback(
+    (active: boolean) => {
+      onSidebarDragging(active)
+      onAuxDragging(active)
+    },
+    [onSidebarDragging, onAuxDragging]
+  )
   const {
     isOpen: terminalOpenRequested,
     height: terminalHeight,
@@ -1074,10 +1095,25 @@ function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
   // apply (whose own onLayout must still read as resize-caused), ends the
   // resize window (see the ResizeObserver note).
   useLayoutEffect(() => {
+    // If the pointer advanced while React rendered this preview, feeding the
+    // older layout back to the group would overwrite the newer drag sample.
+    // Container changes still need the geometry re-clamp below.
+    if (
+      shellGeometry.isSettled() &&
+      (sidebarFramePending() || auxFramePending())
+    )
+      return
     applyShellLayout(buildShellLayout())
     shellAppliedWidthRef.current = shellWidth
     shellGeometry.markApplied()
-  }, [applyShellLayout, buildShellLayout, shellGeometry, shellWidth])
+  }, [
+    applyShellLayout,
+    auxFramePending,
+    buildShellLayout,
+    shellGeometry,
+    shellWidth,
+    sidebarFramePending,
+  ])
 
   useLayoutEffect(() => {
     applyMainLayout(buildMainLayout())
@@ -1121,21 +1157,14 @@ function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
         const withinSidebarRange =
           nextSidebarWidth >= sidebarMinWidth - 1 &&
           nextSidebarWidth <= sidebarMaxWidth + 1
-        if (
-          withinSidebarRange &&
-          Math.abs(nextSidebarWidth - sidebarWidth) >= 1
-        ) {
-          setSidebarWidth(nextSidebarWidth)
-        }
+        if (withinSidebarRange) setSidebarWidth(nextSidebarWidth)
       }
 
       if (auxOpen) {
         const nextAuxWidth = (normalizedLayout[2] / 100) * shellPanelsWidth
         const withinAuxRange =
           nextAuxWidth >= auxMinWidth - 1 && nextAuxWidth <= auxMaxWidth + 1
-        if (withinAuxRange && Math.abs(nextAuxWidth - auxWidth) >= 1) {
-          setAuxWidth(nextAuxWidth)
-        }
+        if (withinAuxRange) setAuxWidth(nextAuxWidth)
       }
     },
     [
@@ -1143,7 +1172,6 @@ function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
       auxMaxWidth,
       auxMinWidth,
       auxOpen,
-      auxWidth,
       setAuxWidth,
       setSidebarWidth,
       shellGeometry,
@@ -1151,7 +1179,6 @@ function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
       sidebarMaxWidth,
       sidebarMinWidth,
       sidebarOpen,
-      sidebarWidth,
     ]
   )
 
@@ -1286,6 +1313,7 @@ function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
             variant="gap"
             belowChrome
             collapsed={!sidebarOpen}
+            onDragging={onShellDragging}
             disabled={!sidebarOpen || shellSlideAnimating}
           />
 
@@ -1346,6 +1374,7 @@ function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
             variant="gap"
             belowChrome
             collapsed={!auxOpen}
+            onDragging={onShellDragging}
             disabled={!auxOpen || shellSlideAnimating}
           />
 

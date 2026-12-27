@@ -3413,6 +3413,22 @@
   transition: none !important;
 }
 
+/* Only the handle owns the resize cursor on hover. During a drag the library
+   disables pointer events on the sibling panels, exposing their group. Match
+   its direct child only, so a nested splitter never changes an outer cursor. */
+[data-panel-resize-handle-enabled="true"][data-panel-group-direction="horizontal"],
+[data-panel-group][data-panel-group-direction="horizontal"]:has(
+    > [data-panel-resize-handle-enabled="true"][data-resize-handle-active="pointer"]
+  ) {
+  cursor: ew-resize;
+}
+[data-panel-resize-handle-enabled="true"][data-panel-group-direction="vertical"],
+[data-panel-group][data-panel-group-direction="vertical"]:has(
+    > [data-panel-resize-handle-enabled="true"][data-resize-handle-active="pointer"]
+  ) {
+  cursor: ns-resize;
+}
+
 /* Workspace panel show/hide slide. Toggling the left sidebar, right aux panel,
    or bottom terminal snaps that panel's px `flex-basis` (0 ↔ N —
    FolderWorkspaceShell pins those three panels in px over the

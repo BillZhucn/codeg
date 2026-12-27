@@ -53,10 +53,15 @@ describe("ResizableHandle gap below the window chrome", () => {
     const handle = renderGap({ belowChrome: true })
     expect(handle.className).toContain("mt-[calc(2.5rem+2px)]")
     expect(handle.className).toContain("pointer-coarse:mt-[calc(2.5rem+4px)]")
-    expect(handle.className).toContain("after:pointer-events-none")
+    expect(handle.className).toContain("after:-inset-[2px]")
+    expect(handle.className).toContain("pointer-coarse:after:-inset-[4px]")
+    expect(handle.className).toContain(
+      "data-[panel-resize-handle-enabled=false]:after:pointer-events-none"
+    )
     const drag = handle.querySelector("[data-tauri-drag-region]")
     expect(drag).not.toBeNull()
     expect(drag?.className).toContain("bottom-full")
+    expect(drag?.className).toContain("cursor-default")
   })
 
   it("keeps a plain gap full height, with no drag region", () => {
@@ -72,6 +77,30 @@ describe("ResizableHandle gap below the window chrome", () => {
 })
 
 describe("ResizableHandle hit-area margins and hidden-host guard", () => {
+  it("never overrides the entire document cursor when crossing a gap", () => {
+    const handle = renderGap({ belowChrome: true })
+    vi.spyOn(handle, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(320, 42, 6, 760)
+    )
+    const globalCursor = () =>
+      Array.from(document.styleSheets).some((sheet) =>
+        Array.from(sheet.cssRules).some((rule) =>
+          /^\*\s*\{\s*cursor:/.test(rule.cssText)
+        )
+      )
+
+    // Inspect while still over the grip: a fast exit into another surface
+    // may never deliver a second pointermove to this document.
+    firePrimaryPointer(handle, "pointermove", { clientX: 323, clientY: 200 })
+    expect(handle).toHaveAttribute("data-resize-handle-state", "hover")
+    expect(globalCursor()).toBe(false)
+    firePrimaryPointer(handle, "pointerdown", { clientX: 323, clientY: 200 })
+    expect(handle).toHaveAttribute("data-resize-handle-active", "pointer")
+    firePrimaryPointer(handle, "pointerup", { clientX: 323, clientY: 200 })
+    expect(handle).not.toHaveAttribute("data-resize-handle-active")
+    expect(globalCursor()).toBe(false)
+  })
+
   it("keeps gap hit-testing out of neighbouring sidebar items beyond the 2px fine margin", () => {
     const handle = renderGap({})
     vi.spyOn(handle, "getBoundingClientRect").mockReturnValue(
