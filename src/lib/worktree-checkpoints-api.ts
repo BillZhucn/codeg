@@ -8,12 +8,18 @@ export interface PreviewWorktreeCheckpointRestoreInput {
   text?: string | null
 }
 
+export interface WorktreeRestoreOptions {
+  restoreFiles: true
+  previewToken: string
+}
+
 export interface WorktreeCheckpointRestorePreview {
   eligible: boolean
   available: boolean
   reason?: string | null
   userIndex?: number | null
   checkpointId?: string | null
+  previewToken?: string | null
   checkpointCreatedAt?: string | null
   changedFilesCount: number
   restoredOrModifiedCount: number

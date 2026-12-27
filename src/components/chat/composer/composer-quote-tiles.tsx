@@ -131,14 +131,8 @@ function QuoteChip({
   }, [])
 
   useEffect(() => {
-    if (!showChipPopover) {
-      pendingDraftRef.current = null
-      return
-    }
-    pendingDraftRef.current = quoteCommentRef.current ?? ""
-    return () => {
-      commitPendingIfDirty()
-    }
+    // Only flush edits typed here when the transcript pin takes over.
+    if (showChipPopover) return commitPendingIfDirty
   }, [showChipPopover, commitPendingIfDirty])
 
   const chipNode = (

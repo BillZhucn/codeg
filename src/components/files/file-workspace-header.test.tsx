@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import enMessages from "@/i18n/messages/en.json"
 import type { FileWorkspaceTab } from "@/contexts/workspace-context"
+import type { DetectedExternalApp } from "@/lib/types"
 
 const mocks = vi.hoisted(() => ({
   activeFileTab: null as FileWorkspaceTab | null,
@@ -18,7 +19,7 @@ const mocks = vi.hoisted(() => ({
   allFolders: [] as { id: number; path: string }[],
   downloadWorkspaceFile: vi.fn(),
   isWorkspaceFileApiAvailable: vi.fn(() => true),
-  listExternalOpenApps: vi.fn(() => Promise.resolve([])),
+  listExternalOpenApps: vi.fn<() => Promise<DetectedExternalApp[]>>(),
   openInExternalApp: vi.fn(() => Promise.resolve()),
   auxPanel: null as {
     isOpen: boolean
@@ -557,6 +558,26 @@ describe("FileWorkspaceHeader — Codex pill toolbar", () => {
     expect(mocks.toggleFileTabPreview).toHaveBeenCalledWith(
       "file:/repo/docs/guide.md"
     )
+  })
+
+  it("retries failed editor detection on the next menu open", async () => {
+    mocks.isLocalDesktop.mockReturnValue(true)
+    mocks.activeFileTab = fileTab()
+    resetExternalOpenAppsForTests()
+    mocks.listExternalOpenApps
+      .mockRejectedValueOnce(new Error("temporarily unavailable"))
+      .mockResolvedValueOnce([
+        { id: "vscode", label: "VS Code", kind: "editor", supportsLine: true },
+      ])
+    await act(async () => {
+      renderHeader()
+    })
+    expect(mocks.listExternalOpenApps).toHaveBeenCalledTimes(1)
+    await openMoreMenu()
+    expect(
+      await screen.findByRole("menuitem", { name: "VS Code" })
+    ).toBeTruthy()
+    expect(mocks.listExternalOpenApps).toHaveBeenCalledTimes(2)
   })
 
   it("launches the preferred external editor with current cursor line and remembers menu selection", async () => {

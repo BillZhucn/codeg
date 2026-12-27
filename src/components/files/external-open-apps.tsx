@@ -66,13 +66,9 @@ function ensureAppsLoaded(force = false): void {
       emitStore()
       return cachedApps
     })
-    .catch(() => {
-      if (cachedApps === null) {
-        cachedApps = []
-        emitStore()
-      }
-      return cachedApps ?? []
-    })
+    // A transient error is not a successful scan with no installed apps.
+    // Keep any good result and let the next menu open retry a failed load.
+    .catch(() => cachedApps ?? [])
     .finally(() => {
       if (fetchPromise === promise) {
         fetchPromise = null
@@ -86,6 +82,7 @@ const EMPTY_APPS: readonly DetectedExternalApp[] = []
 export function useExternalOpenApps(enabled: boolean): {
   apps: readonly DetectedExternalApp[]
   preferredAppId: string | null
+  retryIfNeeded: () => void
   refresh: () => void
 } {
   useEffect(() => {
@@ -107,6 +104,9 @@ export function useExternalOpenApps(enabled: boolean): {
   return {
     apps,
     preferredAppId,
+    retryIfNeeded: () => {
+      if (enabled) ensureAppsLoaded()
+    },
     refresh: () => {
       if (enabled) ensureAppsLoaded(true)
     },

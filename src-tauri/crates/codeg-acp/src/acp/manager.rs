@@ -898,6 +898,55 @@ pub struct ConversationSpawnOutcome {
     pub aborted_error: Option<AcpError>,
 }
 
+/// Both rewind and branch edits must confirm the exact preview the user saw.
+/// Older clients can still edit messages, but cannot overwrite files blindly.
+async fn apply_previewed_restore(
+    mut prepared: crate::worktree_checkpoint::PreparedCheckpointRestore,
+    preview_token: Option<&str>,
+) -> Result<crate::worktree_checkpoint::AppliedCheckpointRestore, AcpError> {
+    let token = preview_token
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| AcpError::RewindRefused("checkpoint_preview_stale".to_string()))?;
+    prepared.expected_preview_token = Some(token.to_owned());
+    crate::worktree_checkpoint::apply_checkpoint_restore_to_worktree(&prepared)
+        .await
+        .map_err(|e| {
+            if crate::worktree_checkpoint::is_stale_preview(&e) {
+                return AcpError::RewindRefused("checkpoint_preview_stale".to_string());
+            }
+            tracing::error!(
+                target: "codeg_lib::acp::manager",
+                conversation_id = prepared.conversation_id,
+                error = %e,
+                "worktree checkpoint restore failed"
+            );
+            let reason = if crate::worktree_checkpoint::is_rollback_failure(&e) {
+                "checkpoint_rollback_failed"
+            } else {
+                "checkpoint_restore_failed"
+            };
+            AcpError::RewindRefused(reason.to_string())
+        })
+}
+
+/// A failed rollback takes precedence over the original cancellation or ACP
+/// error: the user needs to inspect the worktree before trying another edit.
+async fn rollback_edit_restore(
+    applied: &crate::worktree_checkpoint::AppliedCheckpointRestore,
+) -> Result<(), AcpError> {
+    crate::worktree_checkpoint::rollback_applied_checkpoint_restore(applied)
+        .await
+        .map_err(|e| {
+            tracing::error!(
+                target: "codeg_lib::acp::manager",
+                conversation_id = applied.prepared.conversation_id,
+                error = %e,
+                "worktree checkpoint rollback failed"
+            );
+            AcpError::RewindRefused("checkpoint_rollback_failed".to_string())
+        })
+}
+
 impl Default for ConnectionManager {
     fn default() -> Self {
         Self::new()
@@ -3326,19 +3375,8 @@ impl ConnectionManager {
                 )
                 .await
                 .map_err(AcpError::RewindRefused)?;
-                let applied = crate::worktree_checkpoint::apply_checkpoint_restore_to_worktree(
-                    &prepared,
-                )
-                .await
-                .map_err(|e| {
-                    tracing::warn!(
-                        target: "codeg_lib::acp::manager",
-                        conversation_id = target_conv_id,
-                        error = %e,
-                        "[manager] worktree checkpoint restore failed before branch edit"
-                    );
-                    AcpError::RewindRefused("checkpoint_restore_failed".to_string())
-                })?;
+                let applied =
+                    apply_previewed_restore(prepared, target.preview_token.as_deref()).await?;
                 (Some(applied), None)
             } else {
                 let exclusive_path = wt_ctx.and_then(|(_, path, shared)| (!shared).then_some(path));
@@ -3350,10 +3388,7 @@ impl ConnectionManager {
                     Ok(launch) => launch,
                     Err(e) => {
                         if let Some(ref applied) = applied_restore {
-                            let _ = crate::worktree_checkpoint::rollback_applied_checkpoint_restore(
-                                applied,
-                            )
-                            .await;
+                            rollback_edit_restore(applied).await?;
                         }
                         return Err(e);
                     }
@@ -3362,10 +3397,7 @@ impl ConnectionManager {
                 Ok(guard) => guard,
                 Err(e) => {
                     if let Some(ref applied) = applied_restore {
-                        let _ = crate::worktree_checkpoint::rollback_applied_checkpoint_restore(
-                            applied,
-                        )
-                        .await;
+                        rollback_edit_restore(applied).await?;
                     }
                     return Err(AcpError::from(e));
                 }
@@ -3379,10 +3411,7 @@ impl ConnectionManager {
                 Ok(permit) => permit,
                 Err(_) => {
                     if let Some(ref applied) = applied_restore {
-                        let _ = crate::worktree_checkpoint::rollback_applied_checkpoint_restore(
-                            applied,
-                        )
-                        .await;
+                        rollback_edit_restore(applied).await?;
                     }
                     return Err(AcpError::ProcessExited);
                 }
@@ -3426,9 +3455,7 @@ impl ConnectionManager {
             if stopped_before_branch {
                 drop(admission_in_flight);
                 if let Some(ref applied) = applied_restore {
-                    let _ =
-                        crate::worktree_checkpoint::rollback_applied_checkpoint_restore(applied)
-                            .await;
+                    rollback_edit_restore(applied).await?;
                 }
                 let mut denial = prompt_admission::stopped_denial();
                 if let Some(reservation) = reservation.as_mut() {
@@ -3467,10 +3494,7 @@ impl ConnectionManager {
                         Ok(Err(e)) => {
                             task_state.write().await.rewind_hold = None;
                             if let Some(ref applied) = applied_restore {
-                                let _ = crate::worktree_checkpoint::rollback_applied_checkpoint_restore(
-                                    applied,
-                                )
-                                .await;
+                                rollback_edit_restore(applied).await?;
                             }
                             return Err(if crate::acp::edit_branch::is_subagent_fork_refusal(&e) {
                                 AcpError::RewindRefused("subagent_fork_unsupported".to_string())
@@ -3481,10 +3505,7 @@ impl ConnectionManager {
                         Err(_) => {
                             task_state.write().await.rewind_hold = None;
                             if let Some(ref applied) = applied_restore {
-                                let _ = crate::worktree_checkpoint::rollback_applied_checkpoint_restore(
-                                    applied,
-                                )
-                                .await;
+                                rollback_edit_restore(applied).await?;
                             }
                             return Err(AcpError::protocol(
                                 "Branch edit reply channel closed".to_string(),
@@ -3517,10 +3538,7 @@ impl ConnectionManager {
                     if let Err(e) = persist_res {
                         task_state.write().await.rewind_hold = None;
                         if let Some(ref applied) = applied_restore {
-                            let _ = crate::worktree_checkpoint::rollback_applied_checkpoint_restore(
-                                applied,
-                            )
-                            .await;
+                            rollback_edit_restore(applied).await?;
                         }
                         return Err(e);
                     }
@@ -3555,10 +3573,7 @@ impl ConnectionManager {
                     if ready_rx.await.is_err() {
                         task_state.write().await.rewind_hold = None;
                         if let Some(ref applied) = applied_restore {
-                            let _ = crate::worktree_checkpoint::rollback_applied_checkpoint_restore(
-                                applied,
-                            )
-                            .await;
+                            rollback_edit_restore(applied).await?;
                         }
                         return Err(AcpError::protocol(
                             "Branch transition failed before the new session became ready",
@@ -5378,17 +5393,7 @@ impl ConnectionManager {
             .await
             .map_err(AcpError::RewindRefused)?;
             let applied =
-                crate::worktree_checkpoint::apply_checkpoint_restore_to_worktree(&prepared)
-                    .await
-                    .map_err(|e| {
-                        tracing::warn!(
-                            target: "codeg_lib::acp::manager",
-                            conversation_id,
-                            error = %e,
-                            "[manager] worktree checkpoint restore failed before rewind"
-                        );
-                        AcpError::RewindRefused("checkpoint_restore_failed".to_string())
-                    })?;
+                apply_previewed_restore(prepared, target.preview_token.as_deref()).await?;
             Some(applied)
         } else {
             None
@@ -5400,9 +5405,7 @@ impl ConnectionManager {
             Ok(permit) => permit,
             Err(_) => {
                 if let Some(ref applied) = applied_restore {
-                    let _ =
-                        crate::worktree_checkpoint::rollback_applied_checkpoint_restore(applied)
-                            .await;
+                    rollback_edit_restore(applied).await?;
                 }
                 return Err(AcpError::ProcessExited);
             }
@@ -5429,8 +5432,7 @@ impl ConnectionManager {
         };
         if stopped_before_rewind {
             if let Some(ref applied) = applied_restore {
-                let _ =
-                    crate::worktree_checkpoint::rollback_applied_checkpoint_restore(applied).await;
+                rollback_edit_restore(applied).await?;
             }
             return Ok(None);
         }
@@ -5441,8 +5443,7 @@ impl ConnectionManager {
         if !matches!(outcome, Ok(ref o) if o.rewound) {
             state_arc.write().await.rewind_hold = None;
             if let Some(ref applied) = applied_restore {
-                let _ =
-                    crate::worktree_checkpoint::rollback_applied_checkpoint_restore(applied).await;
+                rollback_edit_restore(applied).await?;
             }
             return outcome.map(Some);
         }
@@ -13631,6 +13632,7 @@ mod tests {
                     agent_message_id: "u2".into(),
                     text: "original".into(),
                     restore_files: false,
+                    preview_token: None,
                 },
             )
             .await

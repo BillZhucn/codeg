@@ -2,8 +2,8 @@
 //!
 //! Every probe and fingerprint sample runs on an isolated `acp::one_shot`
 //! session rooted in `codeg_text_generation_root()` with no conversation row,
-//! no MCP servers, no tools (Claude), ephemeral sessions (Codex/Claude), and
-//! guaranteed disconnect + file cleanup on every exit path.
+//! no MCP servers and no tools for Claude. Codex and Claude are asked to
+//! disable persistence. Native agents may still retain their own history.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -210,7 +210,7 @@ pub async fn list_agent_models(
 }
 
 /// Runs a lightweight 1-turn connectivity probe against a local ACP agent
-/// model on a throwaway hidden session that is immediately destroyed & cleaned.
+/// model on a throwaway hidden session.
 pub async fn probe_agent_model(
     manager: &ConnectionManager,
     db: &AppDatabase,
@@ -270,8 +270,8 @@ pub async fn probe_agent_model(
 
 /// Runs a full `lm.ikale.io` fingerprint round against a local ACP agent model
 /// using independent throwaway `one_shot` sessions (one per challenge so turns
-/// never contaminate each other), streaming live progress and cleaning up
-/// every throwaway session on completion or cancellation.
+/// never contaminate each other), streaming live progress and requesting
+/// disconnection on completion or cancellation.
 #[allow(clippy::too_many_arguments)]
 pub async fn detect_agent_model<F>(
     manager: ConnectionManager,

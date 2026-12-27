@@ -76,6 +76,7 @@ describe("UserMessageEditor worktree checkpoint restore toggle", () => {
       available: true,
       userIndex: 1,
       checkpointId: "cp-2",
+      previewToken: "cp-2:original",
       changedFilesCount: 3,
       restoredOrModifiedCount: 2,
       removedFilesCount: 1,
@@ -122,6 +123,63 @@ describe("UserMessageEditor worktree checkpoint restore toggle", () => {
     )
     expect(onSubmit).toHaveBeenCalledWith("改为方案 B", {
       restoreFiles: true,
+      previewToken: "cp-2:original",
+    })
+  })
+
+  it("refreshes a refused restore without resubmitting or losing the edit", async () => {
+    const preview = {
+      eligible: true,
+      available: true,
+      changedFilesCount: 0,
+      restoredOrModifiedCount: 0,
+      removedFilesCount: 0,
+      sampleChangedPaths: [],
+      hasExternalChangesSinceLastTurn: false,
+    }
+    mockPreview
+      .mockResolvedValueOnce({ ...preview, previewToken: "original" })
+      .mockResolvedValue({
+        ...preview,
+        previewToken: "changed",
+        changedFilesCount: 1,
+        removedFilesCount: 1,
+        hasExternalChangesSinceLastTurn: true,
+      })
+    const onSubmit = vi
+      .fn()
+      .mockResolvedValueOnce(false)
+      .mockResolvedValue(true)
+    const user = userEvent.setup()
+    render(
+      <NextIntlClientProvider locale="zh-CN" messages={zhCNMessages}>
+        <UserMessageEditor
+          initialText="A"
+          disabled={false}
+          editMode="rewind"
+          checkpointQuery={{ conversationId: 88, userIndex: 1 }}
+          onCancel={() => {}}
+          onSubmit={onSubmit}
+        />
+      </NextIntlClientProvider>
+    )
+    const send = screen.getByRole("button", { name: labels.editMessageSend })
+    await user.type(screen.getByRole("textbox"), "B")
+    await user.click((await screen.findAllByRole("radio"))[1])
+    await user.click(send)
+    expect(onSubmit).toHaveBeenCalledTimes(1)
+    expect(onSubmit).toHaveBeenCalledWith("AB", {
+      restoreFiles: true,
+      previewToken: "original",
+    })
+    expect((await screen.findAllByRole("radio"))[0]).toBeChecked()
+    expect(screen.getByRole("textbox")).toHaveValue("AB")
+    await user.click(screen.getAllByRole("radio")[1])
+    expect(screen.getByText(labels.checkpointSafetyBackupHint)).toBeTruthy()
+    await user.click(send)
+    expect(onSubmit).toHaveBeenLastCalledWith("AB", {
+      restoreFiles: true,
+      previewToken: "changed",
     })
   })
 })

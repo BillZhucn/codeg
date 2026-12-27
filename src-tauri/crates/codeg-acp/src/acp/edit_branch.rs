@@ -27,6 +27,9 @@ pub struct BranchEditTarget {
     pub text: String,
     #[serde(default)]
     pub restore_files: bool,
+    /// Identifies the exact checkpoint and worktree contents shown before confirmation.
+    #[serde(default)]
+    pub preview_token: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -262,6 +265,7 @@ mod tests {
                 user_index: None,
                 text: "hello   world\n".into(),
                 restore_files: false,
+                preview_token: None,
             },
             AgentType::ClaudeCode,
             None,
@@ -293,6 +297,7 @@ mod tests {
                 user_index: None,
                 text: "q2".into(),
                 restore_files: false,
+                preview_token: None,
             },
             AgentType::Antigravity,
             Some("1.5.32"),
@@ -325,6 +330,7 @@ mod tests {
                 user_index: None,
                 text: "q2".into(),
                 restore_files: false,
+                preview_token: None,
             },
             AgentType::Antigravity,
             Some("1.5.32"),
@@ -348,6 +354,7 @@ mod tests {
                 user_index: None,
                 text: "different".into(),
                 restore_files: false,
+                preview_token: None,
             },
             AgentType::ClaudeCode,
             None,
@@ -374,6 +381,7 @@ mod tests {
                 user_index: Some(0),
                 text: "q1".into(),
                 restore_files: false,
+                preview_token: None,
             },
             AgentType::Antigravity,
             Some("1.5.32"),
@@ -396,6 +404,7 @@ mod tests {
                 user_index: Some(1),
                 text: "q2".into(),
                 restore_files: false,
+                preview_token: None,
             },
             AgentType::Antigravity,
             Some("1.5.32"),
@@ -423,6 +432,7 @@ mod tests {
                 user_index: Some(0),
                 text: "q2".into(),
                 restore_files: false,
+                preview_token: None,
             },
             AgentType::Antigravity,
             Some("1.5.32"),

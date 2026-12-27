@@ -446,6 +446,7 @@ async fn admission_runs_before_any_state_change() {
                 agent_message_id: "u1".into(),
                 text: "original".into(),
                 restore_files: false,
+                preview_token: None,
             },
         )
         .await
@@ -1618,6 +1619,7 @@ async fn admission_edited_resend_is_admitted_before_the_rewind() {
                     agent_message_id: "u1".into(),
                     text: "original".into(),
                     restore_files: false,
+                    preview_token: None,
                 },
             )
             .await

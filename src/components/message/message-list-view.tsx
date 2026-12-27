@@ -191,6 +191,7 @@ import {
   previewWorktreeCheckpointRestore,
   type PreviewWorktreeCheckpointRestoreInput,
   type WorktreeCheckpointRestorePreview,
+  type WorktreeRestoreOptions,
 } from "@/lib/worktree-checkpoints-api"
 import { useStickToBottomContext } from "use-stick-to-bottom"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
@@ -327,7 +328,7 @@ interface MessageListViewProps {
   onEditUserTurn?: (
     turnId: string,
     text: string,
-    options?: { restoreFiles?: boolean }
+    options?: WorktreeRestoreOptions
   ) => Promise<boolean>
   /** How message edits are executed (`"branch"` vs `"rewind"`). */
   editMode?: "branch" | "rewind" | null
@@ -1484,8 +1485,8 @@ export function UserMessageEditor({
   onCancel: () => void
   onSubmit: (
     text: string,
-    options?: { restoreFiles?: boolean }
-  ) => Promise<void>
+    options?: WorktreeRestoreOptions
+  ) => Promise<boolean | void>
 }) {
   useTabHibernationHold(true)
   const t = useTranslations("Folder.chat.messageList")
@@ -1493,6 +1494,7 @@ export function UserMessageEditor({
   const [text, setText] = useState(initialText)
   const [pending, setPending] = useState(false)
   const [restoreFiles, setRestoreFiles] = useState(false)
+  const [previewAttempt, setPreviewAttempt] = useState(0)
   const queryKey = checkpointQuery
     ? `${checkpointQuery.conversationId}:${checkpointQuery.turnId ?? ""}:${checkpointQuery.agentMessageId ?? ""}:${checkpointQuery.userIndex ?? ""}`
     : null
@@ -1521,13 +1523,15 @@ export function UserMessageEditor({
     return () => {
       cancelled = true
     }
-  }, [checkpointQuery, queryKey, editMode])
+  }, [checkpointQuery, queryKey, editMode, previewAttempt])
   const activePreview =
     queryKey && checkpointState?.key === queryKey
       ? checkpointState.preview
       : null
   const showCheckpointChoice = Boolean(
-    activePreview?.eligible && activePreview.available
+    activePreview?.eligible &&
+    activePreview.available &&
+    activePreview.previewToken
   )
   // As in the composer: written now, sent once the link is back.
   const linkDown = useWebLinkDown()
@@ -1536,8 +1540,18 @@ export function UserMessageEditor({
     if (!canSend) return
     setPending(true)
     try {
-      if (showCheckpointChoice && restoreFiles) {
-        await onSubmit(text, { restoreFiles: true })
+      if (showCheckpointChoice && restoreFiles && activePreview?.previewToken) {
+        const ok = await onSubmit(text, {
+          restoreFiles: true,
+          previewToken: activePreview.previewToken,
+        })
+        // Keep the edited text. A rejected restore needs a fresh preview and
+        // explicit confirmation before it can touch the worktree again.
+        if (ok === false) {
+          setRestoreFiles(false)
+          setCheckpointState(null)
+          setPreviewAttempt((attempt) => attempt + 1)
+        }
       } else {
         await onSubmit(text)
       }
@@ -1720,7 +1734,7 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
   onEditUserTurn?: (
     turnId: string,
     text: string,
-    options?: { restoreFiles?: boolean }
+    options?: WorktreeRestoreOptions
   ) => Promise<boolean>
   /** Whether this user message can be edited (`isEditableUserTurn`). */
   editable?: boolean
@@ -1821,6 +1835,7 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
                 ? await onEditUserTurn(editTurn.id, submitted, options)
                 : await onEditUserTurn(editTurn.id, submitted)
               if (ok) setEditing(false)
+              return ok
             }}
           />
         ) : group.role === "user" ? (

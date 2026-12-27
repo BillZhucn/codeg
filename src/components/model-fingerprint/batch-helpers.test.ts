@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest"
 
 import {
   apiToModelsProtocol,
+  batchStageTargets,
   buildHistoryEntry,
   computeHistorySummary,
   isLikelyNonChatModel,
+  makeBatchRow,
   mergeCandidateModels,
   normalizeBatchBaseUrl,
   parseManualModelIds,
@@ -115,6 +117,30 @@ describe("model-fingerprint batch-helpers", () => {
     )
   })
 
+  it("retries only selected failures at their original stage", () => {
+    const row = (id: string) => makeBatchRow({ id, label: null, group: null })
+    const rows = [
+      { ...row("probe"), probeState: "failed" as const },
+      { ...row("sample"), fingerprintState: "failed" as const },
+      { ...row("unscorable"), fingerprintState: "unscorable" as const },
+      { ...row("format"), fingerprintState: "not_model" as const },
+      { ...row("ok"), fingerprintState: "scored" as const },
+      { ...row("skip"), probeState: "failed" as const, selected: false },
+      {
+        ...row("skip-fp"),
+        fingerprintState: "failed" as const,
+        selected: false,
+      },
+    ]
+    const targets = batchStageTargets(rows, true)
+    expect(targets.probeIds).toEqual(["probe"])
+    expect(targets.fingerprintRetries).toEqual([
+      "sample",
+      "unscorable",
+      "format",
+    ])
+  })
+
   it("stops spawning new work in runPool once cancelled", async () => {
     const signal = { cancelled: false }
     const visited: number[] = []
@@ -134,7 +160,6 @@ describe("model-fingerprint batch-helpers", () => {
       targetLabel: "relay.example.com",
       api: "responses",
       baseUrl: "https://relay.example.com/v1?key=secret",
-      ephemeralSessionsCleaned: false,
       items: [
         { model: "gpt-5", probeStatus: "ok", fingerprintStatus: "scored" },
         {

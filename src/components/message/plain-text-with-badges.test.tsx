@@ -199,6 +199,20 @@ describe("PlainTextWithBadges", () => {
       expect(found[1].textContent).toBe("deep")
     })
 
+    it("keeps nested comments paired with their own quotes", () => {
+      render(
+        <PlainTextWithBadges text={"> > code\n> ↳ first note\n↳ second note"} />
+      )
+      const [outer, inner] = screen.getAllByTestId("user-message-quote")
+      const [first, second] = screen.getAllByTestId(
+        "user-message-quote-comment"
+      )
+      expect(first).toHaveTextContent("first note")
+      expect(second).toHaveTextContent("second note")
+      expect(inner.nextElementSibling).toBe(first)
+      expect(outer.nextElementSibling).toBe(second)
+    })
+
     it("still badges references inside a quote", () => {
       const { container } = render(
         <PlainTextWithBadges text="> edit [app.ts](file:///repo/app.ts) now" />

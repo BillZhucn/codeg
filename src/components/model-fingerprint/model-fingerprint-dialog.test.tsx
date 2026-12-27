@@ -1,6 +1,7 @@
 import { render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { NextIntlClientProvider } from "next-intl"
+import { toast } from "sonner"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import en from "@/i18n/messages/en.json"
@@ -329,7 +330,158 @@ describe("ModelFingerprintDialog", () => {
     )
   })
 
-  it("runs Local Agent two-stage test via ephemeral sessions, shows cleanup badge, and saves to history", async () => {
+  it.each(["API", "agent"])(
+    "retries only selected %s probes without starting fingerprinting",
+    async (source) => {
+      const user = userEvent.setup()
+      const agent = source === "agent"
+      const probe = agent ? h.agentProbe : h.probe
+      probe.mockRejectedValue(new Error("Offline"))
+      render(
+        <NextIntlClientProvider locale="en" messages={en}>
+          <ModelFingerprintDialog
+            open
+            onOpenChange={() => {}}
+            initialProviderId={7}
+          />
+        </NextIntlClientProvider>
+      )
+      await screen.findByText(/42/)
+      await user.click(
+        screen.getByRole("button", {
+          name: agent ? /Local Agent/i : /Test supported models/i,
+        })
+      )
+      await user.click(
+        screen.getByRole("button", { name: /Probe availability only/i })
+      )
+      await waitFor(() => expect(h.historySave).toHaveBeenCalledTimes(1))
+      expect(probe).toHaveBeenCalledTimes(2)
+
+      // Recover only the selected model. Sampling still needs an explicit click.
+      await user.click(
+        screen.getByRole("checkbox", {
+          name: agent ? "unavailable-model" : "broken-model",
+        })
+      )
+      probe.mockResolvedValue({ reachable: true, latencyMs: 1 })
+      await user.click(
+        screen.getByRole("button", { name: /Retry selected failures/i })
+      )
+      await waitFor(() => expect(h.historySave).toHaveBeenCalledTimes(2))
+      expect(h.historySave.mock.calls[1][0].items).toHaveLength(1)
+      expect(probe).toHaveBeenCalledTimes(3)
+      expect(probe).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          model: agent ? "gpt-5" : "claude-sonnet-4-5",
+        })
+      )
+      expect(h.agentDetect).not.toHaveBeenCalled()
+      expect(h.detect).not.toHaveBeenCalled()
+      expect(
+        screen.getByRole("button", { name: /Fingerprint selected \(1\)/i })
+      ).toBeInTheDocument()
+    }
+  )
+
+  it("retries a failed fingerprint without sampling a newly recovered probe", async () => {
+    const user = userEvent.setup()
+    h.detect.mockRejectedValueOnce(new Error("Timed out"))
+    render(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <ModelFingerprintDialog
+          open
+          onOpenChange={() => {}}
+          initialProviderId={7}
+        />
+      </NextIntlClientProvider>
+    )
+    await screen.findByText(/42/)
+    await user.click(
+      screen.getByRole("button", { name: /Test supported models/i })
+    )
+    await user.click(
+      screen.getByRole("button", { name: /Probe & fingerprint/i })
+    )
+    await waitFor(() => expect(h.historySave).toHaveBeenCalledTimes(1))
+    h.probe.mockResolvedValueOnce({ reachable: true, latencyMs: 1 })
+    await user.click(
+      screen.getByRole("button", { name: /Retry selected failures/i })
+    )
+    await waitFor(() => expect(h.historySave).toHaveBeenCalledTimes(2))
+    expect(h.probe).toHaveBeenCalledTimes(3)
+    expect(h.detect).toHaveBeenCalledTimes(2)
+    expect(h.detect).toHaveBeenLastCalledWith(
+      expect.objectContaining({ model: "claude-sonnet-4-5" })
+    )
+  })
+
+  it("keeps the agent batch cap when retrying failed fingerprints", async () => {
+    const user = userEvent.setup()
+    h.listAgentModels.mockResolvedValueOnce({
+      agentType: "codex",
+      modelOptionId: "model",
+      models: Array.from({ length: 13 }, (_, i) => ({ id: `test-${i}` })),
+    })
+    h.agentDetect.mockRejectedValue(new Error("Timed out"))
+    render(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <ModelFingerprintDialog open onOpenChange={() => {}} />
+      </NextIntlClientProvider>
+    )
+    await screen.findByText(/42/)
+    await user.click(screen.getByRole("button", { name: /Local Agent/i }))
+    await user.click(
+      screen.getByRole("button", { name: /Probe & fingerprint/i })
+    )
+    await waitFor(() => expect(h.historySave).toHaveBeenCalledTimes(1))
+    expect(h.agentDetect).not.toHaveBeenCalled()
+    await user.click(
+      screen.getByRole("button", { name: /Fingerprint selected \(13\)/i })
+    )
+    await waitFor(() => expect(h.historySave).toHaveBeenCalledTimes(2))
+    expect(h.agentDetect).toHaveBeenCalledTimes(13)
+    await user.click(
+      screen.getByRole("button", { name: /Retry selected failures/i })
+    )
+    expect(
+      await screen.findByText(/Select up to 12 and retry/i)
+    ).toBeInTheDocument()
+    expect(h.agentDetect).toHaveBeenCalledTimes(13)
+  })
+
+  it("reports history errors without claiming an empty list or losing a live result", async () => {
+    const user = userEvent.setup()
+    h.historyList.mockRejectedValueOnce(new Error("Unreadable"))
+    h.historySave.mockRejectedValueOnce(new Error("Disk full"))
+    render(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <ModelFingerprintDialog
+          open
+          onOpenChange={() => {}}
+          initialProviderId={7}
+        />
+      </NextIntlClientProvider>
+    )
+    await screen.findByText(/42/)
+    await user.click(screen.getByRole("button", { name: /Run quick test/i }))
+    expect(
+      await screen.findByTestId("fingerprint-result-panel")
+    ).toBeInTheDocument()
+    expect(toast.error).toHaveBeenCalledWith(
+      en.ModelFingerprint.historySaveFailed,
+      expect.anything()
+    )
+    await user.click(screen.getByRole("button", { name: /History/i }))
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      en.ModelFingerprint.historyLoadFailed
+    )
+    expect(
+      screen.queryByText(en.ModelFingerprint.historyEmpty)
+    ).not.toBeInTheDocument()
+  })
+
+  it("records a one-shot agent run without asserting cleanup and retains details if deletion fails", async () => {
     const user = userEvent.setup()
     render(
       <NextIntlClientProvider locale="en" messages={en}>
@@ -360,12 +512,17 @@ describe("ModelFingerprintDialog", () => {
         model: "gpt-5",
       })
     )
-    expect(screen.getByTestId("ephemeral-cleaned-badge")).toBeInTheDocument()
+    expect(
+      screen.getByText(en.ModelFingerprint.agentIsolationNotice)
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByTestId("ephemeral-cleaned-badge")
+    ).not.toBeInTheDocument()
     expect(h.historySave).toHaveBeenCalledWith(
       expect.objectContaining({
         sourceKind: "local_agent",
         mode: "batch",
-        ephemeralSessionsCleaned: true,
+        ephemeralSessionsCleaned: false,
       })
     )
 
@@ -374,8 +531,23 @@ describe("ModelFingerprintDialog", () => {
     expect(screen.getByTestId("fingerprint-history-panel")).toBeInTheDocument()
     await user.click(screen.getByText("Codex"))
     expect(screen.getByTestId("fingerprint-history-detail")).toBeInTheDocument()
+    expect(
+      screen.getByText(en.ModelFingerprint.agentIsolationNotice)
+    ).toBeInTheDocument()
+    h.historyDelete.mockRejectedValueOnce(new Error("File locked"))
     await user.click(screen.getByRole("button", { name: /Delete record/i }))
-    await waitFor(() => expect(h.historyDelete).toHaveBeenCalledTimes(1))
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        en.ModelFingerprint.historyDeleteFailed,
+        expect.anything()
+      )
+    )
+    expect(screen.getByTestId("fingerprint-history-detail")).toBeInTheDocument()
+    await user.click(screen.getByRole("button", { name: /Delete record/i }))
+    await waitFor(() => expect(h.historyDelete).toHaveBeenCalledTimes(2))
+    expect(
+      screen.queryByTestId("fingerprint-history-detail")
+    ).not.toBeInTheDocument()
   })
 
   it("resets model when switching to a different provider and preserves edits for the same provider", async () => {

@@ -7675,6 +7675,7 @@ export interface PromptBranchEditTarget {
   userIndex?: number | null
   text: string
   restoreFiles?: boolean
+  previewToken?: string
 }
 
 export interface BranchVersionOption {

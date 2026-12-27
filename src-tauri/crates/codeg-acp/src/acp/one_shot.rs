@@ -628,22 +628,34 @@ pub struct ObservedOneShotAnswer {
 /// stops reading early and tears down the throwaway session immediately.
 pub type OneShotDeltaCallback = Box<dyn FnMut(&str) -> bool + Send>;
 
-fn active_model_from_options(
+/// A model chosen from a previous discovery session must still be confirmed
+/// by this session. A default or a healed alias could bill the wrong model.
+fn observed_model(
     options: &[SessionConfigOptionInfo],
-    preferred_option_id: Option<&str>,
-) -> Option<String> {
+    required: Option<&(String, String)>,
+) -> Result<Option<String>, OneShotError> {
     let pick = |opt: &SessionConfigOptionInfo| match &opt.kind {
-        SessionConfigKindInfo::Select(select) if !select.current_value.is_empty() => {
+        SessionConfigKindInfo::Select(select) if !select.current_value.trim().is_empty() => {
             Some(select.current_value.clone())
         }
         _ => None,
     };
-    if let Some(id) = preferred_option_id {
-        if let Some(found) = options.iter().find(|o| o.id == id).and_then(pick) {
-            return Some(found);
+    if let Some((id, wanted)) = required {
+        let active = options
+            .iter()
+            .find(|o| o.id == *id && (o.id == "model" || o.category.as_deref() == Some("model")))
+            .and_then(pick)
+            .ok_or_else(|| {
+                OneShotError::Failed(format!("Agent did not confirm model selector '{id}'."))
+            })?;
+        if active != *wanted {
+            return Err(OneShotError::Failed(format!(
+                "Agent did not switch to model '{wanted}' (active: '{active}')"
+            )));
         }
+        return Ok(Some(active));
     }
-    options
+    Ok(options
         .iter()
         .find(|o| o.id == "model")
         .and_then(pick)
@@ -652,124 +664,142 @@ fn active_model_from_options(
                 .iter()
                 .find(|o| o.category.as_deref() == Some("model"))
                 .and_then(pick)
-        })
+        }))
 }
 
 fn is_safe_session_id_component(sid: &str) -> bool {
     !sid.is_empty()
-        && !sid.contains('/')
-        && !sid.contains('\\')
-        && !sid.contains("..")
-        && !sid.contains('\0')
+        && sid.len() <= 128
+        && sid
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
 
-/// Best-effort file cleanup for a throwaway one-shot session so local history
-/// directories stay unpolluted. Only removes files that provably belong to
-/// `external_id` under Codeg's throwaway generation root or Codeg-owned ACP
-/// transcripts; never modifies third-party SQLite stores.
-///
-/// Codeg also suppresses `acp_transcript` recording at the connection layer for
-/// [`OWNER_LABEL`] sessions so cancelled or early-stopped samples cannot leave
-/// delayed writes buffered in the background writer that would recreate a
-/// deleted transcript file after teardown.
-pub fn cleanup_ephemeral_session(agent_type: AgentType, external_id: Option<&str>) {
-    let Some(sid) = external_id.map(str::trim).filter(|s| is_safe_session_id_component(s)) else {
+fn plain_metadata(path: &Path) -> Option<std::fs::Metadata> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
+        }
+    }
+    (!meta.is_symlink()).then_some(meta)
+}
+
+/// Cleanup needs only a small header. An incomplete or ambiguous record is
+/// left alone, even if its filename looks exactly like the requested ID.
+fn read_session_metadata(path: &Path, first_line: bool) -> Option<Vec<u8>> {
+    use std::io::Read;
+
+    const LIMIT: usize = 64 * 1024;
+    if !plain_metadata(path)?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take((LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if first_line {
+        if let Some(end) = bytes.iter().position(|&c| c == b'\n') {
+            bytes.truncate(end);
+        }
+    }
+    (bytes.len() <= LIMIT).then_some(bytes)
+}
+
+fn native_session_matches(path: &Path, sid: &str, required_cwd: Option<&Path>) -> bool {
+    let jsonl = path.extension().is_some_and(|ext| ext == "jsonl");
+    let Some(record) = read_session_metadata(path, jsonl)
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    else {
+        return false;
+    };
+    if record.get("sessionId").and_then(|v| v.as_str()) != Some(sid) {
+        return false;
+    }
+    match required_cwd {
+        Some(root) => record.get("cwd").and_then(|v| v.as_str()).map(Path::new) == Some(root),
+        None => true,
+    }
+}
+
+fn cleanup_gemini_alias(alias: &Path, root: &Path, sid: &str) {
+    let Some(project) = read_session_metadata(&alias.join(".project_root"), false) else {
         return;
     };
-
-    if agent_type.uses_acp_transcript() {
-        let dir = codeg_history::acp::registry::registry_id_for(agent_type);
-        if let Some(path) = codeg_history::acp_transcript::transcript_path_in(
-            &crate::paths::codeg_acp_transcripts_root(),
-            dir,
-            sid,
-        ) {
+    let Ok(project) = std::str::from_utf8(&project) else {
+        return;
+    };
+    let chats = alias.join("chats");
+    if Path::new(project.trim()) != root || !plain_metadata(&chats).is_some_and(|m| m.is_dir()) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(chats) else {
+        return;
+    };
+    let short_id = sid.get(..8).unwrap_or(sid);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_stem().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with("session-")
+            && (name.ends_with(short_id) || name.ends_with(sid))
+            && matches!(
+                path.extension().and_then(|s| s.to_str()),
+                Some("json" | "jsonl")
+            )
+            && native_session_matches(&path, sid, None)
+        {
             let _ = std::fs::remove_file(path);
         }
+    }
+}
+
+/// Best effort for native files with a matching ID and generation directory.
+/// Never delete a Codeg-owned transcript: one-shot recording is disabled and
+/// another process can reuse the very same agent/session ID for a real chat.
+pub fn cleanup_ephemeral_session(agent_type: AgentType, external_id: Option<&str>) {
+    if !matches!(agent_type, AgentType::Gemini | AgentType::ClaudeCode) {
         return;
     }
-
-    let generated = GenerationPaths::current();
-
-    if agent_type == AgentType::Gemini {
-        let Some(gemini_tmp) = dirs::home_dir().map(|h| h.join(".gemini").join("tmp")) else {
-            return;
-        };
-        let Ok(aliases) = std::fs::read_dir(&gemini_tmp) else {
-            return;
-        };
-        let short_id = if sid.len() >= 8 { &sid[..8] } else { sid };
-        for entry in aliases.flatten() {
-            let alias_dir = entry.path();
-            if !alias_dir.is_dir() {
-                continue;
-            }
-            let Ok(project_root) = std::fs::read_to_string(alias_dir.join(".project_root")) else {
-                continue;
-            };
-            if !generated.contains(project_root.trim()) {
-                continue;
-            }
-            let chats_dir = alias_dir.join("chats");
-            let Ok(chat_entries) = std::fs::read_dir(&chats_dir) else {
-                continue;
-            };
-            for chat in chat_entries.flatten() {
-                let path = chat.path();
-                if !path.is_file() {
-                    continue;
-                }
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if !name.starts_with("session-")
-                    || !(name.ends_with(".json") || name.ends_with(".jsonl"))
-                {
-                    continue;
-                }
-                if name.contains(sid) {
-                    let _ = std::fs::remove_file(&path);
-                    continue;
-                }
-                if name.contains(short_id) {
-                    if let Ok(content) = std::fs::read(&path) {
-                        let prefix = &content[..content.len().min(4096)];
-                        if String::from_utf8_lossy(prefix).contains(sid) {
-                            let _ = std::fs::remove_file(&path);
-                        }
-                    }
-                }
-            }
+    let Some(sid) = external_id.filter(|s| is_safe_session_id_component(s)) else {
+        return;
+    };
+    let Some(home) = dirs::home_dir() else {
+        return;
+    };
+    let (folder, subdir) = if agent_type == AgentType::Gemini {
+        (".gemini", "tmp")
+    } else {
+        (".claude", "projects")
+    };
+    let base = home.join(folder);
+    let projects = base.join(subdir);
+    if !plain_metadata(&base).is_some_and(|m| m.is_dir())
+        || !plain_metadata(&projects).is_some_and(|m| m.is_dir())
+    {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(projects) else {
+        return;
+    };
+    let root = crate::paths::codeg_text_generation_root();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !plain_metadata(&dir).is_some_and(|m| m.is_dir()) {
+            continue;
         }
-        return;
-    }
-
-    if agent_type == AgentType::ClaudeCode {
-        let Some(projects_dir) = dirs::home_dir().map(|h| h.join(".claude").join("projects")) else {
-            return;
-        };
-        let Ok(entries) = std::fs::read_dir(&projects_dir) else {
-            return;
-        };
-        let filename = format!("{sid}.jsonl");
-        for entry in entries.flatten() {
-            let candidate = entry.path().join(&filename);
-            if !candidate.is_file() {
-                continue;
-            }
-            if let Ok(content) = std::fs::read(&candidate) {
-                let prefix = &content[..content.len().min(8192)];
-                let head = String::from_utf8_lossy(prefix);
-                let first_line = head.lines().next().unwrap_or("");
-                if let Ok(json) = serde_json::from_str::<serde_json::Value>(first_line) {
-                    if json
-                        .get("cwd")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|cwd| generated.contains(cwd))
-                    {
-                        let _ = std::fs::remove_file(&candidate);
-                    }
-                }
+        if agent_type == AgentType::Gemini {
+            cleanup_gemini_alias(&dir, &root, sid);
+        } else {
+            let path = dir.join(format!("{sid}.jsonl"));
+            if native_session_matches(&path, sid, Some(&root)) {
+                let _ = std::fs::remove_file(path);
             }
         }
     }
@@ -807,33 +837,12 @@ async fn run_observed_on_session(
         }
     }
 
-    let preferred_opt_id = request
-        .required_model
-        .as_ref()
-        .map(|(opt_id, _)| opt_id.as_str());
     let (active_model, external_id) = {
         let s = session.state.read().await;
-        if let Some((ref opt_id, ref wanted)) = request.required_model {
-            if let Some(opts) = s.config_options.as_deref() {
-                if let Some(opt) = opts.iter().find(|o| o.id == *opt_id) {
-                    if let SessionConfigKindInfo::Select(sel) = &opt.kind {
-                        let healed = s.asserted_config_values.get(opt_id);
-                        let matched = sel.current_value == *wanted
-                            || healed.is_some_and(|h| sel.current_value == *h);
-                        if !matched {
-                            return Err(OneShotError::Failed(format!(
-                                "Agent did not switch to model '{wanted}' (active: '{}')",
-                                sel.current_value
-                            )));
-                        }
-                    }
-                }
-            }
-        }
-        let active = s
-            .config_options
-            .as_deref()
-            .and_then(|opts| active_model_from_options(opts, preferred_opt_id));
+        let active = observed_model(
+            s.config_options.as_deref().unwrap_or_default(),
+            request.required_model.as_ref(),
+        )?;
         (active, s.external_id.clone())
     };
 
@@ -983,8 +992,7 @@ async fn run_observed_on_session(
 }
 
 /// Runs a throwaway hidden one-shot session with selector verification, live
-/// chunk observation, optional early stop, bounded timeout, and guaranteed
-/// teardown + ephemeral session cleanup on every exit path.
+/// chunk observation, optional early stop and best-effort native cleanup.
 #[codeg_macros::boxed_async]
 pub async fn run_observed(
     manager: &ConnectionManager,
@@ -1009,11 +1017,18 @@ pub async fn run_observed(
     let result = run_observed_on_session(&mut session, &request, cancel, on_delta).await;
 
     let external_id = session.state.read().await.external_id.clone();
-    let conn_id = std::mem::take(&mut session.guard.connection_id);
-    if !conn_id.is_empty() {
-        let _ = tokio::time::timeout(Duration::from_secs(2), manager.disconnect(&conn_id)).await;
+    // Keep the drop guard armed if the caller cancels while disconnecting.
+    let conn_id = &mut session.guard.connection_id;
+    if manager.disconnect(conn_id).await.is_ok() {
+        conn_id.clear();
     }
-    cleanup_ephemeral_session(agent_type, external_id.as_deref());
+    if matches!(agent_type, AgentType::Gemini | AgentType::ClaudeCode) {
+        let sid = external_id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            cleanup_ephemeral_session(agent_type, sid.as_deref());
+        })
+        .await;
+    }
 
     result.map(|mut ans| {
         if ans.external_id.is_none() {
@@ -1239,9 +1254,9 @@ mod tests {
     }
 
     #[test]
-    fn active_model_from_options_prefers_requested_option_then_model_id_or_category() {
-        use crate::acp::types::SessionConfigSelectInfo;
-        let opts = vec![
+    fn explicit_model_requires_its_own_matching_selector() {
+        use crate::acp::types::{SessionConfigBooleanInfo, SessionConfigSelectInfo};
+        let mut opts = [
             SessionConfigOptionInfo {
                 id: "custom_model".into(),
                 name: "Custom".into(),
@@ -1267,14 +1282,83 @@ mod tests {
                 }),
             },
         ];
+        let request = ("custom_model".into(), "claude-sonnet-4-5".into());
         assert_eq!(
-            active_model_from_options(&opts, Some("custom_model")).as_deref(),
+            observed_model(&opts, Some(&request)).unwrap().as_deref(),
             Some("claude-sonnet-4-5")
         );
-        assert_eq!(active_model_from_options(&opts, None).as_deref(), Some("gpt-5"));
+        assert_eq!(observed_model(&opts, None).unwrap().as_deref(), Some("gpt-5"));
+        assert_eq!(observed_model(&[], None).unwrap(), None);
+        assert!(observed_model(&[], Some(&request)).is_err());
+        assert!(observed_model(&opts[1..], Some(&request)).is_err());
+        let wrong = ("custom_model".into(), "gpt-5".into());
+        assert!(observed_model(&opts, Some(&wrong)).is_err());
+        opts[0].kind = SessionConfigKindInfo::Boolean(SessionConfigBooleanInfo {
+            current_value: true,
+        });
+        assert!(observed_model(&opts, Some(&request)).is_err());
+    }
+
+    #[test]
+    fn a_reused_session_id_never_removes_an_existing_acp_transcript() {
+        let home = tempfile::tempdir().unwrap();
+        temp_env::with_var("CODEG_HOME", Some(home.path()), || {
+            let agent = AgentType::custom("one-shot-reused-id").unwrap();
+            let path = codeg_history::acp_transcript::transcript_path_in(
+                &crate::paths::codeg_acp_transcripts_root(),
+                codeg_history::acp::registry::registry_id_for(agent),
+                "s1",
+            )
+            .unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "regular chat").unwrap();
+            cleanup_ephemeral_session(agent, Some("s1"));
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "regular chat");
+        });
+    }
+
+    #[test]
+    fn native_cleanup_requires_exact_metadata_and_bounded_reads() {
         assert!(is_safe_session_id_component("abc-123_456"));
         assert!(!is_safe_session_id_component("../escape"));
         assert!(!is_safe_session_id_component("a/b"));
         assert!(!is_safe_session_id_component(""));
+        assert!(!is_safe_session_id_component("1234567é"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let chats = dir.path().join("chats");
+        std::fs::create_dir(&chats).unwrap();
+        let root = dir.path().join("generation");
+        std::fs::write(dir.path().join(".project_root"), root.to_str().unwrap()).unwrap();
+        let sid = "abcd1234-0000";
+        let unrelated = chats.join("session-abcd1234-0000.jsonl");
+        let other = serde_json::json!({"sessionId": "abcd1234-other", "text": sid});
+        std::fs::write(&unrelated, other.to_string()).unwrap();
+        let target = chats.join("session-abcd1234.jsonl");
+        let record = serde_json::json!({"sessionId": sid, "cwd": root});
+        std::fs::write(&target, format!("{record}\nsecond line")).unwrap();
+        assert!(native_session_matches(&target, sid, Some(&root)));
+        assert!(!native_session_matches(&target, sid, Some(dir.path())));
+        cleanup_gemini_alias(dir.path(), dir.path(), sid);
+        assert!(target.exists());
+        cleanup_gemini_alias(dir.path(), &root, sid);
+        assert!(!target.exists());
+        assert!(unrelated.exists());
+
+        std::fs::write(&target, vec![b'a'; 65_537]).unwrap();
+        assert!(read_session_metadata(&target, true).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gemini_cleanup_does_not_follow_a_link_to_another_chat_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".project_root"), dir.path().to_str().unwrap()).unwrap();
+        std::os::unix::fs::symlink(other.path(), dir.path().join("chats")).unwrap();
+        let chat = other.path().join("session-abcd1234.json");
+        std::fs::write(&chat, r#"{"sessionId":"abcd1234"}"#).unwrap();
+        cleanup_gemini_alias(dir.path(), dir.path(), "abcd1234");
+        assert!(chat.exists());
     }
 }

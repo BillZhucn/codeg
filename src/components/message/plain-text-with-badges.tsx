@@ -103,15 +103,20 @@ function isLongQuoteBlock(
 
 function UserMessageQuoteTile({
   block,
+  nested,
   quoteLabels,
 }: {
   block: Extract<QuoteBlock, { kind: "quote" }>
+  nested: boolean
   quoteLabels: PlainTextQuoteLabels
 }) {
-  const collapsible = useMemo(() => isLongQuoteBlock(block), [block])
+  const collapsible = useMemo(
+    () => !nested && isLongQuoteBlock(block),
+    [block, nested]
+  )
   const [expanded, setExpanded] = useState(false)
   const children = block.children.map((child, idx) =>
-    renderBlock(child, idx, 1, quoteLabels)
+    renderBlock(child, idx, true, quoteLabels)
   )
   const attachedComment = block.comment?.trim() ? block.comment : null
 
@@ -120,8 +125,10 @@ function UserMessageQuoteTile({
       data-testid="user-message-quote"
       data-quote-collapsed={collapsible && !expanded ? "true" : undefined}
       className={cn(
-        "rounded-lg border border-foreground/10 border-s-2 border-s-foreground/35 bg-foreground/[0.045] px-2.5 py-1.5",
-        !attachedComment && "my-1.5 first:mt-0 last:mb-0"
+        nested
+          ? "my-1 border-s-2 border-foreground/25 ps-2.5 first:mt-0 last:mb-0"
+          : "rounded-lg border border-foreground/10 border-s-2 border-s-foreground/35 bg-foreground/[0.045] px-2.5 py-1.5",
+        !nested && !attachedComment && "my-1.5 first:mt-0 last:mb-0"
       )}
     >
       {collapsible ? (
@@ -175,29 +182,17 @@ function UserMessageQuoteTile({
 function renderBlock(
   block: QuoteBlock,
   key: number,
-  depth: number,
+  nested: boolean,
   quoteLabels: PlainTextQuoteLabels
 ) {
   if (block.kind === "quote") {
-    if (depth === 0) {
-      return (
-        <UserMessageQuoteTile
-          key={key}
-          block={block}
-          quoteLabels={quoteLabels}
-        />
-      )
-    }
     return (
-      <div
+      <UserMessageQuoteTile
         key={key}
-        data-testid="user-message-quote"
-        className="my-1 border-s-2 border-foreground/25 ps-2.5 first:mt-0 last:mb-0"
-      >
-        {block.children.map((child, idx) =>
-          renderBlock(child, idx, depth + 1, quoteLabels)
-        )}
-      </div>
+        block={block}
+        nested={nested}
+        quoteLabels={quoteLabels}
+      />
     )
   }
   return (
@@ -255,7 +250,9 @@ export const PlainTextWithBadges = memo(function PlainTextWithBadges({
 
   return (
     <div className={cn("break-words", className)} dir="auto">
-      {blocks.map((block, index) => renderBlock(block, index, 0, quoteLabels))}
+      {blocks.map((block, index) =>
+        renderBlock(block, index, false, quoteLabels)
+      )}
     </div>
   )
 })

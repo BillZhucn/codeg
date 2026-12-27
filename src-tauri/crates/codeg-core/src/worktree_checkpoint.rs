@@ -31,6 +31,7 @@ use std::{
 use chrono::{DateTime, Utc};
 use sea_orm::DatabaseConnection;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 use crate::{
@@ -48,6 +49,47 @@ const PATHSPEC_BATCH_SIZE: usize = 200;
 const PREVIEW_SAMPLE_PATHS_LIMIT: usize = 8;
 pub const SAFETY_REF_SLUG: &str = "safety-latest";
 pub const SAFETY_INDEX_REF_SLUG: &str = "safety-index-latest";
+const STALE_PREVIEW: &str = "checkpoint_preview_stale";
+const ROLLBACK_FAILED: &str = "checkpoint_rollback_failed";
+
+pub fn is_stale_preview(error: &AppCommandError) -> bool {
+    error.message == STALE_PREVIEW
+}
+
+pub fn is_rollback_failure(error: &AppCommandError) -> bool {
+    error.message == ROLLBACK_FAILED
+}
+
+fn stale_preview() -> AppCommandError {
+    AppCommandError::external_command(STALE_PREVIEW, "Worktree or checkpoint changed after preview")
+}
+
+/// Git may reuse a private directory name after deleting and recreating a
+/// linked worktree. A marker inside that directory distinguishes generations.
+/// Only capture is allowed to create it, once, under the checkpoint mutex.
+fn worktree_id(git_dir: &Path, create: bool) -> Result<String, AppCommandError> {
+    let dir = fs::canonicalize(git_dir).map_err(AppCommandError::io)?;
+    let path = dir.join("codeg-checkpoint-owner");
+    if create && !path.try_exists().map_err(AppCommandError::io)? {
+        use std::io::Write;
+        match fs::File::create_new(&path) {
+            Ok(mut file) => {
+                file.write_all(uuid::Uuid::new_v4().as_bytes())
+                    .map_err(AppCommandError::io)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(AppCommandError::io(e)),
+        }
+    }
+    let marker = fs::read(path).map_err(AppCommandError::io)?;
+    if marker.len() != 16 {
+        return Err(stale_preview());
+    }
+    let mut hash = Sha256::new();
+    hash.update(dir.as_os_str().as_encoded_bytes());
+    hash.update(marker);
+    Ok(format!("{:x}", hash.finalize()))
+}
 
 static WORKTREE_CHECKPOINT_LOCKS: LazyLock<
     Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
@@ -93,6 +135,8 @@ pub struct WorktreeCheckpointRestorePreview {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_created_at: Option<DateTime<Utc>>,
     pub changed_files_count: usize,
     pub restored_or_modified_count: usize,
@@ -110,6 +154,7 @@ impl WorktreeCheckpointRestorePreview {
             reason: Some(reason.to_string()),
             user_index: None,
             checkpoint_id: None,
+            preview_token: None,
             checkpoint_created_at: None,
             changed_files_count: 0,
             restored_or_modified_count: 0,
@@ -126,6 +171,7 @@ impl WorktreeCheckpointRestorePreview {
             reason: Some(reason.to_string()),
             user_index,
             checkpoint_id: None,
+            preview_token: None,
             checkpoint_created_at: None,
             changed_files_count: 0,
             restored_or_modified_count: 0,
@@ -139,6 +185,8 @@ impl WorktreeCheckpointRestorePreview {
 #[derive(Debug, Clone)]
 pub struct PreparedCheckpointRestore {
     pub conversation_id: i32,
+    pub expected_preview_token: Option<String>,
+    worktree_id: String,
     pub user_index: usize,
     pub checkpoint_id: String,
     pub target_tree_oid: String,
@@ -147,13 +195,7 @@ pub struct PreparedCheckpointRestore {
     pub git_dir_path: PathBuf,
 }
 
-#[derive(Debug, Clone)]
-struct SavedRealIndexEntry {
-    path: String,
-    mode: String,
-    oid: String,
-}
-
+type IndexEntries = HashMap<String, (String, String)>;
 /// Handle returned by [`apply_checkpoint_restore_to_worktree`]. Keeps every
 /// detail required to either record the new branch baseline once the ACP
 /// session transition succeeds, or roll the worktree and touched real-index
@@ -165,7 +207,8 @@ pub struct AppliedCheckpointRestore {
     pub pre_restore_capture_tree_oid: String,
     pub safety_tree_oid: String,
     pub touched_paths: Vec<String>,
-    saved_real_index_entries: Vec<SavedRealIndexEntry>,
+    saved_real_index_entries: IndexEntries,
+    applied_real_index_entries: IndexEntries,
 }
 
 async fn run_git_raw(path: &str, args: &[&str]) -> Result<std::process::Output, AppCommandError> {
@@ -325,98 +368,119 @@ async fn seed_index_clean_from_head(
     Ok(())
 }
 
+/// Compare against HEAD without hashing any worktree files. This also covers
+/// branch changes and a tracked file reappearing after a previous deletion.
+async fn index_delta(
+    wt_root: &str,
+    index: Option<&Path>,
+) -> Result<(HashSet<String>, HashSet<String>), AppCommandError> {
+    let args = [
+        "--no-optional-locks", "diff", "--cached", "--no-renames",
+        "--diff-filter=AD", "--name-status", "-z", "--",
+    ];
+    let out = match index {
+        Some(idx) => git_repo::run_git_with_index(wt_root, idx, &args).await?,
+        None => run_git_raw(wt_root, &args).await?,
+    };
+    if !out.status.success() {
+        return Err(git_command_error("diff --cached", &out.stderr));
+    }
+    let mut added = HashSet::new();
+    let mut deleted = HashSet::new();
+    let raw = std::str::from_utf8(&out.stdout).map_err(|_| {
+        AppCommandError::external_command("checkpoint capture blocked", "Non-UTF-8 index path")
+    })?;
+    let mut fields = raw.split_terminator('\0');
+    while let Some(status) = fields.next() {
+        let Some(rel) = fields.next() else {
+            return Err(AppCommandError::external_command(
+                "checkpoint capture blocked", "Incomplete Git index diff",
+            ));
+        };
+        if status == "A" {
+            added.insert(rel.to_owned());
+        } else if status == "D" {
+            deleted.insert(rel.to_owned());
+        }
+    }
+    Ok((added, deleted))
+}
+
 async fn stage_worktree_into_index_once(
     wt_root: &str,
     index_path: &Path,
-    extra_head_paths: &[String],
     max_untracked_bytes: u64,
 ) -> Result<String, AppCommandError> {
-    // 1. Update already-indexed paths (both tracked and previously captured
-    // untracked files), hitting Git's stat cache for unchanged files.
-    // `core.safecrlf=false` ensures capture never aborts with exit status 128 on
-    // Windows repositories configured with `core.safecrlf=true` when an agent
-    // writes LF files.
-    if index_path.exists() {
-        let add_u = git_repo::run_git_with_index(
-            wt_root,
-            index_path,
-            &["-c", "core.safecrlf=false", "add", "-u", "--", "."],
-        )
-        .await?;
-        if !add_u.status.success() {
-            return Err(git_command_error("add -u", &add_u.stderr));
-        }
-    }
-
-    // 2. Discover brand-new untracked, non-ignored files relative to `index_path`.
-    let ls_out = git_repo::run_git_with_index(
+    // The capture index promotes previously untracked paths to "tracked".
+    // Ask the real index which files are still eligible BEFORE add -u reads
+    // them. Existing eligible entries retain their cached stat information.
+    let (cached_additions, missing_tracked) = index_delta(wt_root, Some(index_path)).await?;
+    let (staged_additions, _) = index_delta(wt_root, None).await?;
+    let ls_out = run_git_raw(
         wt_root,
-        index_path,
-        &[
-            "-c",
-            "core.quotePath=false",
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-            "-z",
-        ],
+        &["--no-optional-locks", "ls-files", "--others", "--exclude-standard", "-z"],
     )
     .await?;
     if !ls_out.status.success() {
         return Err(git_command_error("ls-files --others", &ls_out.stderr));
     }
 
-    let wt_root_path = Path::new(wt_root);
-    let mut to_stage: Vec<String> = Vec::new();
-
-    // Newly tracked paths committed to `HEAD` since the capture index was last
-    // updated must be preserved regardless of the untracked file size limit or
-    // heavy-untracked-directory heuristics (their blobs are already in Git).
-    for raw_rel in extra_head_paths {
-        let rel = raw_rel.trim_end_matches('/');
-        if !is_safe_worktree_rel_path(rel) || has_intermediate_symlink_ancestor(wt_root_path, rel) {
-            continue;
+    let root = Path::new(wt_root);
+    let mut eligible = BTreeSet::new();
+    for rel in missing_tracked.into_iter().chain(staged_additions) {
+        if is_safe_worktree_rel_path(&rel)
+            && !has_intermediate_symlink_ancestor(root, &rel)
+            && fs::symlink_metadata(root.join(&rel)).is_ok_and(|m| m.is_file() || m.is_symlink())
+        {
+            eligible.insert(rel);
         }
-        let Ok(meta) = fs::symlink_metadata(wt_root_path.join(rel)) else {
+    }
+    for bytes in ls_out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+        let Ok(rel) = std::str::from_utf8(bytes) else {
             continue;
         };
-        let ft = meta.file_type();
-        if ft.is_file() || ft.is_symlink() {
-            to_stage.push(rel.to_string());
+        if !is_safe_worktree_rel_path(rel)
+            || is_excluded_heavy_untracked_dir(rel)
+            || has_intermediate_symlink_ancestor(root, rel)
+        {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(root.join(rel)) else {
+            continue;
+        };
+        if meta.is_symlink() || (meta.is_file() && meta.len() <= max_untracked_bytes) {
+            eligible.insert(rel.to_owned());
         }
     }
 
-    for raw_rel in String::from_utf8_lossy(&ls_out.stdout)
-        .split('\0')
-        .filter(|s| !s.is_empty())
-    {
-        let rel = raw_rel.trim_end_matches('/');
-        if !is_safe_worktree_rel_path(rel) || is_excluded_heavy_untracked_dir(rel) {
-            continue;
-        }
-        if has_intermediate_symlink_ancestor(wt_root_path, rel) {
-            continue;
-        }
-        let full = wt_root_path.join(rel);
-        let Ok(meta) = fs::symlink_metadata(&full) else {
-            continue;
-        };
-        let ft = meta.file_type();
-        if ft.is_dir() {
-            // Skip nested git repositories / gitlinks (`sub/.git`).
-            continue;
-        }
-        if ft.is_file() && meta.len() > max_untracked_bytes {
-            continue;
-        }
-        if ft.is_file() || ft.is_symlink() {
-            to_stage.push(rel.to_string());
+    let mut remove = Vec::new();
+    for path in cached_additions {
+        if !eligible.remove(&path) {
+            remove.extend_from_slice(path.as_bytes());
+            remove.push(0);
         }
     }
-    to_stage.sort();
-    to_stage.dedup();
+    if !remove.is_empty() {
+        let out = run_git_with_stdin(
+            wt_root, Some(index_path), &["update-index", "--force-remove", "-z", "--stdin"], &remove,
+        )
+        .await?;
+        if !out.status.success() {
+            return Err(git_command_error("update-index excluded paths", &out.stderr));
+        }
+    }
+    let add_u = git_repo::run_git_with_index(
+        wt_root,
+        index_path,
+        &["-c", "core.safecrlf=false", "add", "-u", "--", "."],
+    )
+    .await?;
+    if !add_u.status.success() {
+        return Err(git_command_error("add -u", &add_u.stderr));
+    }
 
-    for chunk in to_stage.chunks(PATHSPEC_BATCH_SIZE) {
+    let new_paths: Vec<String> = eligible.into_iter().collect();
+    for chunk in new_paths.chunks(PATHSPEC_BATCH_SIZE) {
         let mut args = vec![
             "-c".to_string(),
             "core.safecrlf=false".to_string(),
@@ -431,7 +495,6 @@ async fn stage_worktree_into_index_once(
             return Err(git_command_error("add untracked", &out.stderr));
         }
     }
-
     let tree_out = git_repo::run_git_with_index(wt_root, index_path, &["write-tree"]).await?;
     if !tree_out.status.success() {
         return Err(git_command_error("write-tree", &tree_out.stderr));
@@ -448,90 +511,6 @@ async fn stage_worktree_into_index_once(
     Ok(tree_oid)
 }
 
-async fn collect_head_added_paths_if_changed(
-    wt_root: &str,
-    index_path: &Path,
-    current_head: Option<&str>,
-) -> Vec<String> {
-    let Some(curr) = current_head else {
-        return Vec::new();
-    };
-    let mut sidecar = PathBuf::from(index_path.as_os_str());
-    let mut os = sidecar.into_os_string();
-    os.push(".head");
-    sidecar = PathBuf::from(os);
-
-    let prev = fs::read_to_string(&sidecar)
-        .ok()
-        .map(|s| s.trim().to_string());
-    if prev.as_deref() == Some(curr) {
-        return Vec::new();
-    }
-
-    let out = if let Some(ref old) = prev.filter(|s| !s.is_empty()) {
-        run_git_raw(
-            wt_root,
-            &[
-                "-c",
-                "core.quotePath=false",
-                "diff-tree",
-                "-r",
-                "--no-commit-id",
-                "--diff-filter=ACMRT",
-                "--name-only",
-                "-z",
-                old,
-                curr,
-            ],
-        )
-        .await
-        .ok()
-        .filter(|o| o.status.success())
-    } else {
-        None
-    };
-
-    let out = match out {
-        Some(o) => Some(o),
-        None => run_git_raw(
-            wt_root,
-            &[
-                "-c",
-                "core.quotePath=false",
-                "ls-tree",
-                "-r",
-                "--name-only",
-                "-z",
-                curr,
-            ],
-        )
-        .await
-        .ok()
-        .filter(|o| o.status.success()),
-    };
-
-    let Some(out) = out else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&out.stdout)
-        .split('\0')
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-fn record_index_head_sidecar(index_path: &Path, current_head: Option<&str>) {
-    if let Some(curr) = current_head {
-        let mut os = index_path.as_os_str().to_os_string();
-        os.push(".head");
-        let sidecar = PathBuf::from(os);
-        let prev = fs::read_to_string(&sidecar).ok();
-        if prev.as_deref().map(str::trim) != Some(curr) {
-            let _ = fs::write(&sidecar, format!("{curr}\n"));
-        }
-    }
-}
-
 /// Ensure `index_path` exists (seeding from `<git_dir>/index` for warm stat
 /// cache on first run), refresh it to match the current worktree, and return
 /// the resulting Git `tree_oid`. Self-heals from `HEAD` if `index_path` had
@@ -540,13 +519,11 @@ async fn refresh_capture_index_to_tree(
     wt_root: &str,
     git_dir_path: &Path,
     index_path: &Path,
-    persist_head_sidecar: bool,
 ) -> Result<String, AppCommandError> {
     refresh_capture_index_to_tree_with_limit(
         wt_root,
         git_dir_path,
         index_path,
-        persist_head_sidecar,
         MAX_UNTRACKED_CHECKPOINT_FILE_BYTES,
     )
     .await
@@ -556,35 +533,20 @@ async fn refresh_capture_index_to_tree_with_limit(
     wt_root: &str,
     git_dir_path: &Path,
     index_path: &Path,
-    persist_head_sidecar: bool,
     max_untracked_bytes: u64,
 ) -> Result<String, AppCommandError> {
     let head_oid =
         run_git_trimmed_ok(wt_root, &["rev-parse", "-q", "--verify", "HEAD^{commit}"]).await;
 
-    let freshly_seeded = !index_path.exists();
-    if freshly_seeded {
+    if !index_path.exists() {
         let real_index = git_dir_path.join("index");
         if !real_index.exists() || copy_index_preserving_mtime(&real_index, index_path).is_err() {
             seed_index_clean_from_head(wt_root, index_path, head_oid.as_deref()).await?;
         }
     }
 
-    let extra_head_paths = if freshly_seeded {
-        Vec::new()
-    } else {
-        collect_head_added_paths_if_changed(wt_root, index_path, head_oid.as_deref()).await
-    };
-
-    let tree_oid = match stage_worktree_into_index_once(
-        wt_root,
-        index_path,
-        &extra_head_paths,
-        max_untracked_bytes,
-    )
-    .await
-    {
-        Ok(tree_oid) => tree_oid,
+    match stage_worktree_into_index_once(wt_root, index_path, max_untracked_bytes).await {
+        Ok(tree_oid) => Ok(tree_oid),
         Err(first_err) => {
             tracing::debug!(
                 target: "codeg_lib::worktree_checkpoint",
@@ -593,14 +555,9 @@ async fn refresh_capture_index_to_tree_with_limit(
                 "re-seeding capture index from HEAD after staging/write-tree failure"
             );
             seed_index_clean_from_head(wt_root, index_path, head_oid.as_deref()).await?;
-            stage_worktree_into_index_once(wt_root, index_path, &[], max_untracked_bytes).await?
+            stage_worktree_into_index_once(wt_root, index_path, max_untracked_bytes).await
         }
-    };
-
-    if persist_head_sidecar {
-        record_index_head_sidecar(index_path, head_oid.as_deref());
     }
-    Ok(tree_oid)
 }
 
 /// Compute the current worktree `tree_oid` using a read-only [`ScratchIndex`]
@@ -616,20 +573,11 @@ async fn compute_readonly_worktree_tree(
     let real_index = git_dir_path.join("index");
     if persistent.exists() {
         let _ = copy_index_preserving_mtime(&persistent, &scratch.path);
-        let mut p_head = persistent.as_os_str().to_os_string();
-        p_head.push(".head");
-        let p_head = PathBuf::from(p_head);
-        if let Ok(head_txt) = fs::read_to_string(&p_head) {
-            let mut s_head = scratch.path.as_os_str().to_os_string();
-            s_head.push(".head");
-            let _ = fs::write(PathBuf::from(s_head), head_txt);
-        }
     } else if real_index.exists() {
         let _ = copy_index_preserving_mtime(&real_index, &scratch.path);
     }
-    refresh_capture_index_to_tree(wt_root, git_dir_path, &scratch.path, false).await
+    refresh_capture_index_to_tree(wt_root, git_dir_path, &scratch.path).await
 }
-
 async fn write_checkpoint_commit_and_ref(
     wt_root: &str,
     conversation_id: i32,
@@ -769,8 +717,9 @@ pub async fn capture_pre_turn_checkpoint(
     let cp_lock = per_worktree_checkpoint_mutex(&git_dir_path);
     let _guard = cp_lock.lock().await;
 
+    let owner = worktree_id(&git_dir_path, true)?;
     let idx_path = capture_index_path(&git_dir_path, conversation_id);
-    let tree_oid = refresh_capture_index_to_tree(&wt_root, &git_dir_path, &idx_path, true).await?;
+    let tree_oid = refresh_capture_index_to_tree(&wt_root, &git_dir_path, &idx_path).await?;
 
     let checkpoint_id =
         conversation_checkpoint_service::peek_next_checkpoint_id(db_conn, conversation_id)
@@ -789,6 +738,7 @@ pub async fn capture_pre_turn_checkpoint(
         &checkpoint_id,
         &tree_oid,
         &commit_oid,
+        &owner,
     )
     .await
     .map_err(AppCommandError::from)?;
@@ -822,7 +772,7 @@ pub async fn capture_post_turn_checkpoint(
     let _guard = cp_lock.lock().await;
 
     let idx_path = capture_index_path(&git_dir_path, conversation_id);
-    let tree_oid = refresh_capture_index_to_tree(&wt_root, &git_dir_path, &idx_path, true).await?;
+    let tree_oid = refresh_capture_index_to_tree(&wt_root, &git_dir_path, &idx_path).await?;
     let evicted = conversation_checkpoint_service::record_post_turn_tree(
         db_conn,
         conversation_id,
@@ -835,6 +785,87 @@ pub async fn capture_post_turn_checkpoint(
         delete_checkpoint_refs_by_slugs(&wt_root, conversation_id, &evicted).await;
     }
     Ok(Some(tree_oid))
+}
+
+/// The tree alone omits ignored or oversized destinations. Bind the preview
+/// to the staging area and any existing file a restore would overwrite even
+/// though it was excluded from capture. Never hash ignored caches.
+async fn restore_preview_token(
+    root: &str,
+    owner: &str,
+    checkpoint: &str,
+    current: &str,
+    target: &str,
+    diff: &TreeDiffSummary,
+) -> Result<String, AppCommandError> {
+    let staged = run_git_raw(
+        root,
+        &["--no-optional-locks", "diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "--"],
+    ).await?;
+    if !staged.status.success() {
+        return Err(git_command_error("diff --cached", &staged.stderr));
+    }
+    let mut hash = Sha256::new();
+    hash.update(format!("{owner}:{checkpoint}:{current}:{target}:"));
+    hash.update(&staged.stdout);
+    let mut excluded = BTreeSet::new();
+    let wt_root = Path::new(root);
+    for rel in &diff.added_from_target {
+        let mut prefix = String::new();
+        for seg in rel.split('/') {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            match fs::symlink_metadata(wt_root.join(&prefix)) {
+                Ok(meta) if meta.is_dir() && !meta.is_symlink() => continue,
+                Ok(_) => {
+                    if !diff.to_remove.contains(&prefix) {
+                        excluded.insert(prefix);
+                    }
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(AppCommandError::io(e)),
+            }
+        }
+    }
+    for rel in excluded {
+        let ignore = run_git_raw(root, &["check-ignore", "-q", "--", &rel]).await?;
+        if ignore.status.code() != Some(1) || is_excluded_heavy_untracked_dir(&rel) {
+            return Err(stale_preview());
+        }
+        let path = wt_root.join(&rel);
+        let meta = fs::symlink_metadata(&path).map_err(AppCommandError::io)?;
+        if !meta.is_file() || meta.is_symlink() {
+            return Err(stale_preview());
+        }
+        // An oversized file is exceptional. Stream just the collisions, with
+        // no object writes, so same-size replacement invalidates the preview.
+        use std::io::Read;
+        let mut file = fs::File::open(path).map_err(AppCommandError::io)?;
+        let mut bytes = vec![0; 64 * 1024];
+        hash.update(format!("\0{rel}\0{}:", meta.len()));
+        loop {
+            let n = file.read(&mut bytes).map_err(AppCommandError::io)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&bytes[..n]);
+        }
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+async fn verify_prepared_worktree(prepared: &PreparedCheckpointRestore) -> Result<(), AppCommandError> {
+    let root = &prepared.worktree_root;
+    if !is_linked_worktree_dir(Path::new(root))
+        || git_repo::git_dir(root).await? != prepared.git_dir_path
+        || worktree_id(&prepared.git_dir_path, false).ok().as_ref() != Some(&prepared.worktree_id)
+    {
+        return Err(stale_preview());
+    }
+    Ok(())
 }
 
 /// Build a read-only preview of restoring `conversation_id` to its pre-turn
@@ -915,9 +946,22 @@ pub async fn preview_checkpoint_restore(
     let cp_lock = per_worktree_checkpoint_mutex(&git_dir_path);
     let _guard = cp_lock.lock().await;
 
+    let Ok(owner) = worktree_id(&git_dir_path, false) else {
+        return Ok(WorktreeCheckpointRestorePreview::unavailable(
+            "checkpoint_worktree_mismatch", Some(user_index),
+        ));
+    };
+    if record.worktree_id.as_ref() != Some(&owner) {
+        return Ok(WorktreeCheckpointRestorePreview::unavailable(
+            "checkpoint_worktree_mismatch", Some(user_index),
+        ));
+    }
     let current_tree_oid =
         compute_readonly_worktree_tree(&wt_root, &git_dir_path, conversation_id).await?;
     let diff = diff_trees(&wt_root, &current_tree_oid, &record.pre_turn_tree_oid).await?;
+    let token = restore_preview_token(
+        &wt_root, &owner, &record.id, &current_tree_oid, &record.pre_turn_tree_oid, &diff,
+    ).await?;
 
     let restored_or_modified_count = diff.to_restore_or_modify.len();
     let removed_files_count = diff.to_remove.len();
@@ -953,6 +997,7 @@ pub async fn preview_checkpoint_restore(
         reason: None,
         user_index: Some(user_index),
         checkpoint_id: Some(record.id.clone()),
+        preview_token: Some(token),
         checkpoint_created_at: Some(record.created_at),
         changed_files_count,
         restored_or_modified_count,
@@ -993,8 +1038,7 @@ pub async fn prepare_checkpoint_restore(
         .ok_or_else(|| "checkpoint_unavailable".to_string())?;
     let branch_tree = conversation_branch_service::load_tree(db_conn, conversation_id)
         .await
-        .ok()
-        .flatten();
+        .map_err(|_| "checkpoint_unavailable".to_string())?;
     let record = conversation_checkpoint_service::resolve_pre_turn_checkpoint(
         &store,
         branch_tree.as_ref(),
@@ -1003,12 +1047,18 @@ pub async fn prepare_checkpoint_restore(
     )
     .ok_or_else(|| "checkpoint_unavailable".to_string())?;
 
-    if !tree_exists_in_git(&wt_root, &record.pre_turn_tree_oid).await {
+    let owner = worktree_id(&git_dir_path, false)
+        .map_err(|_| "checkpoint_unavailable".to_string())?;
+    if record.worktree_id.as_ref() != Some(&owner)
+        || !tree_exists_in_git(&wt_root, &record.pre_turn_tree_oid).await
+    {
         return Err("checkpoint_unavailable".to_string());
     }
 
     Ok(PreparedCheckpointRestore {
         conversation_id,
+        expected_preview_token: None,
+        worktree_id: owner,
         user_index,
         checkpoint_id: record.id.clone(),
         target_tree_oid: record.pre_turn_tree_oid.clone(),
@@ -1195,8 +1245,8 @@ async fn read_exact_real_index_entries(
     wt_root: &str,
     git_dir_path: &Path,
     paths: &[String],
-) -> Result<Vec<SavedRealIndexEntry>, AppCommandError> {
-    let mut entries = Vec::new();
+) -> Result<IndexEntries, AppCommandError> {
+    let mut entries = HashMap::new();
     if paths.is_empty() || !git_dir_path.join("index").exists() {
         return Ok(entries);
     }
@@ -1242,75 +1292,93 @@ async fn read_exact_real_index_entries(
             if !wanted.contains(entry_path) {
                 continue;
             }
-            entries.push(SavedRealIndexEntry {
-                path: entry_path.to_string(),
-                mode: mode.to_string(),
-                oid: oid.to_string(),
-            });
+            entries.insert(entry_path.to_string(), (mode.to_string(), oid.to_string()));
         }
     }
     Ok(entries)
 }
+/// Keep external Git writers off the real index while preparing the restore.
+/// Failed attempts and dropped futures only unlink a lock we created.
+struct IndexLock(PathBuf);
 
-/// Re-align ONLY the exact `paths` in the real `.git/index` to `target_entries`
-/// (never recursing into `path/*` and never touching unrelated staged paths).
-async fn realign_real_index_paths_to_target(
-    wt_root: &str,
-    paths: &[String],
-    target_entries: &HashMap<String, (String, String)>,
-) -> Result<(), AppCommandError> {
-    if paths.is_empty() {
-        return Ok(());
+impl IndexLock {
+    fn acquire(dir: &Path) -> Result<Self, AppCommandError> {
+        let path = dir.join("index.lock");
+        fs::File::create_new(&path).map_err(AppCommandError::io)?;
+        Ok(Self(path))
     }
-    let mut to_remove: Vec<&str> = Vec::new();
-    let mut to_set: Vec<(&str, &str, &str)> = Vec::new();
-    for p in paths {
-        if let Some((mode, oid)) = target_entries.get(p) {
-            to_set.push((mode.as_str(), oid.as_str(), p.as_str()));
-        } else {
-            to_remove.push(p.as_str());
-        }
-    }
-
-    if !to_remove.is_empty() {
-        let mut stdin_bytes = Vec::new();
-        for p in &to_remove {
-            stdin_bytes.extend_from_slice(p.as_bytes());
-            stdin_bytes.push(0);
-        }
-        let out = run_git_with_stdin(
-            wt_root,
-            None,
-            &["update-index", "--force-remove", "-z", "--stdin"],
-            &stdin_bytes,
-        )
-        .await?;
-        if !out.status.success() {
-            return Err(git_command_error("update-index --force-remove", &out.stderr));
-        }
-    }
-
-    for chunk in to_set.chunks(PATHSPEC_BATCH_SIZE) {
-        let mut args = vec![
-            "update-index".to_string(),
-            "--add".to_string(),
-            "--replace".to_string(),
-        ];
-        for (mode, oid, path) in chunk {
-            args.push("--cacheinfo".to_string());
-            args.push(format!("{mode},{oid},{path}"));
-        }
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = run_git_raw(wt_root, &arg_refs).await?;
-        if !out.status.success() {
-            return Err(git_command_error("update-index --cacheinfo", &out.stderr));
-        }
-    }
-
-    let _ = run_git_raw(wt_root, &["update-index", "-q", "--refresh", "--unmerged"]).await;
-    Ok(())
 }
 
+impl Drop for IndexLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Prepare the entire change off to the side before touching the worktree.
+/// Reject file/directory replacements that would silently evict an unrelated
+/// staged child or parent. Publication is a single rename under index.lock.
+async fn prepare_index_update(
+    root: &str,
+    paths: &[String],
+    from: &IndexEntries,
+    to: &IndexEntries,
+    backup_conversation: Option<i32>,
+) -> Result<Option<ScratchIndex>, AppCommandError> {
+    if from == to {
+        return Ok(None);
+    }
+    let scratch = ScratchIndex::copy_of(root, None).await?;
+    let tree = git_repo::run_git_with_index(root, &scratch.path, &["write-tree"]).await?;
+    if !tree.status.success() {
+        return Err(git_command_error("write-tree index backup", &tree.stderr));
+    }
+    let original_tree = String::from_utf8_lossy(&tree.stdout).trim().to_owned();
+    let zeros = "0".repeat(original_tree.len());
+    let mut input = Vec::new();
+    for p in paths {
+        if from.contains_key(p) && !to.contains_key(p) {
+            input.extend_from_slice(format!("0 {zeros}\t{p}\0").as_bytes());
+        }
+    }
+    for (p, (mode, oid)) in to {
+        if from.get(p) != to.get(p) {
+            input.extend_from_slice(format!("{mode} {oid}\t{p}\0").as_bytes());
+        }
+    }
+    let out = run_git_with_stdin(
+        root, Some(&scratch.path), &["update-index", "-z", "--index-info"], &input,
+    ).await?;
+    if !out.status.success() {
+        return Err(git_command_error("update-index --index-info", &out.stderr));
+    }
+    let checked = git_repo::run_git_with_index(
+        root, &scratch.path,
+        &["diff-index", "--cached", "--no-renames", "--name-only", "-z", &original_tree, "--"],
+    ).await?;
+    if !checked.status.success() {
+        return Err(git_command_error("diff-index staged paths", &checked.stderr));
+    }
+    let wanted: HashSet<&[u8]> = paths.iter().map(|p| p.as_bytes()).collect();
+    if checked.stdout.split(|b| *b == 0).any(|p| !p.is_empty() && !wanted.contains(p)) {
+        return Err(AppCommandError::external_command(
+            "checkpoint restore blocked", "Index update would replace an unrelated staged path",
+        ));
+    }
+    if let Some(id) = backup_conversation {
+        write_checkpoint_commit_and_ref(
+            root, id, SAFETY_INDEX_REF_SLUG, &original_tree, "codeg pre-restore staged index backup",
+        ).await?;
+    }
+    Ok(Some(scratch))
+}
+
+fn publish_index_update(dir: &Path, scratch: Option<ScratchIndex>) -> Result<(), AppCommandError> {
+    if let Some(index) = scratch {
+        fs::rename(&index.path, dir.join("index")).map_err(AppCommandError::io)?;
+    }
+    Ok(())
+}
 async fn apply_tree_delta_to_disk(
     wt_root: &str,
     git_dir_path: &Path,
@@ -1393,6 +1461,7 @@ pub async fn apply_checkpoint_restore_to_worktree(
 
     let wt_root = &prepared.worktree_root;
     let wt_root_path = Path::new(wt_root);
+    verify_prepared_worktree(prepared).await?;
     if !tree_exists_in_git(wt_root, &prepared.target_tree_oid).await {
         return Err(AppCommandError::external_command(
             "checkpoint tree missing",
@@ -1403,10 +1472,18 @@ pub async fn apply_checkpoint_restore_to_worktree(
     // 1. Capture current worktree tree with persistent stat-cached index.
     let idx_path = capture_index_path(&prepared.git_dir_path, prepared.conversation_id);
     let current_tree_oid =
-        refresh_capture_index_to_tree(wt_root, &prepared.git_dir_path, &idx_path, true).await?;
+        refresh_capture_index_to_tree(wt_root, &prepared.git_dir_path, &idx_path).await?;
 
+    let _index_lock = IndexLock::acquire(&prepared.git_dir_path)?;
     // 2. Compute exact delta BEFORE mutating disk or real `.git/index`.
     let diff = diff_trees(wt_root, &current_tree_oid, &prepared.target_tree_oid).await?;
+    let token = restore_preview_token(
+        wt_root, &prepared.worktree_id, &prepared.checkpoint_id,
+        &current_tree_oid, &prepared.target_tree_oid, &diff,
+    ).await?;
+    if prepared.expected_preview_token.as_ref().is_some_and(|expected| expected != &token) {
+        return Err(stale_preview());
+    }
     let to_remove_set: HashSet<&str> = diff.to_remove.iter().map(String::as_str).collect();
     let safe_restore_paths: Vec<String> = diff
         .to_restore_or_modify
@@ -1551,37 +1628,31 @@ pub async fn apply_checkpoint_restore_to_worktree(
             pre_restore_capture_tree_oid: current_tree_oid,
             safety_tree_oid,
             touched_paths,
-            saved_real_index_entries: Vec::new(),
+            saved_real_index_entries: HashMap::new(),
+            applied_real_index_entries: HashMap::new(),
         });
     }
 
-    // 6. Snapshot real `.git/index` entries for `touched_paths` (refusing
-    //    before any disk mutation if any touched path has unresolved merge
-    //    conflicts), plus an optional `safety-index-latest` backup commit.
+    // 6. Check conflicts and stage the index update before any file writes.
     let saved_real_index_entries =
         read_exact_real_index_entries(wt_root, &prepared.git_dir_path, &touched_paths).await?;
-    if let Some(real_index_tree) = run_git_trimmed_ok(wt_root, &["write-tree"])
-        .await
-        .filter(|tree| tree != &safety_tree_oid)
-    {
-        let idx_msg = format!(
-            "codeg pre-restore staged index backup conv={} target={}",
-            prepared.conversation_id, prepared.checkpoint_id
-        );
-        let _ = write_checkpoint_commit_and_ref(
-            wt_root,
-            prepared.conversation_id,
-            SAFETY_INDEX_REF_SLUG,
-            &real_index_tree,
-            &idx_msg,
-        )
-        .await;
-    }
+    let head = run_git_raw(wt_root, &["rev-parse", "-q", "--verify", "HEAD^{commit}"]).await?;
+    let applied_real_index_entries = match head.status.code() {
+        Some(0) => {
+            let oid = String::from_utf8_lossy(&head.stdout);
+            read_exact_tree_entries(wt_root, oid.trim(), &touched_paths).await?
+        }
+        Some(1) => HashMap::new(),
+        _ => return Err(git_command_error("rev-parse HEAD", &head.stderr)),
+    };
+    let index_update = prepare_index_update(
+        wt_root, &touched_paths, &saved_real_index_entries, &applied_real_index_entries,
+        Some(prepared.conversation_id),
+    ).await?;
 
-    // 7. Apply minimal file delta (`current_tree_oid` -> `target_tree_oid`).
-    //    If any write fails mid-way, immediately attempt best-effort rollback
-    //    back to `safety_tree_oid` so disk never stays half-restored.
-    if let Err(apply_err) = apply_tree_delta_to_disk(
+    // 7. A failed publication leaves the real index intact. Revert disk changes
+    // and report both failures if even the safety tree cannot be restored.
+    let apply = apply_tree_delta_to_disk(
         wt_root,
         &prepared.git_dir_path,
         &current_tree_oid,
@@ -1589,43 +1660,25 @@ pub async fn apply_checkpoint_restore_to_worktree(
         &dirs_to_prune,
     )
     .await
-    {
-        let _ = apply_tree_delta_to_disk(
+    .and_then(|()| publish_index_update(&prepared.git_dir_path, index_update));
+    if let Err(apply_err) = apply {
+        if let Err(rollback_err) = apply_tree_delta_to_disk(
             wt_root,
             &prepared.git_dir_path,
             &prepared.target_tree_oid,
             &safety_tree_oid,
             &[],
-        )
-        .await;
+        ).await {
+            return Err(AppCommandError::external_command(
+                ROLLBACK_FAILED, format!("Restore: {apply_err}. Rollback: {rollback_err}"),
+            ));
+        }
         return Err(apply_err);
     }
 
-    // 8. Re-align ONLY `touched_paths` in the real `.git/index` with `HEAD` so
-    //    stale staged additions from reverted turns do not linger as `AD` in
-    //    `git status`, while preserving EVERY untouched staged file in full.
-    let head_oid =
-        run_git_trimmed_ok(wt_root, &["rev-parse", "-q", "--verify", "HEAD^{commit}"]).await;
-    let head_entries = match head_oid.as_deref() {
-        Some(head) => read_exact_tree_entries(wt_root, head, &touched_paths).await?,
-        None => HashMap::new(),
-    };
-    let _ = realign_real_index_paths_to_target(wt_root, &touched_paths, &head_entries).await;
-
-    // 9. Refresh the persistent capture index to `target_tree_oid` with warm stat cache.
-    let read_cap =
-        git_repo::run_git_with_index(wt_root, &idx_path, &["read-tree", &prepared.target_tree_oid])
-            .await?;
-    if read_cap.status.success() {
-        let _ = git_repo::run_git_with_index(
-            wt_root,
-            &idx_path,
-            &["update-index", "-q", "--refresh"],
-        )
-        .await;
-        record_index_head_sidecar(&idx_path, head_oid.as_deref());
-    }
-
+    // This cache self-heals on the next capture. Its failure must not turn
+    // an already committed filesystem operation into a failed ACP edit.
+    refresh_after_restore(wt_root, &idx_path, &prepared.target_tree_oid).await;
     Ok(AppliedCheckpointRestore {
         prepared: prepared.clone(),
         modified_disk: true,
@@ -1633,7 +1686,19 @@ pub async fn apply_checkpoint_restore_to_worktree(
         safety_tree_oid,
         touched_paths,
         saved_real_index_entries,
+        applied_real_index_entries,
     })
+}
+
+async fn refresh_after_restore(root: &str, index: &Path, tree: &str) {
+    if git_repo::run_git_with_index(root, index, &["read-tree", tree])
+        .await
+        .is_ok_and(|out| out.status.success())
+    {
+        let _ = git_repo::run_git_with_index(root, index, &["update-index", "-q", "--refresh"]).await;
+    } else {
+        remove_index_and_lock(index);
+    }
 }
 
 /// Roll back a previously applied [`AppliedCheckpointRestore`] back to its
@@ -1652,41 +1717,22 @@ pub async fn rollback_applied_checkpoint_restore(
     let _commit_guard = commit_lock.lock().await;
 
     let wt_root = &applied.prepared.worktree_root;
-    apply_tree_delta_to_disk(
-        wt_root,
-        &applied.prepared.git_dir_path,
-        &applied.prepared.target_tree_oid,
-        &applied.safety_tree_oid,
-        &[],
-    )
-    .await?;
-
-    let saved_map: HashMap<String, (String, String)> = applied
-        .saved_real_index_entries
-        .iter()
-        .map(|e| (e.path.clone(), (e.mode.clone(), e.oid.clone())))
-        .collect();
-    let _ = realign_real_index_paths_to_target(wt_root, &applied.touched_paths, &saved_map).await;
-
-    let idx_path = capture_index_path(
-        &applied.prepared.git_dir_path,
-        applied.prepared.conversation_id,
-    );
-    let read_cap = git_repo::run_git_with_index(
-        wt_root,
-        &idx_path,
-        &["read-tree", &applied.pre_restore_capture_tree_oid],
-    )
-    .await?;
-    if read_cap.status.success() {
-        let _ = git_repo::run_git_with_index(
-            wt_root,
-            &idx_path,
-            &["update-index", "-q", "--refresh"],
-        )
-        .await;
+    verify_prepared_worktree(&applied.prepared).await?;
+    let git_dir = &applied.prepared.git_dir_path;
+    let _index_lock = IndexLock::acquire(git_dir)?;
+    let current_index = read_exact_real_index_entries(wt_root, git_dir, &applied.touched_paths).await?;
+    if current_index != applied.applied_real_index_entries {
+        return Err(stale_preview());
     }
-
+    let index_update = prepare_index_update(
+        wt_root, &applied.touched_paths, &current_index, &applied.saved_real_index_entries, None,
+    ).await?;
+    apply_tree_delta_to_disk(
+        wt_root, git_dir, &applied.prepared.target_tree_oid, &applied.safety_tree_oid, &[],
+    ).await?;
+    publish_index_update(git_dir, index_update)?;
+    let idx_path = capture_index_path(git_dir, applied.prepared.conversation_id);
+    refresh_after_restore(wt_root, &idx_path, &applied.pre_restore_capture_tree_oid).await;
     Ok(())
 }
 
@@ -1704,6 +1750,7 @@ pub async fn record_restored_checkpoint_baseline(
     let cp_lock = per_worktree_checkpoint_mutex(&prepared.git_dir_path);
     let _cp_guard = cp_lock.lock().await;
     let wt_root = &prepared.worktree_root;
+    verify_prepared_worktree(prepared).await?;
 
     let next_id = conversation_checkpoint_service::peek_next_checkpoint_id(
         db_conn,
@@ -1731,6 +1778,7 @@ pub async fn record_restored_checkpoint_baseline(
         &next_id,
         &prepared.target_tree_oid,
         &commit_oid,
+        &prepared.worktree_id,
     )
     .await
     .map_err(AppCommandError::from)?;
@@ -2060,6 +2108,154 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_shared_object_store_does_not_authorize_a_different_worktree() {
+        let (_tmp, main, wt) = setup_main_and_linked_worktree().await;
+        let db = fresh_in_memory_db().await;
+        let path = wt.to_string_lossy();
+        let folder = seed_folder(&db, &path).await;
+        let conv = seed_conversation(&db, folder, AgentType::Codex).await;
+        capture_pre_turn_checkpoint(&db.conn, conv, Some("s"), 0, &path)
+            .await
+            .expect("checkpoint");
+        let mut prepared = prepare_checkpoint_restore(&db.conn, conv, Some("s"), 0, &path)
+            .await
+            .expect("prepare in original worktree");
+        let other = main.with_file_name("wt-other");
+        let dest = other.to_string_lossy();
+        git_ok(&main, &["worktree", "add", "--detach", &dest, "main"]).await;
+        let second = seed_folder(&db, &dest).await;
+        assert!(tree_exists_in_git(&dest, &prepared.target_tree_oid).await);
+        let other_dir = git_repo::git_dir(&dest).await.expect("other git dir");
+        worktree_id(&other_dir, true).expect("other identity");
+        let preview = preview_checkpoint_restore(
+            &db.conn, conv, second, &dest, Some("s"), 0, false,
+        ).await.expect("preview");
+        assert!(!preview.available);
+        assert!(prepare_checkpoint_restore(&db.conn, conv, Some("s"), 0, &dest).await.is_err());
+        fs::write(other.join("exclusive.txt"), "local").expect("write in B");
+        prepared.worktree_root = dest.to_string();
+        prepared.git_dir_path = other_dir;
+        assert!(apply_checkpoint_restore_to_worktree(&prepared).await.is_err());
+        assert!(other.join("exclusive.txt").exists());
+
+        let mut store = conversation_checkpoint_service::load_store(&db.conn, conv)
+            .await.expect("load").expect("store");
+        store.entries[0].worktree_id = None;
+        conversation_checkpoint_service::save_store_conn(&db.conn, conv, &store)
+            .await.expect("legacy record");
+        assert!(prepare_checkpoint_restore(&db.conn, conv, Some("s"), 0, &path).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn preview_rejects_later_edits_and_does_not_leak_scratch_sidecars() {
+        let (_tmp, _main, wt) = setup_main_and_linked_worktree().await;
+        let db = fresh_in_memory_db().await;
+        let path = wt.to_string_lossy();
+        let folder = seed_folder(&db, &path).await;
+        let conv = seed_conversation(&db, folder, AgentType::Codex).await;
+        capture_pre_turn_checkpoint(&db.conn, conv, Some("s"), 0, &path)
+            .await.expect("capture");
+        let mut prepared = prepare_checkpoint_restore(&db.conn, conv, Some("s"), 0, &path)
+            .await.expect("prepare");
+        let preview = preview_checkpoint_restore(&db.conn, conv, folder, &path, Some("s"), 0, false)
+            .await.expect("preview");
+        assert!(preview.preview_token.is_some());
+        assert_eq!(preview.changed_files_count, 0);
+        prepared.expected_preview_token = preview.preview_token;
+        fs::write(wt.join("new.txt"), "manual").expect("manual edit");
+        let error = apply_checkpoint_restore_to_worktree(&prepared).await.expect_err("stale");
+        assert!(is_stale_preview(&error));
+        assert!(wt.join("new.txt").exists());
+        let updated = preview_checkpoint_restore(&db.conn, conv, folder, &path, Some("s"), 0, false)
+            .await.expect("new preview");
+        prepared.expected_preview_token = updated.preview_token;
+        apply_checkpoint_restore_to_worktree(&prepared).await.expect("fresh token");
+        assert!(!wt.join("new.txt").exists());
+        assert!(!fs::read_dir(&prepared.git_dir_path).expect("git dir").flatten().any(|e| {
+            e.file_name().to_string_lossy().starts_with("codeg-diff-index-")
+        }));
+    }
+
+    #[tokio::test]
+    async fn capture_rechecks_newly_ignored_and_growing_untracked_files() {
+        let (_tmp, _main, wt) = setup_main_and_linked_worktree().await;
+        let root = wt.to_string_lossy();
+        let dir = git_repo::git_dir(&root).await.expect("dir");
+        let index = capture_index_path(&dir, 1);
+        for name in ["debug.log", "growing.bin", "staged.bin"] {
+            fs::write(wt.join(name), b"small").expect("small file");
+        }
+        let first = refresh_capture_index_to_tree_with_limit(&root, &dir, &index, 16)
+            .await.expect("initial capture");
+        fs::write(wt.join(".gitignore"), "debug.log\n").expect("ignore");
+        fs::write(wt.join("debug.log"), "local").expect("ignored");
+        fs::write(wt.join("growing.bin"), [0; 32]).expect("large file");
+        fs::write(wt.join("staged.bin"), [1; 32]).expect("staged file");
+        git_ok(&wt, &["add", "staged.bin"]).await;
+        let second = refresh_capture_index_to_tree_with_limit(&root, &dir, &index, 16)
+            .await.expect("new capture");
+        let changes = diff_trees(&root, &first, &second).await.expect("diff");
+        assert_eq!(changes.to_remove, vec!["debug.log", "growing.bin"]);
+        assert!(changes.to_restore_or_modify.iter().any(|p| p == "staged.bin"));
+    }
+
+    #[tokio::test]
+    async fn ignored_destinations_cannot_be_overwritten_even_after_preview() {
+        let (_tmp, _main, wt) = setup_main_and_linked_worktree().await;
+        let db = fresh_in_memory_db().await;
+        let path = wt.to_string_lossy();
+        let folder = seed_folder(&db, &path).await;
+        let conv = seed_conversation(&db, folder, AgentType::Codex).await;
+        let log = wt.join("cached.log");
+        fs::write(&log, "old").expect("small untracked");
+        capture_pre_turn_checkpoint(&db.conn, conv, Some("s"), 0, &path)
+            .await.expect("capture");
+        fs::remove_file(&log).expect("remove");
+        let preview = preview_checkpoint_restore(&db.conn, conv, folder, &path, Some("s"), 0, false)
+            .await.expect("preview");
+        let mut prepared = prepare_checkpoint_restore(&db.conn, conv, Some("s"), 0, &path)
+            .await.expect("prepare");
+        prepared.expected_preview_token = preview.preview_token;
+        // info/exclude changes the exclusion rules without changing either tree.
+        let common = prepared.git_dir_path.parent().unwrap().parent().unwrap();
+        fs::create_dir_all(common.join("info")).expect("info");
+        fs::write(common.join("info/exclude"), "cached.log\n").expect("exclude");
+        fs::write(&log, "local").expect("newly ignored");
+        let error = apply_checkpoint_restore_to_worktree(&prepared).await.expect_err("stale");
+        assert!(is_stale_preview(&error));
+        assert_eq!(fs::read_to_string(log).expect("untouched"), "local");
+    }
+
+    #[tokio::test]
+    async fn external_index_lock_blocks_restore_and_staged_entries_round_trip() {
+        let (_tmp, _main, wt) = setup_main_and_linked_worktree().await;
+        let db = fresh_in_memory_db().await;
+        let path = wt.to_string_lossy();
+        let folder = seed_folder(&db, &path).await;
+        let conv = seed_conversation(&db, folder, AgentType::Codex).await;
+        capture_pre_turn_checkpoint(&db.conn, conv, Some("s"), 0, &path)
+            .await.expect("capture");
+        let prepared = prepare_checkpoint_restore(&db.conn, conv, Some("s"), 0, &path)
+            .await.expect("prepare");
+        let file = wt.join("README.md");
+        fs::write(&file, "staged").expect("stage");
+        git_ok(&wt, &["add", "README.md"]).await;
+        fs::write(&file, "manual").expect("edit");
+        let lock = prepared.git_dir_path.join("index.lock");
+        fs::write(&lock, "external").expect("acquire other lock");
+        assert!(apply_checkpoint_restore_to_worktree(&prepared).await.is_err());
+        assert_eq!(fs::read_to_string(&lock).expect("lock"), "external");
+        assert_eq!(fs::read_to_string(&file).expect("file"), "manual");
+        fs::remove_file(&lock).expect("release lock");
+        let applied = apply_checkpoint_restore_to_worktree(&prepared).await.expect("apply");
+        assert_eq!(run_git_trimmed_ok(&path, &["show", ":README.md"]).await.as_deref(), Some("# Initial"));
+        rollback_applied_checkpoint_restore(&applied).await.expect("rollback");
+        assert_eq!(fs::read_to_string(&file).expect("file"), "manual");
+        assert_eq!(run_git_trimmed_ok(&path, &["show", ":README.md"]).await.as_deref(), Some("staged"));
+        assert!(!lock.exists());
+    }
+
+    #[tokio::test]
     async fn newly_committed_large_tracked_files_are_preserved_while_large_untracked_are_skipped() {
         let (_tmp, _main_dir, wt_dir) = setup_main_and_linked_worktree().await;
         let wt_str = wt_dir.to_string_lossy().to_string();
@@ -2067,8 +2263,8 @@ mod tests {
         let git_dir_path = git_repo::git_dir(&wt_root).await.expect("git dir");
         let idx_path = capture_index_path(&git_dir_path, 901);
 
-        // Initial capture seeds the persistent capture index and `.head` sidecar.
-        let t0 = refresh_capture_index_to_tree_with_limit(&wt_root, &git_dir_path, &idx_path, true, 64)
+        // Initial capture seeds the persistent capture index.
+        let t0 = refresh_capture_index_to_tree_with_limit(&wt_root, &git_dir_path, &idx_path, 64)
             .await
             .expect("initial capture");
         assert_eq!(t0.len(), 40);
@@ -2083,7 +2279,7 @@ mod tests {
         git_ok(&wt_dir, &["commit", "-m", "add large tracked asset"]).await;
         fs::write(wt_dir.join("untracked_dump.bin"), &large_untracked).expect("write untracked");
 
-        let t1 = refresh_capture_index_to_tree_with_limit(&wt_root, &git_dir_path, &idx_path, true, 64)
+        let t1 = refresh_capture_index_to_tree_with_limit(&wt_root, &git_dir_path, &idx_path, 64)
             .await
             .expect("post-commit capture");
         assert_ne!(t0, t1);

@@ -26,6 +26,7 @@ import {
 import type { FakeBackend as Backend } from "@/lib/voice/test-fakes"
 import type { VoiceTranscript } from "@/lib/voice/types"
 
+import type { ComposerQuoteActions } from "./composer/composer-quote-tiles"
 import type { RichComposerHandle } from "./composer/rich-composer"
 
 const h = vi.hoisted(() => ({
@@ -309,6 +310,48 @@ describe("sending while dictating", () => {
     await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1))
     expect(onSend.mock.calls[0][0].displayText).toBe("fix hello world")
   })
+
+  it.each(["saveComment", "removeQuote"] as const)(
+    "cancels a pending send when a transcript pin calls %s",
+    async (action) => {
+      const onSend = vi.fn()
+      let actions: ComposerQuoteActions | null = null
+      await open({
+        onSend,
+        quoteComments: {
+          activeQuoteId: null,
+          hoveredQuoteId: null,
+          transcriptAnchorVisible: false,
+          onQuotesChange: vi.fn(),
+          onActiveQuoteChange: vi.fn(),
+          onHoverQuoteChange: vi.fn(),
+          onRegisterActions: (next) => {
+            actions = next
+          },
+        },
+      })
+      act(() => actions!.addQuote({ id: "q1", text: "quote" }))
+      const heard = hold()
+      await speak()
+      fireEvent.click(screen.getByTitle(MI.send))
+      await screen.findByText(words.bar.sendPending)
+      act(() => {
+        if (action === "removeQuote") actions!.removeQuote("q1")
+        else actions!.saveComment("q1", "new note")
+      })
+      await heard()
+      await waitFor(() => expect(editor()).toHaveTextContent("hello world"))
+      expect(onSend).not.toHaveBeenCalled()
+      expect(h.toast.warning).toHaveBeenCalledWith(words.toasts.notSent)
+      if (action === "removeQuote") {
+        expect(screen.queryByTestId("composer-quote-tile")).toBeNull()
+      } else {
+        expect(
+          screen.getByTestId("composer-quote-chip-button").title
+        ).toContain("new note")
+      }
+    }
+  )
 
   it("only inserts the text when the tab is left meanwhile", async () => {
     const onSend = vi.fn()

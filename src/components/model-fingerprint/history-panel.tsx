@@ -1,7 +1,7 @@
 "use client"
 
 import { useMemo, useState } from "react"
-import { ArrowLeft, History, ShieldCheck, Trash2 } from "lucide-react"
+import { ArrowLeft, History, Trash2 } from "lucide-react"
 import { useTranslations } from "next-intl"
 
 import { Badge } from "@/components/ui/badge"
@@ -24,10 +24,12 @@ function formatTimestamp(iso: string): string {
 
 export function FingerprintHistoryPanel({
   entries,
+  loadFailed,
   onDelete,
   onClearAll,
 }: {
   entries: readonly FingerprintHistoryEntry[]
+  loadFailed: boolean
   onDelete: (id: string) => void
   onClearAll: () => void
 }) {
@@ -39,6 +41,14 @@ export function FingerprintHistoryPanel({
     () => entries.find((e) => e.id === selectedId) ?? null,
     [entries, selectedId]
   )
+
+  if (loadFailed) {
+    return (
+      <p role="alert" className="text-xs text-destructive">
+        {t("historyLoadFailed")}
+      </p>
+    )
+  }
 
   if (selectedEntry) {
     const rows = selectedEntry.items.map(historyItemToBatchRow)
@@ -70,15 +80,6 @@ export function FingerprintHistoryPanel({
             <Badge variant="secondary" className="text-[0.625rem]">
               {t(`historyModes.${selectedEntry.mode}`)}
             </Badge>
-            {selectedEntry.ephemeralSessionsCleaned ? (
-              <Badge
-                variant="outline"
-                className="gap-1 border-emerald-500/40 text-[0.625rem] text-emerald-600 dark:text-emerald-400"
-              >
-                <ShieldCheck className="size-3" />
-                {t("ephemeralCleanedBadge")}
-              </Badge>
-            ) : null}
           </div>
           <div className="flex items-center gap-2">
             <span className="text-[0.6875rem] text-muted-foreground tabular-nums">
@@ -90,15 +91,18 @@ export function FingerprintHistoryPanel({
               size="icon-xs"
               className="text-destructive"
               aria-label={t("historyDelete")}
-              onClick={() => {
-                onDelete(selectedEntry.id)
-                setSelectedId(null)
-              }}
+              onClick={() => onDelete(selectedEntry.id)}
             >
               <Trash2 className="size-3.5" />
             </Button>
           </div>
         </div>
+
+        {selectedEntry.sourceKind === "local_agent" ? (
+          <p className="text-[0.6875rem] leading-relaxed text-muted-foreground">
+            {t("agentIsolationNotice")}
+          </p>
+        ) : null}
 
         {selectedEntry.baseUrlDisplay ? (
           <div className="truncate font-mono text-[0.6875rem] text-muted-foreground">
@@ -228,15 +232,6 @@ export function FingerprintHistoryPanel({
                     >
                       {t(`historyModes.${entry.mode}`)}
                     </Badge>
-                    {entry.ephemeralSessionsCleaned ? (
-                      <Badge
-                        variant="outline"
-                        className="gap-1 border-emerald-500/40 px-1.5 py-0 text-[0.625rem] text-emerald-600 dark:text-emerald-400"
-                      >
-                        <ShieldCheck className="size-2.5" />
-                        {t("ephemeralCleanedBadge")}
-                      </Badge>
-                    ) : null}
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-2 text-[0.6875rem] text-muted-foreground tabular-nums">
                     <span>{formatTimestamp(entry.createdAt)}</span>

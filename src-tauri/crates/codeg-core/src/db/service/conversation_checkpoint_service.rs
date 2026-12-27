@@ -19,6 +19,10 @@ const CHECKPOINT_STORE_VERSION: u32 = 1;
 #[serde(rename_all = "camelCase")]
 pub struct TurnCheckpointRecord {
     pub id: String,
+    /// A private worktree marker. Legacy records remain readable, but cannot
+    /// authorize a restore because linked worktrees share the object store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_id: Option<String>,
     pub external_id: String,
     pub user_index: usize,
     pub pre_turn_tree_oid: String,
@@ -150,6 +154,7 @@ pub async fn upsert_pre_turn_checkpoint(
     checkpoint_id: &str,
     pre_turn_tree_oid: &str,
     pre_turn_commit_oid: &str,
+    worktree_id: &str,
 ) -> Result<Vec<String>, DbError> {
     let mut store = load_store_conn(conn, conversation_id)
         .await?
@@ -182,6 +187,7 @@ pub async fn upsert_pre_turn_checkpoint(
 
     store.entries.push(TurnCheckpointRecord {
         id: checkpoint_id.to_string(),
+        worktree_id: Some(worktree_id.to_string()),
         external_id: ext,
         user_index,
         pre_turn_tree_oid: pre_turn_tree_oid.to_string(),
@@ -476,7 +482,7 @@ mod tests {
             .expect("peek 1");
         assert_eq!(id0, "cp-1");
         let evicted = upsert_pre_turn_checkpoint(
-            &db.conn, conv_id, None, 0, &id0, "tree-0", "commit-0",
+            &db.conn, conv_id, None, 0, &id0, "tree-0", "commit-0", "wt-a",
         )
         .await
         .expect("upsert pending");
@@ -494,6 +500,7 @@ mod tests {
             .expect("present");
         assert_eq!(store.entries.len(), 1);
         assert_eq!(store.entries[0].external_id, "sess-root");
+        assert_eq!(store.entries[0].worktree_id.as_deref(), Some("wt-a"));
         assert_eq!(store.entries[0].pre_turn_tree_oid, "tree-0");
 
         // Cap enforcement beyond MAX_CHECKPOINTS_PER_CONVERSATION.
@@ -510,6 +517,7 @@ mod tests {
                 &cid,
                 &format!("tree-{u}"),
                 &format!("commit-{u}"),
+                "wt-a",
             )
             .await
             .expect("upsert");
@@ -555,6 +563,7 @@ mod tests {
             entries: vec![
                 TurnCheckpointRecord {
                     id: "cp-1".into(),
+                    worktree_id: None,
                     external_id: "sess-1".into(),
                     user_index: 0,
                     pre_turn_tree_oid: "tree-s1-u0".into(),
@@ -565,6 +574,7 @@ mod tests {
                 },
                 TurnCheckpointRecord {
                     id: "cp-2".into(),
+                    worktree_id: None,
                     external_id: "sess-1".into(),
                     user_index: 1,
                     pre_turn_tree_oid: "tree-s1-u1".into(),
@@ -575,6 +585,7 @@ mod tests {
                 },
                 TurnCheckpointRecord {
                     id: "cp-3".into(),
+                    worktree_id: None,
                     external_id: "sess-1".into(),
                     user_index: 2,
                     pre_turn_tree_oid: "tree-s1-u2".into(),
@@ -585,6 +596,7 @@ mod tests {
                 },
                 TurnCheckpointRecord {
                     id: "cp-4".into(),
+                    worktree_id: None,
                     external_id: "sess-2".into(),
                     user_index: 2,
                     pre_turn_tree_oid: "tree-s2-u2".into(),

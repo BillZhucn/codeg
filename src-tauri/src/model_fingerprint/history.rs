@@ -135,17 +135,8 @@ pub(crate) fn sanitize_base_url_display(raw: &str) -> Option<String> {
             return Some(truncate_str(parsed.as_str(), MAX_STRING_CHARS));
         }
     }
-    // Non-URL fallback: cut at query/fragment delimiters.
-    let without_query = trimmed
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("")
-        .trim();
-    if without_query.is_empty() {
-        None
-    } else {
-        Some(truncate_str(without_query, MAX_STRING_CHARS))
-    }
+    // A malformed URL may still contain credentials. Never store its raw text.
+    None
 }
 
 fn sanitize_entry(mut entry: HistoryEntry) -> HistoryEntry {
@@ -181,11 +172,20 @@ fn sanitize_entry(mut entry: HistoryEntry) -> HistoryEntry {
     entry
 }
 
-fn read_history_sync(path: &Path) -> Vec<HistoryEntry> {
-    let Ok(bytes) = fs::read(path) else {
-        return Vec::new();
+fn read_history_sync(path: &Path) -> Result<Vec<HistoryEntry>, AppCommandError> {
+    // Only an absent file is an empty history. A read or format error must
+    // abort the read-modify-write so we preserve the user's original file.
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(AppCommandError::io_error(format!(
+                "Failed to read history: {e}"
+            )));
+        }
     };
-    serde_json::from_slice::<Vec<HistoryEntry>>(&bytes).unwrap_or_default()
+    serde_json::from_slice(&bytes)
+        .map_err(|e| AppCommandError::io_error(format!("Failed to decode history: {e}")))
 }
 
 fn write_history_sync(path: &Path, entries: &[HistoryEntry]) -> Result<(), String> {
@@ -206,43 +206,50 @@ fn write_history_sync(path: &Path, entries: &[HistoryEntry]) -> Result<(), Strin
     Ok(())
 }
 
-pub async fn list_history(data_dir: &Path) -> Result<Vec<HistoryEntry>, AppCommandError> {
-    let _guard = HISTORY_LOCK.lock().await;
+async fn with_history_file(
+    data_dir: &Path,
+    operation: impl FnOnce(&Path) -> Result<Vec<HistoryEntry>, AppCommandError> + Send + 'static,
+) -> Result<Vec<HistoryEntry>, AppCommandError> {
+    let guard = HISTORY_LOCK.lock().await;
     let path = history_path(data_dir);
-    tokio::task::spawn_blocking(move || read_history_sync(&path))
-        .await
-        .map_err(|e| AppCommandError::io_error(format!("Failed to read history: {e}")))
+    tokio::task::spawn_blocking(move || {
+        // The blocking operation can outlive a cancelled request.
+        let _guard = guard;
+        operation(&path)
+    })
+    .await
+    .map_err(|e| AppCommandError::io_error(format!("History operation failed: {e}")))?
+}
+
+pub async fn list_history(data_dir: &Path) -> Result<Vec<HistoryEntry>, AppCommandError> {
+    with_history_file(data_dir, read_history_sync).await
 }
 
 pub async fn save_history_entry(
     data_dir: &Path,
     entry: HistoryEntry,
 ) -> Result<Vec<HistoryEntry>, AppCommandError> {
-    let _guard = HISTORY_LOCK.lock().await;
-    let path = history_path(data_dir);
     let clean = sanitize_entry(entry);
-    tokio::task::spawn_blocking(move || {
-        let mut entries = read_history_sync(&path);
+    with_history_file(data_dir, move |path| {
+        let mut entries = read_history_sync(path)?;
         entries.retain(|existing| existing.id != clean.id);
         entries.insert(0, clean);
         entries.truncate(MAX_HISTORY_ENTRIES);
-        write_history_sync(&path, &entries).map_err(AppCommandError::io_error)?;
+        write_history_sync(path, &entries).map_err(AppCommandError::io_error)?;
         Ok(entries)
     })
     .await
-    .map_err(|e| AppCommandError::io_error(format!("Failed to save history: {e}")))?
 }
 
 pub async fn delete_history(
     data_dir: &Path,
     id: Option<String>,
 ) -> Result<Vec<HistoryEntry>, AppCommandError> {
-    let _guard = HISTORY_LOCK.lock().await;
-    let path = history_path(data_dir);
-    tokio::task::spawn_blocking(move || {
-        let mut entries = match id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    with_history_file(data_dir, move |path| {
+        let mut entries = match id.as_deref().map(str::trim) {
+            Some("") => return Err(AppCommandError::invalid_input("Missing history entry ID.")),
             Some(target_id) => {
-                let mut current = read_history_sync(&path);
+                let mut current = read_history_sync(path)?;
                 let before = current.len();
                 current.retain(|e| e.id != target_id);
                 if current.len() == before {
@@ -253,15 +260,22 @@ pub async fn delete_history(
             None => Vec::new(),
         };
         if entries.is_empty() {
-            let _ = fs::remove_file(&path);
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(AppCommandError::io_error(format!(
+                        "Failed to delete history: {e}"
+                    )));
+                }
+            }
         } else {
             entries.truncate(MAX_HISTORY_ENTRIES);
-            write_history_sync(&path, &entries).map_err(AppCommandError::io_error)?;
+            write_history_sync(path, &entries).map_err(AppCommandError::io_error)?;
         }
         Ok(entries)
     })
     .await
-    .map_err(|e| AppCommandError::io_error(format!("Failed to delete history: {e}")))?
 }
 
 #[cfg(test)]
@@ -276,12 +290,11 @@ mod tests {
             Some("https://api.example.com/v1")
         );
         assert_eq!(sanitize_base_url_display("   "), None);
+        assert_eq!(sanitize_base_url_display("user:secret@api.example.com"), None);
     }
 
-    #[tokio::test]
-    async fn saves_lists_deletes_and_clears_history() {
-        let dir = tempfile::tempdir().unwrap();
-        let entry = HistoryEntry {
+    fn test_entry() -> HistoryEntry {
+        HistoryEntry {
             id: "h1".into(),
             created_at: "2026-12-26T00:00:00Z".into(),
             source_kind: HistorySourceKind::ApiCustom,
@@ -300,7 +313,35 @@ mod tests {
                 fingerprinted_failed: 0,
             },
             items: Vec::new(),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn unreadable_or_corrupt_history_is_not_silently_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = history_path(dir.path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let corrupt = b"[{\"id\": \"h1\"";
+        fs::write(&path, corrupt).unwrap();
+        assert!(list_history(dir.path()).await.is_err());
+        assert!(save_history_entry(dir.path(), test_entry()).await.is_err());
+        assert!(delete_history(dir.path(), Some("h1".into())).await.is_err());
+        assert_eq!(fs::read(&path).unwrap().as_slice(), corrupt);
+        // Explicit clear can still remove a malformed history.
+        assert!(delete_history(dir.path(), None).await.unwrap().is_empty());
+        assert!(delete_history(dir.path(), None).await.unwrap().is_empty());
+
+        // A directory at the file path gives a portable read/unlink error.
+        fs::create_dir(&path).unwrap();
+        assert!(list_history(dir.path()).await.is_err());
+        assert!(delete_history(dir.path(), None).await.is_err());
+        assert!(path.is_dir());
+    }
+
+    #[tokio::test]
+    async fn saves_lists_deletes_and_clears_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = test_entry();
 
         let after_save = save_history_entry(dir.path(), entry).await.unwrap();
         assert_eq!(after_save.len(), 1);
@@ -309,6 +350,7 @@ mod tests {
             Some("https://relay.example.com/v1")
         );
 
+        assert!(delete_history(dir.path(), Some("  ".into())).await.is_err());
         let listed = list_history(dir.path()).await.unwrap();
         assert_eq!(listed.len(), 1);
 

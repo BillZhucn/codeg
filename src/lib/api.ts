@@ -501,6 +501,7 @@ export interface PromptRewindTarget {
   agentMessageId: string
   text: string
   restoreFiles?: boolean
+  previewToken?: string
 }
 
 /**

@@ -1,8 +1,9 @@
-import { useRef } from "react"
+import { useRef, useState } from "react"
 import { fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { NextIntlClientProvider } from "next-intl"
 import { describe, expect, it, vi } from "vitest"
 
+import { ComposerQuoteTiles } from "@/components/chat/composer/composer-quote-tiles"
 import enMessages from "@/i18n/messages/en.json"
 import {
   captureQuoteSelectionAnchor,
@@ -76,6 +77,48 @@ function Harness({
 }
 
 describe("TranscriptQuoteAnnotations", () => {
+  it("preserves a comment saved from a composer chip without a transcript anchor", () => {
+    const saved = vi.fn()
+    function UnanchoredQuote() {
+      const [active, setActive] = useState<string | null>(null)
+      const [comment, setComment] = useState("old note")
+      const quotes = [{ id: "q1", text: "recalled quote", comment }]
+      const save = (id: string, text: string) => {
+        saved(id, text)
+        setComment(text)
+      }
+      return (
+        <>
+          <Harness
+            quotes={quotes}
+            activeQuoteId={active}
+            onActiveQuoteChange={setActive}
+            onSaveComment={save}
+          />
+          <NextIntlClientProvider locale="en" messages={enMessages}>
+            <ComposerQuoteTiles
+              quotes={quotes}
+              activeQuoteId={active}
+              onActiveQuoteChange={setActive}
+              onSaveComment={save}
+              onRemove={vi.fn()}
+            />
+          </NextIntlClientProvider>
+        </>
+      )
+    }
+
+    render(<UnanchoredQuote />)
+    const chip = screen.getByTestId("composer-quote-chip-button")
+    fireEvent.click(chip)
+    const input = screen.getByTestId("selection-comment-input")
+    expect(input).toHaveValue("old note")
+    fireEvent.change(input, { target: { value: "new note" } })
+    fireEvent.keyDown(input, { key: "Enter" })
+    expect(saved).toHaveBeenCalledExactlyOnceWith("q1", "new note")
+    expect(chip.title).toContain("new note")
+  })
+
   it("paints inline highlights, numbered pins (1, 2), and saves or deletes via the floating comment popover", async () => {
     const origGetClientRects = Range.prototype.getClientRects
     const origGetBoundingClientRect = Range.prototype.getBoundingClientRect

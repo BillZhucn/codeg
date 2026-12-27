@@ -310,17 +310,10 @@ export function TranscriptQuoteAnnotations({
   }, [])
 
   useEffect(() => {
-    if (!activeQuoteId) {
-      pendingDraftRef.current = null
-      return
-    }
-    const current = quotesRef.current.find((item) => item.id === activeQuoteId)
-    pendingDraftRef.current = current
-      ? { id: current.id, text: current.comment ?? "" }
-      : null
-    return () => {
-      commitPendingIfDirty()
-    }
+    // The composer chip shares the active id when no pin is visible. Only
+    // onDraftChange can mark this editor dirty, otherwise closing the chip
+    // would write its previous comment back over the newly saved one.
+    if (activeQuoteId) return commitPendingIfDirty
   }, [activeQuoteId, commitPendingIfDirty])
 
   const measure = useCallback((): MeasuredAnnotation[] => {

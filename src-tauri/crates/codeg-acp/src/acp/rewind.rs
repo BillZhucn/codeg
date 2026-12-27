@@ -60,6 +60,9 @@ pub struct RewindTarget {
     /// Restore the exclusive worktree's pre-turn file checkpoint before resending.
     #[serde(default)]
     pub restore_files: bool,
+    /// Identifies the exact checkpoint and worktree contents shown before confirmation.
+    #[serde(default)]
+    pub preview_token: Option<String>,
 }
 
 /// A safety net only: the hold is released by the edited prompt itself a

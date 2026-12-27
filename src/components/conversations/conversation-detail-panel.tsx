@@ -48,6 +48,7 @@ import {
   type SelectionAskLiveSelectors,
 } from "@/components/message/selection-ask-composer"
 import { formatConversationTitle } from "@/lib/conversation-title"
+import type { WorktreeRestoreOptions } from "@/lib/worktree-checkpoints-api"
 import { useAskConversationDrawerStore } from "@/stores/ask-conversation-drawer-store"
 import { useConversationUncheckedStore } from "@/stores/conversation-unchecked-store"
 import { observeTiledGroupsViewport } from "@/lib/conversation-unchecked-attendance"
@@ -2719,7 +2720,7 @@ export const ConversationTabView = memo(function ConversationTabView({
     async (
       turnId: string,
       text: string,
-      options?: { restoreFiles?: boolean }
+      options?: WorktreeRestoreOptions
     ): Promise<boolean> => {
       const connectionId = conn.connectionId
       if (!connectionId || connStatusRef.current !== "connected") return false
@@ -2814,7 +2815,7 @@ export const ConversationTabView = memo(function ConversationTabView({
                 agentMessageId: target.agent_message_id ?? null,
                 userIndex: turnsOffset === 0 ? userIndex : null,
                 text: originalText,
-                ...(options?.restoreFiles ? { restoreFiles: true } : {}),
+                ...options,
               },
               onRewindRefused: (reason) => {
                 result.outcome = "refused"
@@ -2908,7 +2909,7 @@ export const ConversationTabView = memo(function ConversationTabView({
               rewind: {
                 agentMessageId,
                 text: originalText,
-                ...(options?.restoreFiles ? { restoreFiles: true } : {}),
+                ...options,
               },
               onRewindRefused: (reason) => {
                 result.outcome = "refused"

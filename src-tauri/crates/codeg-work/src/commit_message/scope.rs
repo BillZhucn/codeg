@@ -7,7 +7,10 @@
 
 use crate::app_error::AppCommandError;
 use crate::commands::folders::git_command_error;
-use crate::git_repo::{prepare_selective_commit_index, run_git_with_index, ScratchIndex};
+use crate::git_repo::{
+    prepare_selective_commit_index, run_git_with_index, verify_selective_commit_baseline,
+    ScratchIndex, SelectiveCommitIndex,
+};
 
 /// Most characters of patch text a prompt carries, across all files. The
 /// share left after the small files goes in equal parts to the large ones,
@@ -81,19 +84,26 @@ pub struct CommitScope {
 /// Read what committing `files` in the repository at `path` would record.
 pub async fn read(path: &str, files: &[String]) -> Result<CommitScope, AppCommandError> {
     let prepared = prepare_selective_commit_index(path, files).await?;
+    read_prepared(&prepared).await
+}
+
+async fn read_prepared(prepared: &SelectiveCommitIndex) -> Result<CommitScope, AppCommandError> {
     let index = prepared.scratch.path.as_path();
     let repo_root = prepared.repo_root.as_str();
 
+    // All three reads need the same base as the scratch index. Implicit HEAD
+    // could send another process's changes as a reverse patch to the agent.
+    let base = prepared.diff_base_oid.as_str();
     let name_status = git(
         repo_root,
         index,
-        &["diff", "--cached", "--find-renames", "--name-status", "-z"],
+        &["diff", "--cached", "--find-renames", "--name-status", "-z", base, "--"],
     )
     .await?;
     let numstat = git(
         repo_root,
         index,
-        &["diff", "--cached", "--find-renames", "--numstat", "-z"],
+        &["diff", "--cached", "--find-renames", "--numstat", "-z", base, "--"],
     )
     .await?;
     let mut files = parse_name_status(&name_status);
@@ -115,6 +125,7 @@ pub async fn read(path: &str, files: &[String]) -> Result<CommitScope, AppComman
             "--no-ext-diff",
             "--src-prefix=a/",
             "--dst-prefix=b/",
+            base,
             "--",
             ":/",
         ]
@@ -133,11 +144,21 @@ pub async fn read(path: &str, files: &[String]) -> Result<CommitScope, AppComman
         String::new()
     };
 
+    let branch = prepared
+        .head_symref
+        .as_deref()
+        .and_then(|name| name.strip_prefix("refs/heads/"))
+        .map(str::to_owned);
+    let recent_subjects = match &prepared.head_oid {
+        Some(oid) => subjects_of(repo_root, oid).await,
+        None => Vec::new(),
+    };
+    verify_selective_commit_baseline(prepared).await?;
     Ok(CommitScope {
         files,
         patch,
-        branch: branch(path).await,
-        recent_subjects: recent_subjects(path).await,
+        branch,
+        recent_subjects,
     })
 }
 
@@ -306,14 +327,7 @@ async fn branch(path: &str) -> Option<String> {
     (out.status.success() && !name.is_empty()).then_some(name)
 }
 
-/// Subjects of the latest non-merge commits. Empty for a repository without
-/// history (or on any error), where the prompt falls back to its own
-/// convention.
-async fn recent_subjects(path: &str) -> Vec<String> {
-    subjects_of(path, "HEAD").await
-}
-
-/// [`recent_subjects`] of `rev` rather than HEAD.
+/// Subjects of the latest non-merge commits at a given revision. Empty on error.
 async fn subjects_of(path: &str, rev: &str) -> Vec<String> {
     let count = format!("-n{RECENT_SUBJECTS}");
     let Ok(out) = crate::process::tokio_command("git")
@@ -529,6 +543,33 @@ mod tests {
             git_run(dir, &["config", "core.autocrlf", "false"]);
         }
         String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[tokio::test]
+    async fn commit_message_rejects_a_stale_prepared_index_even_on_an_unborn_branch() {
+        for unborn in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path();
+            let path = root.to_str().unwrap();
+            git_run(root, &["init", "-q", "-b", "main"]);
+            if !unborn {
+                git_run(root, &["commit", "--allow-empty", "-qm", "base"]);
+            }
+            std::fs::write(root.join("chosen.txt"), "chosen\n").unwrap();
+            let prepared = prepare_selective_commit_index(path, &["chosen.txt".to_string()])
+                .await
+                .unwrap();
+            let scope = read_prepared(&prepared).await.unwrap();
+            assert_eq!(scope.branch.as_deref(), Some("main"));
+            assert!(scope.patch.contains("+chosen"));
+            assert_eq!(scope.recent_subjects.is_empty(), unborn);
+
+            std::fs::write(root.join("other.txt"), "not for the agent\n").unwrap();
+            git_run(root, &["add", "other.txt"]);
+            git_run(root, &["commit", "-qm", "concurrent"]);
+            let err = read_prepared(&prepared).await.unwrap_err();
+            assert!(err.detail.as_deref().unwrap_or("").contains("HEAD changed"));
+        }
     }
 
     /// The scope is strictly what `git_commit_core` commits: ONLY the chosen

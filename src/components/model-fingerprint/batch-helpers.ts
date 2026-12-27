@@ -241,6 +241,38 @@ export function makeBatchRow(
   }
 }
 
+export function selectedRetryStage(
+  row: BatchModelRow
+): "probe" | "fingerprint" | null {
+  if (!row.selected) return null
+  if (row.probeState === "failed") return "probe"
+  if (
+    row.fingerprintState === "failed" ||
+    row.fingerprintState === "unscorable" ||
+    row.fingerprintState === "not_model"
+  ) {
+    return "fingerprint"
+  }
+  return null
+}
+
+// Freeze both stages before the first request. A recovered probe never
+// authorizes a new three-sample fingerprint test during the same retry.
+export function batchStageTargets(
+  rows: readonly BatchModelRow[],
+  retry: boolean
+) {
+  const probeIds: string[] = []
+  const fingerprintRetries: string[] = []
+  for (const row of rows) {
+    if (!row.selected) continue
+    const stage = retry ? selectedRetryStage(row) : "probe"
+    if (stage === "probe") probeIds.push(row.id)
+    if (stage === "fingerprint") fingerprintRetries.push(row.id)
+  }
+  return { probeIds, fingerprintRetries }
+}
+
 export function parseManualModelIds(raw: string): string[] {
   const seen = new Set<string>()
   const out: string[] = []
@@ -401,7 +433,6 @@ export function buildHistoryEntry(params: {
   agentType?: string | null
   api?: FingerprintApi | null
   baseUrl?: string | null
-  ephemeralSessionsCleaned: boolean
   items: FingerprintHistoryItem[]
 }): FingerprintHistoryEntry {
   return {
@@ -414,7 +445,9 @@ export function buildHistoryEntry(params: {
     agentType: params.agentType ?? null,
     api: params.api ?? null,
     baseUrlDisplay: sanitizeUrlDisplay(params.baseUrl),
-    ephemeralSessionsCleaned: params.ephemeralSessionsCleaned,
+    // The legacy wire field requires a boolean. The client has no proof an
+    // external agent removed its own session records.
+    ephemeralSessionsCleaned: false,
     summary: computeHistorySummary(params.items),
     items: params.items,
   }

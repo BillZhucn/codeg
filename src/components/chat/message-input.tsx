@@ -1422,6 +1422,9 @@ export function MessageInput({
   }
   const handleRemoveQuote = useCallback(
     (id: string) => {
+      // Transcript pins can change the draft even when the composer is locked
+      // while waiting for dictation. Keep the changed draft for a fresh send.
+      dropSend()
       setFirstSend((prev) => (prev ? null : prev))
       if (historyIndexRef.current !== null) {
         historyIndexRef.current = null
@@ -1431,10 +1434,11 @@ export function MessageInput({
       writeDraftNow()
       editorRef.current?.focusProgrammatic("end")
     },
-    [updateQuotedItems, writeDraftNow]
+    [dropSend, updateQuotedItems, writeDraftNow]
   )
   const handleSaveQuoteComment = useCallback(
     (id: string, rawComment: string, opts?: { focusComposer?: boolean }) => {
+      dropSend()
       setFirstSend((prev) => (prev ? null : prev))
       if (historyIndexRef.current !== null) {
         historyIndexRef.current = null
@@ -1458,7 +1462,7 @@ export function MessageInput({
         editorRef.current?.focusProgrammatic("end")
       }
     },
-    [updateQuotedItems, writeDraftNow]
+    [dropSend, updateQuotedItems, writeDraftNow]
   )
   const handleAddQuoteDirect = useCallback(
     (item: ComposerQuoteItem, opts?: { focusComposer?: boolean }) => {

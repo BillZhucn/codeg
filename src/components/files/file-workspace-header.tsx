@@ -139,8 +139,11 @@ export function FileWorkspaceHeader() {
   const canLaunchHostApps =
     Boolean(activeAbsPath) && !mobileUi && !remoteDesktop
 
-  const { apps: detectedApps, preferredAppId } =
-    useExternalOpenApps(canLaunchHostApps)
+  const {
+    apps: detectedApps,
+    preferredAppId,
+    retryIfNeeded,
+  } = useExternalOpenApps(canLaunchHostApps)
 
   const detectedEditors = useMemo(
     () => detectedApps.filter((app) => app.kind === "editor"),
@@ -606,7 +609,11 @@ export function FileWorkspaceHeader() {
           </button>
         )}
         {hasMenu && (
-          <DropdownMenu>
+          <DropdownMenu
+            onOpenChange={(open) => {
+              if (open) retryIfNeeded()
+            }}
+          >
             <DropdownMenuTrigger asChild>
               <button
                 type="button"
