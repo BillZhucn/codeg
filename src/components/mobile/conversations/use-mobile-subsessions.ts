@@ -2,7 +2,13 @@
 
 import { useCallback, useEffect, useRef, useState } from "react"
 
-import { mergeChildrenById } from "@/components/conversations/sidebar-conversation-grouping"
+import {
+  mergeChildBatch,
+  reserveChildRows,
+  updateParentIds,
+  updateFailedParents,
+  type ChildLoadResult,
+} from "@/components/conversations/child-load-state"
 import { useSubsessionSync } from "@/hooks/use-subsession-sync"
 import { listChildConversations } from "@/lib/api"
 import {
@@ -25,13 +31,6 @@ import {
 } from "../rows/conversation-row"
 
 const STORAGE_KEY = "codeg:mobile-conversations-expanded"
-
-type PendingCompletion = {
-  id: number
-  seqAtRequest: number
-  fetched?: DbConversationSummary[]
-  failed?: true
-}
 
 function loadExpandedIds(): Set<number> {
   try {
@@ -103,7 +102,7 @@ export function useMobileSubsessions({
   const schedulerRef = useRef<SidebarChildLoadScheduler | null>(null)
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const mountedRef = useRef(true)
-  const pendingCompletionsRef = useRef<PendingCompletion[]>([])
+  const pendingCompletionsRef = useRef<ChildLoadResult[]>([])
   const flushScheduledRef = useRef(false)
   const eligibleIdsRef = useRef<Set<number>>(new Set())
   const startBatchRef = useRef<(ids: number[]) => void>(() => {})
@@ -207,62 +206,13 @@ export function useMobileSubsessions({
       })
     }
 
-    setChildrenByParent((prev) => {
-      let next: Map<number, DbConversationSummary[]> | null = null
-      for (const item of batch) {
-        if (item.failed || !item.fetched) {
-          const cur = (next ?? prev).get(item.id)
-          if (cur && cur.length > 0) continue
-          if ((next ?? prev).has(item.id)) {
-            next = next ?? new Map(prev)
-            next.delete(item.id)
-          }
-          continue
-        }
-        const liveFetched = filterLiveFetched(
-          item.id,
-          item.seqAtRequest,
-          item.fetched
-        )
-        const buffered = (next ?? prev).get(item.id)
-        const merged =
-          buffered && buffered.length > 0
-            ? mergeChildrenById(liveFetched, buffered)
-            : liveFetched
-        next = next ?? new Map(prev)
-        next.set(item.id, merged)
-      }
-      return next ?? prev
-    })
-
-    setLoadingParentIds((prev) => {
-      let next: Set<number> | null = null
-      for (const item of batch) {
-        if ((next ?? prev).has(item.id)) {
-          next = next ?? new Set(prev)
-          next.delete(item.id)
-        }
-      }
-      return next ?? prev
-    })
-
     const scheduler = getScheduler()
-    setFailedParentIds((prev) => {
-      let next: Set<number> | null = null
-      for (const item of batch) {
-        const exhausted =
-          Boolean(item.failed) && scheduler.isAutoRetryExhausted(item.id)
-        const has = (next ?? prev).has(item.id)
-        if (exhausted && !has) {
-          next = next ?? new Set(prev)
-          next.add(item.id)
-        } else if (!exhausted && has) {
-          next = next ?? new Set(prev)
-          next.delete(item.id)
-        }
-      }
-      return next ?? prev
-    })
+    const completedIds = batch.map((item) => item.id)
+    setChildrenByParent((prev) =>
+      mergeChildBatch(prev, batch, filterLiveFetched)
+    )
+    setLoadingParentIds((prev) => updateParentIds(prev, completedIds, "delete"))
+    setFailedParentIds((prev) => updateFailedParents(prev, batch, scheduler))
 
     const nextWave = scheduler.dequeueNextBatch({
       canAutoLoad: getWebConnectionSnapshot() === "connected",
@@ -274,36 +224,9 @@ export function useMobileSubsessions({
   const startBatch = useCallback(
     (ids: number[]) => {
       if (ids.length === 0 || !mountedRef.current) return
-      // Insert placeholder entries before fetching so concurrent live child
-      // upserts buffer instead of being dropped.
-      setChildrenByParent((prev) => {
-        let next: Map<number, DbConversationSummary[]> | null = null
-        for (const id of ids) {
-          if ((next ?? prev).has(id)) continue
-          next = next ?? new Map(prev)
-          next.set(id, [])
-        }
-        return next ?? prev
-      })
-      setLoadingParentIds((prev) => {
-        let next: Set<number> | null = null
-        for (const id of ids) {
-          if ((next ?? prev).has(id)) continue
-          next = next ?? new Set(prev)
-          next.add(id)
-        }
-        return next ?? prev
-      })
-      setFailedParentIds((prev) => {
-        if (prev.size === 0) return prev
-        let next: Set<number> | null = null
-        for (const id of ids) {
-          if (!(next ?? prev).has(id)) continue
-          next = next ?? new Set(prev)
-          next.delete(id)
-        }
-        return next ?? prev
-      })
+      setChildrenByParent((prev) => reserveChildRows(prev, ids))
+      setLoadingParentIds((prev) => updateParentIds(prev, ids, "add"))
+      setFailedParentIds((prev) => updateParentIds(prev, ids, "delete"))
 
       const scheduleFlush = () => {
         if (!flushScheduledRef.current) {

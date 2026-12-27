@@ -296,21 +296,16 @@ export function UsageLimitsTrendsSection({
     return { reports: filtered }
   }, [historyState, reportMap, reportTokens])
 
-  const selectableReports = useMemo(
-    () => (reports.length > 0 ? reports : []),
-    [reports]
-  )
-
   const activeId = useMemo(() => {
     if (selectedId && reportMap.has(selectedId)) return selectedId
-    const withFiveHour = selectableReports.find((r) => {
+    const withFiveHour = reports.find((r) => {
       const h = history?.reports.find((item) => item.report_id === r.id)
       return h?.points.some((p) =>
         p.windows.some((w) => w.id === "five_hour" || w.duration_mins === 300)
       )
     })
-    return withFiveHour?.id ?? selectableReports[0]?.id ?? null
-  }, [selectedId, reportMap, selectableReports, history])
+    return withFiveHour?.id ?? reports[0]?.id ?? null
+  }, [selectedId, reportMap, reports, history])
 
   const activeReport = activeId ? (reportMap.get(activeId) ?? null) : null
   const liveWindows: UsageWindow[] = useMemo(() => {
@@ -334,10 +329,12 @@ export function UsageLimitsTrendsSection({
   const quotaModels = useMemo(() => {
     if (baseQuotaModel.scopes.length > 1) {
       return baseQuotaModel.scopes.map((scope) =>
-        buildQuotaTrendModel(activeHistory, range, now, readout, {
-          liveWindows,
-          scopeFilter: scope,
-        })
+        scope === baseQuotaModel.activeScope
+          ? baseQuotaModel
+          : buildQuotaTrendModel(activeHistory, range, now, readout, {
+              liveWindows,
+              scopeFilter: scope,
+            })
       )
     }
     return [baseQuotaModel]
@@ -354,7 +351,7 @@ export function UsageLimitsTrendsSection({
   const showQuotaCards = loading || hasQuotaData || !hasCreditsData
   const showCreditsCard = hasCreditsData
 
-  if (selectableReports.length === 0) {
+  if (reports.length === 0) {
     return null
   }
 
@@ -381,13 +378,13 @@ export function UsageLimitsTrendsSection({
         </div>
       </div>
 
-      {selectableReports.length > 1 ? (
+      {reports.length > 1 ? (
         <div
           className="flex flex-wrap items-center gap-1.5"
           role="tablist"
           aria-label={t("trends.accountSelectorLabel")}
         >
-          {selectableReports.map((report) => {
+          {reports.map((report) => {
             const iconAgent = reportIconAgent(report)
             const selected = report.id === activeId
             const title = reportTitle(report)

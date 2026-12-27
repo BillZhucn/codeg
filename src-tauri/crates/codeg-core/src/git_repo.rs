@@ -182,7 +182,10 @@ fn next_scratch_index_path(git_dir: &Path) -> PathBuf {
     git_dir.join(format!("codeg-diff-index-{}-{seq}", std::process::id()))
 }
 
-async fn run_git_raw(path: &str, args: &[&str]) -> Result<std::process::Output, AppCommandError> {
+pub(crate) async fn run_git_raw(
+    path: &str,
+    args: &[&str],
+) -> Result<std::process::Output, AppCommandError> {
     crate::process::tokio_command("git")
         .args(args)
         .current_dir(path)
@@ -191,7 +194,7 @@ async fn run_git_raw(path: &str, args: &[&str]) -> Result<std::process::Output, 
         .map_err(AppCommandError::io)
 }
 
-async fn run_git_with_stdin(
+pub(crate) async fn run_git_with_stdin(
     path: &str,
     index: Option<&Path>,
     args: &[&str],

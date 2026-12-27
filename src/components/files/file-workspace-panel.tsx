@@ -77,11 +77,8 @@ import { useZoomLevel, useEditorFont } from "@/hooks/use-appearance"
 import { useImeSafeEditorValue } from "@/hooks/use-ime-safe-editor-value"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { useOverlayHostHidden } from "@/components/ui/overlay-host-hidden"
+import { computeGitFileChanges } from "./git-file-diff"
 import {
-  computeGitDiffStats,
-  computeLcsMatches,
-  normalizeLineEndings,
-  splitDiffLines,
   toggleInPlaceDiffActive,
   useInPlaceDiffActive,
   usePublishFilePanelControls,
@@ -520,33 +517,6 @@ const MonacoEditor = dynamic(async () => import("@monaco-editor/react"), {
   ssr: false,
 })
 
-interface GitGutterLineMarkers {
-  added: number[]
-  modified: number[]
-  deleted: number[]
-}
-
-const EMPTY_GIT_GUTTER_LINE_MARKERS: GitGutterLineMarkers = {
-  added: [],
-  modified: [],
-  deleted: [],
-}
-
-function toSortedUniqueLineNumbers(lineNumbers: number[]): number[] {
-  if (lineNumbers.length <= 1) return lineNumbers
-  return [...new Set(lineNumbers)].sort((a, b) => a - b)
-}
-
-function appendLineRange(
-  target: number[],
-  startIndexInclusive: number,
-  endIndexExclusive: number
-) {
-  for (let index = startIndexInclusive; index < endIndexExclusive; index += 1) {
-    target.push(index + 1)
-  }
-}
-
 function FloatingCopyContentButton({
   content,
   label,
@@ -595,83 +565,6 @@ function FloatingCopyContentButton({
       )}
     </button>
   )
-}
-
-function computeGitGutterLineMarkers(
-  baseContent: string,
-  currentContent: string
-): GitGutterLineMarkers {
-  const MAX_TOTAL_LINES = 20_000
-  if (baseContent === currentContent) {
-    return EMPTY_GIT_GUTTER_LINE_MARKERS
-  }
-
-  const baseLines = splitDiffLines(baseContent)
-  const currentLines = splitDiffLines(currentContent)
-  if (baseLines.length + currentLines.length > MAX_TOTAL_LINES) {
-    return EMPTY_GIT_GUTTER_LINE_MARKERS
-  }
-
-  if (
-    normalizeLineEndings(baseContent) === normalizeLineEndings(currentContent)
-  ) {
-    return EMPTY_GIT_GUTTER_LINE_MARKERS
-  }
-  if (baseLines.length === 0) {
-    return {
-      added: currentLines.map((_, index) => index + 1),
-      modified: [],
-      deleted: [],
-    }
-  }
-  if (currentLines.length === 0) {
-    return {
-      added: [],
-      modified: [],
-      deleted: [1],
-    }
-  }
-
-  const matches = computeLcsMatches(baseLines, currentLines)
-  if (matches === null) {
-    return EMPTY_GIT_GUTTER_LINE_MARKERS
-  }
-  const added: number[] = []
-  const modified: number[] = []
-  const deleted: number[] = []
-
-  let previousBase = -1
-  let previousCurrent = -1
-  const sentinels = [
-    ...matches,
-    { baseIndex: baseLines.length, currentIndex: currentLines.length },
-  ]
-
-  for (const match of sentinels) {
-    const baseGap = match.baseIndex - previousBase - 1
-    const currentGap = match.currentIndex - previousCurrent - 1
-
-    if (baseGap === 0 && currentGap > 0) {
-      appendLineRange(added, previousCurrent + 1, match.currentIndex)
-    } else if (baseGap > 0 && currentGap === 0) {
-      const anchorLine = Math.max(
-        1,
-        Math.min(currentLines.length, match.currentIndex + 1)
-      )
-      deleted.push(anchorLine)
-    } else if (baseGap > 0 && currentGap > 0) {
-      appendLineRange(modified, previousCurrent + 1, match.currentIndex)
-    }
-
-    previousBase = match.baseIndex
-    previousCurrent = match.currentIndex
-  }
-
-  return {
-    added: toSortedUniqueLineNumbers(added),
-    modified: toSortedUniqueLineNumbers(modified),
-    deleted: toSortedUniqueLineNumbers(deleted),
-  }
 }
 
 function DiffFileList({
@@ -1254,24 +1147,14 @@ function FileWorkspacePanelBody({
   const gitBaseContent = hasGitBaseSnapshot
     ? (activeFileTab?.gitBaseContent ?? "")
     : ""
-  const gitGutterLineMarkers = useMemo(() => {
-    if (!hasGitBaseSnapshot) return EMPTY_GIT_GUTTER_LINE_MARKERS
-    return computeGitGutterLineMarkers(gitBaseContent, renderedContent)
-  }, [gitBaseContent, hasGitBaseSnapshot, renderedContent])
-
-  const hasUncommittedChanges = useMemo(() => {
-    if (!hasGitBaseSnapshot) return false
-    if (gitBaseContent === renderedContent) return false
-    return (
-      normalizeLineEndings(gitBaseContent) !==
-      normalizeLineEndings(renderedContent)
-    )
-  }, [gitBaseContent, hasGitBaseSnapshot, renderedContent])
-
-  const gitDiffStats = useMemo(() => {
-    if (!hasUncommittedChanges) return null
-    return computeGitDiffStats(gitBaseContent, renderedContent)
-  }, [gitBaseContent, hasUncommittedChanges, renderedContent])
+  const { gitGutterLineMarkers, hasUncommittedChanges, gitDiffStats } = useMemo(
+    () =>
+      computeGitFileChanges(
+        hasGitBaseSnapshot ? gitBaseContent : undefined,
+        renderedContent
+      ),
+    [gitBaseContent, hasGitBaseSnapshot, renderedContent]
+  )
 
   const isTextFileTab =
     Boolean(isFileTab && activeFileTab) &&

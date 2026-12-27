@@ -28,6 +28,7 @@ pub mod pi;
 pub mod qoder;
 mod sqlite_ro;
 mod summary_cache;
+mod tool_turns;
 mod trae_usage;
 
 use std::collections::{HashMap, HashSet};

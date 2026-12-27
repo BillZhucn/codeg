@@ -7,11 +7,12 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
+use super::tool_turns::group_into_turns;
 use crate::acp::js_text::is_js_whitespace;
 use crate::acp::types::PromptInputBlock;
 use crate::models::{
     AgentExecutionStats, AgentToolCall, AgentType, ContentBlock, ConversationDetail,
-    ConversationSummary, MessageRole, MessageTurn, TurnRole, TurnUsage, UnifiedMessage,
+    ConversationSummary, MessageRole, MessageTurn, TurnUsage, UnifiedMessage,
 };
 use crate::parsers::{
     add_usage_to_turn_current_at, backfill_turn_durations, compute_session_stats,
@@ -1617,97 +1618,10 @@ fn read_subdirs(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Group the flat, chronologically-ordered `UnifiedMessage`s into `MessageTurn`s:
-/// User/System messages each become their own turn; an Assistant message starts a
-/// turn that absorbs the immediately-following Tool messages (its tool results),
-/// stopping at the next Assistant message to keep turns small for virtualization.
-/// (Private copy mirroring the other directory-layout parsers.)
-fn group_into_turns(messages: Vec<UnifiedMessage>) -> Vec<MessageTurn> {
-    let mut turns = Vec::new();
-    let mut i = 0;
-
-    while i < messages.len() {
-        let msg = &messages[i];
-
-        if matches!(msg.role, MessageRole::User) {
-            turns.push(MessageTurn {
-                send_id: None,
-                extension_appended: Vec::new(),
-                id: format!("turn-{}", turns.len()),
-                role: TurnRole::User,
-                blocks: msg.content.clone(),
-                timestamp: msg.timestamp,
-                usage: None,
-                duration_ms: None,
-                model: None,
-                completed_at: msg.completed_at,
-            agent_message_id: None,
-            });
-            i += 1;
-        } else if matches!(msg.role, MessageRole::System) {
-            turns.push(MessageTurn {
-                send_id: None,
-                extension_appended: Vec::new(),
-                id: format!("turn-{}", turns.len()),
-                role: TurnRole::System,
-                blocks: msg.content.clone(),
-                timestamp: msg.timestamp,
-                usage: None,
-                duration_ms: None,
-                model: None,
-                completed_at: msg.completed_at,
-            agent_message_id: None,
-            });
-            i += 1;
-        } else {
-            // Assistant or Tool — start a group and absorb following Tool messages.
-            let mut blocks: Vec<ContentBlock> = msg.content.clone();
-            let mut usage = msg.usage.clone();
-            let mut duration_ms = msg.duration_ms;
-            let mut turn_model = msg.model.clone();
-            let timestamp = msg.timestamp;
-            let mut completed_at = msg.completed_at;
-            i += 1;
-
-            while i < messages.len() && matches!(messages[i].role, MessageRole::Tool) {
-                blocks.extend(messages[i].content.clone());
-                if usage.is_none() {
-                    usage = messages[i].usage.clone();
-                }
-                if duration_ms.is_none() {
-                    duration_ms = messages[i].duration_ms;
-                }
-                if turn_model.is_none() {
-                    turn_model = messages[i].model.clone();
-                }
-                if messages[i].completed_at.is_some() {
-                    completed_at = messages[i].completed_at;
-                }
-                i += 1;
-            }
-
-            turns.push(MessageTurn {
-                send_id: None,
-                extension_appended: Vec::new(),
-                id: format!("turn-{}", turns.len()),
-                role: TurnRole::Assistant,
-                blocks,
-                timestamp,
-                usage,
-                duration_ms,
-                model: turn_model,
-                completed_at,
-            agent_message_id: None,
-            });
-        }
-    }
-
-    turns
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::TurnRole;
     use serde_json::json;
     use std::io::Write;
 

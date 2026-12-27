@@ -53,6 +53,7 @@ import {
   CodexScheduledResetCallout,
   pendingScheduledResetOf,
 } from "./codex-reset-tracker"
+import { formatResetText } from "./reset-text"
 import { UsageReportRefreshButton } from "./usage-refresh"
 
 const SOURCE_AGENT: Partial<Record<UsageSource, AgentType>> = {
@@ -224,21 +225,6 @@ export function useWindowLabel() {
   }
 }
 
-export function useResetText() {
-  const t = useTranslations("UsageLimits")
-  const locale = useLocale()
-  return (resetsAt: string | null, now: number) => {
-    if (!resetsAt) return null
-    const phrase = resetPhrase(resetsAt, now, locale)
-    if (!phrase) return null
-    if (phrase.kind === "at") return t("resetAt", { time: phrase.text })
-    if (phrase.hours === 0 && phrase.minutes === 0) return t("resetSoon")
-    return phrase.hours > 0
-      ? t("resetInHours", { hours: phrase.hours, minutes: phrase.minutes })
-      : t("resetInMinutes", { minutes: phrase.minutes })
-  }
-}
-
 export function usePaceMarkerTitle() {
   const t = useTranslations("UsageLimits")
   const locale = useLocale()
@@ -309,11 +295,14 @@ export function WindowBar({
   const locale = useLocale()
   const label = useWindowLabel()
   const periodBadge = useWindowPeriodBadge()(window)
-  const resetText = useResetText()
   const paceMarkerTitle = usePaceMarkerTitle()
   const tone = usageTone(window.used_percent)
   const pct = shownPercent(window.used_percent, readout)
-  const trailing = meta ?? resetText(window.resets_at, now)
+  const trailing =
+    meta ??
+    (window.resets_at
+      ? formatResetText(resetPhrase(window.resets_at, now, locale), t)
+      : null)
   const pacing =
     showPacing || showPaceMarker ? computeWindowPacing(window, now) : null
   const markerPct =

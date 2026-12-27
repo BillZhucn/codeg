@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use regex::Regex;
 use walkdir::WalkDir;
 
+use super::merge_context_window_stats;
 use crate::acp::agent_mentions::{contains_only_internal_frames, strip_internal_frames};
 use crate::acp::js_text::is_js_whitespace;
 use crate::models::*;
@@ -2183,7 +2184,7 @@ impl CodexParser {
         }
         session_stats =
             merge_codex_total_usage_stats(session_stats, latest_total_usage, latest_total_tokens);
-        session_stats = merge_codex_context_window_stats(
+        session_stats = merge_context_window_stats(
             session_stats,
             phase_b.stats.context_window_used_tokens,
             phase_b.stats.context_window_max_tokens,
@@ -9105,7 +9106,7 @@ impl CodexParser {
         }
         session_stats =
             merge_codex_total_usage_stats(session_stats, latest_total_usage, latest_total_tokens);
-        session_stats = merge_codex_context_window_stats(
+        session_stats = merge_context_window_stats(
             session_stats,
             context_window_used_tokens,
             context_window_max_tokens,
@@ -9566,38 +9567,6 @@ fn extract_context_window_used_tokens_from_token_count_info(
     // Fallback: some payloads may only have cumulative totals.
     info.get("total_token_usage")
         .and_then(extract_total_tokens_from_usage)
-}
-
-fn merge_codex_context_window_stats(
-    stats: Option<SessionStats>,
-    used_tokens: Option<u64>,
-    max_tokens: Option<u64>,
-) -> Option<SessionStats> {
-    if used_tokens.is_none() && max_tokens.is_none() {
-        return stats;
-    }
-
-    let usage_percent = match (used_tokens, max_tokens) {
-        (Some(used), Some(max)) if max > 0 => Some((used as f64 / max as f64) * 100.0),
-        _ => None,
-    };
-
-    match stats {
-        Some(mut s) => {
-            s.context_window_used_tokens = used_tokens;
-            s.context_window_max_tokens = max_tokens;
-            s.context_window_usage_percent = usage_percent;
-            Some(s)
-        }
-        None => Some(SessionStats {
-            total_usage: None,
-            total_tokens: None,
-            total_duration_ms: 0,
-            context_window_used_tokens: used_tokens,
-            context_window_max_tokens: max_tokens,
-            context_window_usage_percent: usage_percent,
-        }),
-    }
 }
 
 fn merge_codex_total_usage_stats(
@@ -12982,7 +12951,7 @@ mod tests {
     use super::MCP_RESULT_FALLBACK_CAP;
     use super::is_encrypted_envelope;
     use super::is_promotable_user_text;
-    use super::merge_codex_context_window_stats;
+    use super::merge_context_window_stats;
     use super::native_team_wait_input;
     use super::merge_codex_total_usage_stats;
     use super::parse_codex_subagent_stats;
@@ -14236,7 +14205,7 @@ mod tests {
 
     #[test]
     fn merges_context_window_stats_without_turn_usage() {
-        let merged = merge_codex_context_window_stats(None, Some(1200), Some(4000))
+        let merged = merge_context_window_stats(None, Some(1200), Some(4000))
             .expect("stats should be present");
         assert!(merged.total_usage.is_none());
         assert!(merged.total_tokens.is_none());

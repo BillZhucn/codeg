@@ -469,21 +469,6 @@ pub async fn auto_sync_summaries_for_folders(
     Ok(out)
 }
 
-/// Convenience entry point that scans all local agent summaries once and
-/// reconciles them across `folders` via [`auto_sync_summaries_for_folders`].
-#[codeg_macros::boxed_async]
-pub async fn import_local_conversations_for_folders(
-    conn: &DatabaseConnection,
-    folders: &[(i32, String)],
-    active_live_sessions: &HashSet<(AgentType, String)>,
-) -> Result<BatchAutoSyncResult, DbError> {
-    if folders.is_empty() {
-        return Ok(BatchAutoSyncResult::default());
-    }
-    let summaries = collect_all_local_summaries_once(conn).await;
-    auto_sync_summaries_for_folders(conn, folders, &summaries, active_live_sessions).await
-}
-
 #[derive(Clone, Copy)]
 enum ImportPass<'a> {
     /// Explicit user-selected sessions (the import picker): always invalidates

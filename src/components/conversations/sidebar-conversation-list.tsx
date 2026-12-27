@@ -90,6 +90,13 @@ import type {
   FolderGroupDetail,
 } from "@/lib/types"
 import { getAgentLabel } from "@/lib/custom-agents"
+import {
+  mergeChildBatch,
+  reserveChildRows,
+  updateParentIds,
+  updateFailedParents,
+  type ChildLoadResult,
+} from "@/components/conversations/child-load-state"
 import { createSidebarChildLoadScheduler } from "@/lib/sidebar-child-loader"
 import {
   getWebConnectionSnapshot,
@@ -164,7 +171,6 @@ import {
   groupByFolderWithReuse,
   headerIndexForFolder,
   localDayStart,
-  mergeChildrenById,
   nextHeaderAfter,
   RECENT_PAGE_SIZE,
   resolveRootConversationForId,
@@ -1492,13 +1498,7 @@ export function SidebarConversationList({
   const childRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [childRetryTick, setChildRetryTick] = useState(0)
   const pendingChildCompletionsRef = useRef<
-    Array<{
-      id: number
-      seqAtRequest: number
-      uncheckedSeqAtRequest: number
-      fetched?: DbConversationSummary[]
-      failed?: boolean
-    }>
+    Array<ChildLoadResult & { uncheckedSeqAtRequest: number }>
   >([])
   const childFlushScheduledRef = useRef(false)
   const mountedRef = useRef(true)
@@ -1520,7 +1520,7 @@ export function SidebarConversationList({
   // array is written into `childrenByParent` before the fetch so concurrent child
   // upserts buffer into it (closing the lost-update race); `childrenLoading` then
   // distinguishes "still fetching" from a settled-empty (stale-count) subtree.
-  const [childrenLoading, setChildrenLoading] = useState<Set<number>>(
+  const [childrenLoading, setChildrenLoading] = useState<ReadonlySet<number>>(
     () => new Set()
   )
   const [childrenLoadFailed, setChildrenLoadFailed] = useState<
@@ -2905,62 +2905,14 @@ export function SidebarConversationList({
       })
     }
 
-    setChildrenByParent((prev) => {
-      let next: Map<number, DbConversationSummary[]> | null = null
-      for (const item of batch) {
-        if (item.failed || !item.fetched) {
-          const cur = (next ?? prev).get(item.id)
-          if (cur && cur.length > 0) continue
-          if ((next ?? prev).has(item.id)) {
-            next = next ?? new Map(prev)
-            next.delete(item.id)
-          }
-          continue
-        }
-        const liveFetched = filterLiveFetched(
-          item.id,
-          item.seqAtRequest,
-          item.fetched
-        )
-        const buffered = (next ?? prev).get(item.id)
-        const merged =
-          buffered && buffered.length > 0
-            ? mergeChildrenById(liveFetched, buffered)
-            : liveFetched
-        next = next ?? new Map(prev)
-        next.set(item.id, merged)
-      }
-      return next ?? prev
-    })
-
-    setChildrenLoading((prev) => {
-      let next: Set<number> | null = null
-      for (const item of batch) {
-        if ((next ?? prev).has(item.id)) {
-          next = next ?? new Set(prev)
-          next.delete(item.id)
-        }
-      }
-      return next ?? prev
-    })
-
-    setChildrenLoadFailed((prev) => {
-      let next: Set<number> | null = null
-      for (const item of batch) {
-        const exhausted =
-          Boolean(item.failed) &&
-          childLoadSchedulerRef.current.isAutoRetryExhausted(item.id)
-        const has = (next ?? prev).has(item.id)
-        if (exhausted && !has) {
-          next = next ?? new Set(prev)
-          next.add(item.id)
-        } else if (!exhausted && has) {
-          next = next ?? new Set(prev)
-          next.delete(item.id)
-        }
-      }
-      return next ?? prev
-    })
+    const completedIds = batch.map((item) => item.id)
+    setChildrenByParent((prev) =>
+      mergeChildBatch(prev, batch, filterLiveFetched)
+    )
+    setChildrenLoading((prev) => updateParentIds(prev, completedIds, "delete"))
+    setChildrenLoadFailed((prev) =>
+      updateFailedParents(prev, batch, childLoadSchedulerRef.current)
+    )
 
     const nextWave = childLoadSchedulerRef.current.dequeueNextBatch({
       canAutoLoad: getWebConnectionSnapshot() === "connected",
@@ -2976,34 +2928,9 @@ export function SidebarConversationList({
       // Placeholder BEFORE the fetch: `childrenByParent` is the only routing
       // surface for live child upserts, so a concurrent upsert buffers into
       // this entry instead of being dropped, and the fetch merges them.
-      setChildrenByParent((prev) => {
-        let next: Map<number, DbConversationSummary[]> | null = null
-        for (const id of ids) {
-          if ((next ?? prev).has(id)) continue
-          next = next ?? new Map(prev)
-          next.set(id, [])
-        }
-        return next ?? prev
-      })
-      setChildrenLoading((prev) => {
-        let next: Set<number> | null = null
-        for (const id of ids) {
-          if ((next ?? prev).has(id)) continue
-          next = next ?? new Set(prev)
-          next.add(id)
-        }
-        return next ?? prev
-      })
-      setChildrenLoadFailed((prev) => {
-        if (prev.size === 0) return prev
-        let next: Set<number> | null = null
-        for (const id of ids) {
-          if (!(next ?? prev).has(id)) continue
-          next = next ?? new Set(prev)
-          next.delete(id)
-        }
-        return next ?? prev
-      })
+      setChildrenByParent((prev) => reserveChildRows(prev, ids))
+      setChildrenLoading((prev) => updateParentIds(prev, ids, "add"))
+      setChildrenLoadFailed((prev) => updateParentIds(prev, ids, "delete"))
 
       const scheduleFlush = () => {
         if (!childFlushScheduledRef.current) {
@@ -4546,9 +4473,7 @@ export function SidebarConversationList({
                 ? handleNewConversation
                 : undefined
           }
-          // The folders section gets two right-edge hover actions mirroring the
-          // top-of-page NewFolderDropdown: Open Folder and Clone Repository.
-          // Both handlers are stable, so the memo holds.
+          // Stable folder actions keep the section header memoized.
           onOpenFolder={
             row.section === "folders" ? handleOpenFolderAction : undefined
           }

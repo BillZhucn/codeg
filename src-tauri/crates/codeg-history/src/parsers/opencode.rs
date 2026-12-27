@@ -9,6 +9,7 @@ use sea_orm::{
     Statement,
 };
 
+use super::tool_turns::group_into_turns;
 use crate::models::*;
 use crate::parsers::opencode_context_window::{database_catalog, ModelLimitSources, ModelRef};
 use crate::parsers::{folder_name_from_path, truncate_str, AgentEnv, AgentParser, ParseError};
@@ -2571,91 +2572,6 @@ fn millis_to_datetime(ms: i64) -> DateTime<Utc> {
     Utc.timestamp_opt(secs, nsecs)
         .single()
         .unwrap_or_else(Utc::now)
-}
-
-/// Group flat messages into conversation turns (same strategy as Codex).
-fn group_into_turns(messages: Vec<UnifiedMessage>) -> Vec<MessageTurn> {
-    let mut turns = Vec::new();
-    let mut i = 0;
-
-    while i < messages.len() {
-        let msg = &messages[i];
-
-        if matches!(msg.role, MessageRole::User) {
-            turns.push(MessageTurn {
-                send_id: None,
-                extension_appended: Vec::new(),
-                id: format!("turn-{}", turns.len()),
-                role: TurnRole::User,
-                blocks: msg.content.clone(),
-                timestamp: msg.timestamp,
-                usage: None,
-                duration_ms: None,
-                model: None,
-                completed_at: msg.completed_at,
-            agent_message_id: None,
-            });
-            i += 1;
-        } else if matches!(msg.role, MessageRole::System) {
-            turns.push(MessageTurn {
-                send_id: None,
-                extension_appended: Vec::new(),
-                id: format!("turn-{}", turns.len()),
-                role: TurnRole::System,
-                blocks: msg.content.clone(),
-                timestamp: msg.timestamp,
-                usage: None,
-                duration_ms: None,
-                model: None,
-                completed_at: msg.completed_at,
-            agent_message_id: None,
-            });
-            i += 1;
-        } else {
-            let mut blocks: Vec<ContentBlock> = msg.content.clone();
-            let mut usage = msg.usage.clone();
-            let mut duration_ms = msg.duration_ms;
-            let mut turn_model = msg.model.clone();
-            let timestamp = msg.timestamp;
-            let mut completed_at = msg.completed_at;
-            i += 1;
-
-            // Only absorb immediately following Tool messages
-            // (stop at the next assistant message to keep turns small for virtualization)
-            while i < messages.len() && matches!(messages[i].role, MessageRole::Tool) {
-                blocks.extend(messages[i].content.clone());
-                if usage.is_none() {
-                    usage = messages[i].usage.clone();
-                }
-                if duration_ms.is_none() {
-                    duration_ms = messages[i].duration_ms;
-                }
-                if turn_model.is_none() {
-                    turn_model = messages[i].model.clone();
-                }
-                if messages[i].completed_at.is_some() {
-                    completed_at = messages[i].completed_at;
-                }
-                i += 1;
-            }
-
-            turns.push(MessageTurn {
-                send_id: None,
-                extension_appended: Vec::new(),
-                id: format!("turn-{}", turns.len()),
-                role: TurnRole::Assistant,
-                blocks,
-                timestamp,
-                usage,
-                duration_ms,
-                model: turn_model,
-                completed_at,
-            agent_message_id: None,
-            });
-        }
-    }
-
-    turns
 }
 
 /// Extract the content inside `<task_result>…</task_result>` tags from OpenCode

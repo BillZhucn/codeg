@@ -24,7 +24,6 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs,
     path::{Component, Path, PathBuf},
-    process::Stdio,
     sync::{Arc, LazyLock, Mutex},
 };
 
@@ -32,13 +31,12 @@ use chrono::{DateTime, Utc};
 use sea_orm::DatabaseConnection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
 
 use crate::{
     app_error::AppCommandError,
     commands::folders::git_command_error,
     db::service::{conversation_branch_service, conversation_checkpoint_service},
-    git_repo::{self, ScratchIndex},
+    git_repo::{self, run_git_raw, run_git_with_stdin, ScratchIndex},
 };
 
 /// Skip untracked files larger than 10 MiB so accidental build dumps or binary
@@ -209,42 +207,6 @@ pub struct AppliedCheckpointRestore {
     pub touched_paths: Vec<String>,
     saved_real_index_entries: IndexEntries,
     applied_real_index_entries: IndexEntries,
-}
-
-async fn run_git_raw(path: &str, args: &[&str]) -> Result<std::process::Output, AppCommandError> {
-    crate::process::tokio_command("git")
-        .args(args)
-        .current_dir(path)
-        .output()
-        .await
-        .map_err(AppCommandError::io)
-}
-
-async fn run_git_with_stdin(
-    path: &str,
-    index: Option<&Path>,
-    args: &[&str],
-    stdin_bytes: &[u8],
-) -> Result<std::process::Output, AppCommandError> {
-    let mut cmd = crate::process::tokio_command("git");
-    if let Some(idx) = index {
-        cmd.args(["-c", "core.splitIndex=false"]);
-        cmd.env("GIT_INDEX_FILE", idx);
-    }
-    cmd.args(args)
-        .current_dir(path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(AppCommandError::io)?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(stdin_bytes)
-            .await
-            .map_err(AppCommandError::io)?;
-        drop(stdin);
-    }
-    child.wait_with_output().await.map_err(AppCommandError::io)
 }
 
 async fn run_git_trimmed_ok(path: &str, args: &[&str]) -> Option<String> {

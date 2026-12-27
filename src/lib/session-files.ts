@@ -7,13 +7,6 @@ import { foldReferenceLinks } from "./reference-link"
 import { extractSessionMessageDisplayText } from "./session-message-envelope"
 import { generateUnifiedDiff } from "./unified-diff-generator"
 
-export type FileOperation = "read" | "edit" | "write" | "apply_patch"
-
-export interface SessionFileChange {
-  path: string
-  operations: FileOperation[]
-}
-
 export interface FileChangeStat {
   id: string
   path: string
@@ -45,7 +38,6 @@ interface DiffSection extends DiffStat {
 }
 
 const WRITE_OPS = new Set<string>(["edit", "write", "apply_patch"])
-const FILE_OPS = new Set<string>(["read", "edit", "write", "apply_patch"])
 
 const NESTED_PAYLOAD_KEYS = ["input", "arguments", "params", "payload"]
 
@@ -994,65 +986,6 @@ export function extractReplyFileChanges(
   })
 }
 
-/**
- * Build a unified-diff string for a specific file within a user-message group.
- * Scans from `userTurnId` forward through assistant turns until the next user
- * turn, collecting all edit/write/apply_patch operations on `filePath`.
- */
-export function buildSessionFileDiff(
-  turns: MessageTurn[],
-  userTurnId: string,
-  filePath: string
-): string {
-  let inGroup = false
-  const chunks: string[] = []
-  const normalizedTargetPath = normalizePath(filePath)
-
-  for (const turn of turns) {
-    if (turn.role === "user") {
-      if (turn.id === userTurnId) {
-        inGroup = true
-        continue
-      }
-
-      if (inGroup) {
-        break
-      }
-
-      continue
-    }
-
-    if (!inGroup || turn.role !== "assistant") continue
-
-    for (const block of turn.blocks) {
-      if (block.type !== "tool_use") continue
-
-      const normalized = normalizeToolName(block.tool_name)
-      if (!WRITE_OPS.has(normalized)) continue
-
-      const blockPaths = extractFilePaths(block.input_preview).map(
-        normalizePath
-      )
-      if (!blockPaths.includes(normalizedTargetPath)) continue
-
-      const toolOutput = findToolResultOutput(turn.blocks, block.tool_use_id)
-      const chunk = buildDiffChunk(
-        normalized,
-        block.input_preview,
-        normalizedTargetPath,
-        toolOutput
-      )
-      if (chunk && chunk.trim().length > 0) chunks.push(chunk.trim())
-    }
-  }
-
-  if (chunks.length === 0) {
-    return `No diff data available for ${filePath}`
-  }
-
-  return chunks.join("\n\n")
-}
-
 /** Find the tool_result output matching a tool_use_id within the same turn. */
 function findToolResultOutput(
   blocks: ContentBlock[],
@@ -1166,33 +1099,4 @@ function buildDiffChunk(
   }
 
   return null
-}
-
-export function extractSessionFiles(turns: MessageTurn[]): SessionFileChange[] {
-  const fileMap = new Map<string, Set<FileOperation>>()
-
-  for (const turn of turns) {
-    for (const block of turn.blocks) {
-      if (block.type !== "tool_use") continue
-
-      const normalized = normalizeToolName(block.tool_name)
-      if (!FILE_OPS.has(normalized)) continue
-
-      const filePaths = extractFilePaths(block.input_preview)
-      if (filePaths.length === 0) continue
-
-      for (const filePath of filePaths) {
-        if (!fileMap.has(filePath)) {
-          fileMap.set(filePath, new Set())
-        }
-
-        fileMap.get(filePath)?.add(normalized as FileOperation)
-      }
-    }
-  }
-
-  return Array.from(fileMap.entries()).map(([path, operations]) => ({
-    path,
-    operations: Array.from(operations),
-  }))
 }

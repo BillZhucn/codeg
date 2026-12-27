@@ -1,6 +1,5 @@
 import { referenceToMarkdown } from "@/components/chat/composer/reference-text"
 import type {
-  AdaptedContentPart,
   UserImageDisplay,
   UserResourceDisplay,
 } from "@/lib/adapters/ai-elements-adapter"
@@ -312,18 +311,6 @@ export function buildSteerPayload(draft: PromptDraft): {
         .trim()
   if (!text) return null
   return { text, ...(blocks ? { blocks } : {}) }
-}
-
-export function buildUserMessageTextPartsFromDraft(
-  draft: PromptDraft,
-  attachedResourcesFallback: string
-): AdaptedContentPart[] {
-  return [
-    {
-      type: "text",
-      text: getPromptDraftDisplayText(draft, attachedResourcesFallback),
-    },
-  ]
 }
 
 export function extractUserResourcesFromDraft(

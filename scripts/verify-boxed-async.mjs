@@ -3,7 +3,12 @@ import fs from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 
-import { stripRustComments } from "./verify-disk-io-guardrails.mjs"
+import {
+  blankPreservingNewlines,
+  consumeCharLiteral,
+  isIdentBoundaryBefore,
+  stripRustComments,
+} from "./verify-disk-io-guardrails.mjs"
 
 const DEFAULT_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -94,53 +99,8 @@ const DECL_PREFIX_KEYWORDS = new Set([
   "extern",
 ])
 
-function isIdentBoundaryBefore(source, index) {
-  if (index <= 0) return true
-  return !/[\p{ID_Continue}_]/u.test(source[index - 1])
-}
-
 function isIdentChar(ch) {
   return ch !== undefined && /[A-Za-z0-9_]/.test(ch)
-}
-
-function blankPreservingNewlines(text) {
-  let out = ""
-  for (let i = 0; i < text.length; i += 1) {
-    out += text[i] === "\n" ? "\n" : " "
-  }
-  return out
-}
-
-function consumeCharLiteral(source, quoteIndex) {
-  if (source[quoteIndex] !== "'" || quoteIndex + 1 >= source.length) {
-    return -1
-  }
-  if (source[quoteIndex + 1] === "\\") {
-    let pos = quoteIndex + 2
-    if (pos >= source.length || source[pos] === "\n" || source[pos] === "\r") {
-      return -1
-    }
-    pos += 1
-    const maxPos = Math.min(source.length, quoteIndex + 20)
-    while (pos < maxPos) {
-      const ch = source[pos]
-      if (ch === "'") return pos + 1
-      if (ch === "\n" || ch === "\r") return -1
-      pos += 1
-    }
-    return -1
-  }
-
-  const next = source[quoteIndex + 1]
-  if (next === "'" || next === "\n" || next === "\r") {
-    return -1
-  }
-  const cp = source.codePointAt(quoteIndex + 1)
-  const charLen = cp !== undefined && cp > 0xffff ? 2 : 1
-  if (source[quoteIndex + 1 + charLen] === "'") {
-    return quoteIndex + 2 + charLen
-  }
-  return -1
 }
 
 function consumeRustLiteral(source, index) {

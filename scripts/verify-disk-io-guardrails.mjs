@@ -24,12 +24,12 @@ const REQUIRED_WORKFLOW_SNIPPETS = [
   "cargo test -p codeg-history --lib parsers::summary_cache",
 ]
 
-function isIdentBoundaryBefore(source, index) {
+export function isIdentBoundaryBefore(source, index) {
   if (index <= 0) return true
   return !/[\p{ID_Continue}_]/u.test(source[index - 1])
 }
 
-function consumeCharLiteral(source, quoteIndex) {
+export function consumeCharLiteral(source, quoteIndex) {
   if (source[quoteIndex] !== "'" || quoteIndex + 1 >= source.length) {
     return -1
   }
@@ -123,7 +123,7 @@ function consumeRustLiteral(source, index) {
   return -1
 }
 
-function blankPreservingNewlines(text) {
+export function blankPreservingNewlines(text) {
   let out = ""
   for (let i = 0; i < text.length; i += 1) {
     out += text[i] === "\n" ? "\n" : " "

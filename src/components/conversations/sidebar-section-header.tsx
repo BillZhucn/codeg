@@ -73,10 +73,8 @@ export const SidebarSectionHeader = memo(function SidebarSectionHeader({
    */
   onNewChat?: () => void
   /**
-   * When provided on the "folders" section, render two right-edge action
-   * buttons — Open Folder and Clone Repository — the same "add a folder"
-   * actions as the top-of-page NewFolderDropdown, revealed on hover/focus (and
-   * always on touch). Siblings of — not nested in — the toggle button, so
+   * Open Folder and Clone Repository appear on hover/focus (always on touch).
+   * They are siblings of the toggle button, so
    * clicking never toggles the section. Must be referentially stable to
    * preserve the memo.
    */
@@ -165,9 +163,6 @@ export const SidebarSectionHeader = memo(function SidebarSectionHeader({
   const recentFilterLabel = t("recentFilterTitle", {
     filter: recentFilterOptionLabel(recentFilter ?? "all"),
   })
-  // The folders section mirrors the chats section's right-edge affordance, but
-  // with two buttons (Open Folder / Clone Repository) — the same "add a folder"
-  // actions the top-of-page NewFolderDropdown offers.
   const showFolderActions =
     section === "folders" &&
     (onOpenFolder != null ||

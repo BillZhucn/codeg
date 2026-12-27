@@ -343,10 +343,6 @@ export function sweepOrphanDraftKeys(
   run()
 }
 
-export function loadMessageInputDraft(key: string): string | null {
-  return loadText(draftScope() + key)
-}
-
 function loadText(draftKey: string): string | null {
   const cached = draftTextCache.get(draftKey)
   if (typeof cached === "string") return cached

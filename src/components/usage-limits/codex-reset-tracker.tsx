@@ -14,6 +14,7 @@ import type {
 } from "@/lib/types"
 import { resetClock, resetPhrase, timeAgo } from "@/lib/usage-limits/format"
 import { cn } from "@/lib/utils"
+import { formatResetText } from "./reset-text"
 
 const DAY_MS = 24 * 60 * 60_000
 
@@ -110,17 +111,17 @@ export function useCodexResetStatusBarBadge() {
       ? resetPhrase(record.effective_at, now, locale)
       : null
     let label: string
-    let countdown: string | null = null
-    let clock: string | null = null
+    const countdown = formatResetText(phrase, t)
+    const clock =
+      phrase?.kind === "in"
+        ? formatRecordClock(record.effective_at, now, locale)
+        : null
     if (!phrase) {
       label = t("codexReset.statusBarPending")
     } else if (phrase.kind === "at") {
       label = t("codexReset.statusBarScheduled", { time: phrase.text })
-      countdown = t("resetAt", { time: phrase.text })
     } else if (phrase.hours === 0 && phrase.minutes === 0) {
       label = t("codexReset.statusBarSoon")
-      countdown = t("resetSoon")
-      clock = formatRecordClock(record.effective_at, now, locale)
     } else {
       const compactSpan =
         phrase.hours > 0
@@ -129,14 +130,6 @@ export function useCodexResetStatusBarBadge() {
             : `${phrase.hours}h`
           : `${phrase.minutes}m`
       label = t("codexReset.statusBarScheduled", { time: compactSpan })
-      countdown =
-        phrase.hours > 0
-          ? t("resetInHours", {
-              hours: phrase.hours,
-              minutes: phrase.minutes,
-            })
-          : t("resetInMinutes", { minutes: phrase.minutes })
-      clock = formatRecordClock(record.effective_at, now, locale)
     }
 
     const beforeWeekly = isResetBeforeWeekly(record, windows)
@@ -196,14 +189,7 @@ export function CodexScheduledResetCallout({
   const phrase = record.effective_at
     ? resetPhrase(record.effective_at, now, locale)
     : null
-  const countdown = (() => {
-    if (!phrase) return null
-    if (phrase.kind === "at") return t("resetAt", { time: phrase.text })
-    if (phrase.hours === 0 && phrase.minutes === 0) return t("resetSoon")
-    return phrase.hours > 0
-      ? t("resetInHours", { hours: phrase.hours, minutes: phrase.minutes })
-      : t("resetInMinutes", { minutes: phrase.minutes })
-  })()
+  const countdown = formatResetText(phrase, t)
   const clock =
     phrase?.kind === "in"
       ? formatRecordClock(record.effective_at, now, locale)
@@ -445,20 +431,9 @@ function ResetRecordTile({
   if (timeIso) {
     if (mode === "scheduled") {
       const phrase = resetPhrase(timeIso, now, locale)
-      if (phrase?.kind === "in") {
-        primaryTime =
-          phrase.hours === 0 && phrase.minutes === 0
-            ? t("resetSoon")
-            : phrase.hours > 0
-              ? t("resetInHours", {
-                  hours: phrase.hours,
-                  minutes: phrase.minutes,
-                })
-              : t("resetInMinutes", { minutes: phrase.minutes })
+      primaryTime = formatResetText(phrase, t)
+      if (phrase?.kind === "in")
         secondaryTime = formatRecordClock(timeIso, now, locale)
-      } else if (phrase?.kind === "at") {
-        primaryTime = t("resetAt", { time: phrase.text })
-      }
     } else {
       primaryTime = timeAgo(timeIso, now, locale)
       secondaryTime = formatRecordClock(timeIso, now, locale)

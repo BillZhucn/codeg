@@ -1,7 +1,6 @@
 import type {
   UsageHistoryBalancePoint,
   UsageHistoryPoint,
-  UsageLimitsHistorySnapshot,
   UsageReportHistory,
   UsageWindow,
   UsageWindowKind,
@@ -23,7 +22,6 @@ export const TREND_RANGE_HOURS: Record<TrendRange, number> = {
 
 export const FIVE_HOUR_MS = 5 * 60 * 60 * 1000
 export const FIVE_HOUR_COLOR = "#0ea5e9"
-export const PRE_FIVE_HOUR_COLOR = "#94a3b8"
 export const TARGET_PACE_COLOR = "#71717a"
 export const WEEKLY_COLOR = "#8b5cf6"
 export const MONTHLY_COLOR = "#f59e0b"
@@ -1692,13 +1690,6 @@ export function resolveCreditsYDomain(
   }
   const half = niceHalfSteps((hi * 1.08) / 2)[0] ?? 5
   return { min: 0, max: half * 2, ticks: [0, half, half * 2], isZoomed: false }
-}
-
-export function findReportsWithCredits(
-  snapshot: UsageLimitsHistorySnapshot | null
-): UsageReportHistory[] {
-  if (!snapshot) return []
-  return snapshot.reports.filter((r) => reportHasCredits(r))
 }
 
 export function buildCreditsTrendModel(

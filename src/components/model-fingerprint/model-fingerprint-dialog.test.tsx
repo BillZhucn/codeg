@@ -384,6 +384,62 @@ describe("ModelFingerprintDialog", () => {
     }
   )
 
+  it.each(["api", "agent"] as const)(
+    "settles unstarted %s rows as skipped when cancelled during sampling",
+    async (scope) => {
+      const user = userEvent.setup()
+      const probe = scope === "api" ? h.probe : h.agentProbe
+      const detect = scope === "api" ? h.detect : h.agentDetect
+      probe.mockResolvedValue({
+        reachable: true,
+        latencyMs: 1,
+        httpStatus: null,
+      })
+      // Hold the first request open until Cancel reaches its run ID.
+      detect.mockImplementationOnce(
+        ({ runId }: { runId: string }) =>
+          new Promise((resolve) => {
+            h.cancel.mockImplementationOnce(async () => {
+              resolve({
+                runId,
+                samples: [],
+                challenges: [],
+                analysis: null,
+                error: "Cancelled.",
+              })
+            })
+          })
+      )
+      render(
+        <NextIntlClientProvider locale="en" messages={en}>
+          <ModelFingerprintDialog
+            open
+            onOpenChange={() => {}}
+            initialProviderId={7}
+          />
+        </NextIntlClientProvider>
+      )
+      await screen.findByText(/42/)
+      await user.click(
+        screen.getByRole("button", {
+          name: scope === "api" ? /Test supported models/i : /Local Agent/i,
+        })
+      )
+      await user.click(
+        screen.getByRole("button", { name: /Probe & fingerprint/i })
+      )
+      await screen.findByText("Queued")
+      await user.click(screen.getByRole("button", { name: /^Cancel$/i }))
+      await waitFor(() => expect(h.historySave).toHaveBeenCalledTimes(1))
+      expect(detect).toHaveBeenCalledTimes(1)
+      expect(h.cancel).toHaveBeenCalledWith(detect.mock.calls[0][0].runId)
+      expect(screen.queryByText("Queued")).not.toBeInTheDocument()
+      expect(screen.getByText("Skipped")).toBeInTheDocument()
+      const entry: FingerprintHistoryEntry = h.historySave.mock.calls[0][0]
+      expect(entry.items[1].fingerprintStatus).toBe("skipped")
+    }
+  )
+
   it("retries a failed fingerprint without sampling a newly recovered probe", async () => {
     const user = userEvent.setup()
     h.detect.mockRejectedValueOnce(new Error("Timed out"))

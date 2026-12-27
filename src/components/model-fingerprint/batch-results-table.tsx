@@ -257,12 +257,13 @@ export function BatchResultsTable({
                           <Loader2 className="size-3 animate-spin" />
                           {sampleCount}/3
                         </Badge>
-                      ) : row.fingerprintState === "queued" ? (
+                      ) : row.fingerprintState === "queued" ||
+                        row.fingerprintState === "skipped" ? (
                         <Badge
                           variant="outline"
                           className="px-1.5 py-0 text-[0.625rem]"
                         >
-                          {t("fpStates.queued")}
+                          {t(`fpStates.${row.fingerprintState}`)}
                         </Badge>
                       ) : row.analysis &&
                         (row.fingerprintState === "scored" ||

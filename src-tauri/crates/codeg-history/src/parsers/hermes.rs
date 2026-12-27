@@ -8,6 +8,7 @@ use sea_orm::{
     Statement,
 };
 
+use super::tool_turns::group_into_turns;
 use crate::models::*;
 use crate::parsers::{folder_name_from_path, AgentEnv, AgentParser, ParseError};
 
@@ -925,92 +926,6 @@ fn parse_hermes_tool_calls(raw: &str) -> Vec<(Option<String>, String, Option<Str
             (id, name, input_preview)
         })
         .collect()
-}
-
-/// Group flat messages into turns: a user/system message becomes its own turn;
-/// an assistant message absorbs immediately-following tool-result rows. Mirrors
-/// the OpenCode/Codex strategy. The `relocate_orphaned_tool_results` post-pass
-/// then repairs any tool result that landed in the wrong turn.
-fn group_into_turns(messages: Vec<UnifiedMessage>) -> Vec<MessageTurn> {
-    let mut turns = Vec::new();
-    let mut i = 0;
-
-    while i < messages.len() {
-        let msg = &messages[i];
-
-        if matches!(msg.role, MessageRole::User) {
-            turns.push(MessageTurn {
-                send_id: None,
-                extension_appended: Vec::new(),
-                id: format!("turn-{}", turns.len()),
-                role: TurnRole::User,
-                blocks: msg.content.clone(),
-                timestamp: msg.timestamp,
-                usage: None,
-                duration_ms: None,
-                model: None,
-                completed_at: msg.completed_at,
-            agent_message_id: None,
-            });
-            i += 1;
-        } else if matches!(msg.role, MessageRole::System) {
-            turns.push(MessageTurn {
-                send_id: None,
-                extension_appended: Vec::new(),
-                id: format!("turn-{}", turns.len()),
-                role: TurnRole::System,
-                blocks: msg.content.clone(),
-                timestamp: msg.timestamp,
-                usage: None,
-                duration_ms: None,
-                model: None,
-                completed_at: msg.completed_at,
-            agent_message_id: None,
-            });
-            i += 1;
-        } else {
-            let mut blocks: Vec<ContentBlock> = msg.content.clone();
-            let mut usage = msg.usage.clone();
-            let mut duration_ms = msg.duration_ms;
-            let mut turn_model = msg.model.clone();
-            let timestamp = msg.timestamp;
-            let mut completed_at = msg.completed_at;
-            i += 1;
-
-            while i < messages.len() && matches!(messages[i].role, MessageRole::Tool) {
-                blocks.extend(messages[i].content.clone());
-                if usage.is_none() {
-                    usage = messages[i].usage.clone();
-                }
-                if duration_ms.is_none() {
-                    duration_ms = messages[i].duration_ms;
-                }
-                if turn_model.is_none() {
-                    turn_model = messages[i].model.clone();
-                }
-                if messages[i].completed_at.is_some() {
-                    completed_at = messages[i].completed_at;
-                }
-                i += 1;
-            }
-
-            turns.push(MessageTurn {
-                send_id: None,
-                extension_appended: Vec::new(),
-                id: format!("turn-{}", turns.len()),
-                role: TurnRole::Assistant,
-                blocks,
-                timestamp,
-                usage,
-                duration_ms,
-                model: turn_model,
-                completed_at,
-            agent_message_id: None,
-            });
-        }
-    }
-
-    turns
 }
 
 #[cfg(test)]

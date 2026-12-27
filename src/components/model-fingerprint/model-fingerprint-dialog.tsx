@@ -95,12 +95,17 @@ import {
   mergeCandidateModels,
   normalizeBatchBaseUrl,
   parseManualModelIds,
-  runPool,
   selectedRetryStage,
   stripEndpointSuffixForModelsList,
   type BatchModelRow,
 } from "./batch-helpers"
 import { BatchResultsTable } from "./batch-results-table"
+import {
+  runProbeStage,
+  runFingerprintStage,
+  type BatchPhase,
+  type BatchRun,
+} from "./batch-runner"
 import { FingerprintHistoryPanel } from "./history-panel"
 import { ResultPanel, SampleProgressGrid } from "./result-panel"
 
@@ -177,11 +182,7 @@ export function ModelFingerprintDialog({
   const [manualModelsText, setManualModelsText] = useState("")
   const [apiFetchNotice, setApiFetchNotice] = useState<string | null>(null)
   const [apiGuardNotice, setApiGuardNotice] = useState<string | null>(null)
-  const [apiBatchPhase, setApiBatchPhase] = useState<{
-    stage: "probing" | "fingerprinting"
-    done: number
-    total: number
-  } | null>(null)
+  const [apiBatchPhase, setApiBatchPhase] = useState<BatchPhase | null>(null)
 
   // Local Agent state
   const [agentSubMode, setAgentSubMode] = useState<SubMode>("batch")
@@ -195,11 +196,9 @@ export function ModelFingerprintDialog({
   const [agentBatchRows, setAgentBatchRows] = useState<BatchModelRow[]>([])
   const [agentBatchSearch, setAgentBatchSearch] = useState("")
   const [agentGuardNotice, setAgentGuardNotice] = useState<string | null>(null)
-  const [agentBatchPhase, setAgentBatchPhase] = useState<{
-    stage: "probing" | "fingerprinting"
-    done: number
-    total: number
-  } | null>(null)
+  const [agentBatchPhase, setAgentBatchPhase] = useState<BatchPhase | null>(
+    null
+  )
 
   // Shared single-run & cancellation state
   const [running, setRunning] = useState(false)
@@ -718,324 +717,6 @@ export function ModelFingerprintDialog({
     setApiBatchTargetKey(currentKey)
   }
 
-  const runApiFingerprintStage = async (
-    rowsSnapshot: BatchModelRow[],
-    targetIds: string[],
-    cancelSignal: { cancelled: boolean }
-  ): Promise<BatchModelRow[]> => {
-    let working = rowsSnapshot.map((row) =>
-      targetIds.includes(row.id)
-        ? {
-            ...row,
-            fingerprintState: "queued" as const,
-            samples: {},
-            challenges: {},
-            analysis: null,
-            error: null,
-            firstByteMs: null,
-          }
-        : row
-    )
-    setApiBatchRows(working)
-
-    let done = 0
-    setApiBatchPhase({
-      stage: "fingerprinting",
-      done: 0,
-      total: targetIds.length,
-    })
-
-    const updateRow = (id: string, patch: Partial<BatchModelRow>) => {
-      working = working.map((r) => (r.id === id ? { ...r, ...patch } : r))
-      setApiBatchRows((prev) =>
-        prev.map((r) => (r.id === id ? { ...r, ...patch } : r))
-      )
-    }
-
-    await runPool(targetIds, 1, cancelSignal, async (modelId) => {
-      if (cancelSignal.cancelled) return
-      const runId = randomUUID()
-      activeBatchRunIdsRef.current.add(runId)
-      batchRunMapRef.current.set(runId, { scope: "api", modelId })
-      updateRow(modelId, { fingerprintState: "running" })
-
-      try {
-        const result = await modelFingerprintDetect({
-          providerId: selectedProvider?.id ?? null,
-          baseUrl: batchBaseUrl || null,
-          apiKey: selectedProvider ? null : apiKey.trim(),
-          model: modelId,
-          api,
-          stream: true,
-          strict: false,
-          count: 3,
-          parallel: 3,
-          timeoutSecs: 120,
-          runId,
-        })
-        const nextSamples: Record<number, FingerprintSample> = {}
-        const nextChallenges: Record<number, FingerprintChallenge> = {}
-        result.samples.forEach((s, idx) => {
-          nextSamples[idx] = s
-        })
-        result.challenges.forEach((c, idx) => {
-          nextChallenges[idx] = c
-        })
-        const nextState = result.analysis ? result.analysis.decision : "failed"
-        updateRow(modelId, {
-          fingerprintState: nextState,
-          samples: nextSamples,
-          challenges: nextChallenges,
-          analysis: result.analysis,
-          error: result.error,
-          firstByteMs: firstSampleByteMs(result.samples),
-          responseModel:
-            firstSampleResponseModel(result.samples) ??
-            working.find((r) => r.id === modelId)?.responseModel ??
-            null,
-        })
-      } catch (err) {
-        updateRow(modelId, {
-          fingerprintState: "failed",
-          error: toErrorMessage(err),
-        })
-      } finally {
-        activeBatchRunIdsRef.current.delete(runId)
-        batchRunMapRef.current.delete(runId)
-        done += 1
-        setApiBatchPhase({
-          stage: "fingerprinting",
-          done,
-          total: targetIds.length,
-        })
-      }
-    })
-
-    return working
-  }
-
-  const handleRunApiBatch = async (
-    mode: "two_stage" | "probe_only" | "fingerprint_selected" | "retry_failed"
-  ) => {
-    if (!selectedProvider && (!baseUrl.trim() || !apiKey.trim())) {
-      setRunError(t("validationEndpointRequired"))
-      return
-    }
-    setRunError(null)
-    setApiGuardNotice(null)
-
-    const cancelSignal = { cancelled: false }
-    batchCancelRef.current = cancelSignal
-    setRunning(true)
-
-    try {
-      const runTargetKey = apiTargetKey
-      let currentRows = apiBatchTargetKey === runTargetKey ? apiBatchRows : []
-      if (
-        (mode === "two_stage" || mode === "probe_only") &&
-        currentRows.length === 0
-      ) {
-        currentRows = await fetchApiBatchCandidates()
-      }
-
-      if (mode === "fingerprint_selected") {
-        const targetIds = currentRows
-          .filter(
-            (r) =>
-              r.selected && (r.probeState === "ok" || r.probeState === "idle")
-          )
-          .map((r) => r.id)
-        if (targetIds.length === 0) {
-          setRunError(t("noReachableModels"))
-          return
-        }
-        const finalRows = await runApiFingerprintStage(
-          currentRows,
-          targetIds,
-          cancelSignal
-        )
-        const tested = finalRows.filter((r) => targetIds.includes(r.id))
-        if (tested.length > 0) {
-          void persistHistory(
-            buildHistoryEntry({
-              sourceKind: selectedProvider ? "api_provider" : "api_custom",
-              mode: "batch",
-              targetLabel:
-                selectedProvider?.name ||
-                hostLabelOf(baseUrl) ||
-                t("customProvider"),
-              providerId: selectedProvider?.id ?? null,
-              api,
-              baseUrl: batchBaseUrl,
-              items: tested.map(batchRowToHistoryItem),
-            })
-          )
-        }
-        return
-      }
-
-      const retry = mode === "retry_failed"
-      const { probeIds, fingerprintRetries } = batchStageTargets(
-        currentRows,
-        retry
-      )
-      if (fingerprintRetries.length > API_AUTO_FINGERPRINT_GUARD) {
-        setApiGuardNotice(
-          t("batchRetryGuard", {
-            count: fingerprintRetries.length,
-            limit: API_AUTO_FINGERPRINT_GUARD,
-          })
-        )
-        return
-      }
-      if (probeIds.length === 0 && fingerprintRetries.length === 0) {
-        setRunError(t("noModelsSelected"))
-        return
-      }
-
-      const probing = new Set(probeIds)
-      let working = currentRows.map((row) =>
-        probing.has(row.id)
-          ? {
-              ...row,
-              probeState: "idle" as const,
-              probeLatencyMs: null,
-              probeHttpStatus: null,
-              probeError: null,
-              fingerprintState: "idle" as const,
-              samples: {},
-              challenges: {},
-              analysis: null,
-              error: null,
-              firstByteMs: null,
-            }
-          : row
-      )
-      setApiBatchRows(working)
-
-      let probeDone = 0
-      if (probeIds.length > 0) {
-        setApiBatchPhase({ stage: "probing", done: 0, total: probeIds.length })
-      }
-
-      await runPool(
-        probeIds,
-        API_PROBE_CONCURRENCY,
-        cancelSignal,
-        async (modelId) => {
-          if (cancelSignal.cancelled) return
-          const runId = randomUUID()
-          activeBatchRunIdsRef.current.add(runId)
-          working = working.map((r) =>
-            r.id === modelId ? { ...r, probeState: "probing" } : r
-          )
-          setApiBatchRows(working)
-
-          try {
-            const res = await modelFingerprintProbe({
-              providerId: selectedProvider?.id ?? null,
-              baseUrl: batchBaseUrl || null,
-              apiKey: selectedProvider ? null : apiKey.trim(),
-              model: modelId,
-              api,
-              timeoutSecs: 15,
-              runId,
-            })
-            working = working.map((r) =>
-              r.id === modelId
-                ? {
-                    ...r,
-                    probeState: res.reachable ? "ok" : "failed",
-                    probeLatencyMs: res.latencyMs,
-                    probeHttpStatus: res.httpStatus,
-                    probeError: res.error,
-                    responseModel: res.responseModel ?? r.responseModel,
-                  }
-                : r
-            )
-            setApiBatchRows(working)
-          } catch (err) {
-            working = working.map((r) =>
-              r.id === modelId
-                ? {
-                    ...r,
-                    probeState: "failed",
-                    probeError: toErrorMessage(err),
-                  }
-                : r
-            )
-            setApiBatchRows(working)
-          } finally {
-            activeBatchRunIdsRef.current.delete(runId)
-            probeDone += 1
-            setApiBatchPhase({
-              stage: "probing",
-              done: probeDone,
-              total: probeIds.length,
-            })
-          }
-        }
-      )
-
-      const reachableIds = retry
-        ? fingerprintRetries
-        : working
-            .filter((r) => probing.has(r.id) && r.probeState === "ok")
-            .map((r) => r.id)
-
-      if (
-        !cancelSignal.cancelled &&
-        (mode === "two_stage" || fingerprintRetries.length > 0)
-      ) {
-        if (reachableIds.length === 0) {
-          setRunError(t("noReachableModels"))
-        } else if (reachableIds.length > API_AUTO_FINGERPRINT_GUARD) {
-          setApiGuardNotice(
-            t("batchReachableGuard", {
-              count: reachableIds.length,
-              limit: API_AUTO_FINGERPRINT_GUARD,
-            })
-          )
-        } else {
-          working = await runApiFingerprintStage(
-            working,
-            reachableIds,
-            cancelSignal
-          )
-        }
-      }
-
-      if (!bankStatus?.ready) {
-        void loadBank(false)
-      }
-
-      const tested = working.filter(
-        (r) =>
-          (probing.has(r.id) && r.probeState !== "idle") ||
-          fingerprintRetries.includes(r.id)
-      )
-      if (tested.length > 0) {
-        void persistHistory(
-          buildHistoryEntry({
-            sourceKind: selectedProvider ? "api_provider" : "api_custom",
-            mode: "batch",
-            targetLabel:
-              selectedProvider?.name ||
-              hostLabelOf(baseUrl) ||
-              t("customProvider"),
-            providerId: selectedProvider?.id ?? null,
-            api,
-            baseUrl: batchBaseUrl,
-            items: tested.map(batchRowToHistoryItem),
-          })
-        )
-      }
-    } finally {
-      setApiBatchPhase(null)
-      setRunning(false)
-    }
-  }
-
   // ── Local Agent Discovery, Single & Two-Stage Batch (1B) ────────────────
   const handleLoadAgentModels = useCallback(
     async (
@@ -1173,319 +854,189 @@ export function ModelFingerprintDialog({
     }
   }
 
-  const runAgentFingerprintStage = async (
-    agentType: AgentType,
-    modelOptionId: string | null,
-    rowsSnapshot: BatchModelRow[],
-    targetIds: string[],
-    cancelSignal: { cancelled: boolean }
-  ): Promise<BatchModelRow[]> => {
-    let working = rowsSnapshot.map((row) =>
-      targetIds.includes(row.id)
-        ? {
-            ...row,
-            fingerprintState: "queued" as const,
-            samples: {},
-            challenges: {},
-            analysis: null,
-            error: null,
-            firstByteMs: null,
-          }
-        : row
-    )
-    setAgentBatchRows(working)
-
-    let done = 0
-    setAgentBatchPhase({
-      stage: "fingerprinting",
-      done: 0,
-      total: targetIds.length,
-    })
-
-    const updateRow = (id: string, patch: Partial<BatchModelRow>) => {
-      working = working.map((r) => (r.id === id ? { ...r, ...patch } : r))
-      setAgentBatchRows((prev) =>
-        prev.map((r) => (r.id === id ? { ...r, ...patch } : r))
-      )
-    }
-
-    await runPool(targetIds, 1, cancelSignal, async (rowId) => {
-      if (cancelSignal.cancelled) return
-      const runId = randomUUID()
-      activeBatchRunIdsRef.current.add(runId)
-      batchRunMapRef.current.set(runId, { scope: "agent", modelId: rowId })
-      updateRow(rowId, { fingerprintState: "running" })
-
-      const effectiveModel = rowId === AGENT_DEFAULT_MODEL_VALUE ? null : rowId
-      try {
-        const result = await modelFingerprintAgentDetect({
-          agentType,
-          modelOptionId,
-          model: effectiveModel,
-          strict: false,
-          count: 3,
-          parallel: 2,
-          timeoutSecs: 120,
-          runId,
-        })
-        const nextSamples: Record<number, FingerprintSample> = {}
-        const nextChallenges: Record<number, FingerprintChallenge> = {}
-        result.samples.forEach((s, idx) => {
-          nextSamples[idx] = s
-        })
-        result.challenges.forEach((c, idx) => {
-          nextChallenges[idx] = c
-        })
-        const nextState = result.analysis ? result.analysis.decision : "failed"
-        updateRow(rowId, {
-          fingerprintState: nextState,
-          samples: nextSamples,
-          challenges: nextChallenges,
-          analysis: result.analysis,
-          error: result.error,
-          firstByteMs: firstSampleByteMs(result.samples),
-          responseModel:
-            firstSampleResponseModel(result.samples) ??
-            working.find((r) => r.id === rowId)?.responseModel ??
-            null,
-        })
-      } catch (err) {
-        updateRow(rowId, {
-          fingerprintState: "failed",
-          error: toErrorMessage(err),
-        })
-      } finally {
-        activeBatchRunIdsRef.current.delete(runId)
-        batchRunMapRef.current.delete(runId)
-        done += 1
-        setAgentBatchPhase({
-          stage: "fingerprinting",
-          done,
-          total: targetIds.length,
-        })
-      }
-    })
-
-    return working
-  }
-
-  const handleRunAgentBatch = async (
+  const handleRunBatch = async (
+    scope: "api" | "agent",
     mode: "two_stage" | "probe_only" | "fingerprint_selected" | "retry_failed"
   ) => {
-    if (!selectedAgentType) {
+    const isApi = scope === "api"
+    if (isApi && !selectedProvider && (!baseUrl.trim() || !apiKey.trim())) {
+      setRunError(t("validationEndpointRequired"))
+      return
+    }
+    if (!isApi && !selectedAgentType) {
       setRunError(t("validationAgentRequired"))
       return
     }
+    const setGuard = isApi ? setApiGuardNotice : setAgentGuardNotice
+    const setPhase = isApi ? setApiBatchPhase : setAgentBatchPhase
+    const limit = isApi
+      ? API_AUTO_FINGERPRINT_GUARD
+      : AGENT_AUTO_FINGERPRINT_GUARD
+    const run: BatchRun = {
+      scope,
+      signal: { cancelled: false },
+      setRows: isApi ? setApiBatchRows : setAgentBatchRows,
+      setPhase,
+      activeIds: activeBatchRunIdsRef.current,
+      progressTargets: batchRunMapRef.current,
+    }
+    batchCancelRef.current = run.signal
+    setGuard(null)
     setRunError(null)
-    setAgentGuardNotice(null)
-
-    const cancelSignal = { cancelled: false }
-    batchCancelRef.current = cancelSignal
     setRunning(true)
 
     try {
-      let currentList = agentModelList
-      let currentRows = agentBatchRows
-      if (
-        (mode === "two_stage" || mode === "probe_only") &&
-        (currentRows.length === 0 ||
-          currentList?.agentType !== selectedAgentType)
-      ) {
-        const loaded = await handleLoadAgentModels(selectedAgentType)
-        currentList = loaded.list
-        currentRows = loaded.rows
+      let rows = isApi ? activeApiBatchRows : agentBatchRows
+      let modelOptionId = agentModelList?.modelOptionId ?? null
+      if (mode === "two_stage" || mode === "probe_only") {
+        if (isApi && !rows.length) {
+          rows = await fetchApiBatchCandidates()
+        } else if (
+          !isApi &&
+          (!rows.length || agentModelList?.agentType !== selectedAgentType)
+        ) {
+          const loaded = await handleLoadAgentModels(selectedAgentType)
+          rows = loaded.rows
+          modelOptionId = loaded.list?.modelOptionId ?? null
+        }
       }
-      const modelOptionId = currentList?.modelOptionId ?? null
+      if (run.signal.cancelled) return
 
+      const apiTarget = {
+        providerId: selectedProvider?.id ?? null,
+        baseUrl: batchBaseUrl || null,
+        apiKey: selectedProvider ? null : apiKey.trim(),
+        api,
+      }
+      const agentTarget = (id: string) => ({
+        agentType: selectedAgentType,
+        modelOptionId,
+        model: id === AGENT_DEFAULT_MODEL_VALUE ? null : id,
+      })
+      const probe = (id: string, runId: string) =>
+        isApi
+          ? modelFingerprintProbe({
+              ...apiTarget,
+              model: id,
+              timeoutSecs: 15,
+              runId,
+            })
+          : modelFingerprintAgentProbe({
+              ...agentTarget(id),
+              timeoutSecs: 45,
+              runId,
+            })
+      const detect = (id: string, runId: string) => {
+        const sampling = { strict: false, count: 3, timeoutSecs: 120, runId }
+        return isApi
+          ? modelFingerprintDetect({
+              ...apiTarget,
+              ...sampling,
+              model: id,
+              stream: true,
+              parallel: 3,
+            })
+          : modelFingerprintAgentDetect({
+              ...agentTarget(id),
+              ...sampling,
+              parallel: 2,
+            })
+      }
+
+      let targetIds: string[] = []
+      const tested = new Set<string>()
       if (mode === "fingerprint_selected") {
-        const targetIds = currentRows
+        // Explicit selection is not subject to the automatic sampling cap.
+        targetIds = rows
           .filter(
             (r) =>
               r.selected && (r.probeState === "ok" || r.probeState === "idle")
           )
           .map((r) => r.id)
-        if (targetIds.length === 0) {
+        if (!targetIds.length) {
           setRunError(t("noReachableModels"))
           return
         }
-        const finalRows = await runAgentFingerprintStage(
-          selectedAgentType,
-          modelOptionId,
-          currentRows,
-          targetIds,
-          cancelSignal
-        )
-        const tested = finalRows.filter((r) => targetIds.includes(r.id))
-        if (tested.length > 0) {
-          void persistHistory(
-            buildHistoryEntry({
-              sourceKind: "local_agent",
-              mode: "batch",
-              targetLabel: getAgentLabel(selectedAgentType),
-              agentType: selectedAgentType,
-              items: tested.map((r) => ({
-                ...batchRowToHistoryItem(r),
-                model:
-                  r.id === AGENT_DEFAULT_MODEL_VALUE
-                    ? r.responseModel || t("agentDefaultModel")
-                    : r.id,
-              })),
-            })
+      } else {
+        // Freeze retries before probing. A successful probe retry is not a
+        // request to run a new three-sample test.
+        const retry = mode === "retry_failed"
+        const { probeIds, fingerprintRetries } = batchStageTargets(rows, retry)
+        if (fingerprintRetries.length > limit) {
+          setGuard(
+            t("batchRetryGuard", { count: fingerprintRetries.length, limit })
           )
+          return
         }
-        return
-      }
+        if (!probeIds.length && !fingerprintRetries.length) {
+          setRunError(t("noModelsSelected"))
+          return
+        }
 
-      const retry = mode === "retry_failed"
-      const { probeIds, fingerprintRetries } = batchStageTargets(
-        currentRows,
-        retry
-      )
-      if (fingerprintRetries.length > AGENT_AUTO_FINGERPRINT_GUARD) {
-        setAgentGuardNotice(
-          t("batchRetryGuard", {
-            count: fingerprintRetries.length,
-            limit: AGENT_AUTO_FINGERPRINT_GUARD,
-          })
+        rows = await runProbeStage(
+          run,
+          rows,
+          probeIds,
+          isApi ? API_PROBE_CONCURRENCY : AGENT_PROBE_CONCURRENCY,
+          probe
         )
-        return
-      }
-      if (probeIds.length === 0 && fingerprintRetries.length === 0) {
-        setRunError(t("noModelsSelected"))
-        return
-      }
-
-      const probing = new Set(probeIds)
-      let working = currentRows.map((row) =>
-        probing.has(row.id)
-          ? {
-              ...row,
-              probeState: "idle" as const,
-              probeLatencyMs: null,
-              probeHttpStatus: null,
-              probeError: null,
-              fingerprintState: "idle" as const,
-              samples: {},
-              challenges: {},
-              analysis: null,
-              error: null,
-              firstByteMs: null,
-            }
-          : row
-      )
-      setAgentBatchRows(working)
-
-      let probeDone = 0
-      if (probeIds.length > 0) {
-        setAgentBatchPhase({
-          stage: "probing",
-          done: 0,
-          total: probeIds.length,
-        })
-      }
-
-      await runPool(
-        probeIds,
-        AGENT_PROBE_CONCURRENCY,
-        cancelSignal,
-        async (rowId) => {
-          if (cancelSignal.cancelled) return
-          const runId = randomUUID()
-          activeBatchRunIdsRef.current.add(runId)
-          working = working.map((r) =>
-            r.id === rowId ? { ...r, probeState: "probing" } : r
-          )
-          setAgentBatchRows(working)
-          try {
-            const res = await modelFingerprintAgentProbe({
-              agentType: selectedAgentType,
-              modelOptionId,
-              model: rowId === AGENT_DEFAULT_MODEL_VALUE ? null : rowId,
-              timeoutSecs: 45,
-              runId,
-            })
-            working = working.map((r) =>
-              r.id === rowId
-                ? {
-                    ...r,
-                    probeState: res.reachable ? "ok" : "failed",
-                    probeLatencyMs: res.latencyMs,
-                    probeError: res.error,
-                    responseModel: res.responseModel ?? r.responseModel,
-                  }
-                : r
+        const probing = new Set(probeIds)
+        for (const row of rows) {
+          if (probing.has(row.id) && row.probeState !== "idle")
+            tested.add(row.id)
+        }
+        if (
+          !run.signal.cancelled &&
+          (mode === "two_stage" || fingerprintRetries.length)
+        ) {
+          const reachable = retry
+            ? fingerprintRetries
+            : rows
+                .filter((r) => probing.has(r.id) && r.probeState === "ok")
+                .map((r) => r.id)
+          if (!reachable.length) {
+            setRunError(t("noReachableModels"))
+          } else if (reachable.length > limit) {
+            setGuard(
+              t("batchReachableGuard", { count: reachable.length, limit })
             )
-            setAgentBatchRows(working)
-          } catch (err) {
-            working = working.map((r) =>
-              r.id === rowId
-                ? {
-                    ...r,
-                    probeState: "failed",
-                    probeError: toErrorMessage(err),
-                  }
-                : r
-            )
-            setAgentBatchRows(working)
-          } finally {
-            activeBatchRunIdsRef.current.delete(runId)
-            probeDone += 1
-            setAgentBatchPhase({
-              stage: "probing",
-              done: probeDone,
-              total: probeIds.length,
-            })
+          } else {
+            targetIds = reachable
           }
         }
-      )
-
-      const reachableIds = retry
-        ? fingerprintRetries
-        : working
-            .filter((r) => probing.has(r.id) && r.probeState === "ok")
-            .map((r) => r.id)
-
-      if (
-        !cancelSignal.cancelled &&
-        (mode === "two_stage" || fingerprintRetries.length > 0)
-      ) {
-        if (reachableIds.length === 0) {
-          setRunError(t("noReachableModels"))
-        } else if (reachableIds.length > AGENT_AUTO_FINGERPRINT_GUARD) {
-          setAgentGuardNotice(
-            t("batchReachableGuard", {
-              count: reachableIds.length,
-              limit: AGENT_AUTO_FINGERPRINT_GUARD,
-            })
-          )
-        } else {
-          working = await runAgentFingerprintStage(
-            selectedAgentType,
-            modelOptionId,
-            working,
-            reachableIds,
-            cancelSignal
-          )
-        }
       }
 
-      if (!bankStatus?.ready) {
+      if (targetIds.length) {
+        rows = await runFingerprintStage(run, rows, targetIds, detect)
+        for (const id of targetIds) tested.add(id)
+      }
+      if (mode !== "fingerprint_selected" && !bankStatus?.ready)
         void loadBank(false)
-      }
-
-      const tested = working.filter(
-        (r) =>
-          (probing.has(r.id) && r.probeState !== "idle") ||
-          fingerprintRetries.includes(r.id)
-      )
-      if (tested.length > 0) {
+      if (!tested.size) return
+      const results = rows.filter((row) => tested.has(row.id))
+      if (isApi) {
+        void persistHistory(
+          buildHistoryEntry({
+            sourceKind: selectedProvider ? "api_provider" : "api_custom",
+            mode: "batch",
+            targetLabel:
+              selectedProvider?.name ||
+              hostLabelOf(baseUrl) ||
+              t("customProvider"),
+            providerId: selectedProvider?.id ?? null,
+            api,
+            baseUrl: batchBaseUrl,
+            items: results.map(batchRowToHistoryItem),
+          })
+        )
+      } else {
         void persistHistory(
           buildHistoryEntry({
             sourceKind: "local_agent",
             mode: "batch",
             targetLabel: getAgentLabel(selectedAgentType),
             agentType: selectedAgentType,
-            items: tested.map((r) => ({
+            items: results.map((r) => ({
               ...batchRowToHistoryItem(r),
               model:
                 r.id === AGENT_DEFAULT_MODEL_VALUE
@@ -1496,7 +1047,7 @@ export function ModelFingerprintDialog({
         )
       }
     } finally {
-      setAgentBatchPhase(null)
+      setPhase(null)
       setRunning(false)
     }
   }
@@ -1903,7 +1454,9 @@ export function ModelFingerprintDialog({
                           type="button"
                           size="sm"
                           className="h-8 text-xs"
-                          onClick={() => void handleRunApiBatch("two_stage")}
+                          onClick={() =>
+                            void handleRunBatch("api", "two_stage")
+                          }
                         >
                           <Sparkles className="size-3.5" />
                           {t("startTwoStage")}
@@ -1913,7 +1466,9 @@ export function ModelFingerprintDialog({
                           variant="outline"
                           size="sm"
                           className="h-8 text-xs"
-                          onClick={() => void handleRunApiBatch("probe_only")}
+                          onClick={() =>
+                            void handleRunBatch("api", "probe_only")
+                          }
                         >
                           <Zap className="size-3.5" />
                           {t("startProbeOnly")}
@@ -2078,7 +1633,10 @@ export function ModelFingerprintDialog({
                               variant="secondary"
                               className="h-7 text-xs"
                               onClick={() =>
-                                void handleRunApiBatch("fingerprint_selected")
+                                void handleRunBatch(
+                                  "api",
+                                  "fingerprint_selected"
+                                )
                               }
                             >
                               <Fingerprint className="size-3.5" />
@@ -2094,7 +1652,7 @@ export function ModelFingerprintDialog({
                               variant="outline"
                               className="h-7 text-xs"
                               onClick={() =>
-                                void handleRunApiBatch("retry_failed")
+                                void handleRunBatch("api", "retry_failed")
                               }
                             >
                               <RotateCcw className="size-3.5" />
@@ -2351,7 +1909,7 @@ export function ModelFingerprintDialog({
                               className="h-8 text-xs"
                               disabled={agentModelsLoading}
                               onClick={() =>
-                                void handleRunAgentBatch("two_stage")
+                                void handleRunBatch("agent", "two_stage")
                               }
                             >
                               <Sparkles className="size-3.5" />
@@ -2364,7 +1922,7 @@ export function ModelFingerprintDialog({
                               className="h-8 text-xs"
                               disabled={agentModelsLoading}
                               onClick={() =>
-                                void handleRunAgentBatch("probe_only")
+                                void handleRunBatch("agent", "probe_only")
                               }
                             >
                               <Zap className="size-3.5" />
@@ -2458,7 +2016,8 @@ export function ModelFingerprintDialog({
                                   variant="secondary"
                                   className="h-7 text-xs"
                                   onClick={() =>
-                                    void handleRunAgentBatch(
+                                    void handleRunBatch(
+                                      "agent",
                                       "fingerprint_selected"
                                     )
                                   }
@@ -2476,7 +2035,7 @@ export function ModelFingerprintDialog({
                                   variant="outline"
                                   className="h-7 text-xs"
                                   onClick={() =>
-                                    void handleRunAgentBatch("retry_failed")
+                                    void handleRunBatch("agent", "retry_failed")
                                   }
                                 >
                                   <RotateCcw className="size-3.5" />

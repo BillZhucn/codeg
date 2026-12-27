@@ -417,17 +417,6 @@ pub async fn has_other_in_progress_conversation_in_worktree(
     Ok(other.is_some())
 }
 
-/// Whether another non-deleted root conversation in `folder_id` is currently
-/// marked `InProgress` in SQLite.
-#[codeg_macros::boxed_async]
-pub async fn has_other_in_progress_root_conversation(
-    conn: &DatabaseConnection,
-    folder_id: i32,
-    conversation_id: i32,
-) -> Result<bool, DbError> {
-    has_other_in_progress_conversation_in_worktree(conn, folder_id, None, conversation_id).await
-}
-
 /// Whether another non-deleted conversation in `folder_id` (or in any
 /// registered subfolder of `worktree_root`) has updated more recently than
 /// `since` (used to surface an external-changes safety warning).
@@ -448,19 +437,6 @@ pub async fn has_other_conversation_updated_since_in_worktree(
         .one(conn)
         .await?;
     Ok(other.is_some())
-}
-
-/// Whether another non-deleted root conversation in `folder_id` has updated
-/// more recently than `since` (used to surface an external-changes safety warning).
-#[codeg_macros::boxed_async]
-pub async fn has_other_root_conversation_updated_since(
-    conn: &DatabaseConnection,
-    folder_id: i32,
-    conversation_id: i32,
-    since: DateTime<Utc>,
-) -> Result<bool, DbError> {
-    has_other_conversation_updated_since_in_worktree(conn, folder_id, None, conversation_id, since)
-        .await
 }
 
 #[cfg(test)]

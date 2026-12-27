@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 use chrono::{DateTime, Utc};
 use regex::Regex;
 
+use super::merge_context_window_stats;
 use crate::models::*;
 #[cfg(not(unix))]
 use crate::parsers::subagent_transcript_paths_checked;
@@ -1219,38 +1220,6 @@ fn latest_claude_context_window_used_tokens(turns: &[MessageTurn]) -> Option<u64
             std::slice::from_ref(turn),
         ))
     })
-}
-
-fn merge_claude_context_window_stats(
-    stats: Option<SessionStats>,
-    used_tokens: Option<u64>,
-    max_tokens: Option<u64>,
-) -> Option<SessionStats> {
-    if used_tokens.is_none() && max_tokens.is_none() {
-        return stats;
-    }
-
-    let usage_percent = match (used_tokens, max_tokens) {
-        (Some(used), Some(max)) if max > 0 => Some((used as f64 / max as f64) * 100.0),
-        _ => None,
-    };
-
-    match stats {
-        Some(mut s) => {
-            s.context_window_used_tokens = used_tokens;
-            s.context_window_max_tokens = max_tokens;
-            s.context_window_usage_percent = usage_percent;
-            Some(s)
-        }
-        None => Some(SessionStats {
-            total_usage: None,
-            total_tokens: None,
-            total_duration_ms: 0,
-            context_window_used_tokens: used_tokens,
-            context_window_max_tokens: max_tokens,
-            context_window_usage_percent: usage_percent,
-        }),
-    }
 }
 
 pub struct ClaudeParser {
@@ -3481,7 +3450,7 @@ impl ClaudeParser {
             &mut subagent_deps,
             &mut subagent_deps_complete,
         );
-        let session_stats = merge_claude_context_window_stats(
+        let session_stats = merge_context_window_stats(
             super::compute_session_stats(&turns),
             context_window_used_tokens,
             context_window_max_tokens,

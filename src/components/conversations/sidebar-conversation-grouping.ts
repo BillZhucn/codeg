@@ -189,26 +189,6 @@ function createDayBoundaries(now: number): LocalDayBoundaries {
   }
 }
 
-export function compareByUpdatedAtDesc(
-  left: DbConversationSummary,
-  right: DbConversationSummary,
-  childrenByParent: ReadonlyMap<
-    number,
-    readonly DbConversationSummary[]
-  > = EMPTY_CHILDREN
-): number {
-  const updatedDiff =
-    parseTimestamp(conversationTreeUpdatedAt(right, childrenByParent)) -
-    parseTimestamp(conversationTreeUpdatedAt(left, childrenByParent))
-  if (updatedDiff !== 0) return updatedDiff
-
-  const createdDiff =
-    parseTimestamp(right.created_at) - parseTimestamp(left.created_at)
-  if (createdDiff !== 0) return createdDiff
-
-  return right.id - left.id
-}
-
 export function compareByCreatedAtDesc(
   left: DbConversationSummary,
   right: DbConversationSummary,

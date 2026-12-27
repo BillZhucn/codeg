@@ -74,6 +74,11 @@ import {
 } from "@/hooks/use-commit-message-generation"
 import { CommitMessageGenerateButton } from "@/components/layout/commit-message-generate-button"
 import { CommitMessageSettingsDialog } from "@/components/layout/commit-message-settings-dialog"
+import {
+  buildFileTree,
+  collectDirPaths,
+  type TreeNode,
+} from "./git-status-tree"
 
 interface CommitWorkspaceProps {
   folderPath: string
@@ -84,22 +89,6 @@ interface CommitWorkspaceProps {
   onCommitted?: () => void
   onCancel?: () => void
 }
-
-interface TreeFileNode {
-  kind: "file"
-  name: string
-  path: string
-  entry: GitStatusEntry
-}
-
-interface TreeDirNode {
-  kind: "dir"
-  name: string
-  path: string
-  children: TreeNode[]
-}
-
-type TreeNode = TreeFileNode | TreeDirNode
 
 const UNTRACKED_STATUS = "??"
 const DEFAULT_LEFT_PANE_WIDTH = 420
@@ -113,79 +102,6 @@ function clamp(value: number, min: number, max: number): number {
 function toPercent(pixels: number, totalPixels: number): number {
   if (totalPixels <= 0) return 0
   return (pixels / totalPixels) * 100
-}
-
-function buildFileTree(entries: GitStatusEntry[]): TreeNode[] {
-  type BuildDir = {
-    name: string
-    path: string
-    dirs: Map<string, BuildDir>
-    files: TreeFileNode[]
-  }
-
-  const root: BuildDir = {
-    name: "",
-    path: "",
-    dirs: new Map(),
-    files: [],
-  }
-
-  for (const entry of entries) {
-    const parts = entry.file.split("/").filter(Boolean)
-    if (parts.length === 0) continue
-
-    let current = root
-    let currentPath = ""
-
-    for (let i = 0; i < parts.length; i += 1) {
-      const part = parts[i]
-      const isLeaf = i === parts.length - 1
-      currentPath = currentPath ? `${currentPath}/${part}` : part
-
-      if (isLeaf) {
-        current.files.push({
-          kind: "file",
-          name: part,
-          path: currentPath,
-          entry,
-        })
-      } else {
-        const found = current.dirs.get(part)
-        if (found) {
-          current = found
-        } else {
-          const next: BuildDir = {
-            name: part,
-            path: currentPath,
-            dirs: new Map(),
-            files: [],
-          }
-          current.dirs.set(part, next)
-          current = next
-        }
-      }
-    }
-  }
-
-  function sortNodes(nodes: TreeNode[]) {
-    return nodes.sort((a, b) => {
-      if (a.kind !== b.kind) return a.kind === "dir" ? -1 : 1
-      return a.name.localeCompare(b.name)
-    })
-  }
-
-  function toNodes(dir: BuildDir): TreeNode[] {
-    const dirs: TreeNode[] = Array.from(dir.dirs.values()).map((child) => ({
-      kind: "dir",
-      name: child.name,
-      path: child.path,
-      children: toNodes(child),
-    }))
-
-    return sortNodes([...dirs, ...dir.files])
-  }
-
-  return toNodes(root)
 }
 
 /** Collect all file paths under a tree node (recursive). */
@@ -242,23 +158,6 @@ async function loadRenamedImageDiffSides(
     ),
   ])
   return { original: origSides.original, modified: modSides.modified }
-}
-
-function collectDirPaths(entries: GitStatusEntry[]) {
-  const paths = new Set<string>()
-
-  for (const entry of entries) {
-    const parts = entry.file.split("/").filter(Boolean)
-    if (parts.length < 2) continue
-
-    let currentPath = ""
-    for (let i = 0; i < parts.length - 1; i += 1) {
-      currentPath = currentPath ? `${currentPath}/${parts[i]}` : parts[i]
-      paths.add(currentPath)
-    }
-  }
-
-  return paths
 }
 
 interface ConfirmState {
