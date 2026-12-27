@@ -414,8 +414,17 @@ async fn stage_worktree_into_index_once(
     // The capture index promotes previously untracked paths to "tracked".
     // Ask the real index which files are still eligible BEFORE add -u reads
     // them. Existing eligible entries retain their cached stat information.
-    let (cached_additions, missing_tracked) = index_delta(wt_root, Some(index_path)).await?;
-    let (staged_additions, _) = index_delta(wt_root, None).await?;
+    let (mut cached_additions, mut missing_tracked) =
+        index_delta(wt_root, Some(index_path)).await?;
+    let (staged_additions, staged_deletions) = index_delta(wt_root, None).await?;
+    // Both diffs use HEAD. After `git rm --cached` a path is untracked even
+    // though HEAD still contains it. Only the normal untracked scan below
+    // may admit it, and only if it passes the ignore and size checks.
+    for path in staged_deletions {
+        if !missing_tracked.remove(&path) {
+            cached_additions.insert(path);
+        }
+    }
     let ls_out = run_git_raw(
         wt_root,
         &["--no-optional-locks", "ls-files", "--others", "--exclude-standard", "-z"],
@@ -1701,6 +1710,64 @@ async fn refresh_after_restore(root: &str, index: &Path, tree: &str) {
     }
 }
 
+/// An editor can save while the agent is deciding whether to accept a branch
+/// or rewind. Check only the rollback paths, against the applied tree (not
+/// HEAD or the real staging area). A fresh index avoids stale stat entries.
+async fn verify_rollback_files(applied: &AppliedCheckpointRestore) -> Result<(), AppCommandError> {
+    let prepared = &applied.prepared;
+    let root = &prepared.worktree_root;
+    let index = ScratchIndex::empty_in(&prepared.git_dir_path);
+    let read = git_repo::run_git_with_index(
+        root,
+        &index.path,
+        &["read-tree", &prepared.target_tree_oid],
+    )
+    .await?;
+    if !read.status.success() {
+        return Err(git_command_error("read-tree rollback", &read.stderr));
+    }
+
+    for chunk in applied.touched_paths.chunks(PATHSPEC_BATCH_SIZE) {
+        // An untracked file replacing a missing parent would not be listed
+        // by a pathspec naming just its descendant.
+        for path in chunk {
+            for (i, _) in path.match_indices('/') {
+                let ancestor = &path[..i];
+                match fs::symlink_metadata(Path::new(root).join(ancestor)) {
+                    Ok(meta) if meta.is_dir() && !meta.is_symlink() => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Ok(_) if applied.touched_paths.iter().any(|p| p == ancestor) => break,
+                    Ok(_) => return Err(stale_preview()),
+                    Err(e) => return Err(AppCommandError::io(e)),
+                }
+            }
+        }
+        let mut diff = vec![
+            "--literal-pathspecs", "diff", "--quiet", "--no-ext-diff", "--no-textconv", "--",
+        ];
+        diff.extend(chunk.iter().map(String::as_str));
+        let changed = git_repo::run_git_with_index(root, &index.path, &diff).await?;
+        match changed.status.code() {
+            Some(0) => {}
+            Some(1) => return Err(stale_preview()),
+            _ => return Err(git_command_error("diff rollback", &changed.stderr)),
+        }
+
+        // A path removed by the restore may have been recreated, including
+        // an ignored or oversized file. Deliberately do not apply excludes.
+        let mut others = vec!["--literal-pathspecs", "ls-files", "--others", "-z", "--"];
+        others.extend(chunk.iter().map(String::as_str));
+        let new_files = git_repo::run_git_with_index(root, &index.path, &others).await?;
+        if !new_files.status.success() {
+            return Err(git_command_error("ls-files rollback", &new_files.stderr));
+        }
+        if !new_files.stdout.is_empty() {
+            return Err(stale_preview());
+        }
+    }
+    Ok(())
+}
+
 /// Roll back a previously applied [`AppliedCheckpointRestore`] back to its
 /// pre-restore `safety_tree_oid` and saved real `.git/index` entries (used when
 /// a subsequent ACP branch fork or rewind fails so disk and history stay atomic).
@@ -1727,6 +1794,7 @@ pub async fn rollback_applied_checkpoint_restore(
     let index_update = prepare_index_update(
         wt_root, &applied.touched_paths, &current_index, &applied.saved_real_index_entries, None,
     ).await?;
+    verify_rollback_files(applied).await?;
     apply_tree_delta_to_disk(
         wt_root, git_dir, &applied.prepared.target_tree_oid, &applied.safety_tree_oid, &[],
     ).await?;
@@ -2224,6 +2292,71 @@ mod tests {
         let error = apply_checkpoint_restore_to_worktree(&prepared).await.expect_err("stale");
         assert!(is_stale_preview(&error));
         assert_eq!(fs::read_to_string(log).expect("untouched"), "local");
+    }
+
+    #[tokio::test]
+    async fn rollback_preserves_files_saved_while_waiting_for_the_agent() {
+        let (_tmp, _main, wt) = setup_main_and_linked_worktree().await;
+        let db = fresh_in_memory_db().await;
+        let root = wt.to_string_lossy();
+        let folder = seed_folder(&db, &root).await;
+        let conv = seed_conversation(&db, folder, AgentType::Codex).await;
+        let readme = wt.join("README.md");
+        let added = wt.join("added.txt");
+        let removed = wt.join("removed.txt");
+        fs::write(&added, "restored").unwrap();
+        capture_pre_turn_checkpoint(&db.conn, conv, Some("s"), 0, &root)
+            .await
+            .unwrap();
+        fs::remove_file(&added).unwrap();
+        fs::write(&readme, "before restore").unwrap();
+        fs::write(&removed, "original").unwrap();
+        let prepared = prepare_checkpoint_restore(&db.conn, conv, Some("s"), 0, &root)
+            .await
+            .unwrap();
+        let applied = apply_checkpoint_restore_to_worktree(&prepared).await.unwrap();
+
+        // A same-size overwrite, a path the rollback would delete, and a
+        // recreated ignored file must all stop rollback before its first write.
+        fs::write(&readme, "# Revised\n").unwrap();
+        assert!(rollback_applied_checkpoint_restore(&applied).await.is_err());
+        assert_eq!(fs::read_to_string(&readme).unwrap(), "# Revised\n");
+        assert_eq!(fs::read_to_string(&added).unwrap(), "restored");
+        fs::write(&readme, "# Initial\n").unwrap();
+        fs::write(&added, "new edit").unwrap();
+        assert!(rollback_applied_checkpoint_restore(&applied).await.is_err());
+        assert_eq!(fs::read_to_string(&added).unwrap(), "new edit");
+        fs::write(&added, "restored").unwrap();
+        fs::write(wt.join(".gitignore"), "removed.txt\n").unwrap();
+        fs::write(&removed, "user saved").unwrap();
+        assert!(rollback_applied_checkpoint_restore(&applied).await.is_err());
+        assert_eq!(fs::read_to_string(&removed).unwrap(), "user saved");
+        fs::remove_file(&removed).unwrap();
+        rollback_applied_checkpoint_restore(&applied).await.unwrap();
+        assert_eq!(fs::read_to_string(&removed).unwrap(), "original");
+        assert_eq!(fs::read_to_string(&readme).unwrap(), "before restore");
+        assert!(!added.exists());
+        assert_eq!(fs::read_to_string(wt.join(".gitignore")).unwrap(), "removed.txt\n");
+    }
+
+    #[tokio::test]
+    async fn untracking_an_ignored_head_file_evicts_it_from_warm_and_cold_captures() {
+        let (_tmp, _main, wt) = setup_main_and_linked_worktree().await;
+        let root = wt.to_string_lossy();
+        let dir = git_repo::git_dir(&root).await.unwrap();
+        let warm = capture_index_path(&dir, 1);
+        refresh_capture_index_to_tree(&root, &dir, &warm).await.unwrap();
+        git_ok(&wt, &["rm", "--cached", "README.md"]).await;
+        fs::write(wt.join(".gitignore"), "README.md\n").unwrap();
+        fs::write(wt.join("README.md"), "local only").unwrap();
+        for index in [warm, capture_index_path(&dir, 2)] {
+            let tree = refresh_capture_index_to_tree(&root, &dir, &index).await.unwrap();
+            assert!(read_exact_tree_entries(&root, &tree, &["README.md".to_owned()])
+                .await
+                .unwrap()
+                .is_empty());
+        }
+        assert_eq!(fs::read_to_string(wt.join("README.md")).unwrap(), "local only");
     }
 
     #[tokio::test]
