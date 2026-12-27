@@ -8674,6 +8674,7 @@ async fn usage_and_activity_are_read_by_the_local_day() {
             turn_count: Set(1),
             total_tokens: Set(0),
             synced_at: Set(now),
+            generation: Set(0),
         }
         .insert(conn)
         .await

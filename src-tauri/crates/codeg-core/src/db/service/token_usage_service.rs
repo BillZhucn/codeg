@@ -11,6 +11,8 @@
 //! Every read joins `conversation` rather than reading a denormalized copy, so
 //! a folder move, an agent change or a soft delete shows up without a re-sync.
 
+mod delta;
+
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
@@ -20,7 +22,9 @@ use sea_orm::{
     QueryFilter, QueryOrder, QuerySelect, RelationTrait, Set, TransactionTrait,
 };
 
-use crate::db::entities::{conversation, folder, token_usage_sync, token_usage_turn};
+use crate::db::entities::{
+    conversation, folder, token_usage_checkpoint as checkpoint, token_usage_sync, token_usage_turn,
+};
 use crate::db::error::DbError;
 
 /// Rows per `INSERT` batch. Eleven columns each, so 200 rows is ~2 200 bound
@@ -30,7 +34,7 @@ const INSERT_CHUNK: usize = 200;
 
 /// One turn's usage, ready to persist. The service assigns nothing itself —
 /// the caller (which owns the parser) fills every field.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UsageFact {
     pub turn_key: String,
     pub occurred_at: DateTime<Utc>,
@@ -71,6 +75,9 @@ pub struct UsageFactRow {
 #[derive(Debug, Clone, FromQueryResult)]
 pub struct SyncCandidate {
     pub id: i32,
+    pub agent_type: String,
+    pub synced_revision: Option<i32>,
+    pub generation: Option<i64>,
     pub title: Option<String>,
     pub updated_at: DateTime<Utc>,
     /// `conversation.updated_at` as of the last successful parse, or `None`
@@ -101,6 +108,20 @@ pub fn force_reparse_marker() -> DateTime<Utc> {
 }
 
 impl SyncCandidate {
+    /// Add an override for a change to one parser's accounting. Revision
+    /// zero denotes pre-checkpoint facts. No mass rebuild on this upgrade.
+    pub fn revision(&self) -> i32 {
+        const OVERRIDES: &[(&str, i32)] = &[];
+        OVERRIDES
+            .iter()
+            .find_map(|&(key, version)| (key == self.agent_type).then_some(version))
+            .unwrap_or(0)
+    }
+
+    pub fn revision_changed(&self) -> bool {
+        self.synced_revision.unwrap_or_default() != self.revision()
+    }
+
     /// Stale ⇔ never parsed, explicitly marked for re-parse, or the row moved
     /// since the last parse. Exact inequality (not `>`): a parse that lands in
     /// the same millisecond as a turn must not be mistaken for up to date, and
@@ -108,7 +129,9 @@ impl SyncCandidate {
     pub fn is_stale(&self) -> bool {
         match self.synced_source_updated_at {
             None => true,
-            Some(seen) => seen == force_reparse_marker() || seen != self.updated_at,
+            Some(seen) => {
+                self.revision_changed() || seen == force_reparse_marker() || seen != self.updated_at
+            }
         }
     }
 }
@@ -321,18 +344,60 @@ pub async fn workspace_conversation_count(
     Ok(usage_count + factless_count)
 }
 
-/// Replace every fact row of one conversation and stamp its sync state.
-///
-/// Delete-then-insert (rather than a diff) is deliberate: a parser upgrade can
-/// legitimately regroup turns, so the previous rows are not a reliable base to
-/// patch. Both steps plus the sync stamp run in one transaction, so a crash
-/// mid-write can never leave a conversation counted twice or counted as synced
-/// while its rows are missing.
+/// Callers without a projection invalidate any previous checkpoint.
 pub async fn replace_conversation_facts(
     conn: &DatabaseConnection,
     conversation_id: i32,
     source_updated_at: DateTime<Utc>,
     facts: &[UsageFact],
+) -> Result<(u32, i64), DbError> {
+    commit_usage(conn, conversation_id, source_updated_at, facts, 0, None, None).await
+}
+
+pub async fn load_checkpoint(
+    conn: &DatabaseConnection,
+    conversation_id: i32,
+) -> Result<Option<Vec<u8>>, DbError> {
+    Ok(checkpoint::Entity::find_by_id(conversation_id)
+        .one(conn)
+        .await?
+        .and_then(|row| row.data))
+}
+
+async fn save_checkpoint(
+    txn: &sea_orm::DatabaseTransaction,
+    id: i32,
+    revision: i32,
+    data: Option<Vec<u8>>,
+) -> Result<(), DbError> {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    if data.is_none() && revision == 0 {
+        checkpoint::Entity::delete_by_id(id).exec(txn).await?;
+    } else {
+        txn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "INSERT INTO token_usage_checkpoint (conversation_id, revision, data)
+             VALUES (?, ?, ?) ON CONFLICT(conversation_id) DO UPDATE SET
+             revision = excluded.revision, data = excluded.data
+             WHERE revision != excluded.revision OR data IS NOT excluded.data",
+            [id.into(), revision.into(), data.into()],
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
+/// The facts, parser state and source stamp are a single generation. Acquire
+/// the SQLite writer lock with the stamp before reading rows for comparison.
+pub async fn commit_usage(
+    conn: &DatabaseConnection,
+    conversation_id: i32,
+    source_updated_at: DateTime<Utc>,
+    facts: &[UsageFact],
+    revision: i32,
+    checkpoint: Option<Vec<u8>>,
+    generation: Option<i64>,
 ) -> Result<(u32, i64), DbError> {
     let now = Utc::now();
     let total_tokens: i64 = facts.iter().map(|f| f.total_tokens()).sum();
@@ -340,54 +405,47 @@ pub async fn replace_conversation_facts(
 
     let txn = conn.begin().await?;
 
-    token_usage_turn::Entity::delete_many()
-        .filter(token_usage_turn::Column::ConversationId.eq(conversation_id))
-        .exec(&txn)
-        .await?;
-
-    for chunk in facts.chunks(INSERT_CHUNK) {
-        let models: Vec<token_usage_turn::ActiveModel> = chunk
-            .iter()
-            .map(|f| token_usage_turn::ActiveModel {
-                id: sea_orm::ActiveValue::NotSet,
-                conversation_id: Set(conversation_id),
-                turn_key: Set(f.turn_key.clone()),
-                occurred_at: Set(f.occurred_at),
-                model: Set(f.model.clone()),
-                input_tokens: Set(f.input_tokens),
-                output_tokens: Set(f.output_tokens),
-                cache_creation_tokens: Set(f.cache_creation_tokens),
-                cache_read_tokens: Set(f.cache_read_tokens),
-                total_tokens: Set(f.total_tokens()),
-                duration_ms: Set(f.duration_ms),
-            })
-            .collect();
-        token_usage_turn::Entity::insert_many(models)
+    if let Some(expected) = generation {
+        use sea_orm::sea_query::Expr;
+        use token_usage_sync::Column as Col;
+        let result = token_usage_sync::Entity::update_many()
+            .col_expr(Col::SourceUpdatedAt, Expr::value(source_updated_at))
+            .col_expr(Col::TurnCount, Expr::value(turn_count as i32))
+            .col_expr(Col::TotalTokens, Expr::value(total_tokens))
+            .col_expr(Col::SyncedAt, Expr::value(now))
+            .filter(Col::ConversationId.eq(conversation_id))
+            .filter(Col::Generation.eq(expected))
+            .exec(&txn)
+            .await?;
+        if result.rows_affected == 0 {
+            return Err(DbError::Conflict("usage source invalidated during sync".into()));
+        }
+    } else {
+        let stamp = token_usage_sync::ActiveModel {
+            conversation_id: Set(conversation_id),
+            source_updated_at: Set(source_updated_at),
+            turn_count: Set(turn_count as i32),
+            total_tokens: Set(total_tokens),
+            synced_at: Set(now),
+            generation: Set(0),
+        };
+        token_usage_sync::Entity::insert(stamp)
+            .on_conflict(
+                sea_orm::sea_query::OnConflict::column(token_usage_sync::Column::ConversationId)
+                    .update_columns([
+                        token_usage_sync::Column::SourceUpdatedAt,
+                        token_usage_sync::Column::TurnCount,
+                        token_usage_sync::Column::TotalTokens,
+                        token_usage_sync::Column::SyncedAt,
+                    ])
+                    .to_owned(),
+            )
             .exec(&txn)
             .await?;
     }
 
-    let stamp = token_usage_sync::ActiveModel {
-        conversation_id: Set(conversation_id),
-        source_updated_at: Set(source_updated_at),
-        turn_count: Set(turn_count as i32),
-        total_tokens: Set(total_tokens),
-        synced_at: Set(now),
-    };
-    token_usage_sync::Entity::insert(stamp)
-        .on_conflict(
-            sea_orm::sea_query::OnConflict::column(token_usage_sync::Column::ConversationId)
-                .update_columns([
-                    token_usage_sync::Column::SourceUpdatedAt,
-                    token_usage_sync::Column::TurnCount,
-                    token_usage_sync::Column::TotalTokens,
-                    token_usage_sync::Column::SyncedAt,
-                ])
-                .to_owned(),
-        )
-        .exec(&txn)
-        .await?;
-
+    delta::replace(&txn, conversation_id, facts).await?;
+    save_checkpoint(&txn, conversation_id, revision, checkpoint).await?;
     txn.commit().await?;
     Ok((turn_count, total_tokens))
 }
@@ -404,6 +462,10 @@ pub async fn list_sync_candidates(
         .select_only()
         .column(conversation::Column::Id)
         .column(conversation::Column::Title)
+        .column(conversation::Column::AgentType)
+        .column(token_usage_sync::Column::Generation)
+        .column_as(checkpoint::Column::Revision, "synced_revision")
+        .join_rev(JoinType::LeftJoin, checkpoint::Relation::Conversation.def())
         .column(conversation::Column::UpdatedAt)
         .column_as(
             token_usage_sync::Column::SourceUpdatedAt,
@@ -456,6 +518,10 @@ pub async fn prune_orphaned_facts(conn: &DatabaseConnection) -> Result<u32, DbEr
     let pruned = orphans.len() as u32;
     // Chunked so a large orphan set cannot blow SQLite's variable limit.
     for chunk in orphans.chunks(INSERT_CHUNK) {
+        checkpoint::Entity::delete_many()
+            .filter(checkpoint::Column::ConversationId.is_in(chunk.to_vec()))
+            .exec(conn)
+            .await?;
         token_usage_turn::Entity::delete_many()
             .filter(token_usage_turn::Column::ConversationId.is_in(chunk.to_vec()))
             .exec(conn)
@@ -489,7 +555,7 @@ pub async fn prune_orphaned_facts(conn: &DatabaseConnection) -> Result<u32, DbEr
 /// A conversation that was never parsed has no row and is already stale, so the
 /// update simply matches nothing.
 pub async fn mark_stale_for_reparse(
-    conn: &DatabaseConnection,
+    conn: &impl sea_orm::ConnectionTrait,
     conversation_id: i32,
 ) -> Result<(), DbError> {
     use sea_orm::sea_query::Expr;
@@ -498,9 +564,26 @@ pub async fn mark_stale_for_reparse(
             token_usage_sync::Column::SourceUpdatedAt,
             Expr::value(force_reparse_marker()),
         )
+        .col_expr(
+            token_usage_sync::Column::Generation,
+            Expr::col(token_usage_sync::Column::Generation).add(1),
+        )
         .filter(token_usage_sync::Column::ConversationId.eq(conversation_id))
         .exec(conn)
         .await?;
+    Ok(())
+}
+
+/// A manual import or restore may replace arbitrary historical records,
+/// including edits away from both edge samples. Never resume it as an append.
+pub async fn invalidate_imported_source(
+    conn: &DatabaseConnection,
+    conversation_id: i32,
+) -> Result<(), DbError> {
+    let txn = conn.begin().await?;
+    mark_stale_for_reparse(&txn, conversation_id).await?;
+    checkpoint::Entity::delete_by_id(conversation_id).exec(&txn).await?;
+    txn.commit().await?;
     Ok(())
 }
 
@@ -525,6 +608,7 @@ pub async fn begin_fact_rebuild(
         .exec(&txn)
         .await?
         .rows_affected;
+    checkpoint::Entity::delete_many().exec(&txn).await?;
     crate::db::service::app_metadata_service::upsert_value(&txn, schema_key, schema_version)
         .await?;
     txn.commit().await?;
@@ -549,18 +633,24 @@ pub async fn begin_fact_rebuild(
 /// rebuild sweeps it up.
 pub async fn settle_lost_source(
     conn: &DatabaseConnection,
-    conversation_id: i32,
-    source_updated_at: DateTime<Utc>,
+    candidate: &SyncCandidate,
 ) -> Result<(), DbError> {
     use sea_orm::sea_query::Expr;
-    token_usage_sync::Entity::update_many()
+    let txn = conn.begin().await?;
+    let result = token_usage_sync::Entity::update_many()
         .col_expr(
             token_usage_sync::Column::SourceUpdatedAt,
-            Expr::value(source_updated_at),
+            Expr::value(candidate.updated_at),
         )
-        .filter(token_usage_sync::Column::ConversationId.eq(conversation_id))
-        .exec(conn)
+        .filter(token_usage_sync::Column::ConversationId.eq(candidate.id))
+        .filter(token_usage_sync::Column::Generation.eq(candidate.generation.unwrap_or_default()))
+        .exec(&txn)
         .await?;
+    if result.rows_affected == 0 {
+        return Err(DbError::Conflict("usage source invalidated during sync".into()));
+    }
+    save_checkpoint(&txn, candidate.id, candidate.revision(), None).await?;
+    txn.commit().await?;
     Ok(())
 }
 

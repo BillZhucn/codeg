@@ -93,10 +93,8 @@ import type {
   AgentType,
   OpenCodeCatalogProvider,
   TokenUsageBucket,
-  TokenUsageFacets,
-  TokenUsageReport,
   TokenUsageSyncProgress,
-  TokenUsageSyncStatus,
+  TokenUsageSyncResult,
 } from "@/lib/types"
 import {
   ACCENT,
@@ -126,6 +124,45 @@ import {
   ShareCard,
   type ShareCardTheme,
 } from "./share-card"
+
+// The report, facets and status share a refresh signal but no dependencies
+// on one another. Each can settle (or fail) independently. Ignore replies
+// overtaken by a newer filter or a refresh, including after unmount.
+function useUsageQuery<T>(load: () => Promise<T>, refreshTick: number) {
+  const [result, setResult] = useState<{
+    query: typeof load
+    data: T | null
+    error: string | null
+  } | null>(null)
+  useEffect(() => {
+    let cancelled = false
+    void load().then(
+      (next) => {
+        if (!cancelled) setResult({ query: load, data: next, error: null })
+      },
+      (reason: unknown) => {
+        if (cancelled) return
+        const error = toErrorMessage(reason)
+        setResult((previous) => ({
+          query: load,
+          data: previous?.query === load ? previous.data : null,
+          error,
+        }))
+      }
+    )
+    return () => {
+      cancelled = true
+    }
+  }, [load, refreshTick])
+  // Keep showing a report during a background refresh, but never show or
+  // export the previous filter's numbers under a different selection.
+  const current = result?.query === load ? result : null
+  return {
+    data: current?.data ?? null,
+    error: current?.error ?? null,
+    initial: result === null,
+  }
+}
 
 const SYNC_PROGRESS_EVENT = "token-usage-sync://progress"
 /** Fired once per batch import — see `CONVERSATIONS_BULK_CHANGED_EVENT` in
@@ -353,12 +390,7 @@ function TokenUsageView() {
   const [models, setModels] = useState<string[]>([])
   const [dim, setDim] = useState<BreakdownDim>("folder")
 
-  const [facets, setFacets] = useState<TokenUsageFacets | null>(null)
-  const [status, setStatus] = useState<TokenUsageSyncStatus | null>(null)
-  const [report, setReport] = useState<TokenUsageReport | null>(null)
   const [catalog, setCatalog] = useState<OpenCodeCatalogProvider[] | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
   const [syncing, setSyncing] = useState(false)
   const [progress, setProgress] = useState<TokenUsageSyncProgress | null>(null)
   const [shareOpen, setShareOpen] = useState(false)
@@ -391,7 +423,6 @@ function TokenUsageView() {
     ro.observe(el)
     previewRoRef.current = ro
   }, [])
-  const reqRef = useRef(0)
   // The clock the range presets resolve against. Held in state because
   // reading the clock during render is impure; re-read on a preset switch and
   // on every refresh (sync, import), so a page left open doesn't keep showing
@@ -437,58 +468,47 @@ function TokenUsageView() {
     setScrolled((el?.scrollTop ?? 0) > 2)
   }, [])
 
-  const load = useCallback(async () => {
-    const id = ++reqRef.current
-    setError(null)
-    try {
-      const [next, nextFacets, nextStatus] = await Promise.all([
-        tokenUsageReport({
-          start: rangeStart,
-          end: rangeEnd,
-          folderIds: folderIds.length ? folderIds.map(Number) : null,
-          agentTypes: agentTypes.length ? agentTypes : null,
-          models: models.length ? models : null,
-          bucket: effectiveBucket,
-          tzOffsetMinutes,
-          comparePrevious: true,
-        }),
-        tokenUsageFacets(),
-        tokenUsageStatus(),
-      ])
-      // Drop a response overtaken by a newer request, so fast filter clicks
-      // can't land an older result last.
-      if (id !== reqRef.current) return
-      setReport(next)
-      setFacets(nextFacets)
-      setStatus(nextStatus)
-    } catch (e) {
-      if (id !== reqRef.current) return
-      setError(toErrorMessage(e))
-    } finally {
-      if (id === reqRef.current) setLoading(false)
-    }
-  }, [
-    rangeStart,
-    rangeEnd,
-    folderIds,
-    agentTypes,
-    models,
-    effectiveBucket,
-    tzOffsetMinutes,
-  ])
+  const loadReport = useCallback(
+    () =>
+      tokenUsageReport({
+        start: rangeStart,
+        end: rangeEnd,
+        folderIds: folderIds.length ? folderIds.map(Number) : null,
+        agentTypes: agentTypes.length ? agentTypes : null,
+        models: models.length ? models : null,
+        bucket: effectiveBucket,
+        tzOffsetMinutes,
+        comparePrevious: true,
+      }),
+    [
+      rangeStart,
+      rangeEnd,
+      folderIds,
+      agentTypes,
+      models,
+      effectiveBucket,
+      tzOffsetMinutes,
+    ]
+  )
 
-  useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- report fetch; load() clears the error flag before awaiting
-    void load()
-  }, [load, refreshTick])
+  const {
+    data: report,
+    error: reportError,
+    initial,
+  } = useUsageQuery(loadReport, refreshTick)
+  const { data: facets, error: facetsError } = useUsageQuery(
+    tokenUsageFacets,
+    refreshTick
+  )
+  const { data: status, error: statusError } = useUsageQuery(
+    tokenUsageStatus,
+    refreshTick
+  )
+  const loading = report === null && reportError === null
+  const error = reportError ?? statusError ?? facetsError
 
-  // Re-read the clock and refetch. Routed through state rather than calling
-  // `load()` directly: a captured `load` still carries the window the old
-  // clock resolved to, and — being the newest request — its answer would
-  // overwrite the fresh one (e.g. a sync that finishes just past the hour
-  // pulling "last 24 hours" back an hour). Going through the effect, the fetch
-  // always runs with the latest filters and the newly resolved window; calls
-  // landing together batch into one render.
+  // Resolve the time window and filters together on the next render. This
+  // keeps a sync finishing past the hour from reusing the previous window.
   const refresh = useCallback(() => {
     setNow(new Date())
     setRefreshTick((n) => n + 1)
@@ -511,17 +531,33 @@ function TokenUsageView() {
     }
   }, [])
 
+  // A local sync finishes via both the broadcast and the command response.
+  // Either can arrive first or be lost. Keep a few IDs to tolerate interleaved
+  // syncs from other windows, even when their counters happen to be identical.
+  const recentSyncs = useRef<string[]>([])
+  const finishSync = useCallback(
+    ({ sync_id }: TokenUsageSyncResult) => {
+      if (sync_id) {
+        if (recentSyncs.current.includes(sync_id)) return
+        recentSyncs.current = [sync_id, ...recentSyncs.current.slice(0, 7)]
+      }
+      setProgress(null)
+      refresh()
+    },
+    [refresh]
+  )
+
   // Progress ticks are broadcast, so a sync started from another window (or
   // the web client) drives this progress bar too.
   useEffect(() => {
     let unsub: (() => void) | undefined
     let cancelled = false
     void subscribe<TokenUsageSyncProgress>(SYNC_PROGRESS_EVENT, (payload) => {
+      if (cancelled) return
+      // Queued progress ticks can arrive after the command response. The
+      // terminal event must still dismiss them, even for a known sync ID.
       setProgress(payload.result ? null : payload)
-      if (payload.result) {
-        setSyncing(false)
-        refresh()
-      }
+      if (payload.result) finishSync(payload.result)
     }).then((u) => {
       if (cancelled) u()
       else unsub = u
@@ -530,7 +566,7 @@ function TokenUsageView() {
       cancelled = true
       unsub?.()
     }
-  }, [refresh])
+  }, [finishSync])
 
   // An import is the main way new sessions appear while this page is open, and
   // it drops the usage stamp of everything it touched. Refetch so the stale
@@ -539,7 +575,7 @@ function TokenUsageView() {
     let unsub: (() => void) | undefined
     let cancelled = false
     void subscribe(CONVERSATIONS_BULK_CHANGED_EVENT, () => {
-      refresh()
+      if (!cancelled) refresh()
     }).then((u) => {
       if (cancelled) u()
       else unsub = u
@@ -550,12 +586,17 @@ function TokenUsageView() {
     }
   }, [refresh])
 
+  const autoSyncedRef = useRef(false)
   const runSync = useCallback(
     async (mode: "incremental" | "full", opts?: { silent?: boolean }) => {
+      // The toolbar can be ready before the first status reply. A manual
+      // sync already takes care of any work that reply might report.
+      autoSyncedRef.current = true
       setSyncing(true)
       setProgress(null)
       try {
         const result = await tokenUsageSync(mode)
+        finishSync(result)
         if (!opts?.silent)
           toast.success(t("syncDone", { synced: result.synced }))
         if (result.failed > 0) toast.warning(t("syncFailed"))
@@ -564,13 +605,13 @@ function TokenUsageView() {
         // numbers on screen are incomplete, even if they never asked for the
         // refresh.
         toast.error(toErrorMessage(e))
-      } finally {
-        setSyncing(false)
         setProgress(null)
         refresh()
+      } finally {
+        setSyncing(false)
       }
     },
-    [refresh, t]
+    [finishSync, refresh, t]
   )
 
   // Catch the facts up once per page mount when they are behind the
@@ -580,7 +621,6 @@ function TokenUsageView() {
   //
   // The ref latches before the call, so the `status` refresh that a sync
   // triggers cannot start a second one.
-  const autoSyncedRef = useRef(false)
   useEffect(() => {
     if (autoSyncedRef.current || !status) return
     autoSyncedRef.current = true
@@ -918,7 +958,7 @@ function TokenUsageView() {
     !loading &&
     report != null &&
     report.totals.total_tokens === 0 &&
-    (status?.fact_rows ?? 0) === 0
+    status?.fact_rows === 0
 
   // Nothing has been indexed yet, so the page is one call to action: every
   // toolbar control slices data that doesn't exist, and the actions folded into
@@ -928,7 +968,7 @@ function TokenUsageView() {
   // of controls on screen only to retract it a moment later reads worse than
   // letting it arrive together with the content. An error leaves `report` null
   // with `loading` false, so the toolbar (the only way to retry) comes back.
-  const showToolbar = !isEmpty && !(loading && report == null)
+  const showToolbar = !isEmpty && !initial
 
   const fresh = totals ? freshTokens(totals) : 0
   const idle = report ? idleDays(report) : null

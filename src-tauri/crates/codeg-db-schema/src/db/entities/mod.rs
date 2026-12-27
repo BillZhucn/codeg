@@ -60,6 +60,7 @@ pub mod relay_push_subscription;
 pub mod remote_workspace_connection;
 pub mod srn_web_login;
 pub mod srn_web_session;
+pub mod token_usage_checkpoint;
 pub mod token_usage_sync;
 pub mod token_usage_turn;
 pub mod tool_approval;

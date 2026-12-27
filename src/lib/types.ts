@@ -6423,6 +6423,9 @@ export interface TokenUsageSyncStatus {
 }
 
 export interface TokenUsageSyncResult {
+  /** Identifies one sync across the response and progress event. Older
+   *  servers omit it, in which case either notification still refreshes. */
+  sync_id?: string
   scanned: number
   synced: number
   skipped: number

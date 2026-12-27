@@ -4219,7 +4219,8 @@ impl AntigravityParser {
     }
 
     #[cfg(unix)]
-    fn attach_subagent_stats_unix(&self, parent_id: &str, parsed: &mut SessionParse) {
+    fn attach_subagent_stats_unix(&self, parent_id: &str, parsed: &mut SessionParse) -> bool {
+        let mut complete = true;
         let mut card_launches: HashMap<String, Vec<SubagentLaunch>> = HashMap::new();
         let mut pending: VecDeque<(String, Vec<String>)> = VecDeque::new();
         let root_ancestors = vec![parent_id.to_string()];
@@ -4246,7 +4247,9 @@ impl AntigravityParser {
                 continue;
             };
             let need_card = ancestors.len() == 1 && card_launches.contains_key(&child_id);
-            let (Some(child), _) = self.child_trajectory(&child_id, &db_path, need_card) else {
+            let (child, read_ok) = self.child_trajectory(&child_id, &db_path, need_card);
+            complete &= read_ok;
+            let Some(child) = child else {
                 continue;
             };
             if need_card {
@@ -4301,6 +4304,7 @@ impl AntigravityParser {
             }
         }
         parsed.seen_response_ids = seen_response_ids;
+        complete
     }
 
     #[cfg(not(unix))]
@@ -4308,7 +4312,8 @@ impl AntigravityParser {
         &self,
         parent_id: &str,
         parsed: &mut SessionParse,
-    ) -> Vec<AgySubagentDep> {
+    ) -> (Vec<AgySubagentDep>, bool) {
+        let mut complete = true;
         let mut deps: Vec<AgySubagentDep> = Vec::new();
         let mut recorded_deps: HashSet<String> = HashSet::new();
         let mut card_launches: HashMap<String, Vec<SubagentLaunch>> = HashMap::new();
@@ -4346,6 +4351,7 @@ impl AntigravityParser {
             let fp_before = super::sqlite_ro::strict_header_fingerprint(&db_path);
             let need_card = ancestors.len() == 1 && card_launches.contains_key(&child_id);
             let (child_opt, read_ok) = self.child_trajectory(&child_id, &db_path, need_card);
+            complete &= read_ok;
             let fp_after = super::sqlite_ro::strict_header_fingerprint(&db_path);
             let dep_state = if read_ok
                 && fp_before == fp_after
@@ -4423,7 +4429,7 @@ impl AntigravityParser {
             }
         }
         parsed.seen_response_ids = seen_response_ids;
-        deps
+        (deps, complete)
     }
 
     fn child_trajectory(
@@ -4766,6 +4772,26 @@ impl AgentParser for AntigravityParser {
     }
 
     fn get_conversation(&self, conversation_id: &str) -> Result<ConversationDetail, ParseError> {
+        self.read_detail(conversation_id, false)
+    }
+
+    fn get_usage_conversation(
+        &self,
+        conversation_id: &str,
+        _checkpoint: Option<&[u8]>,
+    ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
+        // SQLite can replace a step at the same idx, and later gen_metadata
+        // can rename older calls. Never persist a high-water row number.
+        self.read_detail(conversation_id, true).map(|d| (d, None))
+    }
+}
+
+impl AntigravityParser {
+    fn read_detail(
+        &self,
+        conversation_id: &str,
+        usage_only: bool,
+    ) -> Result<ConversationDetail, ParseError> {
         let db_path = crate::parsers::is_safe_subagent_id(conversation_id)
             .then(|| self.resolve_db(conversation_id))
             .flatten();
@@ -4788,11 +4814,26 @@ impl AgentParser for AntigravityParser {
 
         #[cfg(not(unix))]
         if let super::detail_cache::DependencyState::Verified(ref fp_live) = primary_before {
+            if usage_only {
+                let cached = agy_usage_cache()
+                    .lock()
+                    .ok()
+                    .and_then(|mut cache| cache.get_cloned(&cache_key));
+                if let Some(entry) = cached {
+                    let (detail, meta) = entry.as_ref();
+                    if meta.primary_fp == *fp_live && validate_agy_detail_cache_meta(self, meta) {
+                        return Ok(detail.clone());
+                    }
+                }
+            }
             if let Some(entry) =
                 super::detail_cache::global_detail_cache_get::<AgyDetailCacheMeta>(&cache_key)
             {
                 let meta = &entry.metadata;
                 if meta.primary_fp == *fp_live && validate_agy_detail_cache_meta(self, meta) {
+                    if usage_only {
+                        return Ok(usage_from_cached_detail(&entry.detail));
+                    }
                     let mut detail = entry.detail.clone();
                     let base_has_cwd = meta.base_has_cwd;
                     let base_title = meta.base_title.clone();
@@ -4819,7 +4860,9 @@ impl AgentParser for AntigravityParser {
                     }
                     return Ok(detail);
                 }
-                super::detail_cache::global_detail_cache_remove(&cache_key);
+                if !usage_only {
+                    super::detail_cache::global_detail_cache_remove(&cache_key);
+                }
             }
         }
 
@@ -4840,7 +4883,7 @@ impl AgentParser for AntigravityParser {
                                 TrajectorySteps::default()
                             }
                         };
-                        let gen_models = match try_read_gen_models(conn) {
+                        let gen_models = match read_detail_models(conn, &steps.steps, usage_only) {
                             Ok(m) => m,
                             Err(_) => {
                                 tx_query_failed = true;
@@ -4861,10 +4904,27 @@ impl AgentParser for AntigravityParser {
         );
         #[cfg(not(unix))]
         let primary_after = super::sqlite_ro::strict_header_fingerprint(&db_path);
-        #[cfg(unix)]
-        let _ = tx_query_failed;
+        if usage_only
+            && (tx_query_failed || (outcome.value.is_none() && !is_placeholder_db(&db_path)))
+        {
+            return Err(ParseError::Io(std::io::Error::other(
+                "antigravity usage snapshot unavailable",
+            )));
+        }
 
         let (mut read, gen_models, trajectory_meta) = outcome.value.unwrap_or_default();
+        if usage_only {
+            // Only image-only prompts need a readable image to establish a
+            // user turn (and hence the next assistant duration boundary).
+            for input in read.steps.iter_mut().filter_map(|s| s.user_input.as_mut()) {
+                if !input.media.is_empty()
+                    && user_input_text(input)
+                        .is_some_and(|text| visible_usage_prompt(&truncate_str(&text, TEXT_CAP)))
+                {
+                    input.media.clear();
+                }
+            }
+        }
         // FS projections run strictly outside the SQLite read transaction.
         #[cfg(unix)]
         fill_saved_uploads(&mut read.steps, &db_path, TrajectoryRead::Full);
@@ -4876,12 +4936,17 @@ impl AgentParser for AntigravityParser {
         let parent = trajectory_meta
             .as_ref()
             .and_then(|meta| meta.parent_for(conversation_id));
-        let mut parsed = project_steps_in(&read.steps, Some(&read.idx), parent.as_deref());
+        let mut parsed =
+            project_detail_steps(&read.steps, Some(&read.idx), parent.as_deref(), usage_only);
         parsed.watermark = read.watermark;
         parsed.parent_conversation_id = parent;
 
         let sibling_meta = db_path.with_extension(METADATA_FILE_SUFFIX);
-        let (sibling_cwd, sibling_meta_state) = read_sidecar_cwd_checked(&sibling_meta);
+        let (sibling_cwd, sibling_meta_state) = if usage_only {
+            (None, super::detail_cache::DependencyState::Absent)
+        } else {
+            read_sidecar_cwd_checked(&sibling_meta)
+        };
         #[cfg(unix)]
         let _ = &sibling_meta_state;
         parsed.cwd = sibling_cwd
@@ -4899,17 +4964,36 @@ impl AgentParser for AntigravityParser {
         let meta_deps: Vec<(
             PathBuf,
             super::detail_cache::DependencyState<super::detail_cache::StrongFileToken>,
-        )> = vec![(sibling_meta.clone(), sibling_meta_state)];
+        )> = if usage_only {
+            Vec::new()
+        } else {
+            vec![(sibling_meta.clone(), sibling_meta_state)]
+        };
 
         #[cfg(unix)]
-        self.attach_subagent_stats(conversation_id, &mut parsed);
+        let complete = self.attach_subagent_stats_unix(conversation_id, &mut parsed);
         #[cfg(not(unix))]
-        let subagent_deps = self.attach_subagent_stats_tracked_win(conversation_id, &mut parsed);
+        let (subagent_deps, complete) =
+            self.attach_subagent_stats_tracked_win(conversation_id, &mut parsed);
+        // Chat can display a partial transcript. The dashboard must not
+        // overwrite existing facts with totals missing a busy child's work.
+        if usage_only && !complete {
+            return Err(ParseError::Io(std::io::Error::other(
+                "antigravity descendant usage snapshot unavailable",
+            )));
+        }
 
         // Preserve exact zero-clone move of turns out of `parsed`.
         let mut turns = std::mem::take(&mut parsed.turns);
+        // Relocation can remove empty turns, so do it before dropping blocks.
         relocate_orphaned_tool_results(&mut turns);
-        structurize_read_tool_output(&mut turns);
+        if usage_only {
+            for turn in &mut turns {
+                turn.blocks = usage_blocks(turn);
+            }
+        } else {
+            structurize_read_tool_output(&mut turns);
+        }
         backfill_turn_durations(&mut turns, &[]);
 
         let mut unplaced = TurnUsage::default();
@@ -4972,6 +5056,16 @@ impl AgentParser for AntigravityParser {
                             base_has_cwd,
                             base_title: base_title.clone(),
                         };
+                        if usage_only {
+                            let bytes = est + meta.usage_dependency_bytes();
+                            if bytes <= AGY_USAGE_MAX_ENTRY_BYTES {
+                                let entry = Arc::new((detail.clone(), meta));
+                                if let Ok(mut cache) = agy_usage_cache().lock() {
+                                    cache.insert(cache_key, entry, bytes);
+                                }
+                            }
+                            return Ok(detail);
+                        }
                         let dummy_tok = super::detail_cache::StrongFileToken::AppendOnly {
                             size: 0,
                             mtime: None,
@@ -4990,6 +5084,10 @@ impl AgentParser for AntigravityParser {
                     }
                 }
             }
+        }
+
+        if usage_only {
+            return Ok(detail);
         }
 
         // Overlay external `conversation_summaries.db` (and fallback `.meta`)
@@ -5020,6 +5118,75 @@ impl AgentParser for AntigravityParser {
     }
 }
 
+fn visible_usage_prompt(text: &str) -> bool {
+    super::visible_user_text_without_internal_frames(text).is_some()
+}
+
+/// RouteSanitized drops user turns containing only internal frames. Keep
+/// exactly that visibility bit: a session-only fact uses the LAST turn's
+/// time, which could otherwise be lost with a final user prompt.
+fn usage_blocks(turn: &MessageTurn) -> Vec<ContentBlock> {
+    if matches!(turn.role, TurnRole::User)
+        && turn.blocks.iter().any(|block| match block {
+            ContentBlock::Text { text } => visible_usage_prompt(text),
+            _ => true,
+        })
+    {
+        vec![ContentBlock::Text { text: ".".into() }]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Avoid cloning a full chat's tool results and image payloads on a cache hit.
+#[cfg(not(unix))]
+fn usage_from_cached_detail(detail: &ConversationDetail) -> ConversationDetail {
+    ConversationDetail {
+        summary: detail.summary.clone(),
+        turns: detail
+            .turns
+            .iter()
+            .map(|turn| MessageTurn {
+                id: turn.id.clone(),
+                role: turn.role.clone(),
+                blocks: usage_blocks(turn),
+                timestamp: turn.timestamp,
+                usage: turn.usage.clone(),
+                duration_ms: turn.duration_ms,
+                model: turn.model.clone(),
+                completed_at: turn.completed_at,
+                agent_message_id: turn.agent_message_id.clone(),
+                send_id: None,
+                extension_appended: Vec::new(),
+            })
+            .collect(),
+        session_stats: detail.session_stats.clone(),
+        transcript_watermark: detail.transcript_watermark,
+        synthetic_timestamp_turn_ids: detail.synthetic_timestamp_turn_ids.clone(),
+    }
+}
+
+/// Each gen_metadata row can carry a whole model request. It cannot
+/// contribute to billing when all generated steps name their model.
+/// Discarded planner attempts only consume these names for diagnostics.
+fn read_detail_models(
+    conn: &Connection,
+    steps: &[Step],
+    usage_only: bool,
+) -> Result<GenModels, rusqlite::Error> {
+    let needs_model = |step: &Step| {
+        step.metadata.as_ref().is_some_and(|m| {
+            m.generator_model != 0
+                && m.model_info.as_ref().and_then(display_model_name).is_none()
+                && !step.is_discarded_planner_attempt()
+        })
+    };
+    if usage_only && !steps.iter().any(needs_model) {
+        return Ok(GenModels::default());
+    }
+    try_read_gen_models(conn)
+}
+
 #[cfg(not(unix))]
 struct AgyDetailCacheMeta {
     primary_fp: super::sqlite_ro::SqliteHeaderFingerprint,
@@ -5034,6 +5201,40 @@ struct AgyDetailCacheMeta {
     subagents: Vec<AgySubagentDep>,
     base_has_cwd: bool,
     base_title: Option<String>,
+}
+
+// A statistics sweep must not displace open chats from the shared detail
+// cache. The small projections have their own lifetime and never go to disk.
+#[cfg(not(unix))]
+type AgyUsageCache = super::detail_cache::ByteBoundedLru<
+    super::detail_cache::DetailCacheKey,
+    Arc<(ConversationDetail, AgyDetailCacheMeta)>,
+>;
+
+#[cfg(not(unix))]
+const AGY_USAGE_MAX_ENTRY_BYTES: usize = 256 * 1024;
+
+#[cfg(not(unix))]
+fn agy_usage_cache() -> &'static Mutex<AgyUsageCache> {
+    static CACHE: OnceLock<Mutex<AgyUsageCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(AgyUsageCache::new(64, 1024 * 1024, AGY_USAGE_MAX_ENTRY_BYTES))
+    })
+}
+
+#[cfg(not(unix))]
+impl AgyDetailCacheMeta {
+    fn usage_dependency_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of_val(self);
+        for dep in &self.upload_deps {
+            bytes += std::mem::size_of_val(dep) + dep.0.as_os_str().len();
+        }
+        for dep in &self.subagents {
+            bytes += std::mem::size_of_val(dep) + dep.0.len()
+                + dep.1.as_ref().map_or(0, |p| p.as_os_str().len());
+        }
+        bytes
+    }
 }
 
 #[cfg(not(unix))]
@@ -6373,7 +6574,26 @@ pub fn project_steps_in(
     step_idx: Option<&[i64]>,
     parent: Option<&str>,
 ) -> SessionParse {
+    project_detail_steps(steps, step_idx, parent, false)
+}
+
+/// Keep one set of billing, timing, fork and empty-turn rules. For usage,
+/// retain block presence and call IDs through relocation, without rendering
+/// arguments, attachments, error diagnostics or subagent cards.
+fn project_detail_steps(
+    steps: &[Step],
+    step_idx: Option<&[i64]>,
+    parent: Option<&str>,
+    usage_only: bool,
+) -> SessionParse {
     let step_idx = step_idx.filter(|idx| idx.len() == steps.len());
+    let display_text = |s: &str| {
+        if usage_only {
+            String::new()
+        } else {
+            truncate_str(s, TEXT_CAP)
+        }
+    };
     let mut parsed = SessionParse::default();
     let mut pending = PendingAssistant::default();
     // Every sub-agent this trajectory launched, by the `invoke_subagent` call
@@ -6393,7 +6613,7 @@ pub fn project_steps_in(
         }
     }
     let mut reports: HashMap<&str, Vec<&str>> = HashMap::new();
-    if !launches.is_empty() {
+    if !usage_only && !launches.is_empty() {
         let children: HashSet<&str> = launches
             .values()
             .map(|child| child.conversation_id.as_str())
@@ -6414,7 +6634,18 @@ pub fn project_steps_in(
         .map(|call| (call.id.as_str(), call))
         .collect();
     let call_card = |call: &ChatToolCall| {
-        tool_use_block(rewritten.get(call.id.as_str()).copied().unwrap_or(call))
+        let call = rewritten.get(call.id.as_str()).copied().unwrap_or(call);
+        if usage_only {
+            ContentBlock::ToolUse {
+                tool_use_id: (!call.id.is_empty()).then(|| call.id.clone()),
+                tool_name: String::new(),
+                input_preview: None,
+                status: None,
+                meta: None,
+            }
+        } else {
+            tool_use_block(call)
+        }
     };
     // Tool-call ids already announced by a `planner_response`, so a tool step
     // that repeats its own `metadata.tool_call` does not render a second card.
@@ -6460,6 +6691,7 @@ pub fn project_steps_in(
     // — and, when their statuses differ, answered both ways.
     let mut settled: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut turn_index = 0_usize;
+    let mut usage_launches = Vec::new();
     let mut background_id = None;
     let mut yielded = false;
 
@@ -6507,15 +6739,21 @@ pub fn project_steps_in(
             let mut blocks = Vec::new();
             if let Some(user_input) = step.user_input.as_ref() {
                 if let Some(text) = user_input_text(user_input) {
-                    parsed
-                        .first_user_text
-                        .get_or_insert_with(|| title_from_user_text(&text));
+                    if !usage_only {
+                        parsed
+                            .first_user_text
+                            .get_or_insert_with(|| title_from_user_text(&text));
+                    }
                     blocks.push(ContentBlock::Text {
                         text: truncate_str(&text, TEXT_CAP),
                     });
                 }
                 for image in &user_input.media {
                     if image.mime_type.starts_with("image/") && !image.data.is_empty() {
+                        if usage_only {
+                            blocks.push(ContentBlock::Text { text: ".".into() });
+                            break;
+                        }
                         blocks.push(ContentBlock::Image {
                             data: base64::engine::general_purpose::STANDARD.encode(&image.data),
                             mime_type: image.mime_type.clone(),
@@ -6560,7 +6798,9 @@ pub fn project_steps_in(
         // server's account, not the model's words, and nothing was called.
         // The work before it stays its own assistant turn.
         if let Some(mut failure) = step.turn_failure() {
-            failure.details = build_failure_diagnostics(&steps[..idx], None);
+            if !usage_only {
+                failure.details = build_failure_diagnostics(&steps[..idx], None);
+            }
             // What the failing call itself cost, should the step report it.
             if let Some(usage) = step.metadata.as_ref().and_then(|m| m.model_usage.as_ref()) {
                 if is_nonzero_usage(usage) {
@@ -6718,12 +6958,12 @@ pub fn project_steps_in(
             yielded = step.final_answer();
             if !planner.thinking.trim().is_empty() {
                 pending.blocks.push(ContentBlock::Thinking {
-                    text: truncate_str(&planner.thinking, TEXT_CAP),
+                    text: display_text(&planner.thinking),
                 });
             }
             if !planner.response.trim().is_empty() {
                 pending.blocks.push(ContentBlock::Text {
-                    text: truncate_str(&planner.response, TEXT_CAP),
+                    text: display_text(&planner.response),
                 });
                 parsed.message_count = parsed.message_count.saturating_add(1);
             }
@@ -6807,6 +7047,13 @@ pub fn project_steps_in(
         let launch = call
             .and_then(|call| launches.get(call.id.as_str()).map(|child| (call, *child)));
         let output = match launch {
+            Some((_, child)) if usage_only => {
+                // Preserve the launch order (and response-id dedup order)
+                // of the card queue, but don't compute any card statistics.
+                usage_launches.push(child.conversation_id.clone());
+                None
+            }
+            None if usage_only => None,
             Some((call, child)) => {
                 // The launch's card is normally in this turn; a user prompt or a
                 // wake-up between the announcement and its result leaves it in
@@ -6867,6 +7114,12 @@ pub fn project_steps_in(
             fallback,
         );
         parsed.turns.push(turn);
+    }
+
+    if usage_only {
+        usage_launches.append(&mut parsed.launched_children);
+        parsed.launched_children = usage_launches;
+        return parsed;
     }
 
     for (call_id, children) in collect_workflow_launches(steps) {
@@ -8584,7 +8837,9 @@ mod tests {
         drop(conn);
 
         let parser = AntigravityParser::with_base_dir(dir.path().to_path_buf());
+        let (fast, _) = parser.get_usage_conversation("s-agy-model", None).unwrap();
         let detail = parser.get_conversation("s-agy-model").unwrap();
+        assert_same_usage(fast, detail.clone());
         let models: Vec<_> = detail
             .turns
             .iter()
@@ -11629,6 +11884,164 @@ mod tests {
     impl StepTestExt for Step {
         fn set_status(&mut self, status: i32) {
             self.status = status;
+        }
+    }
+
+    fn assert_same_usage(fast: ConversationDetail, full: ConversationDetail) {
+        let accounting = |detail| {
+            let detail = super::super::sanitize_detail(detail);
+            let turns: Vec<_> = detail
+                .turns
+                .iter()
+                .map(|turn| {
+                    serde_json::json!([
+                        turn.id, turn.role, turn.timestamp, turn.completed_at,
+                        turn.duration_ms, turn.model, turn.usage
+                    ])
+                })
+                .collect();
+            serde_json::json!([
+                detail.summary.id, detail.summary.model, turns, detail.session_stats
+            ])
+        };
+        assert_eq!(accounting(fast), accounting(full));
+    }
+
+    #[test]
+    fn usage_projection_skips_overlays_and_captioned_uploads_without_poisoning_chat() {
+        use super::super::detail_cache::test_hooks;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("conversations");
+        std::fs::create_dir(&sessions).unwrap();
+        let upload = sessions.join("prompt.png");
+        std::fs::write(&upload, [1, 2, 3]).unwrap();
+        let mut captioned = user_step(1_700_000_000, "prompt");
+        captioned.user_input.as_mut().unwrap().media.push(UserMedia {
+            mime_type: "image/png".into(),
+            uri: upload.to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        let mut image_only = captioned.clone();
+        image_only.user_input.as_mut().unwrap().query.clear();
+        image_only.metadata.as_mut().unwrap().created_at = ts(1_700_000_010);
+        let reply = |at| billed_planner(at, "response", (20, 5, 4, 1), "r-1", vec![]);
+        write_steps(&sessions, PARENT, &[captioned, reply(1_700_000_005)]);
+        write_steps(&sessions, CHILD, &[image_only, reply(1_700_000_015)]);
+        let summary = Connection::open(dir.path().join(SUMMARY_DB_NAME)).unwrap();
+        summary
+            .execute("CREATE TABLE conversation_summaries (conversation_id TEXT)", [])
+            .unwrap();
+        let parser = AntigravityParser::with_base_dir(sessions);
+        let _guard = test_hooks::install();
+        let (fast, cursor) = parser.get_usage_conversation(PARENT, None).unwrap();
+        assert!(cursor.is_none());
+        assert_eq!(fast.turns[1].duration_ms, Some(5000));
+        assert!(fast.turns[1].blocks.is_empty());
+        let io = test_hooks::snapshot_counters();
+        assert_eq!(io.primary_sqlite_open_attempts, 1);
+        assert_eq!(io.summary_sqlite_open_attempts, 0);
+        assert_eq!(io.index_open_attempts, 0);
+        assert!(!io.opens_by_path.contains_key(&upload.canonicalize().unwrap()));
+
+        #[cfg(not(unix))]
+        {
+            test_hooks::reset_counters();
+            let (warm, _) = parser.get_usage_conversation(PARENT, None).unwrap();
+            assert_eq!(test_hooks::snapshot_counters().primary_sqlite_open_attempts, 0);
+            assert_same_usage(warm, fast.clone());
+        }
+        let full = parser.get_conversation(PARENT).unwrap();
+        assert!(matches!(full.turns[0].blocks.last(), Some(ContentBlock::Image { .. })));
+        assert!(!full.turns[1].blocks.is_empty());
+        assert_same_usage(fast, full);
+
+        // An image-only prompt must keep its duration boundary.
+        let (fast, _) = parser.get_usage_conversation(CHILD, None).unwrap();
+        assert_eq!(fast.turns[1].duration_ms, Some(5000));
+        assert_same_usage(fast, parser.get_conversation(CHILD).unwrap());
+    }
+
+    #[test]
+    fn usage_skips_unneeded_model_payloads_and_retries_failed_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut step = billed_planner(1_700_000_001, "ok", (10, 5, 2, 1), "r", vec![]);
+        write_steps(dir.path(), PARENT, std::slice::from_ref(&step));
+        let db = Connection::open(dir.path().join(format!("{PARENT}.db"))).unwrap();
+        // Broken payload column makes an unnecessary access observable.
+        db.execute("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY)", []).unwrap();
+        let parser = AntigravityParser::with_base_dir(dir.path().to_owned());
+        let (first, _) = parser.get_usage_conversation(PARENT, None).unwrap();
+        assert_eq!(total_input_output(&first), (10, 5));
+
+        let meta = step.metadata.as_mut().unwrap();
+        meta.model_info = None;
+        meta.generator_model = 42;
+        db.execute(
+            "UPDATE steps SET step_payload = ?1 WHERE idx = 0",
+            [step.encode_to_vec()],
+        ).unwrap();
+        assert!(parser.get_usage_conversation(PARENT, None).is_err());
+        db.execute("ALTER TABLE gen_metadata ADD COLUMN data BLOB", []).unwrap();
+        let (recovered, _) = parser.get_usage_conversation(PARENT, None).unwrap();
+        assert_same_usage(recovered, parser.get_conversation(PARENT).unwrap());
+    }
+
+    #[test]
+    fn usage_read_rechecks_rewritten_wal_rows_and_child_fork_dependencies() {
+        let dir = tempfile::tempdir().unwrap();
+        let call = invoke_launch_call("call_inv");
+        write_steps(
+            dir.path(),
+            PARENT,
+            &[
+                user_step(1_700_000_000, "prompt"),
+                billed_planner(1_700_000_001, "launch", (5, 3, 0, 0), "p", vec![call.clone()]),
+                invoke_launch_step(1_700_000_002, STEP_STATUS_DONE, &call, CHILD, "created"),
+            ],
+        );
+        let child_reply = |cost| billed_planner(1_700_000_004, "ok", (cost, 7, 1, 2), "c", vec![]);
+        write_steps(
+            dir.path(),
+            CHILD,
+            &[
+                billed_planner(1_700_000_001, "copied", (90, 40, 1, 2), "fork", vec![]),
+                child_reply(10),
+            ],
+        );
+        write_parent_reference(dir.path(), CHILD, PARENT);
+        write_fork_refs(dir.path(), CHILD, &[("seed", 0)]);
+        let child_db = dir.path().join(format!("{CHILD}.db"));
+        let writer = Connection::open(&child_db).unwrap();
+        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+        writer.pragma_update(None, "wal_autocheckpoint", 0i64).unwrap();
+
+        let parser = AntigravityParser::with_base_dir(dir.path().to_path_buf());
+        {
+            use super::super::detail_cache::test_hooks::{inject_fault, install, FaultOp};
+            let _guard = install();
+            // Include Windows fingerprint probes, SQLite's read/write
+            // fallback and the duplicate edge retained from a launch card.
+            for attempt in 1..=8 {
+                inject_fault(
+                    &child_db,
+                    FaultOp::Open,
+                    attempt,
+                    std::io::ErrorKind::PermissionDenied,
+                );
+            }
+            assert!(parser.get_usage_conversation(PARENT, None).is_err());
+        }
+        for cost in [10, 20, 25] {
+            writer
+                .execute(
+                    "UPDATE steps SET step_payload = ?1 WHERE idx = 1",
+                    [child_reply(cost).encode_to_vec()],
+                )
+                .unwrap();
+            let (fast, _) = parser.get_usage_conversation(PARENT, None).unwrap();
+            assert_eq!(total_input_output(&fast), (5 + cost, 10));
+            assert_same_usage(fast, parser.get_conversation(PARENT).unwrap());
         }
     }
 

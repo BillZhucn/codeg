@@ -900,10 +900,13 @@ async fn import_one_with_pass(
             ImportPass::BackgroundSync { .. } => won_restore || wrote,
         };
         if should_invalidate_usage {
-            if let Err(e) =
-                crate::db::service::token_usage_service::mark_stale_for_reparse(conn, existing.id)
-                    .await
-            {
+            use crate::db::service::token_usage_service;
+            let invalidated = if won_restore || matches!(pass, ImportPass::ExplicitSelection) {
+                token_usage_service::invalidate_imported_source(conn, existing.id).await
+            } else {
+                token_usage_service::mark_stale_for_reparse(conn, existing.id).await
+            };
+            if let Err(e) = invalidated {
                 tracing::warn!(target: "codeg_lib::db::service::import_service",
                     conversation_id = existing.id,
                     error = %e,

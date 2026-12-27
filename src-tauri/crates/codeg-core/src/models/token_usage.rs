@@ -252,6 +252,9 @@ pub struct TokenUsageSyncStatus {
 /// Outcome of one sync pass.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TokenUsageSyncResult {
+    /// Lets the initiating window coalesce its reply and the broadcast.
+    #[serde(default)]
+    pub sync_id: String,
     pub scanned: u32,
     /// Conversations re-parsed and rewritten.
     pub synced: u32,

@@ -11,6 +11,7 @@ const h = vi.hoisted(() => ({
   report: vi.fn(),
   facets: vi.fn(),
   sync: vi.fn(),
+  status: vi.fn(),
   catalog: [] as OpenCodeCatalogProvider[],
   staleConversations: 0,
   handlers: new Map<string, (payload: unknown) => void>(),
@@ -20,14 +21,7 @@ const h = vi.hoisted(() => ({
 vi.mock("@/lib/api", () => ({
   tokenUsageReport: h.report,
   tokenUsageFacets: h.facets,
-  tokenUsageStatus: async () => ({
-    total_conversations: 3,
-    synced_conversations: 3,
-    stale_conversations: h.staleConversations,
-    fact_rows: 1,
-    last_synced_at: null,
-    running: false,
-  }),
+  tokenUsageStatus: h.status,
   tokenUsageSync: h.sync,
   opencodeProviderCatalog: async () => h.catalog,
 }))
@@ -85,6 +79,18 @@ function page() {
   )
 }
 
+beforeEach(() => {
+  h.staleConversations = 0
+  h.status.mockImplementation(async () => ({
+    total_conversations: 3,
+    synced_conversations: 3,
+    stale_conversations: h.staleConversations,
+    fact_rows: 1,
+    last_synced_at: null,
+    running: false,
+  }))
+})
+
 describe("Token Usage agent filter", () => {
   beforeEach(() => {
     vi.clearAllMocks()
@@ -140,6 +146,37 @@ describe("Token Usage agent filter", () => {
         expect.objectContaining({ agentTypes: ["custom:claude-code-3"] })
       )
     )
+    expect(h.facets).toHaveBeenCalledTimes(1)
+    expect(h.status).toHaveBeenCalledTimes(1)
+  })
+
+  it("does not show a previous filter's totals or let a late reply replace a newer one", async () => {
+    const user = userEvent.setup()
+    render(page())
+    await user.click(
+      await screen.findByRole("button", {
+        name: en.TokenUsage.agentFilter,
+        expanded: false,
+      })
+    )
+    const menu = within(screen.getByRole("dialog"))
+    let resolveFirst!: (value: TokenUsageReport) => void
+    h.report.mockReturnValueOnce(
+      new Promise((resolve) => (resolveFirst = resolve))
+    )
+    await user.click(menu.getByRole("button", { name: "Review account" }))
+    expect(screen.queryByText(en.TokenUsage.tileTotal)).not.toBeInTheDocument()
+
+    h.report.mockResolvedValueOnce({
+      ...report,
+      totals: { ...report.totals, total_tokens: 731 },
+    })
+    await user.click(menu.getByRole("button", { name: "Codex" }))
+    expect(await screen.findByText("731")).toBeInTheDocument()
+    await act(async () => resolveFirst(report))
+    expect(screen.getByText("731")).toBeInTheDocument()
+    expect(h.facets).toHaveBeenCalledTimes(1)
+    expect(h.status).toHaveBeenCalledTimes(1)
   })
 
   it("updates custom names while open and keeps a selection after its registration disappears", async () => {
@@ -219,7 +256,14 @@ describe("Token Usage agent filter", () => {
 })
 
 describe("Token Usage time range", () => {
-  const syncResult = { scanned: 1, synced: 1, skipped: 0, failed: 0, lost: 0 }
+  const syncResult = {
+    sync_id: "local",
+    scanned: 1,
+    synced: 1,
+    skipped: 0,
+    failed: 0,
+    lost: 0,
+  }
 
   beforeEach(() => {
     vi.clearAllMocks()
@@ -241,6 +285,65 @@ describe("Token Usage time range", () => {
 
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it("renders the report before slow facets and status", async () => {
+    h.facets.mockReturnValueOnce(new Promise(() => {}))
+    h.status.mockReturnValueOnce(new Promise(() => {}))
+    render(page())
+    expect(await screen.findByText(en.TokenUsage.tileTotal)).toBeInTheDocument()
+    expect(h.sync).not.toHaveBeenCalled()
+  })
+
+  it("keeps the report and recovers metadata after a failed facets request", async () => {
+    h.facets.mockRejectedValueOnce(new Error("facets failed"))
+    render(page())
+    expect(await screen.findByText(/facets failed/)).toBeInTheDocument()
+    expect(screen.getByText(en.TokenUsage.tileTotal)).toBeInTheDocument()
+
+    await act(async () => {
+      h.handlers.get("conversations://bulk-changed")!({})
+    })
+    expect(screen.queryByText(/facets failed/)).not.toBeInTheDocument()
+    expect(h.facets).toHaveBeenCalledTimes(2)
+    expect(h.status).toHaveBeenCalledTimes(2)
+    expect(h.report).toHaveBeenCalledTimes(2)
+  })
+
+  it("refreshes on command completion and ignores its delayed broadcast only", async () => {
+    h.staleConversations = 1
+    h.sync.mockResolvedValueOnce(syncResult)
+    render(page())
+    await waitFor(() => expect(h.report).toHaveBeenCalledTimes(2))
+
+    const progress = h.handlers.get("token-usage-sync://progress")!
+    act(() => progress({ done: 1, total: 2, current_title: "late progress" }))
+    expect(screen.getByText("late progress")).toBeInTheDocument()
+    await act(async () => {
+      progress({ result: syncResult })
+    })
+    expect(screen.queryByText("late progress")).not.toBeInTheDocument()
+    expect(h.report).toHaveBeenCalledTimes(2)
+    expect(h.facets).toHaveBeenCalledTimes(2)
+    expect(h.status).toHaveBeenCalledTimes(2)
+
+    await act(async () => {
+      progress({ result: { ...syncResult, sync_id: "other-window" } })
+    })
+    expect(h.report).toHaveBeenCalledTimes(3)
+    expect(h.facets).toHaveBeenCalledTimes(3)
+    expect(h.status).toHaveBeenCalledTimes(3)
+    expect(h.sync).toHaveBeenCalledTimes(1)
+  })
+
+  it("reloads available facts once when a sync command fails", async () => {
+    h.staleConversations = 1
+    h.sync.mockRejectedValueOnce(new Error("sync failed"))
+    render(page())
+    await waitFor(() => expect(h.report).toHaveBeenCalledTimes(2))
+    expect(h.sync).toHaveBeenCalledTimes(1)
+    expect(h.facets).toHaveBeenCalledTimes(2)
+    expect(h.status).toHaveBeenCalledTimes(2)
   })
 
   it("opens on the last 24 hours, charted by the hour", async () => {
@@ -291,6 +394,9 @@ describe("Token Usage time range", () => {
       finishSync(syncResult)
     })
     await waitFor(() => expect(h.sync).toHaveBeenCalledTimes(1))
+    expect(h.report).toHaveBeenCalledTimes(2)
+    expect(h.facets).toHaveBeenCalledTimes(2)
+    expect(h.status).toHaveBeenCalledTimes(2)
     // Every request issued after the clock moved targets the new window.
     const calls: string[] = h.report.mock.calls.map((c) => c[0].end)
     const last = calls[calls.length - 1]

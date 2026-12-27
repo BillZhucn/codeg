@@ -3,9 +3,8 @@ use serde::{Deserialize, Serialize};
 
 /// One usage-bearing turn, materialized for the token dashboard.
 ///
-/// Written only by the sync pass in `commands::token_usage`, which replaces a
-/// conversation's whole row set inside one transaction — so a row is never
-/// updated in place and never partially refreshed.
+/// A sync reconciles the complete set in a transaction, retaining identical
+/// rows, including duplicates, and deleting or inserting only differences.
 ///
 /// `folder_id` / `agent_type` are intentionally absent: the dashboard reaches
 /// them by joining `conversation`, so folder moves, agent changes and soft

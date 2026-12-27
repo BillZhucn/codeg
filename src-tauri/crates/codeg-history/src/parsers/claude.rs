@@ -1786,7 +1786,21 @@ fn resolve_claude_config_dir_from(
         .unwrap_or_else(|| home_dir.unwrap_or_default().join(".claude"))
 }
 
+mod usage;
+
 impl AgentParser for ClaudeParser {
+    fn get_usage_conversation(
+        &self,
+        conversation_id: &str,
+        checkpoint: Option<&[u8]>,
+    ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
+        let Some(path) = find_session_file_in(&self.base_dir, conversation_id) else {
+            return self.get_conversation(conversation_id).map(|detail| (detail, None));
+        };
+        let (id, path) = follow_clear_rollover_chain(&path, conversation_id);
+        usage::read(self, &path, &id, checkpoint)
+    }
+
     /// Claude Code's own `<session>.jsonl`, read raw.
     fn own_record_contains(&self, conversation_id: &str, needle: &str) -> Option<bool> {
         let path = find_session_file_in(&self.base_dir, conversation_id)?;
@@ -4685,6 +4699,50 @@ fn is_claude_shell_tool_name(name: &str) -> bool {
         || name.eq_ignore_ascii_case("exec_command")
 }
 
+fn record_subagent_usage(
+    usage_by_message_id: &mut HashMap<String, TurnUsage>,
+    value: &serde_json::Value,
+    key_for: impl FnOnce(String) -> String,
+) {
+    if let Some(usage) = extract_usage(value) {
+        let billable = |u: &TurnUsage| {
+            u.input_tokens
+                .saturating_add(u.output_tokens)
+                .saturating_add(u.cache_creation_input_tokens)
+                .saturating_add(u.cache_read_input_tokens)
+        };
+        // A line with no `message.id` cannot be grouped with anything,
+        // so it gets a key of its own rather than being dropped —
+        // matching how the parent transcript treats the same shape.
+        let key = value
+            .get("message")
+            .and_then(|m| m.get("id"))
+            .and_then(|id| id.as_str())
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("__ungrouped-{}__", usage_by_message_id.len()));
+        let slot = usage_by_message_id.entry(key_for(key)).or_default();
+        if billable(&usage) > billable(slot) {
+            *slot = usage;
+        }
+    }
+}
+
+fn sum_subagent_usage(usage: impl Iterator<Item = TurnUsage>) -> Option<TurnUsage> {
+    usage
+        .reduce(|acc, u| TurnUsage {
+            input_tokens: acc.input_tokens.saturating_add(u.input_tokens),
+            output_tokens: acc.output_tokens.saturating_add(u.output_tokens),
+            cache_creation_input_tokens: acc
+                .cache_creation_input_tokens
+                .saturating_add(u.cache_creation_input_tokens),
+            cache_read_input_tokens: acc
+                .cache_read_input_tokens
+                .saturating_add(u.cache_read_input_tokens),
+        })
+        .filter(|u| u != &TurnUsage::default())
+}
+
 fn parse_subagent_lines<R: BufRead>(
     mut reader: R,
 ) -> Result<ParsedSubagentTranscript, detail_cache::ReadFailure> {
@@ -4766,28 +4824,7 @@ fn parse_subagent_lines<R: BufRead>(
         }
 
         if msg_type == "assistant" {
-            if let Some(usage) = extract_usage(&value) {
-                let billable = |u: &TurnUsage| {
-                    u.input_tokens
-                        .saturating_add(u.output_tokens)
-                        .saturating_add(u.cache_creation_input_tokens)
-                        .saturating_add(u.cache_read_input_tokens)
-                };
-                // A line with no `message.id` cannot be grouped with anything,
-                // so it gets a key of its own rather than being dropped —
-                // matching how the parent transcript treats the same shape.
-                let key = value
-                    .get("message")
-                    .and_then(|m| m.get("id"))
-                    .and_then(|id| id.as_str())
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("__ungrouped-{}__", usage_by_message_id.len()));
-                let slot = usage_by_message_id.entry(key).or_default();
-                if billable(&usage) > billable(slot) {
-                    *slot = usage;
-                }
-            }
+            record_subagent_usage(&mut usage_by_message_id, &value, std::convert::identity);
             if let Some(content) = value
                 .get("message")
                 .and_then(|m| m.get("content"))
@@ -4958,19 +4995,7 @@ fn parse_subagent_lines<R: BufRead>(
         }
     }
 
-    let usage = usage_by_message_id
-        .into_values()
-        .reduce(|acc, u| TurnUsage {
-            input_tokens: acc.input_tokens.saturating_add(u.input_tokens),
-            output_tokens: acc.output_tokens.saturating_add(u.output_tokens),
-            cache_creation_input_tokens: acc
-                .cache_creation_input_tokens
-                .saturating_add(u.cache_creation_input_tokens),
-            cache_read_input_tokens: acc
-                .cache_read_input_tokens
-                .saturating_add(u.cache_read_input_tokens),
-        })
-        .filter(|u| u != &TurnUsage::default());
+    let usage = sum_subagent_usage(usage_by_message_id.into_values());
 
     let calls = calls
         .into_iter()

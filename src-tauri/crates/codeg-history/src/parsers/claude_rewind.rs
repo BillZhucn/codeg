@@ -132,7 +132,8 @@ impl<'de> Deserialize<'de> for PromptShape {
     }
 }
 
-struct Node<'a> {
+#[derive(serde::Serialize, Deserialize)]
+pub(super) struct Node<'a> {
     uuid: Cow<'a, str>,
     parent: Option<Cow<'a, str>>,
     logical_parent: Option<Cow<'a, str>>,
@@ -220,6 +221,28 @@ pub fn rewound_lines(lines: &[&str], pending_drop: Option<&str>) -> Option<Vec<b
         nodes.push(parse_node(line));
     }
 
+    rewound_nodes(&nodes, pending_drop)
+}
+
+/// A usage checkpoint needs only edges and prompt shape to tell whether a
+/// later append rewound the saved prefix. Keep the IDs opaque and use the
+/// very same branch pass as the full parser.
+pub(super) fn usage_node(line: &str, key: fn(&str) -> String) -> Option<Node<'static>> {
+    let node = parse_node(line)?;
+    Some(Node {
+        uuid: Cow::Owned(key(&node.uuid)),
+        parent: node.parent.map(|id| Cow::Owned(key(&id))),
+        logical_parent: node.logical_parent.map(|id| Cow::Owned(key(&id))),
+        preserved_tail: node.preserved_tail.map(|id| key(&id)),
+        is_prompt: node.is_prompt,
+        is_attachment: node.is_attachment,
+    })
+}
+
+pub(super) fn rewound_nodes(
+    nodes: &[Option<Node<'_>>],
+    pending_drop: Option<&str>,
+) -> Option<Vec<bool>> {
     // The last line of each uuid, as the adapter's `recordPositions`.
     let positions: HashMap<&str, usize> = nodes
         .iter()
@@ -315,7 +338,7 @@ pub fn rewound_lines(lines: &[&str], pending_drop: Option<&str>) -> Option<Vec<b
     if dropped.is_empty() {
         return None;
     }
-    let mut mask = vec![false; lines.len()];
+    let mut mask = vec![false; nodes.len()];
     for idx in dropped {
         mask[idx] = true;
     }

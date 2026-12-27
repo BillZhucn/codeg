@@ -40,6 +40,8 @@ impl CodexText {
     }
 }
 
+mod usage;
+
 pub struct CodexParser {
     base_dir: PathBuf,
     text: CodexText,
@@ -268,6 +270,25 @@ struct RolloutSnapshot {
     tracked_dirs: Vec<(PathBuf, std::time::SystemTime)>,
     #[cfg(not(unix))]
     tracked_dirs_complete: bool,
+}
+
+impl RolloutSnapshot {
+    fn path_for_thread(&self, conversation_id: &str) -> Option<&Path> {
+        self.current_last_max
+            .get(conversation_id)
+            .map(|(_, path)| path.as_path())
+            .or_else(|| {
+                self.all_jsonl
+                    .iter()
+                    .find(|path| {
+                        path.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .contains(conversation_id)
+                    })
+                    .map(PathBuf::as_path)
+            })
+    }
 }
 
 fn scan_rollout_snapshot(base_dir: &Path) -> RolloutSnapshot {
@@ -3356,6 +3377,14 @@ impl CodexParser {
 }
 
 impl AgentParser for CodexParser {
+    fn get_usage_conversation(
+        &self,
+        conversation_id: &str,
+        checkpoint: Option<&[u8]>,
+    ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
+        self.read_usage(conversation_id, checkpoint)
+    }
+
     /// Every rollout Codex wrote for the thread, read raw (a revert moves a
     /// thread onto a new rollout and leaves the old one in place).
     fn own_record_contains(&self, conversation_id: &str, needle: &str) -> Option<bool> {
@@ -3438,22 +3467,7 @@ impl AgentParser for CodexParser {
         // has no entry for `conversation_id`. On `complete == false`, discard
         // the snapshot (`None`) for all subsequent ancestor / attribution lookups.
         let walk_snapshot = scan_rollout_snapshot(&self.base_dir);
-        let path = walk_snapshot
-            .current_last_max
-            .get(conversation_id)
-            .map(|(_, path)| path.clone())
-            .or_else(|| {
-                walk_snapshot
-                    .all_jsonl
-                    .iter()
-                    .find(|path| {
-                        path.file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .contains(conversation_id)
-                    })
-                    .cloned()
-            });
+        let path = walk_snapshot.path_for_thread(conversation_id).map(Path::to_owned);
         let Some(path) = path else {
             return Err(ParseError::ConversationNotFound(
                 conversation_id.to_string(),
@@ -6461,6 +6475,20 @@ impl CodexParser {
         conversation_id: &str,
         active_snapshot: Option<&RolloutSnapshot>,
     ) -> Result<CodexDetailParseOut, ParseError> {
+        self.parse_records(path, conversation_id, active_snapshot, None)
+    }
+
+    // Accounting and display must agree on every turn boundary, including
+    // promotions at EOF, compaction handoffs and cross-thread attribution.
+    // A projected stream is never published to the display cache.
+    fn parse_records(
+        &self,
+        path: &Path,
+        conversation_id: &str,
+        active_snapshot: Option<&RolloutSnapshot>,
+        mut stream: Option<&mut usage::Records>,
+    ) -> Result<CodexDetailParseOut, ParseError> {
+        let usage_only = stream.is_some();
         #[cfg(not(unix))]
         let cache_key = detail_cache::DetailCacheKey {
             agent_type: AgentType::Codex,
@@ -6470,7 +6498,7 @@ impl CodexParser {
             scope_key: self.base_dir.clone(),
         };
         #[cfg(not(unix))]
-        if let Some(snap) = active_snapshot {
+        if let Some(snap) = active_snapshot.filter(|_| !usage_only) {
             if let Some(entry) =
                 detail_cache::global_detail_cache_get::<CodexLineageMeta>(&cache_key)
             {
@@ -6485,6 +6513,9 @@ impl CodexParser {
 
         #[cfg(unix)]
         let lines = detail_cache::with_reader_tag(detail_cache::ReaderTag::Primary, || {
+            if usage_only {
+                return Ok(Vec::new());
+            }
             let own = read_own_rollout_lines(path)?;
             self.rollout_lines_tagged_with_initial(path, own, &mut |id| match active_snapshot {
                 Some(snap) => snap.by_rollout_id.get(id).cloned(),
@@ -6497,7 +6528,16 @@ impl CodexParser {
             primary_token,
             ancestor_deps: primary_ancestors,
             has_unresolved: deps_unresolved,
-        } = self.rollout_lines_tagged_tracked_win(path, active_snapshot)?;
+        } = if usage_only {
+            WinTaggedRolloutLines {
+                lines: Vec::new(),
+                primary_token: None,
+                ancestor_deps: Vec::new(),
+                has_unresolved: true,
+            }
+        } else {
+            self.rollout_lines_tagged_tracked_win(path, active_snapshot)?
+        };
         #[cfg(not(unix))]
         let mut consulted_stats_agents: Vec<WinLineageDep> = Vec::new();
         #[cfg(not(unix))]
@@ -6763,17 +6803,37 @@ impl CodexParser {
         // By-reference forks replay ancestor headers before the child's own records.
         let mut source_threads = HashSet::from([conversation_id.to_owned()]);
 
-        for (line, inherited_from_another_thread) in lines {
-            if line.trim().is_empty() {
-                continue;
+        let mut lines = lines.into_iter();
+        let mut stripped = 0usize;
+        loop {
+            if usage_only {
+                // Compaction can pop the preceding card.
+                stripped = stripped.min(messages.len());
+                usage::discard_previews(&mut messages[stripped..]);
+                stripped = messages.len();
             }
+            let (value, inherited_from_another_thread) = if let Some(records) = stream.as_deref_mut()
+            {
+                let Some(value) = records.next_value()? else {
+                    break;
+                };
+                (value, false)
+            } else {
+                let Some((line, inherited)) = lines.next() else {
+                    break;
+                };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let Ok(value) = serde_json::from_str(&line) else {
+                    completed_agent = None;
+                    continue;
+                };
+                (value, inherited)
+            };
 
             // Only adjacent records from the same rollout can be twins.
             let preceding_agent = completed_agent.take();
-            let value: serde_json::Value = match serde_json::from_str(&line) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
 
             let msg_type = value.get("type").and_then(|t| t.as_str()).unwrap_or("");
 
@@ -8265,6 +8325,30 @@ impl CodexParser {
                                             &mut shell_sessions,
                                         );
                                     }
+                                    if usage_only {
+                                        // The session announcement above can
+                                        // fold later polls. Everything below
+                                        // formats the output for display.
+                                        messages.push(UnifiedMessage {
+                                            id: format!("tool-result-{}", messages.len()),
+                                            role: MessageRole::Tool,
+                                            content: vec![ContentBlock::ToolResult {
+                                                tool_use_id,
+                                                output_preview: None,
+                                                is_error: false,
+                                                agent_stats: None,
+                                                images: Vec::new(),
+                                                exit_code: None,
+                                            }],
+                                            timestamp,
+                                            usage: None,
+                                            duration_ms: None,
+                                            model: None,
+                                            completed_at: Some(timestamp),
+                                            agent_message_id: None,
+                                        });
+                                        continue;
+                                    }
                                     let (raw_output, envelope_error) =
                                         if envelope.status != ScriptStatus::Unknown
                                             || output_value.is_some_and(|v| v.is_array())
@@ -8742,7 +8826,7 @@ impl CodexParser {
 
         // Fill in subagent tool call stats (and, only as a fallback, the result)
         // on each spawn execution capsule.
-        if !agent_id_to_spawn_call_id.is_empty() {
+        if !usage_only && !agent_id_to_spawn_call_id.is_empty() {
             let spawn_call_to_agent: HashMap<&str, &str> = agent_id_to_spawn_call_id
                 .iter()
                 .map(|(agent_id, call_id)| (call_id.as_str(), agent_id.as_str()))
@@ -8998,12 +9082,14 @@ impl CodexParser {
             &task_start_markers
         };
         fold_shell_session_polls(&mut messages, &poll_origins);
-        collect_shell_codex_external_links(
-            &messages,
-            &call_id_commands,
-            &poll_origins,
-            &mut codex_external_links,
-        );
+        if !usage_only {
+            collect_shell_codex_external_links(
+                &messages,
+                &call_id_commands,
+                &poll_origins,
+                &mut codex_external_links,
+            );
+        }
         // Drops the messages that were only a heartbeat block, so it runs
         // ahead of the merge below; after the promotion and dedupe passes,
         // which compare the raw text of a record's twins.
@@ -9017,6 +9103,7 @@ impl CodexParser {
         // After the promotion and dedupe passes, which compare the raw text of
         // a record's twins.
         match self.text {
+            _ if usage_only => {}
             CodexText::Display => {
                 render_agent_message_citations(&mut messages, cwd.as_deref().unwrap_or(""))
             }
@@ -9079,8 +9166,10 @@ impl CodexParser {
                 }
             }
         }
-        super::structurize_read_tool_output(&mut turns);
-        super::resolve_patch_line_numbers_tracking(&mut turns, cwd.as_deref());
+        if !usage_only {
+            super::structurize_read_tool_output(&mut turns);
+            super::resolve_patch_line_numbers_tracking(&mut turns, cwd.as_deref());
+        }
         // After relocation every turn's `completed_at` is final — tile the
         // timeline into per-reply durations before stats aggregate them.
         super::backfill_turn_durations(&mut turns, turn_starts);

@@ -47,7 +47,7 @@ use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 
 use crate::app_error::AppCommandError;
-use crate::commands::conversation_ops::get_folder_conversation_core;
+use crate::commands::conversation_ops::{get_folder_conversation_core, get_usage_projection};
 use crate::db::entities::folder;
 use crate::db::service::app_metadata_service;
 use crate::db::service::token_usage_service::{
@@ -89,7 +89,8 @@ const PROGRESS_INTERVAL_MS: i64 = 150;
 /// How many conversations the "biggest sessions" list returns.
 const TOP_CONVERSATIONS: usize = 8;
 
-/// Identifies the accounting the stored facts were produced under. Bump it
+/// For parser-specific changes use SyncCandidate::revision. This version
+/// identifies the shared accounting the stored facts use. Bump it
 /// whenever a change makes previously written rows wrong rather than merely
 /// stale — the next sync then rebuilds everything instead of trusting stamps
 /// that only ever tracked whether the *transcript* moved.
@@ -1121,6 +1122,7 @@ pub async fn token_usage_sync_core_with(
     }
 
     let mut result = TokenUsageSyncResult {
+        sync_id: uuid::Uuid::new_v4().to_string(),
         pruned_conversations: usage_service::prune_orphaned_facts(conn)
             .await
             .map_err(AppCommandError::from)?,
@@ -1156,10 +1158,26 @@ pub async fn token_usage_sync_core_with(
     let mut done = 0u32;
     let mut last_emit = Utc::now() - Duration::milliseconds(PROGRESS_INTERVAL_MS);
 
-    // Parse concurrently (each `get_folder_conversation_core` hands the file
-    // read to the blocking pool), consume in order, write sequentially.
+    // A full rebuild is also the recovery path for a suspect checkpoint.
+    // When search needs the same read, give it actual messages, not a
+    // projection. In either case the one complete parse supplies the facts.
+    let project = mode == TokenUsageSyncMode::Incremental && also.is_none();
     let mut parsed = stream::iter(stale.into_iter().map(|candidate| async move {
-        let detail = get_folder_conversation_core(conn, candidate.id).await;
+        let detail = if project {
+            let previous = if candidate.synced_revision.is_some() && !candidate.revision_changed() {
+                usage_service::load_checkpoint(conn, candidate.id).await
+            } else {
+                Ok(None)
+            };
+            match previous {
+                Ok(bytes) => get_usage_projection(conn, candidate.id, bytes).await,
+                Err(error) => Err(AppCommandError::from(error)),
+            }
+        } else {
+            get_folder_conversation_core(conn, candidate.id)
+                .await
+                .map(|(detail, _)| (detail, None))
+        };
         (candidate, detail)
     }))
     .buffered(PARSE_CONCURRENCY);
@@ -1189,9 +1207,7 @@ pub async fn token_usage_sync_core_with(
                     "token usage sync: transcript is gone — keeping the recorded \
                      facts and settling the stamp"
                 );
-                match usage_service::settle_lost_source(conn, candidate.id, candidate.updated_at)
-                    .await
-                {
+                match usage_service::settle_lost_source(conn, &candidate).await {
                     Ok(()) => result.lost += 1,
                     Err(e) => {
                         // A write that fails is a real fault, not a lost
@@ -1205,17 +1221,20 @@ pub async fn token_usage_sync_core_with(
                     }
                 }
             }
-            Ok((detail, _)) => {
+            Ok((detail, checkpoint)) => {
                 if let Some(also) = also {
                     also.parsed(candidate.id, candidate.updated_at, &detail)
                         .await;
                 }
                 let facts = facts_from_detail(&detail, candidate.updated_at);
-                match usage_service::replace_conversation_facts(
+                match usage_service::commit_usage(
                     conn,
                     candidate.id,
                     candidate.updated_at,
                     &facts,
+                    candidate.revision(),
+                    checkpoint,
+                    candidate.generation,
                 )
                 .await
                 {
@@ -1311,6 +1330,9 @@ pub async fn token_usage_sync(
 /// tests sync usage too.
 #[cfg(any(test, feature = "test-utils"))]
 pub static SYNC_TESTS_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+mod checkpoint_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1553,6 +1575,9 @@ mod tests {
     fn candidate(synced_turns: Option<i32>) -> usage_service::SyncCandidate {
         usage_service::SyncCandidate {
             id: 1,
+            agent_type: "codex".to_owned(),
+            synced_revision: None,
+            generation: None,
             title: None,
             updated_at: ts("2026-08-01T12:00:00Z"),
             synced_source_updated_at: Some(ts("2026-08-01T11:00:00Z")),

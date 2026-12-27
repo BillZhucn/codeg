@@ -17,6 +17,8 @@ pub struct Model {
     pub turn_count: i32,
     pub total_tokens: i64,
     pub synced_at: DateTimeUtc,
+    /// An import can invalidate a parse even without changing updated_at.
+    pub generation: i64,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

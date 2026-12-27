@@ -508,6 +508,41 @@ pub async fn get_folder_conversation_with_text(
     conversation_id: i32,
     text: CodexText,
 ) -> Result<(DbConversationDetail, Option<String>), AppCommandError> {
+    let (detail, title, _) =
+        read_conversation(conn, conversation_id, text, ReadPurpose::Display).await?;
+    Ok((detail, title))
+}
+
+enum ReadPurpose {
+    Display,
+    Usage(Option<Vec<u8>>),
+}
+
+/// Only for accounting. Never send a usage projection to the timeline or to
+/// search indexing, which require the original messages and tool metadata.
+#[codeg_macros::boxed_async]
+pub(super) async fn get_usage_projection(
+    conn: &sea_orm::DatabaseConnection,
+    conversation_id: i32,
+    checkpoint: Option<Vec<u8>>,
+) -> Result<(DbConversationDetail, Option<Vec<u8>>), AppCommandError> {
+    let (detail, _, next) = read_conversation(
+        conn,
+        conversation_id,
+        CodexText::Display,
+        ReadPurpose::Usage(checkpoint),
+    )
+    .await?;
+    Ok((detail, next))
+}
+
+async fn read_conversation(
+    conn: &sea_orm::DatabaseConnection,
+    conversation_id: i32,
+    text: CodexText,
+    purpose: ReadPurpose,
+) -> Result<(DbConversationDetail, Option<String>, Option<Vec<u8>>), AppCommandError> {
+    let usage_only = matches!(purpose, ReadPurpose::Usage(_));
     let summary = conversation_service::get_by_id(conn, conversation_id)
         .await
         .map_err(AppCommandError::from)?;
@@ -520,6 +555,7 @@ pub async fn get_folder_conversation_with_text(
         parsed_model,
         transcript_watermark,
         synthetic_timestamp_turn_ids,
+        next_checkpoint,
     ) =
         if let Some(ref ext_id) = summary.external_id {
         let at = summary.agent_type;
@@ -531,6 +567,7 @@ pub async fn get_folder_conversation_with_text(
         // session file still carries the ORIGINAL cwd, so matching on the new
         // parent folder would never find it.
         let folder_path_for_fallback = match summary.origin_cwd.clone() {
+            None if !matches!(at, AgentType::OpenClaw | AgentType::Cline | AgentType::Gemini) => None,
             Some(cwd) => Some(cwd),
             None => folder_service::get_folder_by_id(conn, summary.folder_id)
                 .await
@@ -544,8 +581,14 @@ pub async fn get_folder_conversation_with_text(
         let agent_env = agent_setting_service::load_agent_env(conn, at).await;
         tokio::task::spawn_blocking(move || -> Result<_, AppCommandError> {
             let parser = crate::parsers::build_agent_parser_with_text(at, &agent_env, text);
-            match parser.get_conversation(&eid) {
-                Ok(d) => {
+            let result = match purpose {
+                ReadPurpose::Display => parser.get_conversation(&eid).map(|d| (d, None)),
+                ReadPurpose::Usage(checkpoint) => {
+                    parser.get_usage_conversation(&eid, checkpoint.as_deref())
+                }
+            };
+            match result {
+                Ok((d, next)) => {
                     // Claude `/clear` (and similar on-disk id changes) make
                     // the parser resolve a different uuid than we asked for.
                     // Persist that so reopen/reconnect follow the live file.
@@ -558,6 +601,7 @@ pub async fn get_folder_conversation_with_text(
                         d.summary.model,
                         d.transcript_watermark,
                         d.synthetic_timestamp_turn_ids,
+                        next,
                     ))
                 }
                 Err(crate::parsers::ParseError::ConversationNotFound(_)) => {
@@ -600,12 +644,13 @@ pub async fn get_folder_conversation_with_text(
                                         d.summary.model,
                                         d.transcript_watermark,
                                         d.synthetic_timestamp_turn_ids,
+                                        None,
                                     ));
                                 }
                             }
                         }
                     }
-                    Ok((vec![], None, None, None, None, None, Vec::new()))
+                    Ok((vec![], None, None, None, None, None, Vec::new(), None))
                 }
                 Err(e) => Err(parse_error_to_app_error(e)),
             }
@@ -618,7 +663,7 @@ pub async fn get_folder_conversation_with_text(
             .with_detail(e.to_string())
         })??
     } else {
-        (vec![], None, None, None, None, None, Vec::new())
+        (vec![], None, None, None, None, None, Vec::new(), None)
     };
 
     // If we resolved a different external_id (e.g. ACP UUID → parser branch ID,
@@ -690,25 +735,27 @@ pub async fn get_folder_conversation_with_text(
         summary.model = Some(parsed);
     }
 
-    // Historical recovery for the read-only sub-agent viewer: JSONL parsers
-    // don't carry `meta["codeg.delegation"]`, so a reloaded conversation
-    // can't drive the parent UI's child-conversation lookup. Join on
-    // `parent_id = summary.id` to repopulate it from the DB. Failure to
-    // fetch children silently degrades to "no button on the card" (the
-    // pre-fix behavior), never to a failed detail load.
-    let children = conversation_service::list_children(conn, conversation_id)
-        .await
-        .unwrap_or_default();
-    let detached = conversation_service::list_detached_delegation_records(conn, conversation_id)
-        .await
-        .unwrap_or_default();
-    inject_delegation_meta_with_detached(&mut turns, &children, &detached);
-    // Same best-effort contract: a failed read costs the approval chips, never
-    // the detail load.
-    let approvals = tool_approval_service::list_by_conversation(conn, conversation_id)
-        .await
-        .unwrap_or_default();
-    inject_tool_approvals(&mut turns, &approvals);
+    if !usage_only {
+        // Historical recovery for the read-only sub-agent viewer: JSONL parsers
+        // don't carry `meta["codeg.delegation"]`, so a reloaded conversation
+        // can't drive the parent UI's child-conversation lookup. Join on
+        // `parent_id = summary.id` to repopulate it from the DB. Failure to
+        // fetch children silently degrades to "no button on the card" (the
+        // pre-fix behavior), never to a failed detail load.
+        let children = conversation_service::list_children(conn, conversation_id)
+            .await
+            .unwrap_or_default();
+        let detached = conversation_service::list_detached_delegation_records(conn, conversation_id)
+            .await
+            .unwrap_or_default();
+        inject_delegation_meta_with_detached(&mut turns, &children, &detached);
+        // Same best-effort contract: a failed read costs the approval chips, never
+        // the detail load.
+        let approvals = tool_approval_service::list_by_conversation(conn, conversation_id)
+            .await
+            .unwrap_or_default();
+        inject_tool_approvals(&mut turns, &approvals);
+    }
 
     Ok((
         DbConversationDetail {
@@ -726,6 +773,7 @@ pub async fn get_folder_conversation_with_text(
             uncovered_prefix_max_ts: None,
         },
         parsed_title,
+        next_checkpoint,
     ))
 }
 
