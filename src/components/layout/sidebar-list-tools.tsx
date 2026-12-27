@@ -20,6 +20,8 @@ export interface SidebarListToolsProps {
   onLocate: () => void
   /** Whether every section is open, which decides what the toggle offers. */
   allExpanded: boolean
+  /** Activity mode has no collapsible folder groups. */
+  expandDisabled?: boolean
   onToggleExpandAll: () => void
   /** Controlled so a row inside (the tag filter's "Manage tags…") can close
    *  the menu on its way out. */
@@ -39,6 +41,7 @@ export interface SidebarListToolsProps {
 export function SidebarListTools({
   onLocate,
   allExpanded,
+  expandDisabled = false,
   onToggleExpandAll,
   viewOptionsOpen,
   onViewOptionsOpenChange,
@@ -74,6 +77,7 @@ export function SidebarListTools({
         variant="ghost"
         size="icon"
         className="h-6 w-6 shrink-0 text-muted-foreground"
+        disabled={expandDisabled}
         onClick={onToggleExpandAll}
         title={toggleExpandLabel}
         aria-label={toggleExpandLabel}

@@ -30,28 +30,6 @@ export interface SubmitKeyContext {
   inList: boolean
 }
 
-/**
- * Decide whether a keydown should trigger submit. Returns `true` only for a
- * plain Enter (no modifiers), while not composing, and not inside a code block
- * or list. In every other case the editor keeps its default behavior (newline /
- * list split / IME confirm).
- */
-export function shouldSubmitOnEnter(
-  event: SubmitKeyEvent,
-  context: SubmitKeyContext
-): boolean {
-  if (event.key !== "Enter") return false
-  if (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) {
-    return false
-  }
-  // IME guard: never submit while a composition is in flight. The Enter that
-  // confirms a CJK candidate reports isComposing / keyCode 229 / view.composing.
-  if (isImeCompositionKey(event) || context.composing) return false
-  // Structural Enter inside code blocks and lists (per the composer design).
-  if (context.inCodeBlock || context.inList) return false
-  return true
-}
-
 /** Configurable submit / newline key bindings (matchShortcutEvent strings). */
 export interface ComposerKeyBindings {
   /** Binding that sends the message. Default `"enter"`. */
@@ -64,7 +42,7 @@ export interface ComposerKeyBindings {
 export type ComposerKeyAction = "submit" | "newline" | null
 
 /**
- * Generalizes {@link shouldSubmitOnEnter} to the user-configurable submit /
+ * Apply the user-configurable submit /
  * newline bindings (`send_message` / `newline_in_message`). Pure, so the
  * precedence is unit-testable without a live view.
  *

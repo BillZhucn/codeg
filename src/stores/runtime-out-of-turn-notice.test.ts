@@ -1401,7 +1401,7 @@ describe("retireLocalTurns on out-of-turn reload", () => {
     ])
   })
 
-  it("preserves a cancelled partial round when a mid-fetch duplicate prompt completes and persists first", async () => {
+  function startDuplicatePromptDuringRefetch() {
     vi.useFakeTimers()
     let resolveFirst: (detail: DbConversationDetail) => void = () => {}
     const initialHistory = [
@@ -1454,6 +1454,12 @@ describe("retireLocalTurns on out-of-turn reload", () => {
       makeTurn("opt-2", "user", "continue", 4),
       "tok-2"
     )
+    return { request, resolveFirst, singlePersisted }
+  }
+
+  it("preserves a cancelled partial round when a mid-fetch duplicate prompt completes and persists first", async () => {
+    const { request, resolveFirst, singlePersisted } =
+      startDuplicatePromptDuringRefetch()
     actions().completeTurn(CID, {
       id: "live-42-2",
       role: "assistant",
@@ -1573,58 +1579,8 @@ describe("retireLocalTurns on out-of-turn reload", () => {
   })
 
   it("does not let an unstamped in-flight duplicate prompt falsely retire an unpersisted cancelled round", async () => {
-    vi.useFakeTimers()
-    let resolveFirst: (detail: DbConversationDetail) => void = () => {}
-    const initialHistory = [
-      makeTurn("turn-0", "user", "first prompt", 0),
-      makeTurn("turn-1", "assistant", "first reply", 1),
-    ]
-    const singlePersisted = detailWithTurns(
-      [
-        ...initialHistory,
-        makeTurn("agy-2-user", "user", "continue", 4),
-        makeTurn("agy-2", "assistant", "full", 5),
-      ],
-      {
-        turns_offset: 0,
-        turns_total: 4,
-        prefix_hash: "cbf29ce484222325",
-        in_flight_user_turn_id: null,
-      }
-    )
-    mockGet
-      .mockImplementationOnce(
-        () =>
-          new Promise<DbConversationDetail>((resolve) => {
-            resolveFirst = resolve
-          })
-      )
-      .mockResolvedValue(singlePersisted)
-
-    seed({
-      detail: detailWithTurns(initialHistory, {
-        turns_offset: 0,
-        turns_total: 2,
-        prefix_hash: "cbf29ce484222325",
-      }),
-      localTurns: [
-        makeTurn("opt-1", "user", "continue", 2),
-        makeTurn("live-42-1", "assistant", "partial", 3),
-      ],
-      batchBoundaryIndex: 2,
-      pendingOutOfTurnContent: true,
-    })
-
-    const request = actions().refetchDetail(CID, {
-      preserveLive: true,
-      retireLocalTurns: true,
-    })
-
-    actions().appendOptimisticTurn(
-      CID,
-      makeTurn("opt-2", "user", "continue", 4),
-      "tok-2"
-    )
+    const { request, resolveFirst, singlePersisted } =
+      startDuplicatePromptDuringRefetch()
 
     resolveFirst(singlePersisted)
     await vi.runAllTimersAsync()

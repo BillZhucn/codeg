@@ -10,14 +10,10 @@ import {
 } from "react"
 import {
   Activity,
-  Crosshair,
   DraftingCompass,
-  Eye,
   Files,
   FolderSync,
   FolderTree,
-  ListChevronsDownUp,
-  ListChevronsUpDown,
   LayoutTemplate,
   ListTodo,
   Map as MapIcon,
@@ -60,11 +56,8 @@ import {
   ExtensionSidebarNavRows,
 } from "@/components/extensions/nav-rows"
 import { LabelWithHint } from "@/components/layout/label-with-hint"
-import { Button } from "@/components/ui/button"
 import {
-  DropdownMenu,
   DropdownMenuCheckboxItem,
-  DropdownMenuContent,
   DropdownMenuLabel,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
@@ -72,7 +65,6 @@ import {
   DropdownMenuSub,
   DropdownMenuSubContent,
   DropdownMenuSubTrigger,
-  DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { useIsMac } from "@/hooks/use-is-mac"
@@ -127,6 +119,7 @@ import {
   SidebarTagFilterBar,
   SidebarTagFilterSubmenu,
 } from "@/components/conversations/sidebar-tag-filter"
+import { SidebarListTools } from "./sidebar-list-tools"
 import { SidebarSectionOrderControl } from "./sidebar-section-order-control"
 import { IslandTab, IslandTabStrip } from "./island-tab"
 import { cn } from "@/lib/utils"
@@ -644,55 +637,17 @@ export function Sidebar() {
       />
     </>
   )
-  const viewOptionsLabel = t("viewOptions")
-  const toggleExpandLabel = allExpanded
-    ? t("collapseAllGroups")
-    : t("expandAllGroups")
   const listToolsNode = (
     <div data-sidebar-list-tools="">
-      <div className="flex items-center gap-0.5">
-        <Button
-          variant="ghost"
-          size="icon"
-          className="h-6 w-6 shrink-0 text-muted-foreground"
-          onClick={handleLocateActive}
-          title={t("locateActiveConversation")}
-          aria-label={t("locateActiveConversation")}
-        >
-          <Crosshair aria-hidden="true" className="h-3.5 w-3.5" />
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon"
-          className="h-6 w-6 shrink-0 text-muted-foreground"
-          disabled={listMode === "activity"}
-          onClick={handleToggleExpandAll}
-          title={toggleExpandLabel}
-          aria-label={toggleExpandLabel}
-        >
-          {allExpanded ? (
-            <ListChevronsDownUp aria-hidden="true" className="h-3.5 w-3.5" />
-          ) : (
-            <ListChevronsUpDown aria-hidden="true" className="h-3.5 w-3.5" />
-          )}
-        </Button>
-        <DropdownMenu open={viewOptionsOpen} onOpenChange={setViewOptionsOpen}>
-          <DropdownMenuTrigger asChild>
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-6 w-6 shrink-0 text-muted-foreground"
-              title={viewOptionsLabel}
-              aria-label={viewOptionsLabel}
-            >
-              <Eye aria-hidden="true" className="h-3.5 w-3.5" />
-            </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="min-w-56">
-            {viewOptions}
-          </DropdownMenuContent>
-        </DropdownMenu>
-      </div>
+      <SidebarListTools
+        onLocate={handleLocateActive}
+        allExpanded={allExpanded}
+        expandDisabled={listMode === "activity"}
+        onToggleExpandAll={handleToggleExpandAll}
+        viewOptionsOpen={viewOptionsOpen}
+        onViewOptionsOpenChange={setViewOptionsOpen}
+        viewOptions={viewOptions}
+      />
     </div>
   )
 

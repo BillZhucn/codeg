@@ -6,7 +6,6 @@ import type {
 } from "@/lib/types"
 import {
   applyLayoutMove,
-  buildDragSlots,
   buildOwnerHeaderIndex,
   buildRows,
   buildSidebarLayout,
@@ -362,87 +361,6 @@ describe("reconcileLayout", () => {
   })
 })
 
-describe("buildDragSlots", () => {
-  const layout = buildSidebarLayout({
-    folders: [
-      folder(1, { sort_order: 1 }),
-      folder(9, { sort_order: 3 }),
-      folder(5, { sort_order: 1, group_id: 7 }),
-      folder(6, { sort_order: 2, group_id: 7 }),
-    ],
-    groups: [group(7, 2), group(8, 4)],
-  })
-  // top: [folder:1, group:7, folder:9, group:8]; 7: [5,6]; 8: []
-
-  it("collapses groups to one row when dragging a group", () => {
-    const slots = buildDragSlots(layout, { kind: "group", id: 7 })
-    expect(slots.map((s) => s.render)).toEqual([
-      { kind: "folder", id: 1, depth: 0 },
-      { kind: "group", id: 7 },
-      { kind: "folder", id: 9, depth: 0 },
-      { kind: "group", id: 8 },
-    ])
-    // Every drop is a top-level reposition — groups never nest.
-    expect(slots.map((s) => s.target)).toEqual([
-      { groupId: null, index: 0 },
-      { groupId: null, index: 1 },
-      { groupId: null, index: 2 },
-      { groupId: null, index: 3 },
-    ])
-  })
-
-  it("expands every group when dragging a folder, even a collapsed one", () => {
-    const slots = buildDragSlots(layout, { kind: "folder", id: 1 })
-    expect(slots.map((s) => s.render)).toEqual([
-      { kind: "folder", id: 1, depth: 0 },
-      { kind: "group", id: 7 },
-      { kind: "folder", id: 5, depth: 1 },
-      { kind: "folder", id: 6, depth: 1 },
-      { kind: "folder", id: 9, depth: 0 },
-      { kind: "group", id: 8 },
-    ])
-  })
-
-  it("makes a group's own heading the drop-into-it target", () => {
-    // Also the ONLY way into an empty group (8) or a collapsed one.
-    const slots = buildDragSlots(layout, { kind: "folder", id: 1 })
-    expect(slots[1].target).toEqual({ groupId: 7, index: 0 })
-    expect(slots[5].target).toEqual({ groupId: 8, index: 0 })
-  })
-
-  it("targets a member slot at its position inside the group", () => {
-    const slots = buildDragSlots(layout, { kind: "folder", id: 1 })
-    expect(slots[2].target).toEqual({ groupId: 7, index: 0 })
-    expect(slots[3].target).toEqual({ groupId: 7, index: 1 })
-  })
-
-  it("adds a trailing ungroup zone only for a folder inside a group", () => {
-    const grouped = buildDragSlots(layout, { kind: "folder", id: 5 })
-    expect(grouped[grouped.length - 1]).toEqual({
-      render: { kind: "ungroup" },
-      target: { groupId: null, index: layout.top.length },
-    })
-    // A top-level folder already has plenty of top-level rows to aim at, and a
-    // "remove from group" row would be a lie there.
-    const loose = buildDragSlots(layout, { kind: "folder", id: 1 })
-    expect(loose.some((s) => s.render.kind === "ungroup")).toBe(false)
-  })
-
-  it("routes a drop on the ungroup zone to the end of the top level", () => {
-    const slots = buildDragSlots(layout, { kind: "folder", id: 5 })
-    const ungroup = slots[slots.length - 1]
-    const next = applyLayoutMove(
-      layout,
-      { kind: "folder", id: 5 },
-      ungroup.target.groupId,
-      ungroup.target.index
-    )
-    const top = topOf(next)
-    expect(top[top.length - 1]).toBe("folder:5")
-    expect(next.membersByGroup.get(7)).toEqual([6])
-  })
-})
-
 describe("buildRows with folder groups", () => {
   const baseArgs = {
     pinned: [],
@@ -611,6 +529,36 @@ describe("resolveSidebarDropTarget (in-place virtualized drag)", () => {
     chatConversations: [],
     chatsExpanded: true,
   }
+
+  it("drops a top-level folder into an empty group's header", () => {
+    const layout = buildSidebarLayout({
+      folders: [folder(1, { sort_order: 1 })],
+      groups: [group(8, 2)],
+    })
+    const rows = buildRows({
+      ...baseArgs,
+      orderedFolderIds: [1],
+      byFolder: new Map(),
+      layout,
+      groupExpanded: { 8: true },
+    })
+    const header = rows.findIndex(
+      (row) => row.kind === "folder-group" && row.groupId === 8
+    )
+    expect(header).toBeGreaterThanOrEqual(0)
+    const resolution = resolveSidebarDropTarget({
+      rows,
+      layout,
+      dragged: { kind: "folder", id: 1 },
+      pointerOffset: rowOffset(header) + ROW_H / 2,
+      getRowOffset: rowOffset,
+      getRowSize: rowSize,
+    })
+    expect(resolution).toEqual({
+      target: { groupId: 8, index: 0, intoGroupHeader: true },
+      indicator: { kind: "group", groupId: 8 },
+    })
+  })
 
   it("treats the dragged folder's own expanded span and adjacent boundary as a no-op, and targets between variable-height siblings", () => {
     // Layout: F1 (3 convs → 4 rows = 128px), F2 (1 conv → 2 rows = 64px), F3 (empty → 2 rows = 64px)

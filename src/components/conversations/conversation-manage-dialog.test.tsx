@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react"
+import { act, render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { NextIntlClientProvider } from "next-intl"
 import { beforeEach, describe, expect, it, vi } from "vitest"
@@ -118,12 +118,26 @@ const ROWS: DbConversationSummary[] = [
   }),
 ]
 
-function renderDialog() {
-  render(
-    <NextIntlClientProvider locale="en" messages={enMessages}>
-      <ConversationManageDialog open onOpenChange={vi.fn()} folderId={1} />
-    </NextIntlClientProvider>
-  )
+async function renderDialog(folderId = 1) {
+  // Start the initial folder query without sleeping through its debounce.
+  // Restore real timers before user events and all subsequent requests.
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+  try {
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <ConversationManageDialog
+          open
+          onOpenChange={vi.fn()}
+          folderId={folderId}
+        />
+      </NextIntlClientProvider>
+    )
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300)
+    })
+  } finally {
+    vi.useRealTimers()
+  }
   return userEvent.setup()
 }
 
@@ -189,7 +203,7 @@ describe("ConversationManageDialog", () => {
   })
 
   it("offers configured custom agents by name and sends their exact filter id", async () => {
-    const user = renderDialog()
+    const user = await renderDialog()
     await screen.findByText("on main")
     await user.click(screen.getAllByRole("combobox")[0])
 
@@ -222,7 +236,7 @@ describe("ConversationManageDialog", () => {
         agent_type: "custom:retired-reviewer",
       }),
     ])
-    const user = renderDialog()
+    const user = await renderDialog()
     await screen.findByText("old custom chat")
     await user.click(screen.getAllByRole("combobox")[0])
     h.listAll.mockResolvedValue([])
@@ -250,7 +264,7 @@ describe("ConversationManageDialog", () => {
   })
 
   it("shows each conversation's branch in place of its message count", async () => {
-    renderDialog()
+    await renderDialog()
     await screen.findByText("on main")
 
     expect(screen.getByText("feature/x")).toBeTruthy()
@@ -261,7 +275,7 @@ describe("ConversationManageDialog", () => {
   })
 
   it("opens scoped to the folder it was invoked on, plus that folder's worktrees", async () => {
-    renderDialog()
+    await renderDialog()
     await screen.findByText("on main")
 
     // Worktree conversations keep `folder_id = the worktree folder`, so the
@@ -270,7 +284,7 @@ describe("ConversationManageDialog", () => {
   })
 
   it("re-queries when the folder facet moves to another project", async () => {
-    const user = renderDialog()
+    const user = await renderDialog()
     await screen.findByText("on main")
 
     await user.click(screen.getByRole("button", { name: /alpha/ }))
@@ -280,7 +294,7 @@ describe("ConversationManageDialog", () => {
   })
 
   it("widens to every folder a scope can name — never the hidden chat folders", async () => {
-    const user = renderDialog()
+    const user = await renderDialog()
     await screen.findByText("on main")
 
     await user.click(screen.getByRole("button", { name: /alpha/ }))
@@ -296,7 +310,7 @@ describe("ConversationManageDialog", () => {
       .mockReturnValueOnce(inAlpha.promise)
       .mockReturnValueOnce(inBeta.promise)
 
-    const user = renderDialog()
+    const user = await renderDialog()
     await waitFor(() => expect(h.listAll).toHaveBeenCalledTimes(1))
 
     await user.click(screen.getByRole("button", { name: /alpha/ }))
@@ -319,7 +333,7 @@ describe("ConversationManageDialog", () => {
     // No folders in the workspace: an empty id list would read as "every
     // non-deleted folder" on the backend — the hidden chat folders included.
     h.folders = []
-    const user = renderDialog()
+    const user = await renderDialog()
     await waitFor(() => expect(h.listAll).toHaveBeenCalledTimes(1))
 
     await user.click(screen.getByRole("button", { name: /#1/ }))
@@ -336,12 +350,7 @@ describe("ConversationManageDialog", () => {
   it("keeps the folder it was opened on selectable even when it is a worktree", async () => {
     // Under "Show worktrees" a worktree child draws its own header, and so its
     // own "manage conversations" entry — the picker lists only top-level repos.
-    render(
-      <NextIntlClientProvider locale="en" messages={enMessages}>
-        <ConversationManageDialog open onOpenChange={vi.fn()} folderId={2} />
-      </NextIntlClientProvider>
-    )
-    const user = userEvent.setup()
+    const user = await renderDialog(2)
     await waitFor(() => expect(lastQueryFolderIds()).toEqual([2]))
 
     const trigger = screen.getByRole("button", { name: /alpha-feature/ })
@@ -356,7 +365,7 @@ describe("ConversationManageDialog", () => {
   })
 
   it("filters by branch without a round-trip, from the branches the rows use", async () => {
-    const user = renderDialog()
+    const user = await renderDialog()
     await screen.findByText("on main")
     const callsBefore = h.listAll.mock.calls.length
 
@@ -379,7 +388,7 @@ describe("ConversationManageDialog", () => {
       conversation({ id: 2, title: "on 50", git_branch: "task/50" }),
       conversation({ id: 3, title: "on trunk", git_branch: "main" }),
     ])
-    const user = renderDialog()
+    const user = await renderDialog()
     await screen.findByText("on 49")
 
     await user.click(screen.getByRole("button", { name: /All branches/ }))
@@ -406,7 +415,7 @@ describe("ConversationManageDialog", () => {
       conversation({ id: 1, title: "on 49", git_branch: "task/49" }),
       conversation({ id: 2, title: "on 50", git_branch: "task/50" }),
     ])
-    const user = renderDialog()
+    const user = await renderDialog()
     await screen.findByText("on 49")
 
     await user.click(screen.getByRole("button", { name: /All branches/ }))
@@ -424,7 +433,7 @@ describe("ConversationManageDialog", () => {
       conversation({ id: 1, title: "on 49", git_branch: "task/49" }),
       conversation({ id: 2, title: "on 50", git_branch: "task/50" }),
     ])
-    const user = renderDialog()
+    const user = await renderDialog()
     await screen.findByText("on 49")
 
     await user.click(screen.getByRole("button", { name: /All branches/ }))
@@ -437,7 +446,7 @@ describe("ConversationManageDialog", () => {
   })
 
   it("isolates the conversations that carry no branch at all", async () => {
-    const user = renderDialog()
+    const user = await renderDialog()
     await screen.findByText("on main")
 
     await user.click(screen.getByRole("button", { name: /All branches/ }))
@@ -448,7 +457,7 @@ describe("ConversationManageDialog", () => {
   })
 
   it("drops a branch facet the new folder scope knows nothing about", async () => {
-    const user = renderDialog()
+    const user = await renderDialog()
     await screen.findByText("on main")
 
     await user.click(screen.getByRole("button", { name: /All branches/ }))
@@ -465,7 +474,7 @@ describe("ConversationManageDialog", () => {
   })
 
   it("names the owning folder on every row once the scope spans folders", async () => {
-    const user = renderDialog()
+    const user = await renderDialog()
     await screen.findByText("on main")
     // Scoped to one folder the column is redundant, so it isn't drawn.
     expect(screen.queryByText("beta")).toBeNull()
@@ -477,7 +486,7 @@ describe("ConversationManageDialog", () => {
   })
 
   it("closes the tabs of selected conversations the facets have since hidden", async () => {
-    const user = renderDialog()
+    const user = await renderDialog()
     await screen.findByText("on main")
 
     await user.click(screen.getByText("on main"))
@@ -498,7 +507,7 @@ describe("ConversationManageDialog", () => {
       moved: [1],
       skipped: [{ conversationId: 2, reason: "busy" }],
     })
-    const user = renderDialog()
+    const user = await renderDialog()
     await screen.findByText("on main")
 
     await user.click(screen.getByText("on main"))

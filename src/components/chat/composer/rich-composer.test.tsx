@@ -223,10 +223,12 @@ describe("RichComposer imperative inserts", () => {
 })
 
 describe("RichComposer configurable submit / newline", () => {
-  it("submits on a plain Enter by default", async () => {
+  it("keeps the IME confirmation key and submits on the next plain Enter", async () => {
     const onSubmit = vi.fn()
     const { ref } = await mount({ onSubmit })
-    dispatchKey(ref, { key: "Enter" })
+    dispatchKey(ref, { key: "Enter", isComposing: true })
+    expect(onSubmit).not.toHaveBeenCalled()
+    dispatchKey(ref, { key: "Enter", isComposing: false })
     expect(onSubmit).toHaveBeenCalledTimes(1)
   })
 

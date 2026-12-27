@@ -84,6 +84,23 @@ function mountPopup(
   return { ref, onSelect, onClose }
 }
 
+// Advance only the initial search debounce. Loading, stale-response and
+// progressive-result tests use mountPopup directly to control their own timing.
+async function mountReadyPopup(
+  overrides: Parameters<typeof mountPopup>[0] = {}
+) {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+  try {
+    const popup = mountPopup(overrides)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(150)
+    })
+    return popup
+  } finally {
+    vi.useRealTimers()
+  }
+}
+
 function key(name: string, shiftKey = false): KeyboardEvent {
   return { key: name, shiftKey } as KeyboardEvent
 }
@@ -243,7 +260,7 @@ describe("SuggestionPopup", () => {
   })
 
   it("renders the active (agent-first) tab's options plus a five-tab strip", async () => {
-    mountPopup()
+    await mountReadyPopup()
     // Agent is the first non-empty tab, so its options show by default.
     expect(await screen.findByText("Codex Helper")).toBeInTheDocument()
     expect(screen.getByText("Claude Helper")).toBeInTheDocument()
@@ -269,7 +286,7 @@ describe("SuggestionPopup", () => {
         items: [{ reference: agentRef, detail: "ACP adapter for Codex" }],
       },
     ]
-    mountPopup({ search: detailedSearch })
+    await mountReadyPopup({ search: detailedSearch })
     const detail = await screen.findByText("ACP adapter for Codex")
     expect(detail).toHaveClass("min-w-0", "grow", "basis-24", "truncate")
     expect(detail.className).not.toMatch(/\bmax-w-/)
@@ -284,14 +301,14 @@ describe("SuggestionPopup", () => {
   })
 
   it("shows an empty state (but keeps the tabs) when there are no matches", async () => {
-    mountPopup({ search: emptySearch, emptyLabel: "Nothing" })
+    await mountReadyPopup({ search: emptySearch, emptyLabel: "Nothing" })
     const panel = screen.getByTestId("mention-popup")
     expect(await within(panel).findByText("Nothing")).toBeInTheDocument()
     expect(screen.getAllByRole("tab")).toHaveLength(5)
   })
 
   it("selects the active tab's highlighted row on Enter (default = first agent)", async () => {
-    const { ref, onSelect } = mountPopup()
+    const { ref, onSelect } = await mountReadyPopup()
     await screen.findByText("Codex Helper")
     act(() => {
       expect(ref.current?.onKeyDown(key("Enter"))).toBe(true)
@@ -300,7 +317,7 @@ describe("SuggestionPopup", () => {
   })
 
   it("moves the selection with ArrowDown within the active tab", async () => {
-    const { ref, onSelect } = mountPopup()
+    const { ref, onSelect } = await mountReadyPopup()
     await screen.findByText("Codex Helper")
     act(() => ref.current?.onKeyDown(key("ArrowDown")))
     act(() => ref.current?.onKeyDown(key("Enter")))
@@ -308,7 +325,7 @@ describe("SuggestionPopup", () => {
   })
 
   it("wraps the selection with ArrowUp from the first row", async () => {
-    const { ref, onSelect } = mountPopup()
+    const { ref, onSelect } = await mountReadyPopup()
     await screen.findByText("Codex Helper")
     act(() => ref.current?.onKeyDown(key("ArrowUp")))
     act(() => ref.current?.onKeyDown(key("Enter")))
@@ -316,7 +333,7 @@ describe("SuggestionPopup", () => {
   })
 
   it("switches to the next tab with Tab and reveals its options", async () => {
-    const { ref, onSelect } = mountPopup()
+    const { ref, onSelect } = await mountReadyPopup()
     await screen.findByText("Codex Helper")
     act(() => {
       expect(ref.current?.onKeyDown(key("Tab"))).toBe(true)
@@ -339,7 +356,7 @@ describe("SuggestionPopup", () => {
   })
 
   it("wraps to the last tab with Shift+Tab", async () => {
-    const { ref } = mountPopup()
+    const { ref } = await mountReadyPopup()
     await screen.findByText("Codex Helper")
     act(() => ref.current?.onKeyDown(key("Tab", true)))
     // agent (first) wraps backwards to commit (last in tab order); it's empty.
@@ -349,7 +366,7 @@ describe("SuggestionPopup", () => {
   })
 
   it("switches tabs on click, preventing default on mousedown to keep editor focus", async () => {
-    mountPopup()
+    await mountReadyPopup()
     await screen.findByText("Codex Helper")
     const filesTab = screen.getByRole("tab", { name: /Files/ })
     // mousedown preventDefault keeps focus in the editor (no blur)...
@@ -378,7 +395,7 @@ describe("SuggestionPopup", () => {
       meta: null,
     }
     const open = vi.fn()
-    const { onClose } = mountPopup({
+    const { onClose } = await mountReadyPopup({
       search: () => [
         ...groups,
         {
@@ -402,7 +419,7 @@ describe("SuggestionPopup", () => {
   })
 
   it("closes on Escape and reports the key as consumed", async () => {
-    const { ref, onClose } = mountPopup()
+    const { ref, onClose } = await mountReadyPopup()
     await screen.findByText("Codex Helper")
     let consumed = false
     act(() => {
@@ -454,7 +471,7 @@ describe("SuggestionPopup", () => {
   })
 
   it("selects on click (mousedown) and prevents default to keep editor focus", async () => {
-    const { onSelect } = mountPopup()
+    const { onSelect } = await mountReadyPopup()
     const label = await screen.findByText("Codex Helper")
     const button = label.closest("button")
     expect(button).not.toBeNull()
@@ -468,6 +485,37 @@ describe("SuggestionPopup", () => {
     expect(onSelect).toHaveBeenCalledWith(agentRef, state.range)
     // preventDefault keeps focus in the editor rather than the popup button.
     expect(event.defaultPrevented).toBe(true)
+  })
+
+  it("distinguishes same-named files by path and selects on press without losing focus", async () => {
+    const other = {
+      ...fileRef,
+      id: "src/alpha.md",
+      uri: "file:///src/alpha.md",
+    }
+    const { onSelect } = await mountReadyPopup({
+      tabs: ["file"],
+      search: () => [
+        {
+          kind: "file",
+          label: "Files",
+          items: [
+            { reference: fileRef, detail: "docs/alpha.md" },
+            { reference: other, detail: "src/alpha.md" },
+          ],
+        },
+      ],
+    })
+    const choices = await screen.findAllByRole("option")
+    expect(choices).toHaveLength(2)
+    expect(choices[0]).toHaveTextContent("docs/alpha.md")
+    expect(choices[1]).toHaveTextContent("src/alpha.md")
+    fireEvent.mouseEnter(choices[1])
+    expect(choices[0]).toHaveAttribute("aria-selected", "false")
+    expect(choices[1]).toHaveAttribute("aria-selected", "true")
+    expect(fireEvent.mouseDown(choices[1])).toBe(false)
+    expect(onSelect).toHaveBeenCalledTimes(1)
+    expect(onSelect).toHaveBeenCalledWith(other, state.range)
   })
 
   it("positions and reveals the caret-anchored panel once measured", async () => {
@@ -604,7 +652,7 @@ describe("SuggestionPopup", () => {
   })
 
   it("exposes listbox + option roles with the active option selected", async () => {
-    mountPopup({ listboxLabel: "Mentions" })
+    await mountReadyPopup({ listboxLabel: "Mentions" })
     await screen.findByText("Codex Helper")
     // The listbox names the active tab and owns only that tab's options.
     const listbox = screen.getByRole("listbox", { name: "Mentions: Agents" })
@@ -618,7 +666,7 @@ describe("SuggestionPopup", () => {
   })
 
   it("keeps the decorative icon out of the option's accessible name", async () => {
-    mountPopup()
+    await mountReadyPopup()
     await screen.findByText("Codex Helper")
     // The agent row's AgentIcon is a titled <svg>; if it weren't decorative the
     // option would be named "Codex Codex Helper". The name must be just label.
@@ -628,7 +676,7 @@ describe("SuggestionPopup", () => {
   })
 
   it("moves aria-selected with the keyboard", async () => {
-    const { ref } = mountPopup()
+    const { ref } = await mountReadyPopup()
     await screen.findByText("Codex Helper")
     act(() => ref.current?.onKeyDown(key("ArrowDown")))
     const options = screen
@@ -639,7 +687,7 @@ describe("SuggestionPopup", () => {
   })
 
   it("announces the active tab + result count via a polite live region", async () => {
-    mountPopup()
+    await mountReadyPopup()
     await screen.findByText("Codex Helper")
     const status = screen.getByRole("status")
     expect(status).toHaveAttribute("aria-live", "polite")
@@ -648,7 +696,7 @@ describe("SuggestionPopup", () => {
 
   it("reports the active option id to the host for aria-activedescendant", async () => {
     const onActiveOptionChange = vi.fn()
-    mountPopup({ onActiveOptionChange })
+    await mountReadyPopup({ onActiveOptionChange })
     await screen.findByText("Codex Helper")
     expect(onActiveOptionChange).toHaveBeenLastCalledWith(
       "mention-option-agent-0"
@@ -676,7 +724,10 @@ describe("SuggestionPopup", () => {
         truncated: true,
       },
     ]
-    mountPopup({ search: truncatedSearch, moreLabel: "More — keep typing" })
+    await mountReadyPopup({
+      search: truncatedSearch,
+      moreLabel: "More — keep typing",
+    })
     await screen.findByText("Codex Helper")
     const panel = screen.getByTestId("mention-popup")
     const hint = within(panel).getByText("More — keep typing")
@@ -701,7 +752,7 @@ describe("SuggestionPopup with a chosen tab order", () => {
       .map((tab) => tab.textContent?.replace(/\d+$/, ""))
 
   it("shows only the chosen tabs, in the chosen order", async () => {
-    mountPopup({ tabs: ["file", "agent"] })
+    await mountReadyPopup({ tabs: ["file", "agent"] })
     await screen.findByText("alpha.md")
     expect(tabNames()).toEqual(["Files", "Agents"])
     // Hidden tabs are gone from the strip, not merely empty.
@@ -712,7 +763,7 @@ describe("SuggestionPopup with a chosen tab order", () => {
   it("opens on the first tab with matches, in the chosen order", async () => {
     // Sessions come first but have nothing for this query, so the panel skips
     // to the next tab in the user's order that does — Files, not Agents.
-    mountPopup({ tabs: ["session", "file", "agent"] })
+    await mountReadyPopup({ tabs: ["session", "file", "agent"] })
     expect(await screen.findByText("alpha.md")).toBeInTheDocument()
     expect(screen.getByRole("tab", { selected: true })).toHaveAccessibleName(
       /Files/
@@ -720,7 +771,7 @@ describe("SuggestionPopup with a chosen tab order", () => {
   })
 
   it("moves through the shown tabs only with Tab / Shift+Tab, wrapping", async () => {
-    const { ref } = mountPopup({ tabs: ["file", "agent", "commit"] })
+    const { ref } = await mountReadyPopup({ tabs: ["file", "agent", "commit"] })
     await screen.findByText("alpha.md")
     const selected = () =>
       screen.getByRole("tab", { selected: true }).textContent ?? ""
@@ -739,7 +790,7 @@ describe("SuggestionPopup with a chosen tab order", () => {
 
   it("asks the search only for the shown tabs", async () => {
     const spy = vi.fn<ReferenceSearch>(() => groups)
-    mountPopup({ search: spy, tabs: ["file", "agent"] })
+    await mountReadyPopup({ search: spy, tabs: ["file", "agent"] })
     await screen.findByText("alpha.md")
     expect(spy).toHaveBeenCalledWith(
       state.query,
@@ -1050,7 +1101,7 @@ describe("SuggestionPopup with a chosen tab order", () => {
   })
 
   it("treats an empty tab list as the built-in one rather than an empty strip", async () => {
-    mountPopup({ tabs: [] })
+    await mountReadyPopup({ tabs: [] })
     await screen.findByText("Codex Helper")
     expect(tabNames()).toEqual([
       "Agents",

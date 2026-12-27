@@ -10857,6 +10857,7 @@ mod tests {
         task.deferred_at = Some(chrono::Utc::now());
         assert!(!auto_merge_candidate(&task, &settings));
         task.deferred_at = None;
+        assert!(auto_merge_candidate(&task, &settings));
 
         // Delivered to a pull request and kept in review: its user lands it
         // through that pull request. Same flip-only-this-field proof.
@@ -10869,7 +10870,6 @@ mod tests {
             "a task with an open pull request never lands locally unattended"
         );
         task.delivery = None;
-        assert!(auto_merge_candidate(&task, &settings));
         assert!(auto_merge_candidate(&task, &settings));
 
         // Only review is mergeable.

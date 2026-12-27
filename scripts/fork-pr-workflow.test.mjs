@@ -2568,29 +2568,35 @@ test("review enforces CI-first before spending Codex credits on standard PRs", (
     /still in Draft/
   )
 
-  const pendingCiMock = setupMockGhHandlers({
-    pr: {
-      number: 91,
-      state: "open",
-      draft: false,
-      head: { ref: "fork/feat-ci-first", sha: headSha },
-      base: { ref: FORK_BASE_BRANCH },
-    },
-    gql: {
-      data: {
-        repository: {
-          pullRequest: {
-            isDraft: false,
-            mergeable: "MERGEABLE",
-            mergeStateStatus: "CLEAN",
-            reviewThreads: {
-              pageInfo: { hasNextPage: false, endCursor: null },
-              nodes: [],
+  function readyPr() {
+    return {
+      pr: {
+        number: 91,
+        state: "open",
+        draft: false,
+        head: { ref: "fork/feat-ci-first", sha: headSha },
+        base: { ref: FORK_BASE_BRANCH },
+      },
+      gql: {
+        data: {
+          repository: {
+            pullRequest: {
+              isDraft: false,
+              mergeable: "MERGEABLE",
+              mergeStateStatus: "CLEAN",
+              reviewThreads: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [],
+              },
             },
           },
         },
       },
-    },
+    }
+  }
+
+  const pendingCiMock = setupMockGhHandlers({
+    ...readyPr(),
     checkRuns: [
       {
         id: 1,
@@ -2622,28 +2628,7 @@ test("review enforces CI-first before spending Codex credits on standard PRs", (
   )
 
   const failedCiMock = setupMockGhHandlers({
-    pr: {
-      number: 91,
-      state: "open",
-      draft: false,
-      head: { ref: "fork/feat-ci-first", sha: headSha },
-      base: { ref: FORK_BASE_BRANCH },
-    },
-    gql: {
-      data: {
-        repository: {
-          pullRequest: {
-            isDraft: false,
-            mergeable: "MERGEABLE",
-            mergeStateStatus: "CLEAN",
-            reviewThreads: {
-              pageInfo: { hasNextPage: false, endCursor: null },
-              nodes: [],
-            },
-          },
-        },
-      },
-    },
+    ...readyPr(),
     checkRuns: [
       {
         id: 1,

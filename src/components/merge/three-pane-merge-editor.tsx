@@ -406,7 +406,7 @@ export function ThreePaneMergeEditor({
       if (appliedHunks.has(hunk.id) || ignoredHunks.has(hunk.id)) continue
 
       const range = hunkToEditorRange(
-        hunk.leftHunk,
+        hunk.leftHunk.firstEdit,
         leftDiffs,
         oursLines.length
       )
@@ -429,7 +429,7 @@ export function ThreePaneMergeEditor({
       if (appliedHunks.has(hunk.id) || ignoredHunks.has(hunk.id)) continue
 
       const range = hunkToEditorRange(
-        hunk.rightHunk,
+        hunk.rightHunk.firstEdit,
         rightDiffs,
         theirsLines.length
       )

@@ -1952,132 +1952,10 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
     )
   })
 
-  it("retires covered localTurns on transport reconnect without duplicating the round", async () => {
-    const cid = 280
-    const tab = makeTab("tab-reconnect", cid)
-    const baseTs = (secs: number) =>
-      new Date(1_700_000_000_000 + secs * 1000).toISOString()
-    const initialDetail = {
-      summary: {
-        id: cid,
-        folder_id: 1,
-        agent_type: "antigravity",
-        external_id: `ext-${cid}`,
-        status: "pending_review",
-      },
-      turns: [
-        {
-          id: "agy-0-user",
-          role: "user",
-          blocks: [{ type: "text", text: "first question" }],
-          timestamp: baseTs(0),
-        },
-        {
-          id: "agy-0",
-          role: "assistant",
-          blocks: [{ type: "text", text: "first answer" }],
-          timestamp: baseTs(1),
-        },
-      ],
-      turns_offset: 0,
-      turns_total: 2,
-    } as unknown as DbConversationDetail
-    const reloadedDetail = {
-      ...initialDetail,
-      turns: [
-        ...initialDetail.turns,
-        {
-          id: "agy-2-user",
-          role: "user",
-          blocks: [{ type: "text", text: "second question" }],
-          timestamp: baseTs(2),
-        },
-        {
-          id: "agy-1",
-          role: "assistant",
-          blocks: [{ type: "text", text: "second answer" }],
-          timestamp: baseTs(3),
-        },
-      ],
-      turns_total: 4,
-    } as unknown as DbConversationDetail
-
-    vi.mocked(getFolderConversation).mockResolvedValueOnce(reloadedDetail)
-    testState.connections.set(
-      tab.id,
-      createMockConnection(tab.id, {
-        agentType: "antigravity",
-        status: "connected",
-      })
-    )
-    useConversationRuntimeStore.setState({
-      byConversationId: new Map([
-        [
-          cid,
-          makeRuntimeSession(cid, {
-            detail: initialDetail,
-            localTurns: [
-              {
-                id: "opt-1",
-                role: "user",
-                blocks: [{ type: "text", text: "second question" }],
-                timestamp: baseTs(2),
-              },
-              {
-                id: "live-1",
-                role: "assistant",
-                blocks: [{ type: "text", text: "second answer" }],
-                timestamp: baseTs(3),
-              },
-            ],
-            batchBoundaryIndex: 2,
-          }),
-        ],
-      ]),
-    })
-    setTestDetailOverride(cid, initialDetail)
-    useAppWorkspaceStore.setState({
-      folders: [{ id: 1, name: "repo", path: "/repo" } as never],
-      allFolders: [{ id: 1, name: "repo", path: "/repo" } as never],
-      conversations: [],
-    })
-    useTabStore.setState({
-      rawTabs: [tab],
-      tabs: [tab],
-      activeTabId: tab.id,
-      groupLayout: singleGroupLayout("g-main"),
-      groupOf: {},
-      groupSelection: { "g-main": tab.id },
-      tileByGroup: {},
-      groupViews: {},
-    })
-
-    render(<ConversationDetailPanel />)
-    expect(testState.reconnectCallbacks.size).toBeGreaterThan(0)
-
-    await act(async () => {
-      for (const cb of testState.reconnectCallbacks) cb()
-      await Promise.resolve()
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-
-    expect(getFolderConversation).toHaveBeenCalledWith(cid, { tailTurns: 120 })
-    expect(
-      useConversationRuntimeStore.getState().byConversationId.get(cid)
-        ?.localTurns
-    ).toEqual([])
-    expect(getTimelineTurns(cid).map((e) => e.turn.id)).toEqual([
-      "agy-0-user",
-      "agy-0",
-      "agy-2-user",
-      "agy-1",
-    ])
-  })
-
-  it("retires covered localTurns when connStatus drops from connected to null", async () => {
-    const cid = 281
-    const tab = makeTab("tab-drop", cid)
+  // Start with one local round that the next disk snapshot already contains.
+  // Keep each recovery trigger in its own test, after the panel is mounted.
+  function mountWithPersistedRound(cid: number, tabId: string) {
+    const tab = makeTab(tabId, cid)
     const baseTs = (secs: number) =>
       new Date(1_700_000_000_000 + secs * 1000).toISOString()
     const initialDetail = {
@@ -2176,6 +2054,37 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
     })
 
     render(<ConversationDetailPanel />)
+    return tab
+  }
+
+  it("retires covered localTurns on transport reconnect without duplicating the round", async () => {
+    const cid = 280
+    mountWithPersistedRound(cid, "tab-reconnect")
+    expect(testState.reconnectCallbacks.size).toBeGreaterThan(0)
+
+    await act(async () => {
+      for (const cb of testState.reconnectCallbacks) cb()
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(getFolderConversation).toHaveBeenCalledWith(cid, { tailTurns: 120 })
+    expect(
+      useConversationRuntimeStore.getState().byConversationId.get(cid)
+        ?.localTurns
+    ).toEqual([])
+    expect(getTimelineTurns(cid).map((e) => e.turn.id)).toEqual([
+      "agy-0-user",
+      "agy-0",
+      "agy-2-user",
+      "agy-1",
+    ])
+  })
+
+  it("retires covered localTurns when connStatus drops from connected to null", async () => {
+    const cid = 281
+    const tab = mountWithPersistedRound(cid, "tab-drop")
 
     await act(async () => {
       setTestConnection(

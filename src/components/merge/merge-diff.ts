@@ -20,6 +20,13 @@ export interface DiffHunk {
 
 export type HunkStatus = "pending" | "applied" | "ignored"
 
+interface MergeSide {
+  /** First actual change on this side, used to position its gutter action. */
+  firstEdit: DiffHunk
+  /** Whole choice, including unchanged lines covered by the other side. */
+  newLines: string[]
+}
+
 export interface MergeHunk {
   id: string
   /** Start index in base lines, 0-based */
@@ -27,9 +34,9 @@ export interface MergeHunk {
   /** Number of base lines covered */
   baseCount: number
   /** Diff hunk from ours (left) side, null if unchanged */
-  leftHunk: DiffHunk | null
+  leftHunk: MergeSide | null
   /** Diff hunk from theirs (right) side, null if unchanged */
-  rightHunk: DiffHunk | null
+  rightHunk: MergeSide | null
   type: "left-only" | "right-only" | "conflict"
 }
 
@@ -156,136 +163,82 @@ function findInsertionPoint(ops: EditOp[], currentIdx: number): number {
 // Three-way merge hunk computation
 // ---------------------------------------------------------------------------
 
-interface RangedHunk {
-  baseStart: number
-  baseEnd: number // exclusive
-  hunk: DiffHunk
-  side: "left" | "right"
+// Both choices must cover the same base interval. Replay just this side's
+// edits and keep the original lines between and around them.
+function projectSide(
+  base: string[],
+  start: number,
+  end: number,
+  edits: DiffHunk[]
+): MergeSide | null {
+  if (!edits.length) return null
+  const newLines: string[] = []
+  let cursor = start
+  for (const edit of edits) {
+    while (cursor < edit.baseStart) newLines.push(base[cursor++])
+    for (const line of edit.newLines) newLines.push(line)
+    cursor = edit.baseStart + edit.baseCount
+  }
+  while (cursor < end) newLines.push(base[cursor++])
+  return { firstEdit: edits[0], newLines }
 }
 
-/**
- * Given diff hunks from base→ours and base→theirs, produce
- * a list of MergeHunks sorted by base position.
- */
+/** Group overlapping edits into independent choices in base order. */
 export function computeMergeHunks(
   base: string,
   ours: string,
   theirs: string
 ): MergeHunk[] {
   const baseLines = base.split("\n")
-  const oursLines = ours.split("\n")
-  const theirsLines = theirs.split("\n")
+  const left = computeLineDiff(baseLines, ours.split("\n"))
+  const right = computeLineDiff(baseLines, theirs.split("\n"))
+  const edits = [
+    ...left.map((hunk) => ({ hunk, side: "left" as const })),
+    ...right.map((hunk) => ({ hunk, side: "right" as const })),
+  ].sort((a, b) => a.hunk.baseStart - b.hunk.baseStart)
 
-  const leftDiffs = computeLineDiff(baseLines, oursLines)
-  const rightDiffs = computeLineDiff(baseLines, theirsLines)
+  const hunks: MergeHunk[] = []
+  let index = 0
+  while (index < edits.length) {
+    const start = edits[index].hunk.baseStart
+    let end = start
+    const leftEdits: DiffHunk[] = []
+    const rightEdits: DiffHunk[] = []
 
-  // Convert to ranged hunks for overlap detection
-  const ranged: RangedHunk[] = []
-
-  for (const h of leftDiffs) {
-    ranged.push({
-      baseStart: h.baseStart,
-      baseEnd: h.baseStart + Math.max(h.baseCount, 1), // at least 1 for insertions
-      hunk: h,
-      side: "left",
-    })
-  }
-  for (const h of rightDiffs) {
-    ranged.push({
-      baseStart: h.baseStart,
-      baseEnd: h.baseStart + Math.max(h.baseCount, 1),
-      hunk: h,
-      side: "right",
-    })
-  }
-
-  // Sort by baseStart, then by side (left first)
-  ranged.sort(
-    (a, b) => a.baseStart - b.baseStart || (a.side === "left" ? -1 : 1)
-  )
-
-  // Merge overlapping hunks from different sides into conflicts
-  const mergeHunks: MergeHunk[] = []
-  const used = new Set<number>()
-
-  for (let i = 0; i < ranged.length; i++) {
-    if (used.has(i)) continue
-
-    const r = ranged[i]
-
-    // Check for overlapping hunk from the other side
-    let paired: RangedHunk | null = null
-    let pairedIdx = -1
-
-    for (let j = i + 1; j < ranged.length; j++) {
-      if (used.has(j)) continue
-      const s = ranged[j]
-      if (s.side === r.side) continue
-      // Check overlap: ranges [r.baseStart, r.baseEnd) and [s.baseStart, s.baseEnd)
-      if (s.baseStart < r.baseEnd && r.baseStart < s.baseEnd) {
-        paired = s
-        pairedIdx = j
-        break
-      }
-      // If s starts beyond r, no more overlaps possible
-      if (s.baseStart >= r.baseEnd) break
+    // A pure insertion shares an anchor with edits at the same start, but
+    // consumes zero lines. A different edit at the exclusive end stays separate.
+    while (index < edits.length) {
+      const { hunk, side } = edits[index]
+      if (hunk.baseStart !== start && hunk.baseStart >= end) break
+      if (side === "left") leftEdits.push(hunk)
+      else rightEdits.push(hunk)
+      end = Math.max(end, hunk.baseStart + hunk.baseCount)
+      index++
     }
 
-    if (paired && pairedIdx >= 0) {
-      used.add(pairedIdx)
+    const leftHunk = projectSide(baseLines, start, end, leftEdits)
+    const rightHunk = projectSide(baseLines, start, end, rightEdits)
+    const identical =
+      leftHunk &&
+      rightHunk &&
+      leftHunk.newLines.length === rightHunk.newLines.length &&
+      leftHunk.newLines.every((line, i) => line === rightHunk.newLines[i])
 
-      // Check if both sides made identical changes — treat as non-conflict
-      const leftH = r.side === "left" ? r.hunk : paired.hunk
-      const rightH = r.side === "right" ? r.hunk : paired.hunk
-
-      const identical =
-        leftH.baseStart === rightH.baseStart &&
-        leftH.baseCount === rightH.baseCount &&
-        leftH.newLines.length === rightH.newLines.length &&
-        leftH.newLines.every((line, k) => line === rightH.newLines[k])
-
-      if (identical) {
-        // Both sides made the same change — treat as left-only (auto-applicable)
-        const bStart = Math.min(r.baseStart, paired.baseStart)
-        const bEnd = Math.max(r.baseEnd, paired.baseEnd)
-        mergeHunks.push({
-          id: `hunk-${mergeHunks.length}`,
-          baseStart: bStart,
-          baseCount: bEnd - bStart,
-          leftHunk: leftH,
-          rightHunk: null,
-          type: "left-only",
-        })
-      } else {
-        // Conflict
-        const bStart = Math.min(r.baseStart, paired.baseStart)
-        const bEnd = Math.max(r.baseEnd, paired.baseEnd)
-        mergeHunks.push({
-          id: `hunk-${mergeHunks.length}`,
-          baseStart: bStart,
-          baseCount: bEnd - bStart,
-          leftHunk: r.side === "left" ? r.hunk : paired.hunk,
-          rightHunk: r.side === "right" ? r.hunk : paired.hunk,
-          type: "conflict",
-        })
-      }
-    } else {
-      // Single-side change
-      mergeHunks.push({
-        id: `hunk-${mergeHunks.length}`,
-        baseStart: r.baseStart,
-        baseCount: r.hunk.baseCount,
-        leftHunk: r.side === "left" ? r.hunk : null,
-        rightHunk: r.side === "right" ? r.hunk : null,
-        type: r.side === "left" ? "left-only" : "right-only",
-      })
-    }
+    // Identical edits can be applied once by the non-conflicting action.
+    hunks.push({
+      id: `hunk-${hunks.length}`,
+      baseStart: start,
+      baseCount: end - start,
+      leftHunk,
+      rightHunk: identical ? null : rightHunk,
+      type: !leftHunk
+        ? "right-only"
+        : !rightHunk || identical
+          ? "left-only"
+          : "conflict",
+    })
   }
-
-  // Sort by baseStart
-  mergeHunks.sort((a, b) => a.baseStart - b.baseStart)
-
-  return mergeHunks
+  return hunks
 }
 
 // ---------------------------------------------------------------------------
@@ -318,31 +271,15 @@ export function buildResult(
   const sorted = [...hunks].sort((a, b) => a.baseStart - b.baseStart)
 
   for (const hunk of sorted) {
-    // Copy unchanged base lines before this hunk
-    while (baseIdx < hunk.baseStart) {
-      result.push(baseLines[baseIdx])
-      baseIdx++
-    }
+    const side = applied.get(hunk.id)
+    if (!side) continue
+    const selected = side === "left" ? hunk.leftHunk : hunk.rightHunk
+    if (!selected) continue
 
-    const appliedSide = applied.get(hunk.id)
-
-    if (appliedSide) {
-      // Apply the chosen side's content
-      const diffHunk = appliedSide === "left" ? hunk.leftHunk : hunk.rightHunk
-      if (diffHunk) {
-        result.push(...diffHunk.newLines)
-      }
-      // Skip over the base lines that were replaced
-      baseIdx = hunk.baseStart + hunk.baseCount
-    } else {
-      // Not applied — keep base content
-      for (let i = 0; i < hunk.baseCount; i++) {
-        if (baseIdx < baseLines.length) {
-          result.push(baseLines[baseIdx])
-          baseIdx++
-        }
-      }
-    }
+    // Includes unchanged lines and any skipped regions since the last choice.
+    while (baseIdx < hunk.baseStart) result.push(baseLines[baseIdx++])
+    for (const line of selected.newLines) result.push(line)
+    baseIdx = hunk.baseStart + hunk.baseCount
   }
 
   // Copy remaining base lines

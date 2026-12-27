@@ -712,6 +712,7 @@ describe("SidebarConversationList — folder drag gesture", () => {
     expect(document.body.textContent).toContain("conv-11")
     expect(document.body.textContent).toContain("conv-21")
     expect(document.body.textContent).toContain("conv-31")
+    expect(document.querySelector("[data-folder-ungroup-drop]")).toBeNull()
 
     act(() => firePointer(window, "pointermove", { clientY: 205 }))
     expect(

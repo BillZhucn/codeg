@@ -847,9 +847,14 @@ describe("Sidebar — List tools placement", () => {
   it("sits in the header on desktop, after the window-chrome reserve", () => {
     const { container } = renderSidebar()
     const header = headerOf(container)
-    for (const name of TOOL_NAMES) {
-      expect(within(header).getByRole("button", { name })).toBeTruthy()
-    }
+    const tools = header.querySelector<HTMLElement>(
+      "[data-sidebar-list-tools]"
+    )!
+    expect(
+      within(tools)
+        .getAllByRole("button")
+        .map((button) => button.getAttribute("aria-label"))
+    ).toEqual(TOOL_NAMES)
   })
 
   it("sits in a tab seated on the island on desktop, always shown", () => {

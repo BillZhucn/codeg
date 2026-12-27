@@ -4,11 +4,18 @@
  * fires, the scenario decides whether an empty box can go, and one submit is
  * one request even when the send key fires twice.
  */
-import { act, render, screen, waitFor, within } from "@testing-library/react"
+import {
+  act,
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { NextIntlClientProvider } from "next-intl"
 import { useEffect, useState } from "react"
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import enMessages from "@/i18n/messages/en.json"
 import type { PromptInputBlock, WorkTask } from "@/lib/types"
@@ -96,6 +103,13 @@ function mount(
 function typed(text: string) {
   act(() => composerProps?.onChange?.(text))
 }
+
+afterEach(async () => {
+  // Radix restores focus on a zero-delay timer after unmount. Let it dispatch
+  // into this document before Vitest tears down the jsdom event constructors.
+  cleanup()
+  await new Promise<void>((resolve) => setTimeout(resolve, 0))
+})
 
 beforeEach(() => {
   editorText = ""

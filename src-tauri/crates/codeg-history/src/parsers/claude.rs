@@ -5836,29 +5836,36 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_history_bash_that_used_command_description_renders_with_description() {
+    fn history_tool_input(name: &str, input: serde_json::Value) -> serde_json::Value {
         let record = json!({
             "type": "assistant",
             "message": {
                 "role": "assistant",
                 "content": [{
                     "type": "tool_use",
-                    "id": "toolu_b",
-                    "name": "Bash",
-                    "input": {"command": "cargo test", "command_description": "Run the tests"},
+                    "id": "toolu_test",
+                    "name": name,
+                    "input": input,
                 }],
             },
         });
         let blocks = extract_assistant_content(&record);
         let Some(ContentBlock::ToolUse {
-            input_preview: Some(input),
+            input_preview: Some(preview),
             ..
         }) = blocks.first()
         else {
             panic!("expected a tool_use block, got {blocks:?}");
         };
-        let input: serde_json::Value = serde_json::from_str(input).unwrap();
+        serde_json::from_str(preview).unwrap()
+    }
+
+    #[test]
+    fn a_history_bash_that_used_command_description_renders_with_description() {
+        let input = history_tool_input(
+            "Bash",
+            json!({"command": "cargo test", "command_description": "Run the tests"}),
+        );
         assert_eq!(
             input,
             json!({"command": "cargo test", "description": "Run the tests"})
@@ -5867,27 +5874,10 @@ mod tests {
 
     #[test]
     fn a_history_grep_that_used_file_path_renders_with_path() {
-        let record = json!({
-            "type": "assistant",
-            "message": {
-                "role": "assistant",
-                "content": [{
-                    "type": "tool_use",
-                    "id": "toolu_g",
-                    "name": "Grep",
-                    "input": {"pattern": "needle", "file_path": "/w/a.txt"},
-                }],
-            },
-        });
-        let blocks = extract_assistant_content(&record);
-        let Some(ContentBlock::ToolUse {
-            input_preview: Some(input),
-            ..
-        }) = blocks.first()
-        else {
-            panic!("expected a tool_use block, got {blocks:?}");
-        };
-        let input: serde_json::Value = serde_json::from_str(input).unwrap();
+        let input = history_tool_input(
+            "Grep",
+            json!({"pattern": "needle", "file_path": "/w/a.txt"}),
+        );
         assert_eq!(input, json!({"pattern": "needle", "path": "/w/a.txt"}));
     }
 
@@ -5913,27 +5903,10 @@ mod tests {
 
     #[test]
     fn a_history_write_that_used_the_aliases_renders_with_canonical_arguments() {
-        let record = json!({
-            "type": "assistant",
-            "message": {
-                "role": "assistant",
-                "content": [{
-                    "type": "tool_use",
-                    "id": "toolu_w",
-                    "name": "Write",
-                    "input": {"path": "/w/notes.md", "file_text": "# Notes\n"},
-                }],
-            },
-        });
-        let blocks = extract_assistant_content(&record);
-        let Some(ContentBlock::ToolUse {
-            input_preview: Some(input),
-            ..
-        }) = blocks.first()
-        else {
-            panic!("expected a tool_use block, got {blocks:?}");
-        };
-        let input: serde_json::Value = serde_json::from_str(input).unwrap();
+        let input = history_tool_input(
+            "Write",
+            json!({"path": "/w/notes.md", "file_text": "# Notes\n"}),
+        );
         assert_eq!(
             input,
             json!({"file_path": "/w/notes.md", "content": "# Notes\n"})
