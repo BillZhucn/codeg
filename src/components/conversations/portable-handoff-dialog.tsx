@@ -8,6 +8,7 @@ import {
   ChevronUp,
   FileCode2,
   Loader2,
+  RefreshCw,
 } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
@@ -94,6 +95,12 @@ function PortableHandoffDialogBody({
     (s) => s.refreshConversations
   )
   const upsertFolder = useAppWorkspaceStore((s) => s.upsertFolder)
+  const storeInProgress = useAppWorkspaceStore(
+    (s) =>
+      s.conversations.find((c) => c.id === sourceConversationId)?.status ===
+      "in_progress"
+  )
+  const liveBusy = sourceBusy || storeInProgress
 
   const enabledAgents = useMemo(
     () => agents.filter((a) => a.enabled && a.available),
@@ -116,25 +123,47 @@ function PortableHandoffDialogBody({
   const [continuationPrompt, setContinuationPrompt] = useState("")
   const [previewExpanded, setPreviewExpanded] = useState(false)
   const [fetchResult, setFetchResult] = useState<
-    | { id: number; ok: true; preview: PortableHandoffPreview }
-    | { id: number; ok: false; error: string }
+    | { id: number; tick: number; ok: true; preview: PortableHandoffPreview }
+    | { id: number; tick: number; ok: false; error: string }
     | null
   >(null)
+  const [busyTransitionState, setBusyTransitionState] = useState({
+    prevBusy: liveBusy,
+    settledCount: 0,
+  })
+  if (busyTransitionState.prevBusy !== liveBusy) {
+    setBusyTransitionState({
+      prevBusy: liveBusy,
+      settledCount:
+        busyTransitionState.prevBusy && !liveBusy
+          ? busyTransitionState.settledCount + 1
+          : busyTransitionState.settledCount,
+    })
+  }
+  const [manualRefreshCount, setManualRefreshCount] = useState(0)
+  const activeTick = busyTransitionState.settledCount + manualRefreshCount
   const [submitting, setSubmitting] = useState(false)
 
   useEffect(() => {
     if (!open || sourceConversationId <= 0) return
     let cancelled = false
+    const requestTick = activeTick
     previewConversationHandoff(sourceConversationId)
       .then((res) => {
         if (!cancelled) {
-          setFetchResult({ id: sourceConversationId, ok: true, preview: res })
+          setFetchResult({
+            id: sourceConversationId,
+            tick: requestTick,
+            ok: true,
+            preview: res,
+          })
         }
       })
       .catch((err) => {
         if (!cancelled) {
           setFetchResult({
             id: sourceConversationId,
+            tick: requestTick,
             ok: false,
             error: toErrorMessage(err),
           })
@@ -143,7 +172,7 @@ function PortableHandoffDialogBody({
     return () => {
       cancelled = true
     }
-  }, [open, sourceConversationId])
+  }, [open, sourceConversationId, activeTick])
 
   const currentResult =
     fetchResult && fetchResult.id === sourceConversationId ? fetchResult : null
@@ -152,6 +181,33 @@ function PortableHandoffDialogBody({
     currentResult && !currentResult.ok ? currentResult.error : null
   const previewLoading =
     open && sourceConversationId > 0 && currentResult == null
+  const refreshing =
+    open &&
+    sourceConversationId > 0 &&
+    currentResult != null &&
+    currentResult.tick !== activeTick
+
+  // If the backend snapshot reported `sourceBusy: true` (e.g. opened from the
+  // header `⋯` menu while a turn was finishing), poll gently until the backend
+  // reports idle so the button unlocks and the preview includes the finished turn.
+  const backendReportedBusy = Boolean(preview?.sourceBusy)
+  useEffect(() => {
+    if (
+      !open ||
+      sourceConversationId <= 0 ||
+      liveBusy ||
+      !backendReportedBusy ||
+      refreshing
+    ) {
+      return
+    }
+    const timer = window.setTimeout(() => {
+      setManualRefreshCount((n) => n + 1)
+    }, 1500)
+    return () => {
+      window.clearTimeout(timer)
+    }
+  }, [open, sourceConversationId, liveBusy, backendReportedBusy, refreshing])
 
   const handleSelectAgent = useCallback((next: AgentType) => {
     setPickedAgent(next)
@@ -191,11 +247,12 @@ function PortableHandoffDialogBody({
     []
   )
 
-  const busy = sourceBusy || Boolean(preview?.sourceBusy)
+  const busy = liveBusy || backendReportedBusy
   const emptyHistory = preview != null && preview.totalTurns === 0
   const canSubmit =
     !submitting &&
     !previewLoading &&
+    !refreshing &&
     !previewError &&
     preview != null &&
     !busy &&
@@ -203,7 +260,7 @@ function PortableHandoffDialogBody({
     enabledAgents.length > 0
 
   const handleSubmit = useCallback(async () => {
-    if (!canSubmit) return
+    if (!canSubmit || !preview) return
     setSubmitting(true)
     try {
       const configValues: Record<string, string> = {
@@ -222,6 +279,7 @@ function PortableHandoffDialogBody({
         continuationPrompt: promptText,
         modeId: effectiveModeId,
         configValues,
+        contextMarkdown: preview.contextMarkdown,
       })
 
       if (created.folder) {
@@ -269,6 +327,7 @@ function PortableHandoffDialogBody({
     onOpenChange,
     openTab,
     picks,
+    preview,
     refreshConversations,
     resolvedConfigOptions,
     savedPrefs,
@@ -413,21 +472,35 @@ function PortableHandoffDialogBody({
                   })}
                 </span>
                 {preview.contextMarkdown ? (
-                  <button
-                    type="button"
-                    data-testid="handoff-preview-toggle"
-                    onClick={() => setPreviewExpanded((v) => !v)}
-                    className="ms-auto inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
-                  >
-                    <span>
-                      {previewExpanded ? t("hidePreview") : t("showPreview")}
-                    </span>
-                    {previewExpanded ? (
-                      <ChevronUp className="size-3.5" />
-                    ) : (
-                      <ChevronDown className="size-3.5" />
-                    )}
-                  </button>
+                  <div className="ms-auto flex items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="handoff-preview-refresh"
+                      aria-label={t("loadingPreview")}
+                      disabled={refreshing || submitting}
+                      onClick={() => setManualRefreshCount((n) => n + 1)}
+                      className="inline-flex items-center text-muted-foreground hover:text-foreground disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={cn("size-3.5", refreshing && "animate-spin")}
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="handoff-preview-toggle"
+                      onClick={() => setPreviewExpanded((v) => !v)}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
+                    >
+                      <span>
+                        {previewExpanded ? t("hidePreview") : t("showPreview")}
+                      </span>
+                      {previewExpanded ? (
+                        <ChevronUp className="size-3.5" />
+                      ) : (
+                        <ChevronDown className="size-3.5" />
+                      )}
+                    </button>
+                  </div>
                 ) : null}
               </div>
 

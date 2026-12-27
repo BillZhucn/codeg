@@ -50,6 +50,7 @@ export interface CreateConversationHandoffInput {
   modeId?: string | null
   configValues?: Record<string, string> | null
   budgetChars?: number | null
+  contextMarkdown?: string | null
 }
 
 export interface CreateConversationHandoffResult {
@@ -83,6 +84,7 @@ export async function createConversationHandoff(
         modeId: input.modeId ?? null,
         configValues: input.configValues ?? null,
         budgetChars: input.budgetChars ?? null,
+        contextMarkdown: input.contextMarkdown ?? null,
       },
     })
   } catch (e) {

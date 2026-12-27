@@ -1,10 +1,11 @@
 use std::collections::HashSet;
+use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use serde::{Deserialize, Serialize};
 
-use crate::db::entities::{app_metadata, conversation};
+use crate::db::entities::{app_metadata, conversation, folder};
 use crate::db::error::DbError;
 use crate::db::service::app_metadata_service;
 use crate::db::service::conversation_branch_service::ConversationBranchTree;
@@ -344,6 +345,72 @@ pub fn resolve_pre_turn_checkpoint<'a>(
     find_for_ext(PENDING_EXTERNAL_ID)
 }
 
+fn is_path_within_dir(candidate: &Path, root: &Path) -> bool {
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(candidate), std::fs::canonicalize(root)) {
+        return a == b || a.starts_with(&b);
+    }
+    #[cfg(windows)]
+    {
+        let norm = |p: &Path| {
+            let s = p.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+            std::path::PathBuf::from(s.trim_end_matches('\\'))
+        };
+        let a = norm(candidate);
+        let b = norm(root);
+        a == b || a.starts_with(&b)
+    }
+    #[cfg(not(windows))]
+    {
+        candidate == root || candidate.starts_with(root)
+    }
+}
+
+async fn worktree_folder_ids(
+    conn: &DatabaseConnection,
+    folder_id: i32,
+    worktree_root: Option<&str>,
+) -> Result<Vec<i32>, DbError> {
+    let mut ids = vec![folder_id];
+    let Some(root_str) = worktree_root.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(ids);
+    };
+    let root_path = Path::new(root_str);
+    let folders = folder::Entity::find().all(conn).await?;
+    for f in folders {
+        if f.id == folder_id || f.kind == folder::FolderKind::Chat {
+            continue;
+        }
+        let cand = Path::new(&f.path);
+        if is_path_within_dir(cand, root_path) {
+            let is_same_root = is_path_within_dir(root_path, cand);
+            if is_same_root || !cand.join(".git").exists() {
+                ids.push(f.id);
+            }
+        }
+    }
+    Ok(ids)
+}
+
+/// Whether another non-deleted conversation in `folder_id` (or in any
+/// registered subfolder of `worktree_root`) is currently `InProgress` in SQLite.
+#[codeg_macros::boxed_async]
+pub async fn has_other_in_progress_conversation_in_worktree(
+    conn: &DatabaseConnection,
+    folder_id: i32,
+    worktree_root: Option<&str>,
+    conversation_id: i32,
+) -> Result<bool, DbError> {
+    let folder_ids = worktree_folder_ids(conn, folder_id, worktree_root).await?;
+    let other = conversation::Entity::find()
+        .filter(conversation::Column::FolderId.is_in(folder_ids))
+        .filter(conversation::Column::Id.ne(conversation_id))
+        .filter(conversation::Column::DeletedAt.is_null())
+        .filter(conversation::Column::Status.eq(conversation::ConversationStatus::InProgress))
+        .one(conn)
+        .await?;
+    Ok(other.is_some())
+}
+
 /// Whether another non-deleted root conversation in `folder_id` is currently
 /// marked `InProgress` in SQLite.
 #[codeg_macros::boxed_async]
@@ -352,12 +419,26 @@ pub async fn has_other_in_progress_root_conversation(
     folder_id: i32,
     conversation_id: i32,
 ) -> Result<bool, DbError> {
+    has_other_in_progress_conversation_in_worktree(conn, folder_id, None, conversation_id).await
+}
+
+/// Whether another non-deleted conversation in `folder_id` (or in any
+/// registered subfolder of `worktree_root`) has updated more recently than
+/// `since` (used to surface an external-changes safety warning).
+#[codeg_macros::boxed_async]
+pub async fn has_other_conversation_updated_since_in_worktree(
+    conn: &DatabaseConnection,
+    folder_id: i32,
+    worktree_root: Option<&str>,
+    conversation_id: i32,
+    since: DateTime<Utc>,
+) -> Result<bool, DbError> {
+    let folder_ids = worktree_folder_ids(conn, folder_id, worktree_root).await?;
     let other = conversation::Entity::find()
-        .filter(conversation::Column::FolderId.eq(folder_id))
+        .filter(conversation::Column::FolderId.is_in(folder_ids))
         .filter(conversation::Column::Id.ne(conversation_id))
-        .filter(conversation::Column::ParentId.is_null())
         .filter(conversation::Column::DeletedAt.is_null())
-        .filter(conversation::Column::Status.eq(conversation::ConversationStatus::InProgress))
+        .filter(conversation::Column::UpdatedAt.gt(since))
         .one(conn)
         .await?;
     Ok(other.is_some())
@@ -372,15 +453,8 @@ pub async fn has_other_root_conversation_updated_since(
     conversation_id: i32,
     since: DateTime<Utc>,
 ) -> Result<bool, DbError> {
-    let other = conversation::Entity::find()
-        .filter(conversation::Column::FolderId.eq(folder_id))
-        .filter(conversation::Column::Id.ne(conversation_id))
-        .filter(conversation::Column::ParentId.is_null())
-        .filter(conversation::Column::DeletedAt.is_null())
-        .filter(conversation::Column::UpdatedAt.gt(since))
-        .one(conn)
-        .await?;
-    Ok(other.is_some())
+    has_other_conversation_updated_since_in_worktree(conn, folder_id, None, conversation_id, since)
+        .await
 }
 
 #[cfg(test)]
@@ -536,6 +610,42 @@ mod tests {
 
         assert!(
             resolve_pre_turn_checkpoint(&store, Some(&tree), Some("sess-3"), 4).is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn subdirectory_folder_in_progress_conversation_is_detected_as_shared_worktree() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wt_root = tmp.path().join("wt-main");
+        let sub_dir = wt_root.join("packages").join("app");
+        std::fs::create_dir_all(&sub_dir).expect("mkdir sub");
+
+        let db = fresh_in_memory_db().await;
+        let wt_str = wt_root.to_string_lossy().to_string();
+        let sub_str = sub_dir.to_string_lossy().to_string();
+        let wt_folder_id = seed_folder(&db, &wt_str).await;
+        let sub_folder_id = seed_folder(&db, &sub_str).await;
+        let conv_wt = seed_conversation(&db, wt_folder_id, AgentType::Codex).await;
+        let conv_sub = seed_conversation(&db, sub_folder_id, AgentType::ClaudeCode).await;
+
+        crate::db::service::conversation_service::update_status(
+            &db.conn,
+            conv_sub,
+            conversation::ConversationStatus::InProgress,
+        )
+        .await
+        .expect("mark sub conv in progress");
+
+        assert!(
+            has_other_in_progress_conversation_in_worktree(
+                &db.conn,
+                wt_folder_id,
+                Some(&wt_str),
+                conv_wt,
+            )
+            .await
+            .expect("query"),
+            "an in-progress conversation in a worktree subdirectory must mark the worktree shared"
         );
     }
 }

@@ -44,6 +44,11 @@ pub const PORTABLE_HANDOFF_HEADER_PREFIX: &str = "[Handoff from codeg://session/
 pub const PORTABLE_HANDOFF_OPEN_TAG_PREFIX: &str = "<codeg-portable-handoff";
 pub const PORTABLE_HANDOFF_CLOSE_TAG: &str = "</codeg-portable-handoff>";
 
+const SECTION_ORIGINAL_REQUEST: &str = "## Original Request";
+const SECTION_TOUCHED_FILES: &str = "## Modified & Touched Files";
+const SECTION_FAILURES: &str = "## Recent Errors & Interruptions";
+const SECTION_PROGRESS: &str = "## Recent Conversation Progress";
+
 /// Default compaction budget (~12k–16k tokens across English and CJK).
 pub const DEFAULT_HANDOFF_BUDGET_CHARS: usize = 48_000;
 pub const MIN_HANDOFF_BUDGET_CHARS: usize = 6_000;
@@ -100,6 +105,11 @@ pub struct CreateConversationHandoffInput {
     pub config_values: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub budget_chars: Option<usize>,
+    /// Optional exact compacted markdown previously reviewed by the user in the
+    /// handoff preview dialog. When present, the backend wraps this exact text
+    /// into the wire envelope instead of silently re-packing a newer transcript.
+    #[serde(default)]
+    pub context_markdown: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -165,6 +175,98 @@ fn cut_middle(s: &str, cap: usize) -> String {
     format!("{}{marker}{}", head.trim_end(), tail.trim_start())
 }
 
+fn sanitize_envelope_tags(raw: &str) -> String {
+    raw.replace(PORTABLE_HANDOFF_CLOSE_TAG, "&lt;/codeg-portable-handoff&gt;")
+        .replace(PORTABLE_HANDOFF_OPEN_TAG_PREFIX, "&lt;codeg-portable-handoff")
+}
+
+/// Prevent user or assistant content from breaking outer handoff XML tags or
+/// colliding with one of the 4 exact top-level packet section headings while
+/// preserving ordinary user Markdown headings (such as `## 约束`) verbatim.
+fn sanitize_handoff_section_body(raw: &str) -> String {
+    let tag_safe = sanitize_envelope_tags(&raw.replace("\r\n", "\n"));
+    let mut out_lines = Vec::new();
+    for line in tag_safe.lines() {
+        let trimmed = line.trim();
+        if matches!(
+            trimmed,
+            SECTION_ORIGINAL_REQUEST
+                | SECTION_TOUCHED_FILES
+                | SECTION_FAILURES
+                | SECTION_PROGRESS
+        ) {
+            out_lines.push(format!("#{line}"));
+        } else {
+            out_lines.push(line.to_string());
+        }
+    }
+    out_lines.join("\n")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PacketSection {
+    OriginalRequest,
+    TouchedFiles,
+    Failures,
+    Progress,
+}
+
+fn match_reserved_packet_section(line: &str) -> Option<PacketSection> {
+    match line.trim() {
+        SECTION_ORIGINAL_REQUEST => Some(PacketSection::OriginalRequest),
+        SECTION_TOUCHED_FILES => Some(PacketSection::TouchedFiles),
+        SECTION_FAILURES => Some(PacketSection::Failures),
+        SECTION_PROGRESS => Some(PacketSection::Progress),
+        _ => None,
+    }
+}
+
+fn flush_packet_section(
+    section: Option<PacketSection>,
+    lines: &mut Vec<&str>,
+    folder_path: Option<&str>,
+    parsed: &mut PriorHandoffPacket,
+) {
+    let Some(kind) = section else {
+        lines.clear();
+        return;
+    };
+    let content = lines.join("\n");
+    let content = content.trim();
+    lines.clear();
+    if content.is_empty() {
+        return;
+    }
+    match kind {
+        PacketSection::OriginalRequest => {
+            parsed.original_request = Some(content.to_string());
+        }
+        PacketSection::TouchedFiles => {
+            for line in content.lines() {
+                let item = line.trim().strip_prefix('-').map(str::trim).unwrap_or("");
+                let unquoted = item.trim_matches('`').trim();
+                if let Some(norm) = normalize_display_path(unquoted, folder_path)
+                    .filter(|n| !parsed.touched_files.contains(n))
+                {
+                    parsed.touched_files.push(norm);
+                }
+            }
+        }
+        PacketSection::Failures => {
+            let flat_content = content.replace("\n### ", "\n#### ");
+            parsed
+                .inherited_sections
+                .push(format!("**Recent Errors & Interruptions**\n{flat_content}"));
+        }
+        PacketSection::Progress => {
+            let flat_content = content.replace("\n### ", "\n#### ");
+            parsed
+                .inherited_sections
+                .push(format!("**Recent Conversation Progress**\n{flat_content}"));
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct PriorHandoffPacket {
     original_request: Option<String>,
@@ -200,49 +302,20 @@ fn parse_prior_handoff_packet(raw: &str, folder_path: Option<&str>) -> Option<Pr
         ..PriorHandoffPacket::default()
     };
 
-    let first_heading_idx = if packet_inner.starts_with("## ") {
-        Some(0)
-    } else {
-        packet_inner.find("\n## ").map(|i| i + 1)
-    };
-
-    if let Some(start) = first_heading_idx {
-        let body_from_headings = &packet_inner[start..];
-        for chunk in body_from_headings.split("\n## ") {
-            let section = chunk.strip_prefix("## ").unwrap_or(chunk).trim();
-            let Some((heading_raw, content_raw)) = section.split_once('\n') else {
-                continue;
-            };
-            let heading = heading_raw.trim();
-            let content = content_raw.trim();
-            if content.is_empty() {
-                continue;
-            }
-            match heading {
-                "Original Request" => {
-                    parsed.original_request = Some(content.to_string());
-                }
-                "Modified & Touched Files" => {
-                    for line in content.lines() {
-                        let item = line.trim().strip_prefix('-').map(str::trim).unwrap_or("");
-                        let unquoted = item.trim_matches('`').trim();
-                        if let Some(norm) = normalize_display_path(unquoted, folder_path)
-                            .filter(|n| !parsed.touched_files.contains(n))
-                        {
-                            parsed.touched_files.push(norm);
-                        }
-                    }
-                }
-                "Recent Errors & Interruptions" | "Recent Conversation Progress" => {
-                    let flat_content = content.replace("\n### ", "\n#### ");
-                    parsed
-                        .inherited_sections
-                        .push(format!("**{heading}**\n{flat_content}"));
-                }
-                _ => {}
-            }
+    // Switch sections ONLY on our 4 exact reserved packet headings so user
+    // Markdown headings (e.g. `## 约束`) inside `## Original Request` or
+    // assistant replies are preserved intact across chained handoffs.
+    let mut active_section: Option<PacketSection> = None;
+    let mut buf: Vec<&str> = Vec::new();
+    for line in packet_inner.lines() {
+        if let Some(next_section) = match_reserved_packet_section(line) {
+            flush_packet_section(active_section, &mut buf, folder_path, &mut parsed);
+            active_section = Some(next_section);
+        } else if active_section.is_some() {
+            buf.push(line);
         }
     }
+    flush_packet_section(active_section, &mut buf, folder_path, &mut parsed);
 
     Some(parsed)
 }
@@ -653,7 +726,8 @@ pub fn build_portable_handoff_preview(
         .min(fixed_budget.saturating_sub(fixed_used) / 2)
         .max(320);
     if let Some(original) = extract_original_request(turns, original_cap) {
-        let sec = format!("## Original Request\n{original}");
+        let safe_original = sanitize_handoff_section_body(&original);
+        let sec = format!("{SECTION_ORIGINAL_REQUEST}\n{safe_original}");
         if fixed_used + sec.chars().count() + 2 <= fixed_budget {
             fixed_used += sec.chars().count() + 2;
             sections.push(sec);
@@ -763,7 +837,7 @@ pub fn build_portable_handoff_preview(
                 "### Turn {} ({})\n{}",
                 turn_idx + 1,
                 entry.heading,
-                entry.body
+                sanitize_handoff_section_body(&entry.body)
             ));
         }
         sections.push(log);
@@ -829,9 +903,9 @@ pub fn format_portable_handoff_envelope(
         .unwrap_or_else(|| DEFAULT_CONTINUATION_PROMPT.to_string());
 
     let safe_agent_attr = sanitize_xml_attr(&agent_wire);
+    let safe_context = sanitize_envelope_tags(context_markdown.trim());
     format!(
-        "{header}\n<codeg-portable-handoff source_session=\"{source_id}\" source_agent=\"{safe_agent_attr}\">\n{}\n{PORTABLE_HANDOFF_CLOSE_TAG}\n\n{instruction}",
-        context_markdown.trim()
+        "{header}\n<codeg-portable-handoff source_session=\"{source_id}\" source_agent=\"{safe_agent_attr}\">\n{safe_context}\n{PORTABLE_HANDOFF_CLOSE_TAG}\n\n{instruction}"
     )
 }
 
@@ -1005,20 +1079,34 @@ pub async fn create_conversation_handoff_core(
         .is_some_and(|f| f.kind == FolderKind::Chat);
     let folder_path = folder.as_ref().map(|f| f.path.as_str());
 
-    let preview = build_portable_handoff_preview(
-        &summary,
-        &detail.turns,
-        folder_path,
-        is_chat,
-        false,
-        input.budget_chars,
-    );
+    let context_markdown = match input
+        .context_markdown
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(provided) => {
+            let budget = clamp_budget(input.budget_chars);
+            cut_middle(&sanitize_envelope_tags(provided), budget)
+        }
+        None => {
+            let preview = build_portable_handoff_preview(
+                &summary,
+                &detail.turns,
+                folder_path,
+                is_chat,
+                false,
+                input.budget_chars,
+            );
+            preview.context_markdown
+        }
+    };
 
     let prompt_envelope = format_portable_handoff_envelope(
         summary.id,
         summary.agent_type,
         summary.title.as_deref(),
-        &preview.context_markdown,
+        &context_markdown,
         input.continuation_prompt.as_deref(),
     );
 
@@ -1501,5 +1589,96 @@ mod tests {
             "print(42)"
         );
         assert!(!dst.join("node_modules").exists());
+    }
+
+    #[test]
+    fn chained_handoff_preserves_user_markdown_headings_and_constraints() {
+        let first_summary = sample_summary(20, AgentType::ClaudeCode, Some("Audit service"));
+        let first_turns = vec![
+            make_turn(
+                "t1",
+                TurnRole::User,
+                vec![ContentBlock::Text {
+                    text: "帮我检查部署脚本\n\n## 约束\n只读，不要部署\n\n## 范围\n只看 infra/".to_string(),
+                }],
+            ),
+            make_turn(
+                "t2",
+                TurnRole::Assistant,
+                vec![ContentBlock::Text {
+                    text: "## 初步结论\n已发现一处只读检查项。".to_string(),
+                }],
+            ),
+        ];
+        let first_preview = build_portable_handoff_preview(
+            &first_summary,
+            &first_turns,
+            Some("/repo"),
+            false,
+            false,
+            None,
+        );
+        let first_envelope = format_portable_handoff_envelope(
+            20,
+            AgentType::ClaudeCode,
+            Some("Audit service"),
+            &first_preview.context_markdown,
+            Some("继续检查剩余文件"),
+        );
+
+        let second_summary = sample_summary(21, AgentType::Codex, Some("Audit service"));
+        let second_turns = vec![
+            make_turn(
+                "t1",
+                TurnRole::User,
+                vec![ContentBlock::Text {
+                    text: first_envelope,
+                }],
+            ),
+            make_turn(
+                "t2",
+                TurnRole::Assistant,
+                vec![ContentBlock::Text {
+                    text: "已核实 infra/prod.yaml，准备交给 Gemini 复核。".to_string(),
+                }],
+            ),
+        ];
+        let second_preview = build_portable_handoff_preview(
+            &second_summary,
+            &second_turns,
+            Some("/repo"),
+            false,
+            false,
+            None,
+        );
+
+        assert!(
+            second_preview.context_markdown.contains("## 约束"),
+            "user heading inside Original Request must survive A -> B -> C: {}",
+            second_preview.context_markdown
+        );
+        assert!(
+            second_preview.context_markdown.contains("只读，不要部署"),
+            "user constraints under `## 约束` must survive A -> B -> C: {}",
+            second_preview.context_markdown
+        );
+        assert!(
+            second_preview.context_markdown.contains("## 初步结论"),
+            "assistant heading inside Recent Conversation Progress must survive A -> B -> C"
+        );
+    }
+
+    #[test]
+    fn format_envelope_sanitizes_embedded_close_tags() {
+        let env = format_portable_handoff_envelope(
+            30,
+            AgentType::Codex,
+            Some("Tag safety"),
+            "Note mentions </codeg-portable-handoff> literally.",
+            Some("Continue safely"),
+        );
+        assert_eq!(env.matches(PORTABLE_HANDOFF_CLOSE_TAG).count(), 1);
+        let parsed = parse_prior_handoff_packet(&env, None).expect("parses cleanly");
+        assert_eq!(parsed.continuation, "Continue safely");
     }
 }

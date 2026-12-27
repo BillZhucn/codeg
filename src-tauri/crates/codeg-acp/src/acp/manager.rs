@@ -3227,8 +3227,8 @@ impl ConnectionManager {
                     launch_dir.as_deref(),
                 )
                 .await;
-            let (prepared_restore, exclusive_wt_for_branch) = if target.restore_files {
-                let (wt_folder_id, wt_path) = match wt_ctx {
+            let (applied_restore, exclusive_wt_for_branch) = if target.restore_files {
+                let wt_path = match wt_ctx {
                     None => {
                         return Err(AcpError::RewindRefused(
                             "checkpoint_unavailable".to_string(),
@@ -3237,7 +3237,7 @@ impl ConnectionManager {
                     Some((_, _, true)) => {
                         return Err(AcpError::RewindRefused("worktree_shared".to_string()));
                     }
-                    Some((fid, path, false)) => (fid, path),
+                    Some((_, path, false)) => path,
                 };
                 let prepared = crate::worktree_checkpoint::prepare_checkpoint_restore(
                     &db.conn,
@@ -3248,66 +3248,119 @@ impl ConnectionManager {
                 )
                 .await
                 .map_err(AcpError::RewindRefused)?;
-                (Some((wt_folder_id, prepared)), None)
+                let applied = crate::worktree_checkpoint::apply_checkpoint_restore_to_worktree(
+                    &prepared,
+                )
+                .await
+                .map_err(|e| {
+                    tracing::warn!(
+                        target: "codeg_lib::acp::manager",
+                        conversation_id = target_conv_id,
+                        error = %e,
+                        "[manager] worktree checkpoint restore failed before branch edit"
+                    );
+                    AcpError::RewindRefused("checkpoint_restore_failed".to_string())
+                })?;
+                (Some(applied), None)
             } else {
                 let exclusive_path = wt_ctx.and_then(|(_, path, shared)| (!shared).then_some(path));
                 (None, exclusive_path)
             };
 
             let committed_launch =
-                crate::acp::ext_launch::commit_fork(branch_fork_launch.expect("built above"))?;
-            admission_in_flight =
-                prompt_admission::hold_admitted(admission.as_ref()).map_err(AcpError::from)?;
+                match crate::acp::ext_launch::commit_fork(branch_fork_launch.expect("built above")) {
+                    Ok(launch) => launch,
+                    Err(e) => {
+                        if let Some(ref applied) = applied_restore {
+                            let _ = crate::worktree_checkpoint::rollback_applied_checkpoint_restore(
+                                applied,
+                            )
+                            .await;
+                        }
+                        return Err(e);
+                    }
+                };
+            admission_in_flight = match prompt_admission::hold_admitted(admission.as_ref()) {
+                Ok(guard) => guard,
+                Err(e) => {
+                    if let Some(ref applied) = applied_restore {
+                        let _ = crate::worktree_checkpoint::rollback_applied_checkpoint_restore(
+                            applied,
+                        )
+                        .await;
+                    }
+                    return Err(AcpError::from(e));
+                }
+            };
             let token = client_message_id
                 .clone()
                 .filter(|id| !id.trim().is_empty())
                 .unwrap_or_else(|| format!("rewind-{}", uuid::Uuid::new_v4()));
 
-            let permit = cmd_tx
-                .reserve()
-                .await
-                .map_err(|_| AcpError::ProcessExited)?;
+            let permit = match cmd_tx.reserve().await {
+                Ok(permit) => permit,
+                Err(_) => {
+                    if let Some(ref applied) = applied_restore {
+                        let _ = crate::worktree_checkpoint::rollback_applied_checkpoint_restore(
+                            applied,
+                        )
+                        .await;
+                    }
+                    return Err(AcpError::ProcessExited);
+                }
+            };
             let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
             let (persist_gate_tx, persist_gate_rx) = tokio::sync::oneshot::channel();
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-            {
+            let stopped_before_branch = {
                 let mut s = state_arc.write().await;
                 if admission
                     .as_ref()
                     .is_some_and(|admitted| prompt_admission::stopped_since_admitted(admitted, &s))
                 {
-                    drop(admission_in_flight);
-                    let mut denial = prompt_admission::stopped_denial();
-                    if let Some(reservation) = reservation.as_mut() {
-                        if let Some(original) = reservation.original().map(<[_]>::to_vec) {
-                            denial.original =
-                                Some(prompt_admission::denied_original(&original).await);
+                    drop(permit);
+                    true
+                } else {
+                    s.rewind_hold = Some(crate::acp::rewind::RewindHold::new(token.clone()));
+                    let cmd = match &plan {
+                        crate::acp::edit_branch::BranchEditPlan::NewSession { .. } => {
+                            ConnectionCommand::BranchNewSession {
+                                extensions: committed_launch,
+                                persist_gate: persist_gate_rx,
+                                transition_ready: ready_tx,
+                                reply: reply_tx,
+                            }
                         }
-                        reservation.consume();
-                    }
-                    return Ok(PromptSendOutcome::Denied(denial));
+                        crate::acp::edit_branch::BranchEditPlan::Fork { fork_point, .. } => {
+                            ConnectionCommand::BranchFork {
+                                fork_point: fork_point.clone(),
+                                extensions: committed_launch,
+                                persist_gate: persist_gate_rx,
+                                transition_ready: ready_tx,
+                                reply: reply_tx,
+                            }
+                        }
+                    };
+                    permit.send(cmd);
+                    false
                 }
-                s.rewind_hold = Some(crate::acp::rewind::RewindHold::new(token.clone()));
-                let cmd = match &plan {
-                    crate::acp::edit_branch::BranchEditPlan::NewSession { .. } => {
-                        ConnectionCommand::BranchNewSession {
-                            extensions: committed_launch,
-                            persist_gate: persist_gate_rx,
-                            transition_ready: ready_tx,
-                            reply: reply_tx,
-                        }
+            };
+            if stopped_before_branch {
+                drop(admission_in_flight);
+                if let Some(ref applied) = applied_restore {
+                    let _ =
+                        crate::worktree_checkpoint::rollback_applied_checkpoint_restore(applied)
+                            .await;
+                }
+                let mut denial = prompt_admission::stopped_denial();
+                if let Some(reservation) = reservation.as_mut() {
+                    if let Some(original) = reservation.original().map(<[_]>::to_vec) {
+                        denial.original =
+                            Some(prompt_admission::denied_original(&original).await);
                     }
-                    crate::acp::edit_branch::BranchEditPlan::Fork { fork_point, .. } => {
-                        ConnectionCommand::BranchFork {
-                            fork_point: fork_point.clone(),
-                            extensions: committed_launch,
-                            persist_gate: persist_gate_rx,
-                            transition_ready: ready_tx,
-                            reply: reply_tx,
-                        }
-                    }
-                };
-                permit.send(cmd);
+                    reservation.consume();
+                }
+                return Ok(PromptSendOutcome::Denied(denial));
             }
 
             let edited_preview = user_prompt_text_preview(&blocks)
@@ -3335,6 +3388,12 @@ impl ConnectionManager {
                         Ok(Ok(proto)) => proto,
                         Ok(Err(e)) => {
                             task_state.write().await.rewind_hold = None;
+                            if let Some(ref applied) = applied_restore {
+                                let _ = crate::worktree_checkpoint::rollback_applied_checkpoint_restore(
+                                    applied,
+                                )
+                                .await;
+                            }
                             return Err(if crate::acp::edit_branch::is_subagent_fork_refusal(&e) {
                                 AcpError::RewindRefused("subagent_fork_unsupported".to_string())
                             } else {
@@ -3343,6 +3402,12 @@ impl ConnectionManager {
                         }
                         Err(_) => {
                             task_state.write().await.rewind_hold = None;
+                            if let Some(ref applied) = applied_restore {
+                                let _ = crate::worktree_checkpoint::rollback_applied_checkpoint_restore(
+                                    applied,
+                                )
+                                .await;
+                            }
                             return Err(AcpError::protocol(
                                 "Branch edit reply channel closed".to_string(),
                             ));
@@ -3373,6 +3438,12 @@ impl ConnectionManager {
                     drop(row_guard);
                     if let Err(e) = persist_res {
                         task_state.write().await.rewind_hold = None;
+                        if let Some(ref applied) = applied_restore {
+                            let _ = crate::worktree_checkpoint::rollback_applied_checkpoint_restore(
+                                applied,
+                            )
+                            .await;
+                        }
                         return Err(e);
                     }
 
@@ -3405,6 +3476,12 @@ impl ConnectionManager {
                     let _ = persist_gate_tx.send(());
                     if ready_rx.await.is_err() {
                         task_state.write().await.rewind_hold = None;
+                        if let Some(ref applied) = applied_restore {
+                            let _ = crate::worktree_checkpoint::rollback_applied_checkpoint_restore(
+                                applied,
+                            )
+                            .await;
+                        }
                         return Err(AcpError::protocol(
                             "Branch transition failed before the new session became ready",
                         ));
@@ -3416,35 +3493,21 @@ impl ConnectionManager {
                     )
                     .await;
 
-                    if let Some((wt_folder_id, prepared)) = prepared_restore {
-                        if crate::db::service::conversation_checkpoint_service::has_other_in_progress_root_conversation(
-                            &db_conn,
-                            wt_folder_id,
-                            target_conv_id,
-                        )
-                        .await
-                        .unwrap_or(false)
-                        {
-                            task_state.write().await.rewind_hold = None;
-                            return Err(AcpError::RewindRefused("worktree_shared".to_string()));
-                        }
-                        if let Err(e) = crate::worktree_checkpoint::execute_checkpoint_restore(
-                            &db_conn,
-                            &prepared,
-                            Some(&new_sid),
-                        )
-                        .await
+                    if let Some(applied) = applied_restore {
+                        if let Err(e) =
+                            crate::worktree_checkpoint::record_restored_checkpoint_baseline(
+                                &db_conn,
+                                &applied.prepared,
+                                Some(&new_sid),
+                            )
+                            .await
                         {
                             tracing::warn!(
                                 target: "codeg_lib::acp::manager",
                                 conversation_id = target_conv_id,
                                 error = %e,
-                                "[manager] worktree checkpoint restore failed during branch edit"
+                                "[manager] failed to record restored checkpoint baseline on new branch"
                             );
-                            task_state.write().await.rewind_hold = None;
-                            return Err(AcpError::RewindRefused(
-                                "checkpoint_restore_failed".to_string(),
-                            ));
                         }
                     } else if let Some(wt_path) = exclusive_wt_for_branch {
                         if let Err(e) = crate::worktree_checkpoint::capture_pre_turn_checkpoint(
@@ -5204,7 +5267,16 @@ impl ConnectionManager {
         let wt_ctx = self
             .resolve_conversation_worktree_context(&db.conn, Some(conn_id), conversation_id, None)
             .await;
-        let prepared_restore = if target.restore_files {
+        let stopped_before_prepare = match admission {
+            Some(admitted) => {
+                prompt_admission::stopped_since_admitted(admitted, &*state_arc.read().await)
+            }
+            None => false,
+        };
+        if stopped_before_prepare {
+            return Ok(None);
+        }
+        let applied_restore = if target.restore_files {
             let u_idx = rewind_user_index
                 .ok_or_else(|| AcpError::RewindRefused("checkpoint_unavailable".to_string()))?;
             let wt_path = match wt_ctx.as_ref() {
@@ -5218,29 +5290,47 @@ impl ConnectionManager {
                 }
                 Some((_, path, false)) => path.as_str(),
             };
-            Some(
-                crate::worktree_checkpoint::prepare_checkpoint_restore(
-                    &db.conn,
-                    conversation_id,
-                    current_ext.as_deref(),
-                    u_idx,
-                    wt_path,
-                )
-                .await
-                .map_err(AcpError::RewindRefused)?,
+            let prepared = crate::worktree_checkpoint::prepare_checkpoint_restore(
+                &db.conn,
+                conversation_id,
+                current_ext.as_deref(),
+                u_idx,
+                wt_path,
             )
+            .await
+            .map_err(AcpError::RewindRefused)?;
+            let applied =
+                crate::worktree_checkpoint::apply_checkpoint_restore_to_worktree(&prepared)
+                    .await
+                    .map_err(|e| {
+                        tracing::warn!(
+                            target: "codeg_lib::acp::manager",
+                            conversation_id,
+                            error = %e,
+                            "[manager] worktree checkpoint restore failed before rewind"
+                        );
+                        AcpError::RewindRefused("checkpoint_restore_failed".to_string())
+                    })?;
+            Some(applied)
         } else {
             None
         };
 
         // Capacity first: the stop check, the hold and the enqueue below are
         // one critical section under the session's write guard.
-        let permit = cmd_tx
-            .reserve()
-            .await
-            .map_err(|_| AcpError::ProcessExited)?;
+        let permit = match cmd_tx.reserve().await {
+            Ok(permit) => permit,
+            Err(_) => {
+                if let Some(ref applied) = applied_restore {
+                    let _ =
+                        crate::worktree_checkpoint::rollback_applied_checkpoint_restore(applied)
+                            .await;
+                }
+                return Err(AcpError::ProcessExited);
+            }
+        };
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        {
+        let stopped_before_rewind = {
             let mut s = state_arc.write().await;
             // The edit's stop boundary (plan §7.1, §7.3): stopped since its
             // admission began, it is void before the history changes. Once the
@@ -5248,13 +5338,23 @@ impl ConnectionManager {
             if admission
                 .is_some_and(|admitted| prompt_admission::stopped_since_admitted(admitted, &s))
             {
-                return Ok(None);
+                drop(permit);
+                true
+            } else {
+                s.rewind_hold = Some(crate::acp::rewind::RewindHold::new(hold_token.to_string()));
+                permit.send(ConnectionCommand::Rewind {
+                    cursor_id,
+                    reply: reply_tx,
+                });
+                false
             }
-            s.rewind_hold = Some(crate::acp::rewind::RewindHold::new(hold_token.to_string()));
-            permit.send(ConnectionCommand::Rewind {
-                cursor_id,
-                reply: reply_tx,
-            });
+        };
+        if stopped_before_rewind {
+            if let Some(ref applied) = applied_restore {
+                let _ =
+                    crate::worktree_checkpoint::rollback_applied_checkpoint_restore(applied).await;
+            }
+            return Ok(None);
         }
         let outcome = reply_rx
             .await
@@ -5262,12 +5362,16 @@ impl ConnectionManager {
             .and_then(|r| r);
         if !matches!(outcome, Ok(ref o) if o.rewound) {
             state_arc.write().await.rewind_hold = None;
+            if let Some(ref applied) = applied_restore {
+                let _ =
+                    crate::worktree_checkpoint::rollback_applied_checkpoint_restore(applied).await;
+            }
             return outcome.map(Some);
         }
-        if let Some(prepared) = prepared_restore {
-            if let Err(e) = crate::worktree_checkpoint::execute_checkpoint_restore(
+        if let Some(applied) = applied_restore {
+            if let Err(e) = crate::worktree_checkpoint::record_restored_checkpoint_baseline(
                 &db.conn,
-                &prepared,
+                &applied.prepared,
                 current_ext.as_deref(),
             )
             .await
@@ -5276,12 +5380,8 @@ impl ConnectionManager {
                     target: "codeg_lib::acp::manager",
                     conversation_id,
                     error = %e,
-                    "[manager] worktree checkpoint restore failed after rewind"
+                    "[manager] failed to record restored checkpoint baseline after rewind"
                 );
-                state_arc.write().await.rewind_hold = None;
-                return Err(AcpError::RewindRefused(
-                    "checkpoint_restore_failed".to_string(),
-                ));
             }
         } else if let (Some((_, wt_path, false)), Some(u_idx)) = (wt_ctx, rewind_user_index) {
             let _ = crate::worktree_checkpoint::capture_pre_turn_checkpoint(
@@ -9985,7 +10085,7 @@ impl ConnectionManager {
             {
                 continue;
             }
-            if launch_dir_matches(s.working_dir.as_deref(), dir) {
+            if launch_dir_within(s.working_dir.as_deref(), dir) {
                 return true;
             }
         }
@@ -10028,9 +10128,10 @@ impl ConnectionManager {
         let db_shared = if live_shared {
             true
         } else {
-            crate::db::service::conversation_checkpoint_service::has_other_in_progress_root_conversation(
+            crate::db::service::conversation_checkpoint_service::has_other_in_progress_conversation_in_worktree(
                 db_conn,
                 row.folder_id,
+                Some(&folder_path),
                 conversation_id,
             )
             .await

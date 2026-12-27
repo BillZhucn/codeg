@@ -20,11 +20,14 @@ use std::{
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
+    process::Stdio,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, LazyLock, Mutex,
     },
 };
+
+use tokio::io::AsyncWriteExt;
 
 use crate::{app_error::AppCommandError, commands::folders::git_command_error};
 
@@ -188,6 +191,33 @@ async fn run_git_raw(path: &str, args: &[&str]) -> Result<std::process::Output, 
         .map_err(AppCommandError::io)
 }
 
+async fn run_git_with_stdin(
+    path: &str,
+    index: Option<&Path>,
+    args: &[&str],
+    stdin_bytes: &[u8],
+) -> Result<std::process::Output, AppCommandError> {
+    let mut cmd = crate::process::tokio_command("git");
+    if let Some(idx) = index {
+        cmd.args(["-c", "core.splitIndex=false"]);
+        cmd.env("GIT_INDEX_FILE", idx);
+    }
+    cmd.args(args)
+        .current_dir(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(AppCommandError::io)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(stdin_bytes)
+            .await
+            .map_err(AppCommandError::io)?;
+        drop(stdin);
+    }
+    child.wait_with_output().await.map_err(AppCommandError::io)
+}
+
 /// Run `git` against an explicit temporary index file instead of the
 /// worktree's own `.git/index` — see [`ScratchIndex`].
 ///
@@ -314,6 +344,10 @@ pub struct SelectiveCommitIndex {
     pub head_oid: Option<String>,
     pub merge_in_progress: bool,
     pub merge_head_oid: Option<String>,
+    pub cherry_pick_in_progress: bool,
+    pub cherry_pick_head_oid: Option<String>,
+    pub revert_in_progress: bool,
+    pub revert_head_oid: Option<String>,
     pub selected_repo_paths: Vec<String>,
 }
 
@@ -323,6 +357,10 @@ struct HeadBaseline {
     oid: Option<String>,
     merge_in_progress: bool,
     merge_head_oid: Option<String>,
+    cherry_pick_in_progress: bool,
+    cherry_pick_head_oid: Option<String>,
+    revert_in_progress: bool,
+    revert_head_oid: Option<String>,
 }
 
 static REPO_COMMIT_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
@@ -344,6 +382,7 @@ struct RealIndexFacts {
     staged_paths: HashSet<String>,
     staged_deletions: HashSet<String>,
     staged_renames: Vec<(String, String)>,
+    unmerged_paths: HashSet<String>,
 }
 
 async fn repo_root_and_prefix(path: &str) -> Result<(String, String), AppCommandError> {
@@ -407,11 +446,35 @@ async fn read_head_baseline(repo_root: &str, git_dir_path: &Path) -> HeadBaselin
     } else {
         None
     };
+    let cherry_pick_in_progress = git_dir_path.join("CHERRY_PICK_HEAD").exists();
+    let cherry_pick_head_oid = if cherry_pick_in_progress {
+        run_git_trimmed_line_ok(
+            repo_root,
+            &["rev-parse", "-q", "--verify", "CHERRY_PICK_HEAD^{commit}"],
+        )
+        .await
+    } else {
+        None
+    };
+    let revert_in_progress = git_dir_path.join("REVERT_HEAD").exists();
+    let revert_head_oid = if revert_in_progress {
+        run_git_trimmed_line_ok(
+            repo_root,
+            &["rev-parse", "-q", "--verify", "REVERT_HEAD^{commit}"],
+        )
+        .await
+    } else {
+        None
+    };
     HeadBaseline {
         symref,
         oid,
         merge_in_progress,
         merge_head_oid,
+        cherry_pick_in_progress,
+        cherry_pick_head_oid,
+        revert_in_progress,
+        revert_head_oid,
     }
 }
 
@@ -419,12 +482,12 @@ async fn read_real_index_facts(
     repo_root: &str,
     git_dir_path: &Path,
     has_head: bool,
-    merge_in_progress: bool,
 ) -> RealIndexFacts {
     let mut facts = RealIndexFacts {
         staged_paths: HashSet::new(),
         staged_deletions: HashSet::new(),
         staged_renames: Vec::new(),
+        unmerged_paths: HashSet::new(),
     };
     if !git_dir_path.join("index").exists() {
         return facts;
@@ -455,7 +518,11 @@ async fn read_real_index_facts(
                         break;
                     };
                     if kind == 'R' {
+                        // A staged rename removes `from` from the real index;
+                        // mark `from` as a staged deletion so a regenerated
+                        // `.gitignore`d file at `from` is never force-added.
                         facts.staged_paths.insert(from.to_string());
+                        facts.staged_deletions.insert(from.to_string());
                         facts.staged_paths.insert(to.to_string());
                         facts
                             .staged_renames
@@ -497,32 +564,147 @@ async fn read_real_index_facts(
         }
     }
 
-    if merge_in_progress {
-        if let Some(stdout) = run_git_stdout_ok(
-            repo_root,
-            &[
-                "--no-optional-locks",
-                "-c",
-                "core.quotePath=false",
-                "ls-files",
-                "--unmerged",
-                "-z",
-            ],
-        )
-        .await
+    // Always inspect unmerged entries regardless of whether `MERGE_HEAD` exists
+    // so conflicts from `cherry-pick`, `revert`, `rebase`, or `stash apply` are
+    // never bypassed by a clean `HEAD`-seeded scratch index.
+    if let Some(stdout) = run_git_stdout_ok(
+        repo_root,
+        &[
+            "--no-optional-locks",
+            "-c",
+            "core.quotePath=false",
+            "ls-files",
+            "--unmerged",
+            "-z",
+        ],
+    )
+    .await
+    {
+        for rec in String::from_utf8_lossy(&stdout)
+            .split('\0')
+            .filter(|s| !s.is_empty())
         {
-            for rec in String::from_utf8_lossy(&stdout)
-                .split('\0')
-                .filter(|s| !s.is_empty())
-            {
-                if let Some((_, p)) = rec.split_once('\t') {
-                    facts.staged_paths.insert(p.to_string());
-                }
+            if let Some((_, p)) = rec.split_once('\t') {
+                facts.unmerged_paths.insert(p.to_string());
+                facts.staged_paths.insert(p.to_string());
             }
         }
     }
 
     facts
+}
+
+async fn read_real_index_stage0_entries(
+    repo_root: &str,
+    git_dir_path: &Path,
+    paths: &[String],
+) -> HashMap<String, (String, String)> {
+    let mut entries = HashMap::new();
+    if paths.is_empty() || !git_dir_path.join("index").exists() {
+        return entries;
+    }
+    for chunk in paths.chunks(PATHSPEC_BATCH_SIZE) {
+        let wanted: HashSet<&str> = chunk.iter().map(String::as_str).collect();
+        let mut args = vec![
+            "--no-optional-locks".to_string(),
+            "--literal-pathspecs".to_string(),
+            "-c".to_string(),
+            "core.quotePath=false".to_string(),
+            "ls-files".to_string(),
+            "--stage".to_string(),
+            "-z".to_string(),
+            "--".to_string(),
+        ];
+        args.extend(chunk.iter().cloned());
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let Some(stdout) = run_git_stdout_ok(repo_root, &arg_refs).await else {
+            continue;
+        };
+        for rec in String::from_utf8_lossy(&stdout)
+            .split('\0')
+            .filter(|s| !s.is_empty())
+        {
+            let Some((meta, entry_path)) = rec.split_once('\t') else {
+                continue;
+            };
+            if !wanted.contains(entry_path) {
+                continue;
+            }
+            let mut parts = meta.split_whitespace();
+            let (Some(mode), Some(oid), Some(stage)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if stage == "0" {
+                entries.insert(entry_path.to_string(), (mode.to_string(), oid.to_string()));
+            }
+        }
+    }
+    entries
+}
+
+async fn read_tree_exact_leaf_entries(
+    repo_root: &str,
+    tree_ref: &str,
+    paths: &[String],
+) -> HashMap<String, (String, String)> {
+    let mut entries = HashMap::new();
+    if paths.is_empty() {
+        return entries;
+    }
+    for chunk in paths.chunks(PATHSPEC_BATCH_SIZE) {
+        let wanted: HashSet<&str> = chunk.iter().map(String::as_str).collect();
+        let mut args = vec![
+            "--literal-pathspecs".to_string(),
+            "-c".to_string(),
+            "core.quotePath=false".to_string(),
+            "ls-tree".to_string(),
+            "-r".to_string(),
+            "-z".to_string(),
+            tree_ref.to_string(),
+            "--".to_string(),
+        ];
+        args.extend(chunk.iter().cloned());
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let Some(stdout) = run_git_stdout_ok(repo_root, &arg_refs).await else {
+            continue;
+        };
+        for rec in String::from_utf8_lossy(&stdout)
+            .split('\0')
+            .filter(|s| !s.is_empty())
+        {
+            let Some((meta, entry_path)) = rec.split_once('\t') else {
+                continue;
+            };
+            if !wanted.contains(entry_path) {
+                continue;
+            }
+            let mut parts = meta.split_whitespace();
+            let (Some(mode), Some(obj_type), Some(oid)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if obj_type != "tree" {
+                entries.insert(entry_path.to_string(), (mode.to_string(), oid.to_string()));
+            }
+        }
+    }
+    entries
+}
+
+async fn is_core_file_mode_false(repo_root: &str) -> bool {
+    run_git_trimmed_line_ok(repo_root, &["config", "--bool", "--get", "core.fileMode"])
+        .await
+        .is_some_and(|v| v.eq_ignore_ascii_case("false"))
+}
+
+async fn is_path_gitignored(repo_root: &str, repo_rel: &str) -> bool {
+    let spec = top_literal_pathspec(repo_rel);
+    run_git_raw(repo_root, &["check-ignore", "-q", "--", &spec])
+        .await
+        .is_ok_and(|out| out.status.success())
 }
 
 fn resolve_repo_rel_path(prefix: &str, raw_file: &str) -> Option<String> {
@@ -567,7 +749,11 @@ pub async fn prepare_selective_commit_index(
     let baseline = read_head_baseline(&repo_root, &git_dir_path).await;
     let has_head = baseline.oid.is_some();
     let merge_in_progress = baseline.merge_in_progress;
-    let facts = read_real_index_facts(&repo_root, &git_dir_path, has_head, merge_in_progress).await;
+    let cherry_pick_in_progress = baseline.cherry_pick_in_progress;
+    let revert_in_progress = baseline.revert_in_progress;
+    let sequencer_in_progress =
+        merge_in_progress || cherry_pick_in_progress || revert_in_progress;
+    let facts = read_real_index_facts(&repo_root, &git_dir_path, has_head).await;
 
     let new_to_old: HashMap<&str, &str> = facts
         .staged_renames
@@ -577,22 +763,7 @@ pub async fn prepare_selective_commit_index(
     let repo_root_path = Path::new(&repo_root);
 
     let mut selected_set: BTreeSet<String> = BTreeSet::new();
-    let mut to_remove: BTreeSet<String> = BTreeSet::new();
-    let mut to_add_force: BTreeSet<String> = BTreeSet::new();
-    let mut to_add_normal: BTreeSet<String> = BTreeSet::new();
-
-    let classify_single = |repo_rel: String,
-                           to_remove: &mut BTreeSet<String>,
-                           to_add_force: &mut BTreeSet<String>,
-                           to_add_normal: &mut BTreeSet<String>| {
-        if facts.staged_deletions.contains(&repo_rel) {
-            to_remove.insert(repo_rel);
-        } else if facts.staged_paths.contains(&repo_rel) {
-            to_add_force.insert(repo_rel);
-        } else {
-            to_add_normal.insert(repo_rel);
-        }
-    };
+    let mut forced_removals: BTreeSet<String> = BTreeSet::new();
 
     for raw in files {
         let Some(cand) = resolve_repo_rel_path(&prefix, raw) else {
@@ -620,23 +791,11 @@ pub async fn prepare_selective_commit_index(
                 selected_set.insert(old_repo.clone());
                 if !repo_root_path.join(&old_repo).exists()
                     || facts.staged_deletions.contains(&old_repo)
+                    || is_path_gitignored(&repo_root, &old_repo).await
                 {
-                    to_remove.insert(old_repo);
-                } else {
-                    classify_single(
-                        old_repo,
-                        &mut to_remove,
-                        &mut to_add_force,
-                        &mut to_add_normal,
-                    );
+                    forced_removals.insert(old_repo);
                 }
-                selected_set.insert(new_repo.clone());
-                classify_single(
-                    new_repo,
-                    &mut to_remove,
-                    &mut to_add_force,
-                    &mut to_add_normal,
-                );
+                selected_set.insert(new_repo);
                 continue;
             }
         }
@@ -644,32 +803,93 @@ pub async fn prepare_selective_commit_index(
         if let Some(&old_repo) = new_to_old.get(cand.as_str()) {
             if !repo_root_path.join(old_repo).exists()
                 || facts.staged_deletions.contains(old_repo)
+                || is_path_gitignored(&repo_root, old_repo).await
             {
                 selected_set.insert(old_repo.to_string());
-                to_remove.insert(old_repo.to_string());
+                forced_removals.insert(old_repo.to_string());
             }
         }
 
-        selected_set.insert(cand.clone());
-        classify_single(
-            cand,
-            &mut to_remove,
-            &mut to_add_force,
-            &mut to_add_normal,
-        );
+        selected_set.insert(cand);
+    }
+
+    if facts.unmerged_paths.iter().any(|p| !selected_set.contains(p)) {
+        return Err(AppCommandError::external_command(
+            "git commit failed",
+            "cannot commit while unresolved merge conflicts remain",
+        ));
+    }
+
+    if sequencer_in_progress && facts.staged_paths.iter().any(|p| !selected_set.contains(p)) {
+        return Err(AppCommandError::external_command(
+            "git commit failed",
+            "cannot do a partial commit during a merge, cherry-pick, or revert",
+        ));
+    }
+
+    let selected_vec: Vec<String> = selected_set.iter().cloned().collect();
+    let real_index_entries =
+        read_real_index_stage0_entries(&repo_root, &git_dir_path, &selected_vec).await;
+    let head_entries = match baseline.oid.as_deref() {
+        Some(head_sha) => read_tree_exact_leaf_entries(&repo_root, head_sha, &selected_vec).await,
+        None => HashMap::new(),
+    };
+
+    let mut to_remove: BTreeSet<String> = forced_removals;
+    let mut to_add_force: BTreeSet<String> = BTreeSet::new();
+    let mut to_add_normal: BTreeSet<String> = BTreeSet::new();
+
+    for repo_rel in &selected_vec {
+        if to_remove.contains(repo_rel) {
+            continue;
+        }
+        if facts.staged_deletions.contains(repo_rel) {
+            to_remove.insert(repo_rel.clone());
+            continue;
+        }
+        let disk_path = repo_root_path.join(repo_rel);
+        match fs::symlink_metadata(&disk_path) {
+            Err(_) => {
+                // Missing on disk (either a tracked deletion or a staged
+                // addition later deleted from the worktree): remove from index
+                // rather than letting `git add` fail on an absent pathspec.
+                to_remove.insert(repo_rel.clone());
+            }
+            Ok(meta) => {
+                let ft = meta.file_type();
+                if ft.is_dir() && !ft.is_symlink() {
+                    let is_gitlink = head_entries
+                        .get(repo_rel)
+                        .is_some_and(|(m, _)| m == "160000")
+                        || real_index_entries
+                            .get(repo_rel)
+                            .is_some_and(|(m, _)| m == "160000")
+                        || disk_path.join(".git").exists();
+                    if is_gitlink {
+                        if real_index_entries.contains_key(repo_rel) {
+                            to_add_force.insert(repo_rel.clone());
+                        } else {
+                            to_add_normal.insert(repo_rel.clone());
+                        }
+                    } else {
+                        // A tracked/staged file was replaced by a plain
+                        // directory on disk: remove ONLY the old file entry,
+                        // never recursively staging unselected child files.
+                        to_remove.insert(repo_rel.clone());
+                    }
+                } else if real_index_entries.contains_key(repo_rel) {
+                    to_add_force.insert(repo_rel.clone());
+                } else {
+                    to_add_normal.insert(repo_rel.clone());
+                }
+            }
+        }
     }
 
     to_add_force.retain(|p| !to_remove.contains(p));
     to_add_normal.retain(|p| !to_remove.contains(p) && !to_add_force.contains(p));
 
-    if merge_in_progress && facts.staged_paths.iter().any(|p| !selected_set.contains(p)) {
-        return Err(AppCommandError::external_command(
-            "git commit failed",
-            "cannot do a partial commit during a merge",
-        ));
-    }
-
-    let scratch = if merge_in_progress {
+    let scratch = if sequencer_in_progress {
         ScratchIndex::copy_of(&repo_root, baseline.oid.as_deref()).await?
     } else {
         let s = ScratchIndex::empty_in(&git_dir_path);
@@ -682,24 +902,28 @@ pub async fn prepare_selective_commit_index(
         s
     };
 
-    let to_remove_vec: Vec<String> = to_remove.into_iter().collect();
-    for chunk in to_remove_vec.chunks(PATHSPEC_BATCH_SIZE) {
-        let mut args = vec![
-            "rm".to_string(),
-            "--cached".to_string(),
-            "-q".to_string(),
-            "--ignore-unmatch".to_string(),
-            "--".to_string(),
-        ];
-        args.extend(chunk.iter().map(|p| top_literal_pathspec(p)));
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = run_git_with_index(&repo_root, &scratch.path, &arg_refs).await?;
+    if !to_remove.is_empty() {
+        // Use exact non-recursive `update-index --force-remove -z --stdin` so
+        // removing a file that became a directory never touches child paths
+        // and absent staged additions never abort the commit.
+        let mut stdin_bytes = Vec::new();
+        for p in &to_remove {
+            stdin_bytes.extend_from_slice(p.as_bytes());
+            stdin_bytes.push(0);
+        }
+        let out = run_git_with_stdin(
+            &repo_root,
+            Some(&scratch.path),
+            &["update-index", "--force-remove", "-z", "--stdin"],
+            &stdin_bytes,
+        )
+        .await?;
         if !out.status.success() {
-            return Err(git_command_error("rm --cached", &out.stderr));
+            return Err(git_command_error("update-index --force-remove", &out.stderr));
         }
     }
 
-    let to_add_force_vec: Vec<String> = to_add_force.into_iter().collect();
+    let to_add_force_vec: Vec<String> = to_add_force.iter().cloned().collect();
     for chunk in to_add_force_vec.chunks(PATHSPEC_BATCH_SIZE) {
         let mut args = vec![
             "add".to_string(),
@@ -715,7 +939,7 @@ pub async fn prepare_selective_commit_index(
         }
     }
 
-    let to_add_normal_vec: Vec<String> = to_add_normal.into_iter().collect();
+    let to_add_normal_vec: Vec<String> = to_add_normal.iter().cloned().collect();
     for chunk in to_add_normal_vec.chunks(PATHSPEC_BATCH_SIZE) {
         let mut args = vec!["add".to_string(), "-A".to_string(), "--".to_string()];
         args.extend(chunk.iter().map(|p| top_literal_pathspec(p)));
@@ -723,6 +947,48 @@ pub async fn prepare_selective_commit_index(
         let out = run_git_with_index(&repo_root, &scratch.path, &arg_refs).await?;
         if !out.status.success() {
             return Err(git_command_error("add", &out.stderr));
+        }
+    }
+
+    // On checkouts with `core.fileMode=false` (e.g. Windows), preserve
+    // explicitly staged executable bits (`100755` / `100644`) from the real
+    // index instead of resetting them to `HEAD`'s mode.
+    if (!to_add_force.is_empty() || !to_add_normal.is_empty())
+        && is_core_file_mode_false(&repo_root).await
+    {
+        let mut chmod_plus_x: Vec<String> = Vec::new();
+        let mut chmod_minus_x: Vec<String> = Vec::new();
+        for p in to_add_force.iter().chain(to_add_normal.iter()) {
+            let Ok(meta) = fs::symlink_metadata(repo_root_path.join(p)) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            if let Some((mode, _)) = real_index_entries.get(p) {
+                if mode == "100755" {
+                    chmod_plus_x.push(p.clone());
+                } else if mode == "100644"
+                    && head_entries.get(p).is_some_and(|(hm, _)| hm == "100755")
+                {
+                    chmod_minus_x.push(p.clone());
+                }
+            }
+        }
+        for (flag, list) in [("--chmod=+x", chmod_plus_x), ("--chmod=-x", chmod_minus_x)] {
+            for chunk in list.chunks(PATHSPEC_BATCH_SIZE) {
+                let mut args = vec![
+                    "update-index".to_string(),
+                    flag.to_string(),
+                    "--".to_string(),
+                ];
+                args.extend(chunk.iter().cloned());
+                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                let out = run_git_with_index(&repo_root, &scratch.path, &arg_refs).await?;
+                if !out.status.success() {
+                    return Err(git_command_error("update-index --chmod", &out.stderr));
+                }
+            }
         }
     }
 
@@ -735,11 +1001,15 @@ pub async fn prepare_selective_commit_index(
         head_oid: baseline.oid,
         merge_in_progress,
         merge_head_oid: baseline.merge_head_oid,
-        selected_repo_paths: selected_set.into_iter().collect(),
+        cherry_pick_in_progress,
+        cherry_pick_head_oid: baseline.cherry_pick_head_oid,
+        revert_in_progress,
+        revert_head_oid: baseline.revert_head_oid,
+        selected_repo_paths: selected_vec,
     })
 }
 
-/// Verify that `HEAD` (symbolic target, commit OID, and merge state) still
+/// Verify that `HEAD` (symbolic target, commit OID, and sequencer state) still
 /// matches the exact baseline [`SelectiveCommitIndex`] was seeded from.
 pub async fn verify_selective_commit_baseline(
     plan: &SelectiveCommitIndex,
@@ -749,6 +1019,10 @@ pub async fn verify_selective_commit_baseline(
         || now.oid != plan.head_oid
         || now.merge_in_progress != plan.merge_in_progress
         || now.merge_head_oid != plan.merge_head_oid
+        || now.cherry_pick_in_progress != plan.cherry_pick_in_progress
+        || now.cherry_pick_head_oid != plan.cherry_pick_head_oid
+        || now.revert_in_progress != plan.revert_in_progress
+        || now.revert_head_oid != plan.revert_head_oid
     {
         return Err(AppCommandError::external_command(
             "git commit aborted",
@@ -758,80 +1032,147 @@ pub async fn verify_selective_commit_baseline(
     Ok(())
 }
 
+struct CommitCandidateMeta {
+    oid: String,
+    tree_oid: Option<String>,
+    first_parent: Option<String>,
+    second_parent: Option<String>,
+}
+
+async fn inspect_commit_candidate(repo_root: &str, token: &str) -> Option<CommitCandidateMeta> {
+    let oid = run_git_trimmed_line_ok(
+        repo_root,
+        &["rev-parse", "-q", "--verify", &format!("{token}^{{commit}}")],
+    )
+    .await?;
+    let tree_oid = run_git_trimmed_line_ok(
+        repo_root,
+        &["rev-parse", "-q", "--verify", &format!("{oid}^{{tree}}")],
+    )
+    .await;
+    let first_parent = run_git_trimmed_line_ok(
+        repo_root,
+        &["rev-parse", "-q", "--verify", &format!("{oid}^1")],
+    )
+    .await;
+    let second_parent = run_git_trimmed_line_ok(
+        repo_root,
+        &["rev-parse", "-q", "--verify", &format!("{oid}^2")],
+    )
+    .await;
+    Some(CommitCandidateMeta {
+        oid,
+        tree_oid,
+        first_parent,
+        second_parent,
+    })
+}
+
+fn parse_commit_summary_hex_tokens_bottom_up(commit_stdout: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(commit_stdout);
+    let mut tokens = Vec::new();
+    for line in text.lines().rev() {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with('[') {
+            continue;
+        }
+        for (idx, _) in trimmed.match_indices(']') {
+            let prefix = &trimmed[1..idx];
+            let Some(hex_token) = prefix.rsplit(' ').next() else {
+                continue;
+            };
+            let is_hex_oid = (7..=40).contains(&hex_token.len())
+                && hex_token.bytes().all(|b| b.is_ascii_hexdigit());
+            if is_hex_oid {
+                tokens.push(hex_token.to_string());
+                break;
+            }
+        }
+    }
+    tokens
+}
+
 async fn resolve_created_commit_oid(
-    repo_root: &str,
-    scratch_index: &Path,
+    plan: &SelectiveCommitIndex,
+    pre_commit_tree_oid: Option<&str>,
     commit_stdout: &[u8],
 ) -> Option<String> {
-    let tree_out = run_git_with_index(repo_root, scratch_index, &["write-tree"])
-        .await
-        .ok()
-        .filter(|o| o.status.success())?;
-    let expected_tree = String::from_utf8_lossy(&tree_out.stdout)
-        .trim_end_matches(['\r', '\n'])
-        .to_string();
-    if expected_tree.is_empty() {
-        return None;
-    }
+    let expected_ref = plan.head_symref.as_deref().unwrap_or("HEAD");
 
-    // 1. Parse candidate abbreviated OIDs from `git commit`'s summary header
-    // (`[<branch> <oid>] <subject>` or `[<branch> (root-commit) <oid>] <subject>`).
-    // Git's `print_commit_summary` formats the exact `commit_oid` created by
-    // this invocation even if a `post-commit` hook advances `HEAD` further.
-    let first_line = String::from_utf8_lossy(commit_stdout)
-        .lines()
-        .next()
-        .unwrap_or("")
-        .to_string();
-    for (idx, _) in first_line.match_indices(']') {
-        let prefix = &first_line[..idx];
-        let Some(hex_token) = prefix.rsplit(' ').next() else {
+    // 1. Parse candidate abbreviated OIDs from `git commit`'s summary lines
+    // bottom-up (`[<branch> <oid>] <subject>`). Git's `print_commit_summary`
+    // prints the outer commit AFTER any `post-commit` hook output, so scanning
+    // bottom-up naturally visits our commit before any commit printed by a
+    // `post-commit` hook, and comparing against `pre_commit_tree_oid` (captured
+    // BEFORE `git commit` ran) is immune to post-hook `GIT_INDEX_FILE` edits.
+    let mut stdout_candidates = Vec::new();
+    for hex_token in parse_commit_summary_hex_tokens_bottom_up(commit_stdout) {
+        let Some(meta) = inspect_commit_candidate(&plan.repo_root, &hex_token).await else {
             continue;
         };
-        let is_hex_oid =
-            (7..=40).contains(&hex_token.len()) && hex_token.bytes().all(|b| b.is_ascii_hexdigit());
-        if !is_hex_oid {
-            continue;
-        }
-        let Some(full_oid) = run_git_trimmed_line_ok(
-            repo_root,
-            &[
-                "rev-parse",
-                "-q",
-                "--verify",
-                &format!("{hex_token}^{{commit}}"),
-            ],
-        )
-        .await
-        else {
-            continue;
-        };
-        let tree = run_git_trimmed_line_ok(
-            repo_root,
-            &["rev-parse", "-q", "--verify", &format!("{full_oid}^{{tree}}")],
-        )
-        .await;
-        if tree.as_deref() == Some(expected_tree.as_str()) {
-            return Some(full_oid);
+        if !stdout_candidates
+            .iter()
+            .any(|c: &CommitCandidateMeta| c.oid == meta.oid)
+        {
+            stdout_candidates.push(meta);
         }
     }
 
-    // 2. Fallback: scan recent commits reachable from HEAD matching the exact
-    // scratch index tree OID.
-    let rev_list = run_git_stdout_ok(repo_root, &["rev-list", "-n", "16", "HEAD"]).await?;
+    if let Some(m) = pre_commit_tree_oid.and_then(|expected_tree| {
+        stdout_candidates
+            .iter()
+            .find(|c| c.tree_oid.as_deref() == Some(expected_tree))
+    }) {
+        return Some(m.oid.clone());
+    }
+
+    // If a `pre-commit` hook legitimately modified staged content before the
+    // commit landed, `tree_oid` differs from `pre_commit_tree_oid`, so match
+    // the stdout candidate whose parent matches our exact baseline.
+    if let Some(m) = stdout_candidates.iter().find(|c| {
+        c.first_parent == plan.head_oid
+            && (!plan.merge_in_progress || c.second_parent == plan.merge_head_oid)
+    }) {
+        return Some(m.oid.clone());
+    }
+
+    // If BOTH a `pre-commit` hook modified staged content AND a concurrent
+    // race shifted `HEAD`, trust the bottom-most stdout summary commit
+    // reachable from `HEAD` / `expected_ref`.
+    for cand in &stdout_candidates {
+        if is_commit_on_ref(&plan.repo_root, &cand.oid, expected_ref).await
+            || is_commit_on_ref(&plan.repo_root, &cand.oid, "HEAD").await
+        {
+            return Some(cand.oid.clone());
+        }
+    }
+
+    // 2. Fallback (e.g. quiet commit wrapper): inspect recent commits reachable
+    // from `HEAD` against `pre_commit_tree_oid` (NOT the mutable post-hook
+    // scratch index) or exact baseline parent.
+    let rev_list = run_git_stdout_ok(&plan.repo_root, &["rev-list", "-n", "16", "HEAD"]).await?;
+    let mut recent = Vec::new();
     for cand in String::from_utf8_lossy(&rev_list)
         .lines()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let tree = run_git_trimmed_line_ok(
-            repo_root,
-            &["rev-parse", "-q", "--verify", &format!("{cand}^{{tree}}")],
-        )
-        .await;
-        if tree.as_deref() == Some(expected_tree.as_str()) {
-            return Some(cand.to_string());
+        if let Some(meta) = inspect_commit_candidate(&plan.repo_root, cand).await {
+            recent.push(meta);
         }
+    }
+    if let Some(m) = pre_commit_tree_oid.and_then(|expected_tree| {
+        recent
+            .iter()
+            .find(|c| c.tree_oid.as_deref() == Some(expected_tree))
+    }) {
+        return Some(m.oid.clone());
+    }
+    if let Some(m) = recent.iter().find(|c| {
+        c.first_parent == plan.head_oid
+            && (!plan.merge_in_progress || c.second_parent == plan.merge_head_oid)
+    }) {
+        return Some(m.oid.clone());
     }
     None
 }
@@ -858,6 +1199,21 @@ pub async fn execute_selective_commit_plan(
 ) -> Result<String, AppCommandError> {
     verify_selective_commit_baseline(plan).await?;
 
+    // Snapshot the scratch index tree OID BEFORE invoking `git commit` so a
+    // `post-commit` hook mutating the inherited `GIT_INDEX_FILE` can never
+    // corrupt identification of our commit.
+    let pre_commit_tree_oid =
+        run_git_with_index(&plan.repo_root, &plan.scratch.path, &["write-tree"])
+            .await
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim_end_matches(['\r', '\n'])
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty());
+
     let mut commit_cmd = crate::process::tokio_command("git");
     commit_cmd.args(["-c", "core.splitIndex=false"]);
     if let Some((name, email)) = author_override {
@@ -880,9 +1236,12 @@ pub async fn execute_selective_commit_plan(
         return Err(git_command_error("commit", &commit_output.stderr));
     }
 
-    let Some(our_oid) =
-        resolve_created_commit_oid(&plan.repo_root, &plan.scratch.path, &commit_output.stdout)
-            .await
+    let Some(our_oid) = resolve_created_commit_oid(
+        plan,
+        pre_commit_tree_oid.as_deref(),
+        &commit_output.stdout,
+    )
+    .await
     else {
         return Err(AppCommandError::external_command(
             "git commit failed",
@@ -982,21 +1341,28 @@ pub async fn sync_real_index_after_selective_commit(
     plan: &SelectiveCommitIndex,
     landed_oid: &str,
 ) {
-    let current_head = run_git_trimmed_line_ok(
+    let Some(current_head) = run_git_trimmed_line_ok(
         &plan.repo_root,
         &["rev-parse", "-q", "--verify", "HEAD^{commit}"],
     )
-    .await;
-    if current_head.as_deref() != Some(landed_oid) {
+    .await
+    else {
+        return;
+    };
+    let head_advanced_descendant = current_head != landed_oid;
+    if head_advanced_descendant
+        && !is_commit_on_ref(&plan.repo_root, landed_oid, &current_head).await
+    {
         return;
     }
+    let sync_target_oid = current_head.as_str();
 
-    if plan.merge_in_progress {
-        match run_git_raw(&plan.repo_root, &["reset", "-q", landed_oid]).await {
+    if plan.merge_in_progress || plan.cherry_pick_in_progress || plan.revert_in_progress {
+        match run_git_raw(&plan.repo_root, &["reset", "-q", sync_target_oid]).await {
             Ok(out) if !out.status.success() => {
                 tracing::warn!(
                     target: "codeg_lib::git_repo",
-                    "[git_repo] failed to reset merged index in {}: {}",
+                    "[git_repo] failed to reset sequencer index in {}: {}",
                     plan.repo_root,
                     String::from_utf8_lossy(&out.stderr)
                 );
@@ -1019,7 +1385,7 @@ pub async fn sync_real_index_after_selective_commit(
             "-r".to_string(),
             "-z".to_string(),
             base_oid.to_string(),
-            landed_oid.to_string(),
+            sync_target_oid.to_string(),
         ],
         None => vec![
             "-c".to_string(),
@@ -1030,34 +1396,104 @@ pub async fn sync_real_index_after_selective_commit(
             "-r".to_string(),
             "--root".to_string(),
             "-z".to_string(),
-            landed_oid.to_string(),
+            sync_target_oid.to_string(),
         ],
     };
     let diff_arg_refs: Vec<&str> = diff_args.iter().map(String::as_str).collect();
+    let mut extra_hook_paths: Vec<String> = Vec::new();
     if let Some(stdout) = run_git_stdout_ok(&plan.repo_root, &diff_arg_refs).await {
         for p in String::from_utf8_lossy(&stdout)
             .split('\0')
             .filter(|s| !s.is_empty())
         {
-            sync_paths.insert(p.to_string());
+            if head_advanced_descendant && !sync_paths.contains(p) {
+                extra_hook_paths.push(p.to_string());
+            } else {
+                sync_paths.insert(p.to_string());
+            }
         }
     }
 
+    // For paths committed by a descendant follow-up commit (e.g. a
+    // `post-commit` hook that inherited `GIT_INDEX_FILE`), only sync those
+    // whose real-index entry is still stuck at the pre-commit baseline so we
+    // never overwrite independent staged edits in the real index.
+    if !extra_hook_paths.is_empty() {
+        let real_hook_entries =
+            read_real_index_stage0_entries(&plan.repo_root, &plan.git_dir_path, &extra_hook_paths)
+                .await;
+        let base_hook_entries = match plan.head_oid.as_deref() {
+            Some(base_oid) => {
+                read_tree_exact_leaf_entries(&plan.repo_root, base_oid, &extra_hook_paths).await
+            }
+            None => HashMap::new(),
+        };
+        for p in extra_hook_paths {
+            if real_hook_entries.get(&p) == base_hook_entries.get(&p) {
+                sync_paths.insert(p);
+            }
+        }
+    }
+
+    // Update ONLY exact leaf paths in the real `.git/index` via `update-index`
+    // (never recursive `git reset <oid> -- <path>`), so deleting a file that
+    // became a directory never wipes staged children under `<path>/*` and
+    // explicit executable bits from `sync_target_oid` are preserved faithfully.
     let sync_vec: Vec<String> = sync_paths.into_iter().collect();
-    for chunk in sync_vec.chunks(PATHSPEC_BATCH_SIZE) {
+    let landed_entries =
+        read_tree_exact_leaf_entries(&plan.repo_root, sync_target_oid, &sync_vec).await;
+    let mut to_remove: Vec<&str> = Vec::new();
+    let mut to_set: Vec<(&str, &str, &str)> = Vec::new();
+    for p in &sync_vec {
+        if let Some((mode, oid)) = landed_entries.get(p) {
+            to_set.push((mode.as_str(), oid.as_str(), p.as_str()));
+        } else {
+            to_remove.push(p.as_str());
+        }
+    }
+
+    if !to_remove.is_empty() {
+        let mut stdin_bytes = Vec::new();
+        for p in &to_remove {
+            stdin_bytes.extend_from_slice(p.as_bytes());
+            stdin_bytes.push(0);
+        }
+        match run_git_with_stdin(
+            &plan.repo_root,
+            None,
+            &["update-index", "--force-remove", "-z", "--stdin"],
+            &stdin_bytes,
+        )
+        .await
+        {
+            Ok(out) if !out.status.success() => {
+                tracing::warn!(
+                    target: "codeg_lib::git_repo",
+                    "[git_repo] failed to remove committed deletions from real index in {}: {}",
+                    plan.repo_root,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            _ => {}
+        }
+    }
+
+    for chunk in to_set.chunks(PATHSPEC_BATCH_SIZE) {
         let mut args = vec![
-            "reset".to_string(),
-            "-q".to_string(),
-            landed_oid.to_string(),
-            "--".to_string(),
+            "update-index".to_string(),
+            "--add".to_string(),
+            "--replace".to_string(),
         ];
-        args.extend(chunk.iter().map(|p| top_literal_pathspec(p)));
+        for (mode, oid, path) in chunk {
+            args.push("--cacheinfo".to_string());
+            args.push(format!("{mode},{oid},{path}"));
+        }
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         match run_git_raw(&plan.repo_root, &arg_refs).await {
             Ok(out) if !out.status.success() => {
                 tracing::warn!(
                     target: "codeg_lib::git_repo",
-                    "[git_repo] failed to sync real index after selective commit in {}: {}",
+                    "[git_repo] failed to sync committed entries to real index in {}: {}",
                     plan.repo_root,
                     String::from_utf8_lossy(&out.stderr)
                 );
@@ -1158,5 +1594,293 @@ mod tests {
             .expect("relative gitdir pointer");
 
         assert_eq!(main_worktree_root(&worktree), Some(main));
+    }
+
+    async fn git_test_ok(dir: &Path, args: &[&str]) -> String {
+        let out = crate::process::tokio_command("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .await
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout)
+            .trim_end_matches(['\r', '\n'])
+            .to_string()
+    }
+
+    async fn init_test_repo() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        git_test_ok(root, &["init", "-b", "main"]).await;
+        git_test_ok(root, &["config", "user.name", "Test"]).await;
+        git_test_ok(root, &["config", "user.email", "test@example.com"]).await;
+        git_test_ok(root, &["config", "core.autocrlf", "false"]).await;
+        let path = root.to_string_lossy().to_string();
+        (dir, path)
+    }
+
+    #[tokio::test]
+    async fn selective_commit_rename_never_commits_regenerated_gitignored_old_path() {
+        let (dir, path) = init_test_repo().await;
+        let root = dir.path();
+        fs::write(root.join("config.env"), "TEMPLATE=1\n").unwrap();
+        git_test_ok(root, &["add", "config.env"]).await;
+        git_test_ok(root, &["commit", "-m", "initial"]).await;
+
+        git_test_ok(root, &["mv", "config.env", "config.example.env"]).await;
+        fs::write(root.join(".gitignore"), "config.env\n").unwrap();
+        fs::write(root.join("config.env"), "PRIVATE_SECRET=do-not-commit\n").unwrap();
+
+        let plan = prepare_selective_commit_index(
+            &path,
+            &["config.env -> config.example.env".to_string()],
+        )
+        .await
+        .expect("prepare rename");
+        let oid = execute_selective_commit_plan(&plan, &path, "rename config template", None)
+            .await
+            .expect("commit rename");
+
+        let committed_files = git_test_ok(
+            root,
+            &["ls-tree", "-r", "--name-only", &oid],
+        )
+        .await;
+        assert!(committed_files.contains("config.example.env"));
+        assert!(
+            !committed_files.lines().any(|l| l == "config.env"),
+            "ignored regenerated old path must NEVER be committed: {committed_files}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("config.env")).unwrap(),
+            "PRIVATE_SECRET=do-not-commit\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn selective_commit_file_replaced_by_dir_preserves_unselected_staged_children() {
+        let (dir, path) = init_test_repo().await;
+        let root = dir.path();
+        fs::write(root.join("foo"), "old file\n").unwrap();
+        git_test_ok(root, &["add", "foo"]).await;
+        git_test_ok(root, &["commit", "-m", "initial"]).await;
+
+        // Replace file `foo` with directory `foo/` containing a staged child + unstaged child.
+        git_test_ok(root, &["rm", "foo"]).await;
+        fs::create_dir_all(root.join("foo")).unwrap();
+        fs::write(root.join("foo/child.txt"), "staged v1\n").unwrap();
+        git_test_ok(root, &["add", "foo/child.txt"]).await;
+        fs::write(root.join("foo/child.txt"), "worktree v2\n").unwrap();
+        fs::write(root.join("foo/other.txt"), "untracked\n").unwrap();
+
+        // Commit ONLY the deletion of old file `foo`.
+        let plan = prepare_selective_commit_index(&path, &["foo".to_string()])
+            .await
+            .expect("prepare file->dir deletion");
+        let oid = execute_selective_commit_plan(&plan, &path, "remove old foo file", None)
+            .await
+            .expect("commit deletion");
+
+        let committed_files = git_test_ok(root, &["ls-tree", "-r", "--name-only", &oid]).await;
+        assert!(
+            committed_files.is_empty(),
+            "unselected children under foo/ must NOT be committed: {committed_files}"
+        );
+        let staged_child = git_test_ok(root, &["show", ":foo/child.txt"]).await;
+        assert_eq!(
+            staged_child, "staged v1",
+            "staged child version under foo/ must survive real-index sync"
+        );
+    }
+
+    #[tokio::test]
+    async fn selective_commit_preserves_executable_bit_with_core_filemode_false() {
+        let (dir, path) = init_test_repo().await;
+        let root = dir.path();
+        git_test_ok(root, &["config", "core.fileMode", "false"]).await;
+        fs::write(root.join("run.sh"), "#!/bin/sh\necho v1\n").unwrap();
+        git_test_ok(root, &["add", "run.sh"]).await;
+        git_test_ok(root, &["commit", "-m", "initial"]).await;
+
+        git_test_ok(root, &["update-index", "--chmod=+x", "run.sh"]).await;
+        fs::write(root.join("run.sh"), "#!/bin/sh\necho v2\n").unwrap();
+
+        let plan = prepare_selective_commit_index(&path, &["run.sh".to_string()])
+            .await
+            .expect("prepare chmod commit");
+        let oid = execute_selective_commit_plan(&plan, &path, "make run.sh executable", None)
+            .await
+            .expect("commit chmod");
+
+        let tree_line = git_test_ok(root, &["ls-tree", &oid, "run.sh"]).await;
+        assert!(
+            tree_line.starts_with("100755 "),
+            "committed run.sh must keep 100755 mode under core.fileMode=false: {tree_line}"
+        );
+        let real_stage = git_test_ok(root, &["ls-files", "--stage", "run.sh"]).await;
+        assert!(
+            real_stage.starts_with("100755 "),
+            "real index run.sh must keep 100755 after sync: {real_stage}"
+        );
+    }
+
+    #[tokio::test]
+    async fn selective_commit_handles_absent_staged_addition_without_aborting() {
+        let (dir, path) = init_test_repo().await;
+        let root = dir.path();
+        fs::write(root.join("keep.txt"), "v1\n").unwrap();
+        git_test_ok(root, &["add", "keep.txt"]).await;
+        git_test_ok(root, &["commit", "-m", "initial"]).await;
+
+        fs::write(root.join("keep.txt"), "v2\n").unwrap();
+        fs::write(root.join("ephemeral.txt"), "temp\n").unwrap();
+        git_test_ok(root, &["add", "ephemeral.txt"]).await;
+        fs::remove_file(root.join("ephemeral.txt")).unwrap();
+
+        let plan = prepare_selective_commit_index(
+            &path,
+            &["keep.txt".to_string(), "ephemeral.txt".to_string()],
+        )
+        .await
+        .expect("prepare with absent staged addition");
+        execute_selective_commit_plan(&plan, &path, "update keep", None)
+            .await
+            .expect("commit succeeds");
+
+        let staged_ephemeral = git_test_ok(root, &["ls-files", "ephemeral.txt"]).await;
+        assert!(
+            staged_ephemeral.is_empty(),
+            "obsolete staged addition should be cleared from real index"
+        );
+    }
+
+    #[tokio::test]
+    async fn selective_commit_refuses_partial_commit_during_conflicted_cherry_pick() {
+        let (dir, path) = init_test_repo().await;
+        let root = dir.path();
+        fs::write(root.join("conflict.txt"), "base\n").unwrap();
+        fs::write(root.join("other.txt"), "base\n").unwrap();
+        git_test_ok(root, &["add", "."]).await;
+        git_test_ok(root, &["commit", "-m", "base"]).await;
+
+        git_test_ok(root, &["checkout", "-b", "side"]).await;
+        fs::write(root.join("conflict.txt"), "side\n").unwrap();
+        git_test_ok(root, &["add", "conflict.txt"]).await;
+        git_test_ok(root, &["commit", "-m", "side edit"]).await;
+        let side_oid = git_test_ok(root, &["rev-parse", "HEAD"]).await;
+
+        git_test_ok(root, &["checkout", "main"]).await;
+        fs::write(root.join("conflict.txt"), "main\n").unwrap();
+        git_test_ok(root, &["add", "conflict.txt"]).await;
+        git_test_ok(root, &["commit", "-m", "main edit"]).await;
+
+        // Trigger a cherry-pick conflict.
+        let cp = crate::process::tokio_command("git")
+            .args(["cherry-pick", &side_oid])
+            .current_dir(root)
+            .output()
+            .await
+            .expect("cherry-pick");
+        assert!(!cp.status.success(), "cherry-pick should conflict");
+        assert!(root.join(".git/CHERRY_PICK_HEAD").exists());
+
+        // Attempting to commit an unrelated file while conflict remains MUST fail
+        // and leave CHERRY_PICK_HEAD intact.
+        fs::write(root.join("other.txt"), "unrelated edit\n").unwrap();
+        let err = prepare_selective_commit_index(&path, &["other.txt".to_string()])
+            .await
+            .err()
+            .expect("must refuse commit while cherry-pick conflict remains");
+        let detail = err.detail.as_deref().unwrap_or("");
+        assert!(
+            detail.contains("conflict") || detail.contains("cherry-pick"),
+            "unexpected error: {err} ({detail})"
+        );
+        assert!(
+            root.join(".git/CHERRY_PICK_HEAD").exists(),
+            "CHERRY_PICK_HEAD must remain intact"
+        );
+    }
+
+    #[tokio::test]
+    async fn selective_commit_does_not_roll_back_post_commit_hook_follow_up_commit() {
+        let (dir, path) = init_test_repo().await;
+        let root = dir.path();
+        fs::write(root.join("a.txt"), "v1\n").unwrap();
+        fs::write(root.join("b.txt"), "v1\n").unwrap();
+        fs::write(root.join("c.txt"), "v1\n").unwrap();
+        git_test_ok(root, &["add", "."]).await;
+        git_test_ok(root, &["commit", "-m", "initial"]).await;
+
+        // Keep an unselected staged edit on `c.txt` to verify descendant sync
+        // never clobbers unrelated real-index staging.
+        fs::write(root.join("c.txt"), "staged-unselected\n").unwrap();
+        git_test_ok(root, &["add", "c.txt"]).await;
+
+        // Install a `post-commit` hook that mutates the inherited scratch index
+        // and creates a second follow-up commit `C2` once (guarded by a marker).
+        let hook_path = root.join(".git/hooks/post-commit");
+        let hook_script = "#!/bin/sh\n\
+            if [ -f .git/hook-ran ]; then exit 0; fi\n\
+            touch .git/hook-ran\n\
+            printf 'hooked\\n' > b.txt\n\
+            git add b.txt\n\
+            git commit --no-verify -m 'hook follow-up'\n";
+        fs::write(&hook_path, hook_script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&hook_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&hook_path, perms).unwrap();
+        }
+
+        fs::write(root.join("a.txt"), "v2\n").unwrap();
+        let plan = prepare_selective_commit_index(&path, &["a.txt".to_string()])
+            .await
+            .expect("prepare");
+        let our_oid = execute_selective_commit_plan(&plan, &path, "user commit", None)
+            .await
+            .expect("commit must succeed even when post-commit hook commits C2");
+
+        let subjects = git_test_ok(root, &["log", "-n", "3", "--format=%s"]).await;
+        let lines: Vec<&str> = subjects.lines().collect();
+        assert_eq!(
+            lines,
+            vec!["hook follow-up", "user commit", "initial"],
+            "post-commit hook's follow-up commit must NOT be rolled back"
+        );
+        let head_parent = git_test_ok(root, &["rev-parse", "HEAD^1"]).await;
+        assert_eq!(head_parent, our_oid);
+
+        // Real `.git/index` must match HEAD for both `a.txt` and `b.txt`, while
+        // preserving unselected staged `c.txt`.
+        let staged_diff = git_test_ok(root, &["diff", "--cached", "--name-only"]).await;
+        assert_eq!(
+            staged_diff, "c.txt",
+            "only unselected c.txt should remain staged; a.txt/b.txt must sync to HEAD: {staged_diff}"
+        );
+        assert_eq!(
+            git_test_ok(root, &["show", ":a.txt"]).await,
+            "v2"
+        );
+        assert_eq!(
+            git_test_ok(root, &["show", ":b.txt"]).await,
+            "hooked"
+        );
+        assert_eq!(
+            git_test_ok(root, &["show", ":c.txt"]).await,
+            "staged-unselected"
+        );
     }
 }

@@ -716,6 +716,37 @@ mod tests {
         assert_eq!(scope.files[0].status, 'D');
     }
 
+    /// Renaming a tracked config file and regenerating an ignored private file
+    /// at the old path must never leak the ignored file into the commit message
+    /// scope or diff patch.
+    #[tokio::test]
+    async fn rename_excludes_regenerated_gitignored_old_path_from_scope() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let path = root.to_str().expect("utf-8 path");
+        git_run(root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("config.env"), "TEMPLATE=1\n").unwrap();
+        git_run(root, &["add", "-A"]);
+        git_run(root, &["commit", "-q", "-m", "base"]);
+
+        git_run(root, &["mv", "config.env", "config.example.env"]);
+        std::fs::write(root.join(".gitignore"), "config.env\n").unwrap();
+        std::fs::write(root.join("config.env"), "PRIVATE_TOKEN=super-secret\n").unwrap();
+
+        let scope = read(path, &["config.env -> config.example.env".to_string()])
+            .await
+            .expect("scope");
+        assert_eq!(scope.files.len(), 1);
+        assert_eq!(scope.files[0].status, 'R');
+        assert_eq!(scope.files[0].from.as_deref(), Some("config.env"));
+        assert_eq!(scope.files[0].path, "config.example.env");
+        assert!(
+            !scope.patch.contains("PRIVATE_TOKEN"),
+            "ignored private config leaked into commit-message patch: {}",
+            scope.patch
+        );
+    }
+
     #[test]
     fn name_status_reads_plain_and_renamed_entries() {
         let raw = "M\0src/a.rs\0R087\0old/b.rs\0new/b.rs\0A\0c d.txt\0";

@@ -580,6 +580,9 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
             sourceAgentType={handoffTarget.agentType}
             sourceTitle={handoffTarget.title}
             workingDir={handoffTarget.workingDir}
+            sourceBusy={
+              handoffTarget.id === conversationId && status === "in_progress"
+            }
           />
         </Suspense>
       )}
