@@ -2164,6 +2164,17 @@ fn transcript_dir_for(agent_type: AgentType) -> Option<&'static str> {
         .then(|| registry::registry_id_for(agent_type))
 }
 
+/// Transcript directory for a live session, suppressing Codeg-owned transcript
+/// recording for throwaway `one_shot` connections so cancelled or early-stopped
+/// runs never queue delayed writes in the background transcript writer.
+fn transcript_dir_for_session(agent_type: AgentType, one_shot: bool) -> Option<&'static str> {
+    if one_shot {
+        None
+    } else {
+        transcript_dir_for(agent_type)
+    }
+}
+
 /// Ensure a Codeg-owned transcript exists with its header. No-op for agents
 /// with native stores, and idempotent per session (a reconnect keeps the original
 /// header, so the session's original cwd/start time survive).
@@ -13372,7 +13383,9 @@ async fn run_connection(
                             // notification (e.g. an early AvailableCommandsUpdate)
                             // is consumed and forwarded by run_conversation_loop.
 
-                            record_transcript_header(agent_type, &sid, &cwd.to_string_lossy());
+                            if !one_shot {
+                                record_transcript_header(agent_type, &sid, &cwd.to_string_lossy());
+                            }
                             emit_with_state(
                                 &state,
                                 &emitter_clone,
@@ -13578,9 +13591,10 @@ async fn run_connection(
                         // so capture it instead of discarding it. When codeg
                         // already recorded the session live, the replay is a
                         // duplicate and stays drained.
-                        let hydrate_from_replay = transcript_dir_for(agent_type).is_some_and(|dir| {
-                            !crate::acp_transcript::has_recorded_history(dir, &sid)
-                        });
+                        let hydrate_from_replay =
+                            transcript_dir_for_session(agent_type, one_shot).is_some_and(|dir| {
+                                !crate::acp_transcript::has_recorded_history(dir, &sid)
+                            });
                         if hydrate_from_replay {
                             tracing::info!(target: "codeg_lib::acp::connection", 
                                 "[ACP] hydrating custom agent transcript for {sid} from session/load replay"
@@ -13591,7 +13605,9 @@ async fn run_connection(
                         // so writing it after the drain would leave a hydrated
                         // transcript permanently headerless (no cwd, no start
                         // time, hence no folder in the conversation list).
-                        record_transcript_header(agent_type, &sid, &cwd.to_string_lossy());
+                        if !one_shot {
+                            record_transcript_header(agent_type, &sid, &cwd.to_string_lossy());
+                        }
                         let mut drained = 0u32;
                         // Cleared if the writer ever stalls: from then on the
                         // drain still runs to completion (the session is not
@@ -14015,13 +14031,15 @@ async fn run_connection(
                         // `SessionStarted` goes out, or the session-binding
                         // guard can read an empty chain and split this
                         // conversation into a permanent duplicate.
-                        record_transcript_header_continuing(
-                            agent_type,
-                            &fallback_sid,
-                            &cwd.to_string_lossy(),
-                            Some(sid.as_str()),
-                        )
-                        .await;
+                        if !one_shot {
+                            record_transcript_header_continuing(
+                                agent_type,
+                                &fallback_sid,
+                                &cwd.to_string_lossy(),
+                                Some(sid.as_str()),
+                            )
+                            .await;
+                        }
                         emit_with_state(
                             &state,
                             &emitter_clone,
@@ -14150,7 +14168,9 @@ async fn run_connection(
                 ).await?;
                 let preferred_mode_id =
                     mode_to_replay_after_gate(agent_type, preferred_mode_id.clone());
-                record_transcript_header(agent_type, &sid, &cwd.to_string_lossy());
+                if !one_shot {
+                    record_transcript_header(agent_type, &sid, &cwd.to_string_lossy());
+                }
                 emit_with_state(
                     &state,
                     &emitter_clone,
@@ -18556,7 +18576,9 @@ async fn handle_fork_or_exit(
     // A fork is a new session id, hence a new transcript file. Its history
     // starts empty and accumulates from the fork point — the pre-fork turns
     // stay in the parent's transcript, which is what forking means.
-    record_transcript_header(agent_type, &new_sid, cwd_string);
+    if !crate::acp::one_shot::is_one_shot_owner(&state.read().await.owner_window_label) {
+        record_transcript_header(agent_type, &new_sid, cwd_string);
+    }
     emit_with_state(
         state,
         emitter,
@@ -19837,6 +19859,7 @@ async fn handle_turn_notification(
     terminal_runtime: &TerminalRuntime,
     session_id: &SessionId,
     cwd: Option<&str>,
+    record_transcript: bool,
     tracked_terminal_tool_calls: &mut HashMap<String, TrackedTerminalToolCall>,
     raw_output_cache: &mut ToolCallOutputCache,
     cb_state: &mut CodeBuddyLiveState,
@@ -19845,8 +19868,11 @@ async fn handle_turn_notification(
     let should_poll_now =
         track_terminal_tool_calls(agent_type, &notif.update, tracked_terminal_tool_calls);
     probe.note_update(agent_type, &notif.update);
-    // Custom agents have no store of their own to parse later.
-    record_transcript_update(agent_type, &session_id.0, &notif.update);
+    // Custom agents have no store of their own to parse later. Throwaway
+    // one-shot sessions opt out so cancelled runs never flush a transcript.
+    if record_transcript {
+        record_transcript_update(agent_type, &session_id.0, &notif.update);
+    }
     emit_conversation_update(
         state,
         emitter,
@@ -20725,10 +20751,16 @@ async fn run_conversation_loop(
     // this.
     let mut kimi_turn_tail = false;
     // The same read takes the connection's extension host-tool queue, for
-    // the cancel paths below (no lock of its own).
-    let (agy_dir, host_tool_queue) = {
+    // the cancel paths below (no lock of its own), and whether this is a
+    // throwaway one-shot session (which suppresses Codeg-owned transcript
+    // recording and turn timing journals).
+    let (agy_dir, host_tool_queue, one_shot) = {
         let s = state.read().await;
-        (s.antigravity_sessions_dir.clone(), s.ext_host_tools.clone())
+        (
+            s.antigravity_sessions_dir.clone(),
+            s.ext_host_tools.clone(),
+            crate::acp::one_shot::is_one_shot_owner(&s.owner_window_label),
+        )
     };
     let agy_watch = match agy_dir {
         Some(dir) => {
@@ -20905,7 +20937,7 @@ async fn run_conversation_loop(
                                     // earlier turn started, or the last frames
                                     // of a turn whose response won the turn
                                     // loop's select. No-op for every other agent.
-                                    if prompted {
+                                    if prompted && !one_shot {
                                         record_transcript_update(agent_type, &notif.session_id.0, &notif.update);
                                     }
                                     emit_conversation_update(&st, &h, agent_type, notif.update, cwd_opt, &mut raw_output_cache, &mut cb_state).await;
@@ -21042,7 +21074,8 @@ async fn run_conversation_loop(
                 // parser correlates its user turns against; the ordinal is
                 // its contiguity anchor (every turn consumes one, journaled
                 // or not).
-                let turn_timing_prep = matches!(agent_type, AgentType::Cursor).then(|| {
+                let turn_timing_prep =
+                    (!one_shot && matches!(agent_type, AgentType::Cursor)).then(|| {
                     cursor_turn_ord += 1;
                     let text: String = blocks
                         .iter()
@@ -21237,7 +21270,9 @@ async fn run_conversation_loop(
                 // order matches the wire order even if the agent replies
                 // instantly — and awaited, so the replay gate can never see
                 // this conversation as transcript-less (see `record_prompt`).
-                record_prompt(agent_type, &sid.0, &prompt_blocks).await;
+                if !one_shot {
+                    record_prompt(agent_type, &sid.0, &prompt_blocks).await;
+                }
                 // Drain a native reply that finished between the last poll and
                 // this user prompt before handing the foreground to the wire.
                 if let Some(watch) = &agy_watch {
@@ -21279,16 +21314,18 @@ async fn run_conversation_loop(
                             },
                         )
                         .await;
-                        record_turn_end(
-                            agent_type,
-                            &sid.0,
-                            "rejected",
-                            turn_started_at_ms,
-                            current_session_model_id(state).await,
-                            None,
-                            None,
-                        )
-                        .await;
+                        if !one_shot {
+                            record_turn_end(
+                                agent_type,
+                                &sid.0,
+                                "rejected",
+                                turn_started_at_ms,
+                                current_session_model_id(state).await,
+                                None,
+                                None,
+                            )
+                            .await;
+                        }
                         drain_permissions_then_emit(
                             perms,
                             state,
@@ -21647,6 +21684,7 @@ async fn run_conversation_loop(
                                             runtime.as_ref(),
                                             &session_id,
                                             cwd_opt,
+                                            !one_shot,
                                             &mut tracked_terminal_tool_calls,
                                             &mut raw_output_cache,
                                             &mut cb_state,
@@ -21918,16 +21956,18 @@ async fn run_conversation_loop(
                                     // ended here, and omitting it would leave the
                                     // history parser reading the next prompt as a
                                     // continuation of this one.
-                                    record_turn_end(
-                                        agent_type,
-                                        &sid.0,
-                                        reason_str,
-                                        turn_started_at_ms,
-                                        current_session_model_id(state).await,
-                                        None,
-                                        zcode_turn.metrics(),
-                                    )
-                                    .await;
+                                    if !one_shot {
+                                        record_turn_end(
+                                            agent_type,
+                                            &sid.0,
+                                            reason_str,
+                                            turn_started_at_ms,
+                                            current_session_model_id(state).await,
+                                            None,
+                                            zcode_turn.metrics(),
+                                        )
+                                        .await;
+                                    }
                                     // Same wedge guard as the normal turn exit
                                     // below — see there for why the drain and the
                                     // event must share one critical section.
@@ -22166,16 +22206,18 @@ async fn run_conversation_loop(
                                 Some(model) => Some(model),
                                 None => current_session_model_id(state).await,
                             };
-                            record_turn_end(
-                                agent_type,
-                                &sid.0,
-                                reason_str,
-                                turn_started_at_ms,
-                                model,
-                                prompt_usage_mode.select(response.usage.as_ref()),
-                                zcode_turn.metrics(),
-                            )
-                            .await;
+                            if !one_shot {
+                                record_turn_end(
+                                    agent_type,
+                                    &sid.0,
+                                    reason_str,
+                                    turn_started_at_ms,
+                                    model,
+                                    prompt_usage_mode.select(response.usage.as_ref()),
+                                    zcode_turn.metrics(),
+                                )
+                                .await;
+                            }
                             // Publish task ownership BEFORE TurnComplete lets
                             // tab cleanup and the unattended engines release us.
                             if let Some(watch) = &agy_watch {
@@ -22418,12 +22460,14 @@ async fn run_conversation_loop(
                                         };
                                         if matches!(outcome, Ok(SteerOutcome::Injected)) {
                                             prompt_ledger.record_prompt_blocks(&blocks);
-                                            record_steer(
-                                                agent_type,
-                                                &sid_rpc.0,
-                                                &map_prompt_blocks(wire_blocks.to_vec()),
-                                            )
-                                            .await;
+                                            if !one_shot {
+                                                record_steer(
+                                                    agent_type,
+                                                    &sid_rpc.0,
+                                                    &map_prompt_blocks(wire_blocks.to_vec()),
+                                                )
+                                                .await;
+                                            }
                                         }
                                         let _ = reply.send(outcome);
                                         let _ =
@@ -34106,14 +34150,16 @@ async fn emit_session_compaction(
             fields.raw_output = raw_output.clone().map(serde_json::Value::String);
             let mut update = ToolCallUpdate::new(tool_call_id.clone(), fields);
             update.meta = meta.as_ref().and_then(|meta| meta.as_object()).cloned();
-            if let Some(ack) = queue_transcript_update(
-                agent_type,
-                session_id,
-                &SessionUpdate::ToolCallUpdate(update),
-            ) {
-                // A cancellation may arrive after TurnComplete, on the idle
-                // loop. Make it readable before publishing the card there too.
-                let _ = tokio::time::timeout(std::time::Duration::from_millis(2000), ack).await;
+            if !crate::acp::one_shot::is_one_shot_owner(&state.read().await.owner_window_label) {
+                if let Some(ack) = queue_transcript_update(
+                    agent_type,
+                    session_id,
+                    &SessionUpdate::ToolCallUpdate(update),
+                ) {
+                    // A cancellation may arrive after TurnComplete, on the idle
+                    // loop. Make it readable before publishing the card there too.
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(2000), ack).await;
+                }
             }
         }
     }
@@ -65870,6 +65916,15 @@ mod tests {
             turns: Vec<Vec<GrokFrame>>,
             responses: Vec<Result<agent_client_protocol::schema::v1::PromptResponse, agent_client_protocol::Error>>,
         ) -> Self {
+            Self::start_with_results_and_owner(agent_type, "win", turns, responses).await
+        }
+
+        async fn start_with_results_and_owner(
+            agent_type: AgentType,
+            owner_label: &str,
+            turns: Vec<Vec<GrokFrame>>,
+            responses: Vec<Result<agent_client_protocol::schema::v1::PromptResponse, agent_client_protocol::Error>>,
+        ) -> Self {
             use agent_client_protocol::schema::v1::PromptResponse;
             let turns = Arc::new(std::sync::Mutex::new(VecDeque::from(turns)));
             let responses = Arc::new(std::sync::Mutex::new(VecDeque::from(responses)));
@@ -65953,7 +66008,7 @@ mod tests {
                 "conn-custom".to_string(),
                 agent_type,
                 None,
-                "win".to_string(),
+                owner_label.to_string(),
                 None,
             )));
             let events = state.read().await.event_stream().subscribe();
@@ -71156,6 +71211,69 @@ mod tests {
             "expected zero live custom_registry reads after LaunchSnapshot::capture"
         );
     }
+
+    #[tokio::test]
+    async fn one_shot_custom_agent_turn_does_not_record_acp_transcript() {
+        let home = tempfile::tempdir().unwrap();
+        let home_str = home.path().to_string_lossy().into_owned();
+        temp_env::async_with_vars([("CODEG_HOME", Some(home_str.as_str()))], async {
+            let agent_type = AgentType::custom("oneshot-no-transcript").unwrap();
+            let dir = registry::registry_id_for(agent_type);
+            let mut lp = CustomLoop::start_with_results_and_owner(
+                agent_type,
+                crate::acp::one_shot::OWNER_LABEL,
+                vec![
+                    vec![custom_text("ephemeral reply")],
+                    vec![custom_text("early stop chunk")],
+                ],
+                vec![
+                    Ok(agent_client_protocol::schema::v1::PromptResponse::new(
+                        StopReason::EndTurn,
+                    )),
+                    Ok(agent_client_protocol::schema::v1::PromptResponse::new(
+                        StopReason::Cancelled,
+                    )),
+                ],
+            )
+            .await;
+            lp.run_turn("ping", "ephemeral reply").await;
+            lp.open_turn("partial", "early stop chunk").await;
+            lp.cmd_tx
+                .send(ConnectionCommand::Cancel)
+                .await
+                .expect("the loop is running");
+            lp.until("the cancelled turn end", |e| {
+                matches!(e, AcpEvent::TurnComplete { .. })
+            })
+            .await;
+            lp.shutdown().await;
+
+            // Synchronize with the global background transcript writer via an
+            // unrelated session so any erroneously queued one-shot writes would
+            // already have been flushed to disk.
+            let root = crate::paths::codeg_acp_transcripts_root();
+            let barrier = crate::acp_transcript::record_entry_in(
+                &root,
+                dir,
+                "flush-barrier",
+                crate::acp_transcript::EntryKind::TurnEnd,
+                serde_json::json!({"stopReason": "end_turn"}),
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(30), barrier)
+                .await
+                .expect("the transcript writer kept up")
+                .expect("the barrier record landed");
+
+            let one_shot_path =
+                crate::acp_transcript::transcript_path_in(&root, dir, "s1").unwrap();
+            assert!(
+                !one_shot_path.exists(),
+                "one-shot custom agent turn must not create a transcript file at {}",
+                one_shot_path.display()
+            );
+        })
+        .await;
+    }
 }
 
 #[cfg(test)]
@@ -71419,6 +71537,21 @@ mod zcode_mode_tests {
         assert_ne!(
             transcript_dir_for(AgentType::CommandCode),
             transcript_dir_for(AgentType::Trae)
+        );
+    }
+
+    #[test]
+    fn one_shot_sessions_suppress_acp_transcript_dir() {
+        let custom = AgentType::custom("example").unwrap();
+        assert_eq!(transcript_dir_for_session(AgentType::ZCode, true), None);
+        assert_eq!(transcript_dir_for_session(custom, true), None);
+        assert_eq!(
+            transcript_dir_for_session(AgentType::ZCode, false),
+            transcript_dir_for(AgentType::ZCode)
+        );
+        assert_eq!(
+            transcript_dir_for_session(custom, false),
+            transcript_dir_for(custom)
         );
     }
 }

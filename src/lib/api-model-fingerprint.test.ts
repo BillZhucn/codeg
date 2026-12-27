@@ -9,9 +9,16 @@ vi.mock("@/lib/transport", () => ({
 }))
 
 import {
+  modelFingerprintAgentDetect,
+  modelFingerprintAgentProbe,
   modelFingerprintAnalyze,
   modelFingerprintBankStatus,
   modelFingerprintDetect,
+  modelFingerprintHistoryDelete,
+  modelFingerprintHistoryList,
+  modelFingerprintHistorySave,
+  modelFingerprintListAgentModels,
+  modelFingerprintProbe,
 } from "@/lib/api"
 
 describe("modelFingerprintDetect", () => {
@@ -127,6 +134,92 @@ describe("modelFingerprintDetect", () => {
       "model_fingerprint_analyze",
       { outputs: [{ text: "1, 2", expectedCount: 2 }], strict: false },
       { timeoutMs: 300_000 }
+    )
+  })
+
+  it("wires probe, local-agent, and history commands with cancel-on-abandon", async () => {
+    callMock
+      .mockRejectedValueOnce(new Error("Request timed out"))
+      .mockResolvedValueOnce(true)
+
+    await expect(
+      modelFingerprintProbe({
+        model: "gpt-5",
+        runId: "probe-1",
+        timeoutSecs: 15,
+      })
+    ).rejects.toThrow("Request timed out")
+    expect(callMock).toHaveBeenNthCalledWith(
+      1,
+      "model_fingerprint_probe",
+      { params: { model: "gpt-5", runId: "probe-1", timeoutSecs: 15 } },
+      { timeoutMs: 30_000 }
+    )
+    expect(callMock).toHaveBeenNthCalledWith(2, "model_fingerprint_cancel", {
+      runId: "probe-1",
+    })
+
+    callMock.mockClear()
+    callMock.mockResolvedValueOnce({ agentType: "codex", models: [] })
+    await modelFingerprintListAgentModels("codex")
+    expect(callMock).toHaveBeenCalledWith(
+      "model_fingerprint_list_agent_models",
+      { agentType: "codex" },
+      { timeoutMs: 70_000 }
+    )
+
+    callMock.mockClear()
+    callMock
+      .mockRejectedValueOnce(new Error("Request timed out"))
+      .mockResolvedValueOnce(true)
+    await expect(
+      modelFingerprintAgentProbe({ agentType: "codex", runId: "ap-1" })
+    ).rejects.toThrow("Request timed out")
+    expect(callMock).toHaveBeenNthCalledWith(2, "model_fingerprint_cancel", {
+      runId: "ap-1",
+    })
+
+    callMock.mockClear()
+    callMock.mockResolvedValueOnce({ runId: "ad-1" })
+    await modelFingerprintAgentDetect({ agentType: "codex", runId: "ad-1" })
+    expect(callMock).toHaveBeenCalledWith(
+      "model_fingerprint_agent_detect",
+      { params: { agentType: "codex", runId: "ad-1" } },
+      { timeoutMs: 660_000 }
+    )
+
+    callMock.mockClear()
+    callMock.mockResolvedValueOnce([])
+    await modelFingerprintHistoryList()
+    expect(callMock).toHaveBeenCalledWith("model_fingerprint_history_list")
+
+    callMock.mockResolvedValueOnce([])
+    await modelFingerprintHistorySave({
+      id: "h1",
+      createdAt: "2026-12-26T00:00:00Z",
+      sourceKind: "api_custom",
+      mode: "batch",
+      targetLabel: "example.com",
+      ephemeralSessionsCleaned: false,
+      summary: {
+        totalModels: 0,
+        probedOk: 0,
+        probedFailed: 0,
+        fingerprintedOk: 0,
+        fingerprintedFailed: 0,
+      },
+      items: [],
+    })
+    expect(callMock).toHaveBeenCalledWith(
+      "model_fingerprint_history_save",
+      expect.objectContaining({ entry: expect.objectContaining({ id: "h1" }) })
+    )
+
+    callMock.mockResolvedValueOnce([])
+    await modelFingerprintHistoryDelete("h1")
+    expect(callMock).toHaveBeenLastCalledWith(
+      "model_fingerprint_history_delete",
+      { id: "h1" }
     )
   })
 })
