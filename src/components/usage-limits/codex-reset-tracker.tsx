@@ -153,6 +153,28 @@ export function useCodexResetStatusBarBadge() {
   }
 }
 
+function ResetTime({
+  primary,
+  clock,
+  scheduled,
+}: {
+  primary: string
+  clock: string | null
+  scheduled: boolean
+}) {
+  const accent = scheduled ? "text-sky-700 dark:text-sky-300" : undefined
+  return (
+    <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-[0.6875rem] tabular-nums">
+      <span className={cn("text-[0.8125rem] font-semibold", accent)}>
+        {primary}
+      </span>
+      {clock ? (
+        <span className={accent ?? "text-muted-foreground"}>{clock}</span>
+      ) : null}
+    </div>
+  )
+}
+
 export function CodexScheduledResetCallout({
   record,
   windows,
@@ -192,45 +214,42 @@ export function CodexScheduledResetCallout({
     <div
       data-testid={testId}
       className={cn(
-        "border border-sky-500/25 bg-sky-500/8 text-xs",
-        compact ? "rounded-md px-2.5 py-1.5" : "rounded-lg px-3 py-2",
+        "flex flex-col gap-1 border-t border-border/70 text-xs",
+        compact ? "pt-2" : "pt-2.5",
         className
       )}
     >
-      <div className="flex flex-wrap items-center gap-1.5">
-        <CalendarClock
-          className="size-3.5 shrink-0 text-sky-600 dark:text-sky-400"
-          aria-hidden="true"
-        />
-        <span className="font-medium text-sky-800 dark:text-sky-200">
-          {t("codexReset.cardTitle")}
-        </span>
-        {beforeWeekly ? (
-          <span className="rounded bg-sky-500/15 px-1.5 py-px text-[0.625rem] font-semibold text-sky-700 dark:text-sky-300">
-            {t("codexReset.beforeWeeklyBadge")}
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+          <span className="inline-flex items-center gap-1.5 font-medium">
+            <CalendarClock
+              className="size-3.5 shrink-0 text-sky-600 dark:text-sky-400"
+              aria-hidden="true"
+            />
+            {t("codexReset.cardTitle")}
           </span>
-        ) : null}
-        {countdown ? (
-          <span className="ms-auto text-[0.6875rem] font-medium text-sky-700 dark:text-sky-300 tabular-nums">
-            {countdown}
-            {clock ? ` · ${clock}` : ""}
-          </span>
-        ) : null}
-      </div>
-      {quote ? (
-        <p className="mt-1 line-clamp-2 text-[0.6875rem] leading-relaxed text-muted-foreground">
-          {quote}
-        </p>
-      ) : null}
-      <div className="mt-1">
+          {beforeWeekly ? (
+            <span className="text-[0.6875rem] text-muted-foreground">
+              {t("codexReset.beforeWeeklyBadge")}
+            </span>
+          ) : null}
+        </div>
         <BrowserLink
           href={record.detail_url ?? didCodexResetSiteUrl(locale)}
-          className="inline-flex items-center gap-0.5 text-[0.6875rem] text-sky-700 hover:underline dark:text-sky-300"
+          className="inline-flex shrink-0 items-center gap-1 rounded-sm text-[0.6875rem] text-muted-foreground hover:text-foreground hover:underline"
         >
           <span>{t("codexReset.details")}</span>
           <ExternalLink className="size-2.5" aria-hidden="true" />
         </BrowserLink>
       </div>
+      {countdown ? (
+        <ResetTime primary={countdown} clock={clock} scheduled />
+      ) : null}
+      {quote ? (
+        <p className="line-clamp-2 text-[0.6875rem] leading-relaxed text-muted-foreground">
+          {quote}
+        </p>
+      ) : null}
     </div>
   )
 }
@@ -459,14 +478,7 @@ function ResetRecordTile({
         : null
 
   return (
-    <div
-      className={cn(
-        "flex flex-col gap-1.5 rounded-lg border p-3",
-        mode === "scheduled"
-          ? "border-sky-500/25 bg-sky-500/5"
-          : "border-border/70 bg-muted/20"
-      )}
-    >
+    <div className="flex flex-col gap-1.5 rounded-lg border border-border/70 bg-muted/20 p-3">
       <div className="flex items-center gap-1.5">
         {mode === "scheduled" ? (
           <CalendarClock
@@ -484,14 +496,11 @@ function ResetRecordTile({
         ) : null}
       </div>
       {primaryTime ? (
-        <div className="flex flex-wrap items-baseline gap-x-1.5 tabular-nums">
-          <span className="text-[0.8125rem] font-semibold">{primaryTime}</span>
-          {secondaryTime ? (
-            <span className="text-[0.6875rem] text-muted-foreground">
-              {secondaryTime}
-            </span>
-          ) : null}
-        </div>
+        <ResetTime
+          primary={primaryTime}
+          clock={secondaryTime}
+          scheduled={mode === "scheduled"}
+        />
       ) : null}
       {quote ? (
         <p className="line-clamp-3 text-xs leading-relaxed text-foreground/90">
