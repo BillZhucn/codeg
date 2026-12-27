@@ -1,6 +1,6 @@
 "use client"
 
-import { Puzzle, Wallet } from "lucide-react"
+import { Puzzle, Ticket, Wallet } from "lucide-react"
 import { useLocale, useTranslations } from "next-intl"
 import { useCallback } from "react"
 
@@ -477,11 +477,25 @@ export function useHeadlineBalance() {
   }
 }
 
+function BalanceRow({
+  label,
+  value,
+}: {
+  label: React.ReactNode
+  value: string
+}) {
+  return (
+    <div className="flex items-baseline justify-between gap-2 text-xs">
+      <span className="text-muted-foreground">{label}</span>
+      <span className="font-medium tabular-nums">{value}</span>
+    </div>
+  )
+}
+
 function Balances({ figures }: { figures: UsageFigures }) {
   const t = useTranslations("UsageLimits")
   const locale = useLocale()
   const balances = figures.balances
-  if (balances.length === 0) return null
   const byId = (id: string) => balances.find((b) => b.id === id)
   const rows: React.ReactNode[] = []
 
@@ -578,14 +592,24 @@ function Balances({ figures }: { figures: UsageFigures }) {
             ? money(balance, balance.used, locale)
             : null
     if (!value) continue
+    rows.push(<BalanceRow key={balance.id} label={label} value={value} />)
+  }
+
+  if (figures.reset_credits != null) {
     rows.push(
-      <div
-        key={balance.id}
-        className="flex items-baseline justify-between gap-2 text-xs"
-      >
-        <span className="text-muted-foreground">{label}</span>
-        <span className="font-medium tabular-nums">{value}</span>
-      </div>
+      <BalanceRow
+        key="banked-resets"
+        label={
+          <>
+            <Ticket
+              className="me-1 inline-block size-3.5 align-text-bottom"
+              aria-hidden="true"
+            />
+            {t("bankedResets")}
+          </>
+        }
+        value={t("bankedResetCount", { count: figures.reset_credits })}
+      />
     )
   }
   return rows.length ? <div className="space-y-2">{rows}</div> : null
@@ -807,12 +831,6 @@ export function UsageLimitCard({
             }
           />
         </div>
-      ) : null}
-
-      {figures?.reset_credits ? (
-        <p className="text-xs text-muted-foreground">
-          {t("resetCredits", { count: figures.reset_credits })}
-        </p>
       ) : null}
 
       {pendingCodexReset ? (

@@ -172,9 +172,8 @@ describe("UsageLimitsPanel", () => {
     expect(within(card).getByText("Plus")).toBeInTheDocument()
     expect(within(card).getByText("92% used")).toBeInTheDocument()
     expect(within(card).getByText(/a•••@example.com/)).toBeInTheDocument()
-    expect(
-      within(card).getByText("1 reset credit available")
-    ).toBeInTheDocument()
+    const resets = within(card).getByText("Banked resets")
+    expect(within(resets.parentElement!).getByText("1")).toBeInTheDocument()
     // The page asks for whatever is due as soon as it opens.
     expect(h.refresh).toHaveBeenCalledWith()
     // Only agents this window lists: Kiro is not installed.
@@ -182,6 +181,50 @@ describe("UsageLimitsPanel", () => {
     expect(within(without).getAllByText("Qoder").length).toBeGreaterThan(0)
     expect(within(without).queryAllByText("Kiro")).toHaveLength(0)
   })
+
+  it.each([2, 0, null])(
+    "shows reported banked resets (%s) separately from the credits balance",
+    async (count) => {
+      const withCredits: UsageLimitsSnapshot = {
+        ...snapshot,
+        reports: [
+          {
+            ...snapshot.reports[0],
+            state: {
+              kind: "available",
+              windows: [],
+              balances: [
+                {
+                  id: "credits",
+                  label: "Credits",
+                  unit: { kind: "credits" },
+                  used: null,
+                  remaining: 42.5,
+                  limit: null,
+                  topped_up: null,
+                  granted: null,
+                },
+              ],
+              reset_credits: count,
+            },
+          },
+        ],
+      }
+      h.snapshot.mockResolvedValue(withCredits)
+      h.refresh.mockResolvedValue(withCredits)
+      render(withIntl(<UsageLimitsPanel />))
+      const card = within(await screen.findByTestId("usage-limit-card"))
+      const credits = card.getByText("Credits").parentElement!
+      expect(within(credits).getByText("42.5")).toBeInTheDocument()
+      expect(within(credits).queryByText("Banked resets")).toBeNull()
+      if (count === null) {
+        expect(card.queryByText("Banked resets")).toBeNull()
+      } else {
+        const resets = card.getByText("Banked resets").parentElement!
+        expect(within(resets).getByText(String(count))).toBeInTheDocument()
+      }
+    }
+  )
 
   it("reads as left when asked and remembers it", async () => {
     const user = userEvent.setup()

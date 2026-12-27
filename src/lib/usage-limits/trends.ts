@@ -240,7 +240,7 @@ export interface CreditsSeries {
   id: string
   label: string
   unitLabel: string
-  mode: "remaining" | "used" | "reset_credits"
+  mode: "remaining" | "used"
   color: string
   points: CreditsSeriesPoint[]
   maxValue: number
@@ -1633,18 +1633,14 @@ function unitText(balance: UsageHistoryBalancePoint): string {
 
 export function reportHasCredits(history: UsageReportHistory | null): boolean {
   if (!history) return false
-  return history.points.some(
-    (pt) =>
-      (pt.reset_credits !== null &&
-        Number.isFinite(pt.reset_credits) &&
-        pt.reset_credits > 0) ||
-      pt.balances.some(
-        (b) =>
-          (b.remaining !== null &&
-            Number.isFinite(b.remaining) &&
-            b.remaining > 0) ||
-          (b.used !== null && Number.isFinite(b.used) && b.used > 0)
-      )
+  return history.points.some((pt) =>
+    pt.balances.some(
+      (b) =>
+        (b.remaining !== null &&
+          Number.isFinite(b.remaining) &&
+          b.remaining > 0) ||
+        (b.used !== null && Number.isFinite(b.used) && b.used > 0)
+    )
   )
 }
 
@@ -1731,24 +1727,7 @@ export function buildCreditsTrendModel(
     )
     .sort((a, b) => a.ms - b.ms)
 
-  const buckets = new Map<
-    string,
-    {
-      key: string
-      id: string
-      label: string
-      unitLabel: string
-      mode: "remaining" | "used" | "reset_credits"
-      points: CreditsSeriesPoint[]
-    }
-  >()
-
-  const hasPositiveResetCredits = inRange.some(
-    ({ pt }) =>
-      pt.reset_credits !== null &&
-      Number.isFinite(pt.reset_credits) &&
-      pt.reset_credits > 0
-  )
+  const buckets = new Map<string, Omit<CreditsSeries, "color" | "maxValue">>()
 
   for (const { pt, ms } of inRange) {
     for (const balance of pt.balances) {
@@ -1780,32 +1759,6 @@ export function buildCreditsTrendModel(
         used: balance.used,
         remaining: balance.remaining,
         limit: balance.limit,
-      })
-    }
-    if (
-      hasPositiveResetCredits &&
-      pt.reset_credits !== null &&
-      Number.isFinite(pt.reset_credits)
-    ) {
-      const key = "reset_credits"
-      let bucket = buckets.get(key)
-      if (!bucket) {
-        bucket = {
-          key,
-          id: key,
-          label: "Reset credits",
-          unitLabel: "credits",
-          mode: "reset_credits",
-          points: [],
-        }
-        buckets.set(key, bucket)
-      }
-      bucket.points.push({
-        ms,
-        value: pt.reset_credits,
-        used: null,
-        remaining: pt.reset_credits,
-        limit: null,
       })
     }
   }

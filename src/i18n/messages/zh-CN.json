@@ -14843,6 +14843,8 @@
     "extraUsage": "额外用量",
     "credits": "额度点数",
     "resetCredits": "可用重置券 {count} 张",
+    "bankedResets": "重置券（Banked Reset）",
+    "bankedResetCount": "{count, number} 张",
     "problem": {
       "notSignedIn": "没有找到登录。登录后再刷新。",
       "expired": "登录已过期。运行一次 {agent} 后会自动更新。",
@@ -14905,7 +14907,6 @@
       "creditsTitle": "额度点数 / 余额趋势",
       "windowFiveHour": "5 小时窗口",
       "preFiveHour": "5 小时窗口前",
-      "resetCreditsSeries": "重置点数",
       "loading": "正在加载趋势历史…",
       "noQuotaData": "当前时间范围内暂无额度历史记录。",
       "noCreditsData": "当前账号暂无点数或余额历史记录。",

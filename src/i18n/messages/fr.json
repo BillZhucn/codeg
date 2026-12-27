@@ -14843,6 +14843,8 @@
     "extraUsage": "Usage supplémentaire",
     "credits": "Crédits",
     "resetCredits": "{count, plural, one {# crédit de réinitialisation disponible} other {# crédits de réinitialisation disponibles}}",
+    "bankedResets": "Réinitialisations en réserve",
+    "bankedResetCount": "{count, number}",
     "problem": {
       "notSignedIn": "Aucune connexion trouvée là où l’agent la garde. Connectez-vous, puis actualisez.",
       "expired": "La connexion a expiré. Elle sera renouvelée à la prochaine exécution de {agent}.",
@@ -14905,7 +14907,6 @@
       "creditsTitle": "Tendance des crédits et du solde",
       "windowFiveHour": "Fenêtre de 5 h",
       "preFiveHour": "Avant la fenêtre de 5 h",
-      "resetCreditsSeries": "Crédits de réinitialisation",
       "loading": "Chargement de l’historique…",
       "noQuotaData": "Aucun historique de quota sur cette plage pour le moment.",
       "noCreditsData": "Aucun historique de crédits ou de solde pour ce compte.",

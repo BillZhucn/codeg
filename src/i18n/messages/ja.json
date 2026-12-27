@@ -14843,6 +14843,8 @@
     "extraUsage": "追加使用量",
     "credits": "クレジット",
     "resetCredits": "リセットクレジット {count} 枚",
+    "bankedResets": "保存済みのリセット券",
+    "bankedResetCount": "{count, number} 枚",
     "problem": {
       "notSignedIn": "エージェントのログインが見つかりません。ログインしてから更新してください。",
       "expired": "ログインの有効期限が切れています。{agent} を次に実行したときに更新されます。",
@@ -14905,7 +14907,6 @@
       "creditsTitle": "クレジット・残高の推移",
       "windowFiveHour": "5時間枠",
       "preFiveHour": "5時間枠以前",
-      "resetCreditsSeries": "リセットクレジット",
       "loading": "履歴を読み込み中…",
       "noQuotaData": "この期間の利用枠履歴はまだありません。",
       "noCreditsData": "このアカウントのクレジット・残高履歴はまだありません。",

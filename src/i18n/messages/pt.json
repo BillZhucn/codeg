@@ -14843,6 +14843,8 @@
     "extraUsage": "Uso extra",
     "credits": "Créditos",
     "resetCredits": "{count, plural, one {# crédito de redefinição disponível} other {# créditos de redefinição disponíveis}}",
+    "bankedResets": "Redefinições guardadas",
+    "bankedResetCount": "{count, number}",
     "problem": {
       "notSignedIn": "Nenhum login encontrado onde o agente o guarda. Faça login e atualize.",
       "expired": "O login expirou. Ele é renovado na próxima vez que {agent} for executado.",
@@ -14905,7 +14907,6 @@
       "creditsTitle": "Tendência de créditos e saldo",
       "windowFiveHour": "Janela de 5 h",
       "preFiveHour": "Antes da janela de 5 h",
-      "resetCreditsSeries": "Créditos de redefinição",
       "loading": "Carregando histórico…",
       "noQuotaData": "Ainda não há histórico de cota neste período.",
       "noCreditsData": "Ainda não há histórico de créditos ou saldo para esta conta.",

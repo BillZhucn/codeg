@@ -200,7 +200,9 @@ describe("UsageLimitsTrendsSection", () => {
     await user.click(switchTab)
     const creditsCard = screen.getByTestId("usage-credits-trend-card")
     const creditsSvg = await within(creditsCard).findByRole("img")
-    expect(creditsSvg.querySelectorAll("circle")).toHaveLength(2)
+    expect(creditsSvg.querySelectorAll("circle")).toHaveLength(1)
+    expect(within(creditsCard).getByText(/Credits · Left/i)).toBeInTheDocument()
+    expect(within(creditsCard).queryByText(/reset/i)).not.toBeInTheDocument()
   })
 
   it("renders side-by-side compact cards per scope for Antigravity with independent adaptive Y-axes", async () => {

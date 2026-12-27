@@ -14843,6 +14843,8 @@
     "extraUsage": "Extra usage",
     "credits": "Credits",
     "resetCredits": "{count, plural, one {# reset credit} other {# reset credits}} available",
+    "bankedResets": "Banked resets",
+    "bankedResetCount": "{count, number}",
     "problem": {
       "notSignedIn": "No sign-in found where the agent keeps it. Sign in, then refresh.",
       "expired": "The sign-in has expired. It renews the next time {agent} runs.",
@@ -14905,7 +14907,6 @@
       "creditsTitle": "Credits & balance trend",
       "windowFiveHour": "5h window",
       "preFiveHour": "Before 5h window",
-      "resetCreditsSeries": "Reset credits",
       "loading": "Loading trend history…",
       "noQuotaData": "No quota history recorded in this range yet.",
       "noCreditsData": "No credits or balance history recorded for this account yet.",

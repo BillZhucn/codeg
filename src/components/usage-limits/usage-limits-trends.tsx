@@ -1579,7 +1579,6 @@ function CreditsTrendCard({
 
   const labelForCredits = useCallback(
     (series: CreditsSeries) => {
-      if (series.id === "reset_credits") return t("trends.resetCreditsSeries")
       if (series.mode === "used") {
         return `${series.label} · ${t("readoutUsed")}`
       }

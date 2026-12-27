@@ -577,7 +577,7 @@ describe("usage-limits trends helpers", () => {
     })
   })
 
-  it("builds credits series from balances and reset_credits", () => {
+  it("keeps banked resets out of credits series, axis scaling and card visibility", () => {
     const history: UsageReportHistory = {
       report_id: "codex:1",
       source: "codex",
@@ -619,14 +619,9 @@ describe("usage-limits trends helpers", () => {
 
     expect(reportHasCredits(history)).toBe(true)
     const credits = buildCreditsTrendModel(history, "24h", NOW)
-    expect(credits.series.map((s) => s.id)).toEqual([
-      "credits",
-      "reset_credits",
-    ])
+    expect(credits.series.map((s) => s.id)).toEqual(["credits"])
     expect(credits.series[0].points.map((p) => p.value)).toEqual([50, 42.5])
-    expect(credits.series[1].points.map((p) => p.value)).toEqual([2, 1])
 
-    // When reset_credits is 0 across the range, omit the dead 0-line and zoom Y-axis cleanly.
     const zoomedHistory: UsageReportHistory = {
       ...history,
       points: [
@@ -642,7 +637,7 @@ describe("usage-limits trends helpers", () => {
               limit: null,
             },
           ],
-          reset_credits: 0,
+          reset_credits: 2,
         },
         {
           ...history.points[1],
@@ -669,7 +664,13 @@ describe("usage-limits trends helpers", () => {
       isZoomed: true,
     })
 
-    // All-zero balances and reset_credits do not open an empty credits trend card.
+    const resetsOnly: UsageReportHistory = {
+      ...history,
+      points: history.points.map((pt) => ({ ...pt, balances: [] })),
+    }
+    expect(reportHasCredits(resetsOnly)).toBe(false)
+    expect(buildCreditsTrendModel(resetsOnly, "24h", NOW).series).toEqual([])
+
     const zeroHistory: UsageReportHistory = {
       ...history,
       points: [

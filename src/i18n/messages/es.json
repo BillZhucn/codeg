@@ -14843,6 +14843,8 @@
     "extraUsage": "Uso adicional",
     "credits": "Créditos",
     "resetCredits": "{count, plural, one {# crédito de restablecimiento disponible} other {# créditos de restablecimiento disponibles}}",
+    "bankedResets": "Restablecimientos guardados",
+    "bankedResetCount": "{count, number}",
     "problem": {
       "notSignedIn": "No se encontró la sesión donde el agente la guarda. Inicia sesión y actualiza.",
       "expired": "La sesión ha caducado. Se renueva la próxima vez que se ejecute {agent}.",
@@ -14905,7 +14907,6 @@
       "creditsTitle": "Tendencia de créditos y saldo",
       "windowFiveHour": "Ventana de 5 h",
       "preFiveHour": "Antes de la ventana de 5 h",
-      "resetCreditsSeries": "Créditos de reinicio",
       "loading": "Cargando historial…",
       "noQuotaData": "Aún no hay historial de cuota en este rango.",
       "noCreditsData": "Aún no hay historial de créditos o saldo para esta cuenta.",

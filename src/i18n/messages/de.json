@@ -14843,6 +14843,8 @@
     "extraUsage": "Zusatznutzung",
     "credits": "Credits",
     "resetCredits": "{count, plural, one {# Reset-Gutschein} other {# Reset-Gutscheine}} verfügbar",
+    "bankedResets": "Gespeicherte Resets",
+    "bankedResetCount": "{count, number}",
     "problem": {
       "notSignedIn": "Keine Anmeldung gefunden, wo der Agent sie ablegt. Melde dich an und aktualisiere dann.",
       "expired": "Die Anmeldung ist abgelaufen. Sie wird erneuert, wenn {agent} das nächste Mal läuft.",
@@ -14905,7 +14907,6 @@
       "creditsTitle": "Credits- & Guthabenverlauf",
       "windowFiveHour": "5h-Fenster",
       "preFiveHour": "Vor dem 5h-Fenster",
-      "resetCreditsSeries": "Reset-Credits",
       "loading": "Verlauf wird geladen…",
       "noQuotaData": "Für diesen Zeitraum gibt es noch keinen Kontingentverlauf.",
       "noCreditsData": "Für dieses Konto gibt es noch keinen Credits- oder Guthabenverlauf.",

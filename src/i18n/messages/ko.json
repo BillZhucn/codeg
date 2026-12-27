@@ -14843,6 +14843,8 @@
     "extraUsage": "추가 사용량",
     "credits": "크레딧",
     "resetCredits": "초기화 쿠폰 {count}개 사용 가능",
+    "bankedResets": "보유 초기화 쿠폰",
+    "bankedResetCount": "{count, number}개",
     "problem": {
       "notSignedIn": "에이전트의 로그인을 찾을 수 없습니다. 로그인한 뒤 새로 고치세요.",
       "expired": "로그인이 만료되었습니다. {agent}을(를) 다음에 실행하면 갱신됩니다.",
@@ -14905,7 +14907,6 @@
       "creditsTitle": "크레딧 및 잔액 추세",
       "windowFiveHour": "5시간 한도",
       "preFiveHour": "5시간 구간 이전",
-      "resetCreditsSeries": "리셋 크레딧",
       "loading": "추세 기록을 불러오는 중…",
       "noQuotaData": "이 기간에 기록된 한도 기록이 없습니다.",
       "noCreditsData": "이 계정의 크레딧 또는 잔액 기록이 아직 없습니다.",
