@@ -4512,8 +4512,8 @@ fn build_builtin_agent_meta(agent_type: AgentType) -> AcpAgentMeta {
             //     AIR, as codeg does, and #1865 is for clients that declare
             //     `subagents`, which codeg does not.
             distribution: AgentDistribution::Npx {
-                version: "0.119.2",
-                package: "@agentclientprotocol/claude-agent-acp@0.119.2",
+                version: "0.120.1",
+                package: "@agentclientprotocol/claude-agent-acp@0.120.1",
                 cmd: "claude-agent-acp",
                 args: &[],
                 env: &[],
@@ -14818,8 +14818,8 @@ mod tests {
     fn registry_pins_current_acp_agent_versions() {
         assert_npx_version(
             AgentType::ClaudeCode,
-            "0.119.2",
-            "@agentclientprotocol/claude-agent-acp@0.119.2",
+            "0.120.1",
+            "@agentclientprotocol/claude-agent-acp@0.120.1",
             Some("22.0.0"),
         );
         assert_npx_version(
