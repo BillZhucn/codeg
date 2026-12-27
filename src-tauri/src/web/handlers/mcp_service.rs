@@ -70,5 +70,8 @@ pub async fn set_codeg_mcp_tool_group(
         params.enabled,
     )
     .await?;
+    if params.key == "forge_watch" && !params.enabled {
+        state.forge_watch_service.reconcile_after_disabled().await;
+    }
     Ok(Json(()))
 }

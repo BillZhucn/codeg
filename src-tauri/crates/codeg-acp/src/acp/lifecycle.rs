@@ -491,14 +491,22 @@ pub async fn handle_event(
             let Some(cid) = conversation_id else {
                 return Ok(());
             };
+            // While a session has an active PR / workflow-run watch, a clean
+            // `end_turn` puts the agent to sleep waiting for the tracker to
+            // wake it. Keep the row `InProgress` instead of prematurely
+            // marking it `PendingReview` (turn failures / cancellations still
+            // transition to `Cancelled`).
+            let hold_for_watch = claimed
+                && turn_complete_status(stop_reason) == Some(ConversationStatus::PendingReview)
+                && manager.is_conversation_watched(cid).await;
             if !live {
-                if claimed {
+                if claimed && !hold_for_watch {
                     write_dropped_turn_status(db_conn, &state_arc, &emitter, cid, stop_reason)
                         .await?;
                 }
                 return Ok(());
             }
-            if claimed {
+            if claimed && !hold_for_watch {
                 write_turn_status(db_conn, &state_arc, &emitter, cid, stop_reason).await?;
             }
 
@@ -793,8 +801,18 @@ async fn try_cache_link(
 /// `Error` → `Disconnected` sequence that `connection.rs` emits on the error
 /// path: the second event finds an empty cache and is a clean no-op, so we
 /// don't pay a redundant DB read.
+#[cfg(test)]
 async fn handle_terminal_event(
     db_conn: &DatabaseConnection,
+    cache: &mut HashMap<String, CachedConn>,
+    connection_id: &str,
+) -> Result<(), DbError> {
+    handle_terminal_event_with_manager(db_conn, None, cache, connection_id).await
+}
+
+async fn handle_terminal_event_with_manager(
+    db_conn: &DatabaseConnection,
+    manager: Option<&ConnectionManager>,
     cache: &mut HashMap<String, CachedConn>,
     connection_id: &str,
 ) -> Result<(), DbError> {
@@ -802,6 +820,16 @@ async fn handle_terminal_event(
         return Ok(());
     };
     let cid = entry.conversation_id;
+    // An idle disconnect (e.g. idle_sweep or tab close after a clean
+    // `end_turn`, where `turn_in_flight` is already false) must not flip a
+    // session sleeping on an active forge watch to `Cancelled`. Mid-turn
+    // disconnects (`turn_in_flight == true`) still cancel normally.
+    if let Some(mgr) = manager {
+        let turn_in_flight = entry.state.read().await.turn_in_flight;
+        if !turn_in_flight && mgr.is_conversation_watched(cid).await {
+            return Ok(());
+        }
+    }
     let changed = conversation_service::update_status_if(
         db_conn,
         cid,
@@ -2822,7 +2850,14 @@ async fn connection_worker_loop(
                 if terminal_dispatched {
                     continue;
                 }
-                if let Err(e) = handle_terminal_event(&db, &mut cache, &connection_id).await {
+                if let Err(e) = handle_terminal_event_with_manager(
+                    &db,
+                    Some(&manager),
+                    &mut cache,
+                    &connection_id,
+                )
+                .await
+                {
                     tracing::error!(target: "codeg_lib::acp::lifecycle", "[lifecycle][ERROR] terminal event for {connection_id}: {e}");
                 }
                 if let Some(b) = broker.as_ref() {
@@ -2864,7 +2899,14 @@ async fn connection_worker_loop(
                 // (`cancel_by_child_connection` no-ops on empty pending),
                 // so the subsequent Disconnected will short-circuit on
                 // `terminal_dispatched`.
-                if let Err(e) = handle_terminal_event(&db, &mut cache, &connection_id).await {
+                if let Err(e) = handle_terminal_event_with_manager(
+                    &db,
+                    Some(&manager),
+                    &mut cache,
+                    &connection_id,
+                )
+                .await
+                {
                     tracing::error!(target: "codeg_lib::acp::lifecycle", "[lifecycle][ERROR] terminal event for {connection_id}: {e}");
                 }
                 if let Some(b) = broker.as_ref() {
@@ -3062,10 +3104,12 @@ async fn reconcile_on_lifecycle_lag(
 
         if !turn_in_flight && status == ConnectionStatus::Connected && turns_completed > 0 {
             let db_clone = db_conn.clone();
+            let mgr_clone = manager.clone_ref();
             let broker_clone = broker.clone();
             tokio::spawn(async move {
                 converge_settled_lagged_turn(
                     &db_clone,
+                    &mgr_clone,
                     &state_arc,
                     &emitter,
                     broker_clone.as_deref(),
@@ -3084,6 +3128,7 @@ async fn reconcile_on_lifecycle_lag(
 #[allow(clippy::too_many_arguments)]
 async fn converge_settled_lagged_turn(
     db_conn: &DatabaseConnection,
+    manager: &ConnectionManager,
     state_arc: &Arc<RwLock<SessionState>>,
     emitter: &EventEmitter,
     broker: Option<&DelegationBroker>,
@@ -3116,25 +3161,31 @@ async fn converge_settled_lagged_turn(
     } else {
         ConversationStatus::PendingReview
     };
-    if let Ok(true) = conversation_service::update_status_if(
-        db_conn,
-        cid,
-        ConversationStatus::InProgress,
-        target.clone(),
-    )
-    .await
-    {
-        emit_with_state(
-            state_arc,
-            emitter,
-            AcpEvent::ConversationStatusChanged {
-                conversation_id: cid,
-                status: target,
-            },
+    let hold_for_watch =
+        !abnormal && manager.is_conversation_watched(cid).await;
+    if !hold_for_watch {
+        if let Ok(true) = conversation_service::update_status_if(
+            db_conn,
+            cid,
+            ConversationStatus::InProgress,
+            target.clone(),
         )
-        .await;
-        crate::commands::conversation_ops::emit_ancestor_sidebar_upserts(emitter, db_conn, cid)
+        .await
+        {
+            emit_with_state(
+                state_arc,
+                emitter,
+                AcpEvent::ConversationStatusChanged {
+                    conversation_id: cid,
+                    status: target,
+                },
+            )
             .await;
+            crate::commands::conversation_ops::emit_ancestor_sidebar_upserts(
+                emitter, db_conn, cid,
+            )
+            .await;
+        }
     }
     if let Some(b) = broker {
         let stop_reason = if abnormal { "unknown" } else { "end_turn" };
@@ -5602,6 +5653,7 @@ mod tests {
         }
         converge_settled_lagged_turn(
             &db.conn,
+            &mgr,
             &state,
             &emitter,
             Some(broker.as_ref()),
@@ -5616,5 +5668,209 @@ mod tests {
         assert_eq!(read_row_status(&db, child.id).await, ConversationStatus::InProgress);
         drop(broker);
         driver.abort();
+    }
+
+    struct StubForgeWatch {
+        watched: std::sync::Mutex<HashSet<i32>>,
+    }
+
+    impl StubForgeWatch {
+        fn holding(ids: &[i32]) -> Arc<Self> {
+            Arc::new(Self {
+                watched: std::sync::Mutex::new(ids.iter().copied().collect()),
+            })
+        }
+
+        fn clear(&self, id: i32) {
+            self.watched.lock().unwrap().remove(&id);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::acp::forge_watch::ForgeWatchAccess for StubForgeWatch {
+        async fn watch_pull_request(
+            &self,
+            _caller_connection_id: &str,
+            _input: crate::acp::forge_watch::WatchPullRequestInput,
+        ) -> crate::acp::forge_watch::WatchPullRequestOutcome {
+            crate::acp::forge_watch::WatchPullRequestOutcome::refused("stub", "stub")
+        }
+
+        async fn watch_workflow_run(
+            &self,
+            _caller_connection_id: &str,
+            _input: crate::acp::forge_watch::WatchWorkflowRunInput,
+        ) -> crate::acp::forge_watch::WatchWorkflowRunOutcome {
+            crate::acp::forge_watch::WatchWorkflowRunOutcome::refused("stub", "stub")
+        }
+
+        async fn unwatch(
+            &self,
+            _caller_connection_id: &str,
+            _input: crate::acp::forge_watch::UnwatchForgeInput,
+        ) -> crate::acp::forge_watch::UnwatchForgeOutcome {
+            crate::acp::forge_watch::UnwatchForgeOutcome::refused("stub", "stub")
+        }
+
+        async fn is_holding_conversation(&self, conversation_id: i32) -> bool {
+            self.watched.lock().unwrap().contains(&conversation_id)
+        }
+
+        async fn holding_conversation_ids(&self) -> Vec<i32> {
+            let mut ids: Vec<i32> = self.watched.lock().unwrap().iter().copied().collect();
+            ids.sort_unstable();
+            ids
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_event_keeps_in_progress_on_end_turn_while_forge_watch_active() {
+        let db = test_helpers::fresh_in_memory_db().await;
+        let folder_id = test_helpers::seed_folder(&db, "/tmp/test-fw-turn").await;
+        let conv =
+            conversation_service::create(&db.conn, folder_id, AgentType::ClaudeCode, None, None)
+                .await
+                .unwrap();
+        let watch = StubForgeWatch::holding(&[conv.id]);
+        let mgr = ConnectionManager::new();
+        mgr.install_forge_watch(watch.clone());
+        mgr.connections
+            .lock()
+            .await
+            .insert("c-fw".to_string(), fake_connection_with_state("c-fw", Some(conv.id)));
+
+        // Clean `end_turn` while a forge watch is active must keep the row
+        // `InProgress` and leave `turn_ended_at` unstamped.
+        let env_end = EventEnvelope {
+            seq: 1,
+            connection_id: "c-fw".to_string(),
+            payload: AcpEvent::TurnComplete {
+                session_id: "ext-fw".into(),
+                stop_reason: "end_turn".into(),
+                agent_type: "claude_code".into(),
+                origin: TurnCompletionOrigin::Prompt,
+            },
+        };
+        handle_event(&db.conn, &mgr, &env_end, None, None)
+            .await
+            .unwrap();
+        let after_watch_turn = conversation_service::get_by_id(&db.conn, conv.id)
+            .await
+            .unwrap();
+        assert_eq!(after_watch_turn.status, "in_progress");
+        assert!(after_watch_turn.turn_ended_at.is_none());
+
+        // A turn failure (`refusal`) must still surface as `Cancelled` even
+        // when a watch is registered.
+        let env_fail = EventEnvelope {
+            seq: 2,
+            connection_id: "c-fw".to_string(),
+            payload: AcpEvent::TurnComplete {
+                session_id: "ext-fw".into(),
+                stop_reason: "refusal".into(),
+                agent_type: "claude_code".into(),
+                origin: TurnCompletionOrigin::Prompt,
+            },
+        };
+        handle_event(&db.conn, &mgr, &env_fail, None, None)
+            .await
+            .unwrap();
+        assert_eq!(read_row_status(&db, conv.id).await, ConversationStatus::Cancelled);
+
+        // Once back `InProgress` and the watch is cleared, `end_turn` settles
+        // to `PendingReview` normally.
+        conversation_service::update_status(&db.conn, conv.id, ConversationStatus::InProgress)
+            .await
+            .unwrap();
+        watch.clear(conv.id);
+        let env_final = EventEnvelope {
+            seq: 3,
+            connection_id: "c-fw".to_string(),
+            payload: AcpEvent::TurnComplete {
+                session_id: "ext-fw".into(),
+                stop_reason: "end_turn".into(),
+                agent_type: "claude_code".into(),
+                origin: TurnCompletionOrigin::Prompt,
+            },
+        };
+        handle_event(&db.conn, &mgr, &env_final, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_row_status(&db, conv.id).await,
+            ConversationStatus::PendingReview
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_terminal_event_preserves_in_progress_for_idle_watched_connection() {
+        let db = test_helpers::fresh_in_memory_db().await;
+        let folder_id = test_helpers::seed_folder(&db, "/tmp/test-fw-disc").await;
+        let conv =
+            conversation_service::create(&db.conn, folder_id, AgentType::ClaudeCode, None, None)
+                .await
+                .unwrap();
+        let watch = StubForgeWatch::holding(&[conv.id]);
+        let mgr = ConnectionManager::new();
+        mgr.install_forge_watch(watch);
+
+        // Idle disconnect (turn_in_flight == false, e.g. idle_sweep or tab
+        // close between turns): must keep `InProgress`.
+        let idle_conn = fake_connection_with_state("c-idle", Some(conv.id));
+        idle_conn.state.write().await.turn_in_flight = false;
+        let mut cache = HashMap::new();
+        cache.insert(
+            "c-idle".to_string(),
+            CachedConn {
+                conversation_id: conv.id,
+                state: Arc::clone(&idle_conn.state),
+                emitter: EventEmitter::Noop,
+            },
+        );
+        handle_terminal_event_with_manager(&db.conn, Some(&mgr), &mut cache, "c-idle")
+            .await
+            .unwrap();
+        assert_eq!(read_row_status(&db, conv.id).await, ConversationStatus::InProgress);
+
+        // Mid-turn disconnect (turn_in_flight == true): must still flip to
+        // `Cancelled` so genuine crashes are never hidden.
+        let busy_conn = fake_connection_with_state("c-busy", Some(conv.id));
+        busy_conn.state.write().await.turn_in_flight = true;
+        cache.insert(
+            "c-busy".to_string(),
+            CachedConn {
+                conversation_id: conv.id,
+                state: Arc::clone(&busy_conn.state),
+                emitter: EventEmitter::Noop,
+            },
+        );
+        handle_terminal_event_with_manager(&db.conn, Some(&mgr), &mut cache, "c-busy")
+            .await
+            .unwrap();
+        assert_eq!(read_row_status(&db, conv.id).await, ConversationStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn has_live_turn_for_conversation_detects_in_flight_turn_and_prompt_lock() {
+        let mgr = ConnectionManager::new();
+        assert!(!mgr.has_live_turn_for_conversation(77).await);
+
+        let conn = fake_connection_with_state("c-live-turn", Some(77));
+        let state = Arc::clone(&conn.state);
+        let prompt_lock = Arc::clone(&conn.prompt_lock);
+        mgr.connections
+            .lock()
+            .await
+            .insert("c-live-turn".to_string(), conn);
+
+        assert!(!mgr.has_live_turn_for_conversation(77).await);
+
+        state.write().await.turn_in_flight = true;
+        assert!(mgr.has_live_turn_for_conversation(77).await);
+        state.write().await.turn_in_flight = false;
+        assert!(!mgr.has_live_turn_for_conversation(77).await);
+
+        let _guard = prompt_lock.lock().await;
+        assert!(mgr.has_live_turn_for_conversation(77).await);
     }
 }

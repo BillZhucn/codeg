@@ -28,6 +28,7 @@ use crate::commands::inbox::get_inbox_summary_core;
 use crate::pet_sessions::is_sessions_relevant;
 use crate::web::event_bridge::{
     emit_event, EventEmitter, WebEvent, WebEventBroadcaster, CONVERSATION_CHANGED_EVENT,
+    FORGE_WATCH_CHANGED_EVENT, FORGE_WATCH_SETTINGS_CHANGED_EVENT,
 };
 
 /// Channel the inbox is published on.
@@ -129,8 +130,10 @@ pub fn inbox_subscriber_task(
                 },
                 web = web_rx.recv() => match web {
                     Ok(WebEvent { channel, payload }) => {
-                        if channel == CONVERSATION_CHANGED_EVENT
-                            && is_conversation_change_relevant(&payload)
+                        if (channel == CONVERSATION_CHANGED_EVENT
+                            && is_conversation_change_relevant(&payload))
+                            || channel == FORGE_WATCH_CHANGED_EVENT
+                            || channel == FORGE_WATCH_SETTINGS_CHANGED_EVENT
                         {
                             mark(&mut due);
                         }

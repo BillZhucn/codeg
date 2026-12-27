@@ -85,12 +85,18 @@ pub fn acquire_watch_lock(data_dir: &Path) -> Option<std::fs::File> {
 pub async fn run_poller(service: Arc<ForgeWatchService>, _lock_guard: std::fs::File) {
     let mut tick = tokio::time::interval(StdDuration::from_secs(TICK_INTERVAL_SECS));
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut reconciled_disabled = false;
 
     loop {
         tick.tick().await;
         if !service.config.is_enabled().await {
+            if !reconciled_disabled {
+                reconciled_disabled = true;
+                service.reconcile_after_disabled().await;
+            }
             continue;
         }
+        reconciled_disabled = false;
         if let Err(e) = poller_tick(&service).await {
             tracing::warn!("[forge_watch] store unavailable, retrying next tick: {e}");
         }
@@ -103,6 +109,7 @@ pub(super) async fn poller_tick(service: &ForgeWatchService) -> Result<(), DbErr
     let ext_changed = super::store::refresh_from_db(&service.db.conn, &service.store).await?;
     for cid in ext_changed {
         service.emit_changed(cid).await;
+        service.settle_conversation_if_idle(cid).await;
     }
 
     let now = Utc::now();
@@ -734,6 +741,8 @@ async fn finalize_and_wake(
     service.emit_changed(conv_id).await;
     if wake_msg.is_some() {
         try_flush_wake_now(service, watch_id).await?;
+    } else {
+        service.settle_conversation_if_idle(conv_id).await;
     }
     Ok(())
 }
@@ -785,25 +794,30 @@ pub(super) async fn record_not_modified(
 }
 
 async fn acknowledge_wake(service: &ForgeWatchService) -> Result<(), DbError> {
-    super::store::mutate_and_persist(
+    let conv_id = super::store::mutate_and_persist(
         &service.db.conn,
         &service.data_dir,
         &service.write_gate,
         &service.store,
         |guard| {
-            let Some((id, sent)) = guard.pending_ack.take() else {
-                return;
-            };
+            let (id, sent) = guard.pending_ack.take()?;
             // A cancellation from another process may have removed the queue.
             if let Some(w) = guard.watches.iter_mut().find(|w| w.watch_id == id) {
                 if w.pending_wake_messages.starts_with(&sent) {
                     w.pending_wake_messages.drain(..sent.len());
                     w.updated_at = Utc::now();
                 }
+                return Some(w.conversation_id);
             }
+            None
         },
     )
-    .await
+    .await?;
+    if let Some(cid) = conv_id {
+        service.emit_changed(cid).await;
+        service.settle_conversation_if_idle(cid).await;
+    }
+    Ok(())
 }
 
 async fn try_flush_wake_now(

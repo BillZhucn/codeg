@@ -459,6 +459,10 @@ impl WatchStore {
         Ok(changed_convs)
     }
 
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
     pub fn active_summaries_for(&self, conversation_id: i32) -> Vec<ForgeWatchSummary> {
         self.watches
             .iter()
@@ -472,6 +476,31 @@ impl WatchStore {
             .iter()
             .filter(|w| w.conversation_id == conversation_id && w.state == ForgeWatchState::Watching)
             .count()
+    }
+
+    /// True while any watch for `conversation_id` is actively polling or still
+    /// holds undelivered wake-up messages awaiting hand-off to the session.
+    pub fn is_holding_conversation(&self, conversation_id: i32) -> bool {
+        self.watches.iter().any(|w| {
+            w.conversation_id == conversation_id
+                && (w.state == ForgeWatchState::Watching || !w.pending_wake_messages.is_empty())
+        })
+    }
+
+    /// Sorted, deduplicated conversation IDs currently held in progress by at
+    /// least one active watch or undelivered wake-up message.
+    pub fn holding_conversation_ids(&self) -> Vec<i32> {
+        let mut ids: Vec<i32> = self
+            .watches
+            .iter()
+            .filter(|w| {
+                w.state == ForgeWatchState::Watching || !w.pending_wake_messages.is_empty()
+            })
+            .map(|w| w.conversation_id)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     }
 
     pub fn prune_ended(&mut self, now: DateTime<Utc>) {
@@ -783,5 +812,165 @@ mod tests {
         assert_eq!(snap.feedback_page_state("reviews"), shrunk);
         assert!(!snap.feedback_page_etags.contains_key("reviews:p2"));
         assert!(!snap.feedback_full_pages.contains("reviews:p1"));
+    }
+
+    #[tokio::test]
+    async fn cancel_watch_and_disable_settle_idle_in_progress_conversation() {
+        use crate::acp::forge_watch::ForgeWatchConfig;
+        use crate::db::entities::conversation::ConversationStatus;
+        use crate::db::service::conversation_service;
+        use crate::db::test_helpers::seed_folder;
+        use crate::models::AgentType;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_in_memory_db().await;
+        let folder_id = seed_folder(&db, "/tmp/fw-settle").await;
+        let conv = conversation_service::create(&db.conn, folder_id, AgentType::Codex, None, None)
+            .await
+            .unwrap();
+        let conv_done =
+            conversation_service::create(&db.conn, folder_id, AgentType::Codex, None, None)
+                .await
+                .unwrap();
+        conversation_service::update_status(&db.conn, conv_done.id, ConversationStatus::Completed)
+            .await
+            .unwrap();
+
+        let now = Utc::now();
+        let w1 = sample_watch("fw_a", conv.id, now);
+        let mut w2 = sample_watch("fw_b", conv.id, now);
+        w2.number_or_run_id = 81;
+        let w_done = sample_watch("fw_done", conv_done.id, now);
+        let json = serde_json::to_string(&[w1, w2, w_done]).unwrap();
+        app_metadata_service::upsert_value(&db.conn, KEY_FORGE_WATCHES, &json)
+            .await
+            .unwrap();
+
+        let config = ForgeWatchRuntimeConfig::new();
+        config.set(ForgeWatchConfig { enabled: true }).await;
+        let service = ForgeWatchService::new(
+            Arc::new(db),
+            Arc::new(ConnectionManager::new()),
+            EventEmitter::Noop,
+            dir.path().to_path_buf(),
+            config.clone(),
+        );
+
+        // Lazy hydration from DB reports both conversations held while enabled.
+        assert!(service.is_holding_conversation_active(conv.id).await);
+        assert_eq!(
+            service.holding_conversation_ids_active().await,
+            vec![conv.id, conv_done.id]
+        );
+
+        // Cancelling one of two watches leaves the conversation InProgress.
+        assert!(service.cancel_by_watch_id("fw_a").await.unwrap());
+        assert_eq!(
+            conversation_service::get_by_id(&service.db.conn, conv.id)
+                .await
+                .unwrap()
+                .status,
+            "in_progress"
+        );
+
+        // Cancelling the last watch while idle settles InProgress -> PendingReview.
+        assert!(service.cancel_by_watch_id("fw_b").await.unwrap());
+        assert_eq!(
+            conversation_service::get_by_id(&service.db.conn, conv.id)
+                .await
+                .unwrap()
+                .status,
+            "pending_review"
+        );
+
+        // Cancelling a watch on a conversation manually marked Completed must
+        // preserve Completed (CAS).
+        assert!(service.cancel_by_watch_id("fw_done").await.unwrap());
+        assert_eq!(
+            conversation_service::get_by_id(&service.db.conn, conv_done.id)
+                .await
+                .unwrap()
+                .status,
+            "completed"
+        );
+
+        // Re-arm a watch on an InProgress conversation, then disable forge
+        // watch in settings: reconcile_after_disabled settles idle rows.
+        conversation_service::update_status(&service.db.conn, conv.id, ConversationStatus::InProgress)
+            .await
+            .unwrap();
+        mutate_and_persist(
+            &service.db.conn,
+            &service.data_dir,
+            &service.write_gate,
+            &service.store,
+            |guard| {
+                guard.watches.push(sample_watch("fw_c", conv.id, Utc::now()));
+            },
+        )
+        .await
+        .unwrap();
+        assert!(service.is_holding_conversation_active(conv.id).await);
+
+        config.set(ForgeWatchConfig { enabled: false }).await;
+        assert!(!service.is_holding_conversation_active(conv.id).await);
+        service.reconcile_after_disabled().await;
+        assert_eq!(
+            conversation_service::get_by_id(&service.db.conn, conv.id)
+                .await
+                .unwrap()
+                .status,
+            "pending_review"
+        );
+    }
+
+    #[tokio::test]
+    async fn acknowledge_wake_settles_ended_watch_when_idle() {
+        use crate::acp::forge_watch::ForgeWatchConfig;
+        use crate::db::service::conversation_service;
+        use crate::db::test_helpers::seed_folder;
+        use crate::models::AgentType;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_in_memory_db().await;
+        let folder_id = seed_folder(&db, "/tmp/fw-ack").await;
+        let conv = conversation_service::create(&db.conn, folder_id, AgentType::Codex, None, None)
+            .await
+            .unwrap();
+
+        let mut watch = sample_watch("fw_ack", conv.id, Utc::now());
+        watch.state = ForgeWatchState::Ended;
+        watch.enqueue_wake("merged".into());
+        let json = serde_json::to_string(&[watch]).unwrap();
+        app_metadata_service::upsert_value(&db.conn, KEY_FORGE_WATCHES, &json)
+            .await
+            .unwrap();
+
+        let config = ForgeWatchRuntimeConfig::new();
+        config.set(ForgeWatchConfig { enabled: true }).await;
+        let service = ForgeWatchService::new(
+            Arc::new(db),
+            Arc::new(ConnectionManager::new()),
+            EventEmitter::Noop,
+            dir.path().to_path_buf(),
+            config,
+        );
+        refresh_from_db(&service.db.conn, &service.store).await.unwrap();
+
+        // Still held while pending_wake_messages is non-empty.
+        assert!(service.is_holding_conversation_active(conv.id).await);
+
+        // Once pending_ack flushes and drains the queue while idle, the row
+        // settles to pending_review so a fast turn cannot leave it spinning.
+        service.store.lock().await.pending_ack = Some(("fw_ack".into(), vec!["merged".into()]));
+        poll::poller_tick(&service).await.unwrap();
+        assert!(!service.is_holding_conversation_active(conv.id).await);
+        assert_eq!(
+            conversation_service::get_by_id(&service.db.conn, conv.id)
+                .await
+                .unwrap()
+                .status,
+            "pending_review"
+        );
     }
 }

@@ -22,6 +22,11 @@ import {
   useAcpEvent,
   useConnectionStore,
 } from "@/contexts/acp-connections-context"
+import { resetForgeWatchStore } from "@/stores/forge-watch-store"
+import {
+  FORGE_WATCH_CHANGED_EVENT,
+  FORGE_WATCH_SETTINGS_CHANGED_EVENT,
+} from "@/lib/types"
 import {
   CONNECTION_IDLE_TIMEOUT_MS,
   CONNECTION_KEEPALIVE_INTERVAL_MS,
@@ -87,6 +92,8 @@ const h = vi.hoisted(() => {
     acpTouchConnection: vi.fn(),
     acpCancel: vi.fn(),
     acpCursorTrustWorkspace: vi.fn(),
+    getForgeWatchSettings: vi.fn(async () => ({ enabled: true })),
+    listSessionForgeWatches: vi.fn(async () => []),
     listActivePetSessions: vi.fn(async () => ({
       runningCount: 0,
       waitingCount: 0,
@@ -223,6 +230,8 @@ vi.mock("@/lib/api", () => ({
   acpCursorTrustWorkspace: h.acpCursorTrustWorkspace,
   acpRespondPermission: vi.fn(),
   acpTouchConnection: h.acpTouchConnection,
+  getForgeWatchSettings: h.getForgeWatchSettings,
+  listSessionForgeWatches: h.listSessionForgeWatches,
   openSettingsWindow: h.openSettingsWindow,
   // Imported by the conversation runtime store (a real dependency of the
   // provider via the background-activity bridge). The settled path no longer
@@ -258,6 +267,11 @@ async function mountProvider() {
 const TAB = "conv-1-claude_code-42"
 
 beforeEach(() => {
+  resetForgeWatchStore()
+  h.getForgeWatchSettings.mockReset()
+  h.getForgeWatchSettings.mockResolvedValue({ enabled: true })
+  h.listSessionForgeWatches.mockReset()
+  h.listSessionForgeWatches.mockResolvedValue([])
   h.attach.mockClear()
   h.store = null
   h.eventStreamValue = h.stream
@@ -9512,6 +9526,327 @@ describe("routing survives every surface watching one connection", () => {
     expect(h.requestWindowAttention).toHaveBeenCalledWith("turn_complete")
     expect(h.store!.getConnection(TAB)!.status).toBe("connected")
     expect(h.store!.getConnection(CHILD_VIEW)!.status).toBe("connected")
+  })
+})
+
+describe("forge watch turn_complete notification suppression", () => {
+  it("suppresses turn_complete desktop notifications while a forge watch is active for the session", async () => {
+    const CONN = "conn-fw-notify"
+    h.eventStreamValue = null
+    h.acpFindConnectionForConversation.mockResolvedValue({
+      connection_id: CONN,
+      event_seq: 0,
+    })
+    h.acpGetSessionSnapshot.mockResolvedValue({
+      connection_id: CONN,
+    } as unknown as LiveSessionSnapshot)
+    h.denormalizeSnapshot.mockReturnValue({
+      connectionId: CONN,
+      status: "connected",
+      sessionId: null,
+      modes: null,
+      configOptions: null,
+      availableCommands: null,
+      usage: null,
+      liveMessage: null,
+      pendingPermission: null,
+      pendingAskQuestion: null,
+      pendingUserMessage: null,
+      promptCapabilities: null,
+      selectorsReady: false,
+      supportsFork: false,
+      configStale: false,
+      configStaleKind: null,
+      lastError: null,
+      eventSeq: 0,
+      activeDelegations: [],
+      delegatedChildren: [],
+    })
+    await mountProvider()
+    await act(async () => {
+      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
+    })
+    const emitEvent = (channel: string, payload: unknown) => {
+      for (const cb of h.eventListeners.get(channel) ?? []) {
+        cb(payload)
+      }
+    }
+
+    // Active watch registered on conversation 42 before end_turn.
+    act(() => {
+      emitEvent(FORGE_WATCH_CHANGED_EVENT, {
+        conversation_id: 42,
+        watches: [
+          {
+            watch_id: "fw_1",
+            conversation_id: 42,
+            kind: "pull_request",
+            provider: "github",
+            server_host: "github.com",
+            owner_repo: "BillZhucn/codeg",
+            number_or_run_id: 80,
+            state: "watching",
+            include_bot_comments: true,
+            created_at: "2026-12-26T00:00:00Z",
+            updated_at: "2026-12-26T00:00:00Z",
+          },
+        ],
+      })
+    })
+    h.notifyDesktop.mockClear()
+    h.requestWindowAttention.mockClear()
+
+    act(() => {
+      emitEvent("acp://event", {
+        seq: 1,
+        connection_id: CONN,
+        type: "turn_complete",
+        stop_reason: "end_turn",
+      } as EventEnvelope)
+    })
+
+    // Turn still unlocks the connection, without prematurely announcing done.
+    expect(h.store!.getConnection(TAB)!.status).toBe("connected")
+    expect(h.notifyDesktop).not.toHaveBeenCalled()
+    expect(h.requestWindowAttention).not.toHaveBeenCalled()
+
+    // Once watches clear, end_turn notifies normally again.
+    act(() => {
+      emitEvent(FORGE_WATCH_CHANGED_EVENT, { conversation_id: 42, watches: [] })
+    })
+    act(() => {
+      emitEvent("acp://event", {
+        seq: 2,
+        connection_id: CONN,
+        type: "turn_complete",
+        stop_reason: "end_turn",
+      } as EventEnvelope)
+    })
+    expect(h.notifyDesktop).toHaveBeenCalledTimes(1)
+    expect(h.requestWindowAttention).toHaveBeenCalledWith("turn_complete")
+
+    // Disabling forge watch settings lifts suppression immediately, and
+    // repopulating persisted watches while disabled (e.g. reopening a tab)
+    // must keep notifications unsuppressed until re-enabled.
+    h.notifyDesktop.mockClear()
+    h.requestWindowAttention.mockClear()
+    act(() => {
+      emitEvent(FORGE_WATCH_SETTINGS_CHANGED_EVENT, { enabled: false })
+      emitEvent(FORGE_WATCH_CHANGED_EVENT, {
+        conversation_id: 42,
+        watches: [
+          {
+            watch_id: "fw_2",
+            conversation_id: 42,
+            kind: "workflow_run",
+            provider: "github",
+            server_host: "github.com",
+            owner_repo: "BillZhucn/codeg",
+            number_or_run_id: 99,
+            state: "watching",
+            include_bot_comments: false,
+            created_at: "2026-12-26T00:00:00Z",
+            updated_at: "2026-12-26T00:00:00Z",
+          },
+        ],
+      })
+    })
+    act(() => {
+      emitEvent("acp://event", {
+        seq: 3,
+        connection_id: CONN,
+        type: "turn_complete",
+        stop_reason: "end_turn",
+      } as EventEnvelope)
+    })
+    expect(h.notifyDesktop).toHaveBeenCalledTimes(1)
+    expect(h.requestWindowAttention).toHaveBeenCalledWith("turn_complete")
+
+    // Re-enabling forge watch restores suppression for tracked active watches.
+    h.notifyDesktop.mockClear()
+    h.requestWindowAttention.mockClear()
+    act(() => {
+      emitEvent(FORGE_WATCH_SETTINGS_CHANGED_EVENT, { enabled: true })
+    })
+    act(() => {
+      emitEvent("acp://event", {
+        seq: 4,
+        connection_id: CONN,
+        type: "turn_complete",
+        stop_reason: "end_turn",
+      } as EventEnvelope)
+    })
+    expect(h.notifyDesktop).not.toHaveBeenCalled()
+    expect(h.requestWindowAttention).not.toHaveBeenCalled()
+  })
+
+  it("initializes forge-watch enabled state from settings so disabled sessions still notify", async () => {
+    const CONN = "conn-fw-init-disabled"
+    h.eventStreamValue = null
+    h.getForgeWatchSettings.mockResolvedValue({ enabled: false })
+    h.acpFindConnectionForConversation.mockResolvedValue({
+      connection_id: CONN,
+      event_seq: 0,
+    })
+    h.acpGetSessionSnapshot.mockResolvedValue({
+      connection_id: CONN,
+    } as unknown as LiveSessionSnapshot)
+    h.denormalizeSnapshot.mockReturnValue({
+      connectionId: CONN,
+      status: "connected",
+      sessionId: null,
+      modes: null,
+      configOptions: null,
+      availableCommands: null,
+      usage: null,
+      liveMessage: null,
+      pendingPermission: null,
+      pendingAskQuestion: null,
+      pendingUserMessage: null,
+      promptCapabilities: null,
+      selectorsReady: false,
+      supportsFork: false,
+      configStale: false,
+      configStaleKind: null,
+      lastError: null,
+      eventSeq: 0,
+      activeDelegations: [],
+      delegatedChildren: [],
+    })
+    await mountProvider()
+    await act(async () => {
+      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
+    })
+    const emitEvent = (channel: string, payload: unknown) => {
+      for (const cb of h.eventListeners.get(channel) ?? []) {
+        cb(payload)
+      }
+    }
+
+    // Even if persisted watches are loaded into the store (e.g. badge mount),
+    // notifications must not be suppressed while the setting is disabled.
+    act(() => {
+      emitEvent(FORGE_WATCH_CHANGED_EVENT, {
+        conversation_id: 42,
+        watches: [
+          {
+            watch_id: "fw_persisted",
+            conversation_id: 42,
+            kind: "pull_request",
+            provider: "github",
+            server_host: "github.com",
+            owner_repo: "BillZhucn/codeg",
+            number_or_run_id: 88,
+            state: "watching",
+            include_bot_comments: true,
+            created_at: "2026-12-26T00:00:00Z",
+            updated_at: "2026-12-26T00:00:00Z",
+          },
+        ],
+      })
+    })
+    h.notifyDesktop.mockClear()
+    h.requestWindowAttention.mockClear()
+
+    act(() => {
+      emitEvent("acp://event", {
+        seq: 1,
+        connection_id: CONN,
+        type: "turn_complete",
+        stop_reason: "end_turn",
+      } as EventEnvelope)
+    })
+    expect(h.notifyDesktop).toHaveBeenCalledTimes(1)
+    expect(h.requestWindowAttention).toHaveBeenCalledWith("turn_complete")
+  })
+
+  it("refreshes tracked forge watches on transport reconnect so watches ended offline stop suppressing notifications", async () => {
+    const CONN = "conn-fw-reconnect"
+    h.eventStreamValue = null
+    h.acpFindConnectionForConversation.mockResolvedValue({
+      connection_id: CONN,
+      event_seq: 0,
+    })
+    h.acpGetSessionSnapshot.mockResolvedValue({
+      connection_id: CONN,
+    } as unknown as LiveSessionSnapshot)
+    h.denormalizeSnapshot.mockReturnValue({
+      connectionId: CONN,
+      status: "connected",
+      sessionId: null,
+      modes: null,
+      configOptions: null,
+      availableCommands: null,
+      usage: null,
+      liveMessage: null,
+      pendingPermission: null,
+      pendingAskQuestion: null,
+      pendingUserMessage: null,
+      promptCapabilities: null,
+      selectorsReady: false,
+      supportsFork: false,
+      configStale: false,
+      configStaleKind: null,
+      lastError: null,
+      eventSeq: 0,
+      activeDelegations: [],
+      delegatedChildren: [],
+    })
+    await mountProvider()
+    await act(async () => {
+      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
+    })
+    const emitEvent = (channel: string, payload: unknown) => {
+      for (const cb of h.eventListeners.get(channel) ?? []) {
+        cb(payload)
+      }
+    }
+
+    act(() => {
+      emitEvent(FORGE_WATCH_CHANGED_EVENT, {
+        conversation_id: 42,
+        watches: [
+          {
+            watch_id: "fw_offline",
+            conversation_id: 42,
+            kind: "pull_request",
+            provider: "github",
+            server_host: "github.com",
+            owner_repo: "BillZhucn/codeg",
+            number_or_run_id: 80,
+            state: "watching",
+            include_bot_comments: true,
+            created_at: "2026-12-26T00:00:00Z",
+            updated_at: "2026-12-26T00:00:00Z",
+          },
+        ],
+      })
+    })
+
+    // Simulate watch ending while WebSocket was disconnected: on reconnect,
+    // listSessionForgeWatches returns empty and reconciles the store.
+    h.listSessionForgeWatches.mockResolvedValue([])
+    await act(async () => {
+      for (const cb of h.reconnectListeners) cb()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    await waitFor(() =>
+      expect(h.listSessionForgeWatches).toHaveBeenCalledWith(42)
+    )
+
+    h.notifyDesktop.mockClear()
+    h.requestWindowAttention.mockClear()
+    act(() => {
+      emitEvent("acp://event", {
+        seq: 1,
+        connection_id: CONN,
+        type: "turn_complete",
+        stop_reason: "end_turn",
+      } as EventEnvelope)
+    })
+    expect(h.notifyDesktop).toHaveBeenCalledTimes(1)
+    expect(h.requestWindowAttention).toHaveBeenCalledWith("turn_complete")
   })
 })
 

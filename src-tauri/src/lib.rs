@@ -1360,6 +1360,7 @@ mod tauri_app {
                             effective_data_dir.clone(),
                             forge_watch_config.clone(),
                         ));
+                    cm_state.install_forge_watch(forge_watch_service.clone());
                     app.manage(forge_watch_service.clone());
                     app.manage(chat_authoring_config.clone());
                     app.manage(browser_tools_config.clone());

@@ -448,6 +448,7 @@ async fn async_main(
         data_dir.clone(),
         forge_watch_config.clone(),
     ));
+    connection_manager.install_forge_watch(forge_watch_service.clone());
     let state = Arc::new(AppState {
         voice: codeg_lib::voice::VoiceService::new(db.conn.clone(), emitter.clone()),
         db,

@@ -7,7 +7,7 @@
 //! row of its own: while it waits, its parent is lifted into "needs you" with
 //! the sub-session's request; while it runs, it counts on its parent.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use sea_orm::DatabaseConnection;
 
@@ -38,12 +38,16 @@ pub async fn get_inbox_summary_core(
     db: &DatabaseConnection,
 ) -> Result<InboxSummary, AppCommandError> {
     let glances = manager.session_glances().await;
+    let watched_ids = manager.active_watched_conversation_ids().await;
     let mut rows: HashMap<i32, DbConversationSummary> = HashMap::new();
-    let live_ids: Vec<i32> = glances
+    let mut live_ids: Vec<i32> = glances
         .iter()
         .filter(|g| !g.personal_agent)
         .filter_map(|g| g.conversation_id)
         .collect();
+    live_ids.extend(watched_ids.iter().copied());
+    live_ids.sort_unstable();
+    live_ids.dedup();
     for row in conversation_service::list_by_ids(db, &live_ids).await? {
         rows.insert(row.id, row);
     }
@@ -70,7 +74,13 @@ pub async fn get_inbox_summary_core(
     let since = chrono::Utc::now().timestamp_millis() - FINISHED_WINDOW_MS;
     let finished = conversation_service::list_unread_finished(db, since, FINISHED_LIMIT).await?;
     let finished_total = conversation_service::count_unread_finished(db, since).await?;
-    Ok(build_inbox(&glances, &rows, finished, finished_total))
+    Ok(build_inbox_with_watched(
+        &glances,
+        &watched_ids,
+        &rows,
+        finished,
+        finished_total,
+    ))
 }
 
 #[cfg(feature = "tauri-runtime")]
@@ -200,8 +210,22 @@ pub fn build_inbox(
     finished: Vec<DbConversationSummary>,
     finished_total: UnreadFinishedCounts,
 ) -> InboxSummary {
+    build_inbox_with_watched(glances, &[], rows, finished, finished_total)
+}
+
+/// Like [`build_inbox`], plus conversations kept `in_progress` by an active
+/// forge watch (`watch_pull_request` / `watch_workflow_run`) while sleeping
+/// between turns or after idle disconnect.
+pub fn build_inbox_with_watched(
+    glances: &[SessionGlance],
+    watched_ids: &[i32],
+    rows: &HashMap<i32, DbConversationSummary>,
+    finished: Vec<DbConversationSummary>,
+    finished_total: UnreadFinishedCounts,
+) -> InboxSummary {
     let mut drafts: HashMap<i32, Draft> = HashMap::new();
     let mut idle_errors: HashMap<i32, String> = HashMap::new();
+    let mut counted_delegate_children: HashSet<i32> = HashSet::new();
 
     for glance in glances {
         if glance.personal_agent {
@@ -224,6 +248,7 @@ pub fn build_inbox(
             };
             let draft = draft_for(&mut drafts, parent, bucket);
             draft.item.child_count += 1;
+            counted_delegate_children.insert(row.id);
             add_wait(draft, glance, Some(row.id));
             continue;
         }
@@ -242,6 +267,33 @@ pub fn build_inbox(
             // this is the previous turn's, and says nothing about it.)
             idle_errors.insert(row.id, err.clone());
         }
+    }
+
+    for &watched_id in watched_ids {
+        let Some(row) = rows.get(&watched_id) else {
+            continue;
+        };
+        if row.status != "in_progress" {
+            continue;
+        }
+        if row.kind == ConversationKind::Delegate {
+            if !counted_delegate_children.insert(row.id) {
+                continue;
+            }
+            let Some(parent) = top_level_of(row, rows) else {
+                continue;
+            };
+            if !listed(&parent.kind) {
+                continue;
+            }
+            let draft = draft_for(&mut drafts, parent, InboxBucket::Running);
+            draft.item.child_count += 1;
+            continue;
+        }
+        if !listed(&row.kind) {
+            continue;
+        }
+        let _ = draft_for(&mut drafts, row, InboxBucket::Running);
     }
 
     // What the list leaves out is counted on top of the rows built here.
@@ -607,5 +659,33 @@ mod tests {
             vec![],
         );
         assert!(summary.items.is_empty());
+    }
+
+    #[test]
+    fn build_inbox_with_watched_lists_sleeping_watched_conversation_as_running() {
+        let mut completed = row(2, ConversationKind::Regular, None);
+        completed.status = "completed".into();
+        let live = rows(vec![
+            row(1, ConversationKind::Regular, None),
+            completed,
+            row(3, ConversationKind::Regular, None),
+        ]);
+        // #1 is sleeping offline on a forge watch (`in_progress`, no live
+        // glance); #2 was manually marked completed; #3 is blocked on a
+        // permission request (which outranks running).
+        let summary = build_inbox_with_watched(
+            &[waiting(3, 10, 0)],
+            &[1, 2, 3],
+            &live,
+            vec![],
+            UnreadFinishedCounts::default(),
+        );
+        assert_eq!(
+            ids(&summary),
+            vec![(3, InboxBucket::NeedsYou), (1, InboxBucket::Running)]
+        );
+        assert_eq!(summary.items[1].running_since, None);
+        assert_eq!(summary.counts.needs_you, 1);
+        assert_eq!(summary.counts.running, 1);
     }
 }

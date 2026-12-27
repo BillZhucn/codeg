@@ -90,12 +90,20 @@ pub async fn set_forge_watch_settings(
     #[cfg(feature = "tauri-runtime")] app: tauri::AppHandle,
     #[cfg(feature = "tauri-runtime")] db: tauri::State<'_, crate::db::AppDatabase>,
     #[cfg(feature = "tauri-runtime")] config: tauri::State<'_, ForgeWatchRuntimeConfig>,
+    #[cfg(feature = "tauri-runtime")] service: tauri::State<
+        '_,
+        std::sync::Arc<crate::forge_watch::ForgeWatchService>,
+    >,
     settings: ForgeWatchSettings,
 ) -> Result<ForgeWatchSettings, AppCommandError> {
     #[cfg(feature = "tauri-runtime")]
     {
         let emitter = EventEmitter::from_app(&app);
-        set_forge_watch_settings_core(&db.conn, &config, &emitter, settings).await
+        let saved = set_forge_watch_settings_core(&db.conn, &config, &emitter, settings).await?;
+        if !saved.enabled {
+            service.reconcile_after_disabled().await;
+        }
+        Ok(saved)
     }
     #[cfg(not(feature = "tauri-runtime"))]
     {

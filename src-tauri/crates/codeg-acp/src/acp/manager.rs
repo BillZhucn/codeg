@@ -584,6 +584,11 @@ pub struct ConnectionManager {
     /// can sync Telegram topic names without threading the chat channels
     /// through every `send_prompt_linked` caller. Optional in tests.
     chat_channel: Arc<std::sync::OnceLock<Arc<dyn crate::acp::chat_bridge::ChatChannelBridge>>>,
+    /// Forge-watch service installed during bootstrap so lifecycle transitions,
+    /// CLI runs, and the mobile inbox can tell whether a conversation is
+    /// sleeping on an active PR / workflow-run watch without depending on the
+    /// root crate. Optional in tests.
+    forge_watch: Arc<std::sync::OnceLock<Arc<dyn crate::acp::forge_watch::ForgeWatchAccess>>>,
     /// Per-agent-type serialization for `probe_agent_options`. Without
     /// this, rapid agent-tab clicks in the settings UI would fan out one
     /// real CLI process per click — each one running up to 60s. The
@@ -911,6 +916,7 @@ impl ConnectionManager {
             antigravity_permissions: crate::acp::antigravity_permissions::AntigravityPermissionRuntime::new(),
             delegation_injection: Arc::new(std::sync::OnceLock::new()),
             chat_channel: Arc::new(std::sync::OnceLock::new()),
+            forge_watch: Arc::new(std::sync::OnceLock::new()),
             probe_locks: Arc::new(Mutex::new(HashMap::new())),
             pending_questions: Arc::new(Mutex::new(HashMap::new())),
             question_registration: Arc::new(Mutex::new(())),
@@ -933,6 +939,7 @@ impl ConnectionManager {
             antigravity_permissions: self.antigravity_permissions.clone(),
             delegation_injection: self.delegation_injection.clone(),
             chat_channel: self.chat_channel.clone(),
+            forge_watch: self.forge_watch.clone(),
             probe_locks: self.probe_locks.clone(),
             pending_questions: self.pending_questions.clone(),
             question_registration: self.question_registration.clone(),
@@ -965,6 +972,76 @@ impl ConnectionManager {
         &self,
     ) -> Option<Arc<dyn crate::acp::chat_bridge::ChatChannelBridge>> {
         self.chat_channel.get().cloned()
+    }
+
+    /// Install the forge-watch service once during bootstrap so lifecycle
+    /// transitions, CLI runs, and the mobile inbox know which conversations
+    /// are actively waiting on a PR / workflow-run watch. Calling twice is a
+    /// no-op; tests leave this unset.
+    pub fn install_forge_watch(
+        &self,
+        access: Arc<dyn crate::acp::forge_watch::ForgeWatchAccess>,
+    ) {
+        let _ = self.forge_watch.set(access);
+    }
+
+    /// Whether `conversation_id` is currently held in progress by an active
+    /// forge watch (or an undelivered wake-up) while forge watching is enabled.
+    #[codeg_macros::boxed_async]
+    pub async fn is_conversation_watched(&self, conversation_id: i32) -> bool {
+        let Some(access) = self.forge_watch.get().cloned() else {
+            return false;
+        };
+        access.is_holding_conversation(conversation_id).await
+    }
+
+    /// Conversation IDs currently held in progress by an active forge watch
+    /// (or an undelivered wake-up) while forge watching is enabled.
+    #[codeg_macros::boxed_async]
+    pub async fn active_watched_conversation_ids(&self) -> Vec<i32> {
+        let Some(access) = self.forge_watch.get().cloned() else {
+            return Vec::new();
+        };
+        access.holding_conversation_ids().await
+    }
+
+    /// Whether any live connection bound to `conversation_id` currently owns an
+    /// active turn, prompt send, blocking user request, or agent background
+    /// work. Used when the last forge watch ends so idle conversations settle
+    /// to `PendingReview` without racing a running turn.
+    #[codeg_macros::boxed_async]
+    pub async fn has_live_turn_for_conversation(&self, conversation_id: i32) -> bool {
+        let candidates: Vec<_> = {
+            let connections = self.connections.lock().await;
+            connections
+                .values()
+                .map(|c| (Arc::clone(&c.state), Arc::clone(&c.prompt_lock)))
+                .collect()
+        };
+        let now = chrono::Utc::now();
+        for (state_arc, prompt_lock) in candidates {
+            let (bound, busy) = {
+                let s = state_arc.read().await;
+                if s.conversation_id != Some(conversation_id) {
+                    (false, false)
+                } else {
+                    let active = s.turn_in_flight
+                        || s.status == ConnectionStatus::Prompting
+                        || s.pending_permission.is_some()
+                        || s.pending_question.is_some()
+                        || s.pending_plan_approval.is_some()
+                        || s.has_active_background_work(now);
+                    (true, active)
+                }
+            };
+            if busy {
+                return true;
+            }
+            if bound && prompt_lock.try_lock().is_err() {
+                return true;
+            }
+        }
+        false
     }
 
     fn delegation_snapshot(&self) -> Option<crate::acp::connection::DelegationInjection> {
@@ -1029,6 +1106,7 @@ impl ConnectionManager {
             antigravity_permissions: crate::acp::antigravity_permissions::AntigravityPermissionRuntime::new(),
             delegation_injection: Arc::new(std::sync::OnceLock::new()),
             chat_channel: Arc::new(std::sync::OnceLock::new()),
+            forge_watch: Arc::new(std::sync::OnceLock::new()),
             probe_locks: Arc::new(Mutex::new(HashMap::new())),
             pending_questions: Arc::new(Mutex::new(HashMap::new())),
             question_registration: Arc::new(Mutex::new(())),

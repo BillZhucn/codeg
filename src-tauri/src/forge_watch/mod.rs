@@ -24,12 +24,14 @@ use crate::acp::forge_watch::{
     MAX_FORGE_WATCH_NOTE_CHARS,
 };
 use crate::acp::manager::ConnectionManager;
+use crate::db::entities::conversation::ConversationStatus;
 use crate::db::error::DbError;
 use crate::db::service::conversation_service;
 use crate::db::AppDatabase;
 use crate::forge::{normalize_repo, DeliveryTarget, ForgeError, ForgeItemKind, ForgeProvider};
 use crate::web::event_bridge::{
-    emit_event, EventEmitter, ForgeWatchChangedPayload, FORGE_WATCH_CHANGED_EVENT,
+    emit_event, ConversationChange, EventEmitter, ForgeWatchChangedPayload,
+    CONVERSATION_CHANGED_EVENT, FORGE_WATCH_CHANGED_EVENT,
 };
 
 use store::{
@@ -113,6 +115,105 @@ impl ForgeWatchService {
         Ok(guard.active_summaries_for(conversation_id))
     }
 
+    async fn ensure_loaded(&self) {
+        if self.store.lock().await.is_loaded() {
+            return;
+        }
+        if let Err(e) = store::refresh_from_db(&self.db.conn, &self.store).await {
+            tracing::warn!("[forge_watch] failed to hydrate watch store from DB: {e}");
+        }
+    }
+
+    /// True while forge watching is enabled and `conversation_id` still has an
+    /// active watch or an undelivered wake-up message.
+    pub async fn is_holding_conversation_active(&self, conversation_id: i32) -> bool {
+        if !self.config.is_enabled().await {
+            return false;
+        }
+        self.ensure_loaded().await;
+        self.store
+            .lock()
+            .await
+            .is_holding_conversation(conversation_id)
+    }
+
+    /// Conversation IDs currently held in progress by active watches or
+    /// undelivered wake-up messages while forge watching is enabled.
+    pub async fn holding_conversation_ids_active(&self) -> Vec<i32> {
+        if !self.config.is_enabled().await {
+            return Vec::new();
+        }
+        self.ensure_loaded().await;
+        self.store.lock().await.holding_conversation_ids()
+    }
+
+    /// If `conversation_id` is no longer held by any active watch / pending
+    /// wake and has no live turn in flight, settle an `InProgress` row back to
+    /// `PendingReview` and notify clients so it does not stay spinning forever.
+    pub async fn settle_conversation_if_idle(&self, conversation_id: i32) {
+        if self.is_holding_conversation_active(conversation_id).await {
+            return;
+        }
+        if self
+            .manager
+            .has_live_turn_for_conversation(conversation_id)
+            .await
+        {
+            return;
+        }
+        match conversation_service::update_status_if(
+            &self.db.conn,
+            conversation_id,
+            ConversationStatus::InProgress,
+            ConversationStatus::PendingReview,
+        )
+        .await
+        {
+            Ok(true) => {
+                emit_event(
+                    &self.emitter,
+                    CONVERSATION_CHANGED_EVENT,
+                    ConversationChange::Status {
+                        id: conversation_id,
+                        status: "pending_review".to_string(),
+                    },
+                );
+                crate::commands::conversations::emit_conversation_upsert(
+                    &self.emitter,
+                    &self.db.conn,
+                    conversation_id,
+                )
+                .await;
+                crate::commands::conversations::emit_ancestor_sidebar_upserts(
+                    &self.emitter,
+                    &self.db.conn,
+                    conversation_id,
+                )
+                .await;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(
+                    "[forge_watch] failed to settle idle conversation #{conversation_id}: {e}"
+                );
+            }
+        }
+    }
+
+    /// Called when forge watching is disabled in settings: any idle session
+    /// previously kept `InProgress` solely for active watches settles to
+    /// `PendingReview`.
+    pub async fn reconcile_after_disabled(&self) {
+        if self.config.is_enabled().await {
+            return;
+        }
+        self.ensure_loaded().await;
+        let ids = self.store.lock().await.holding_conversation_ids();
+        for cid in ids {
+            self.settle_conversation_if_idle(cid).await;
+        }
+    }
+
     pub async fn cancel_by_watch_id(&self, watch_id: &str) -> Result<bool, DbError> {
         let conv_id = store::mutate_and_persist(
             &self.db.conn,
@@ -135,6 +236,7 @@ impl ForgeWatchService {
         .await?;
         if let Some(cid) = conv_id {
             self.emit_changed(cid).await;
+            self.settle_conversation_if_idle(cid).await;
         }
         Ok(conv_id.is_some())
     }
@@ -830,8 +932,19 @@ impl ForgeWatchAccess for ForgeWatchService {
 
         if !removed_ids.is_empty() {
             self.emit_changed(conversation_id).await;
+            if remaining.is_empty() {
+                self.settle_conversation_if_idle(conversation_id).await;
+            }
         }
         UnwatchForgeOutcome::ok(removed_ids, remaining, None)
+    }
+
+    async fn is_holding_conversation(&self, conversation_id: i32) -> bool {
+        self.is_holding_conversation_active(conversation_id).await
+    }
+
+    async fn holding_conversation_ids(&self) -> Vec<i32> {
+        self.holding_conversation_ids_active().await
     }
 }
 

@@ -74,6 +74,22 @@ pub trait ForgeWatchAccess: Send + Sync {
         caller_connection_id: &str,
         input: UnwatchForgeInput,
     ) -> UnwatchForgeOutcome;
+
+    /// Whether `conversation_id` currently has an active watch (or a pending
+    /// wake-up waiting to be delivered) while forge watching is enabled.
+    ///
+    /// While true, clean `end_turn` completions and idle disconnects keep the
+    /// conversation `InProgress` so the UI continues showing it as running
+    /// instead of prematurely marking it ready/completed.
+    async fn is_holding_conversation(&self, _conversation_id: i32) -> bool {
+        false
+    }
+
+    /// Conversation IDs currently held in progress by an active watch (or a
+    /// pending wake-up) while forge watching is enabled.
+    async fn holding_conversation_ids(&self) -> Vec<i32> {
+        Vec::new()
+    }
 }
 
 /// Default impl installed when no production forge-watch backend is attached.

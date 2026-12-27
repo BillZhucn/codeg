@@ -1833,19 +1833,22 @@ impl CliRunService {
         turn: TurnEnd,
     ) {
         let conversation_id = run.inner.lock().await.conversation_id;
-        let writes_status =
-            crate::acp::lifecycle::turn_complete_status(&turn.stop_reason).is_some();
-        if let (Some(cid), true) = (conversation_id, writes_status) {
-            // Two rounds. In each, the worker's write shows up as its event, or
-            // the fallback writes the row itself: for a turn the worker never
-            // got, or gave up on after its retries. A turn the worker still
-            // holds gets another round, and so does a fallback write that
-            // failed.
-            for _ in 0..2 {
-                if wait_status_changed(rx, cid, self.timings.status).await
-                    || self.fallback_status_write(run, state, cid, &turn).await
-                {
-                    break;
+        let target_status = crate::acp::lifecycle::turn_complete_status(&turn.stop_reason);
+        if let (Some(cid), Some(status)) = (conversation_id, target_status) {
+            let hold_for_watch = status == ConversationStatus::PendingReview
+                && self.manager.is_conversation_watched(cid).await;
+            if !hold_for_watch {
+                // Two rounds. In each, the worker's write shows up as its event, or
+                // the fallback writes the row itself: for a turn the worker never
+                // got, or gave up on after its retries. A turn the worker still
+                // holds gets another round, and so does a fallback write that
+                // failed.
+                for _ in 0..2 {
+                    if wait_status_changed(rx, cid, self.timings.status).await
+                        || self.fallback_status_write(run, state, cid, &turn).await
+                    {
+                        break;
+                    }
                 }
             }
         }
@@ -1870,6 +1873,11 @@ impl CliRunService {
         let Some(status) = crate::acp::lifecycle::turn_complete_status(&turn.stop_reason) else {
             return true;
         };
+        if status == ConversationStatus::PendingReview
+            && self.manager.is_conversation_watched(conversation_id).await
+        {
+            return true;
+        }
         match conversation_service::update_status_if(
             &self.db.conn,
             conversation_id,

@@ -36,6 +36,9 @@ pub async fn set_forge_watch_settings(
         params.settings,
     )
     .await?;
+    if !saved.enabled {
+        state.forge_watch_service.reconcile_after_disabled().await;
+    }
     Ok(Json(saved))
 }
 

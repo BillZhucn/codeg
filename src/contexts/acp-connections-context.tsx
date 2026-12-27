@@ -56,6 +56,8 @@ import {
   acpTouchConnection,
   acpGetSessionSnapshot,
   acpFindConnectionForConversation,
+  getForgeWatchSettings,
+  listSessionForgeWatches,
   openSettingsWindow,
   type PromptBranchEditTarget,
   type PromptRewindTarget,
@@ -75,41 +77,45 @@ import {
   delegatesPlan,
   delegatesQuestion,
 } from "@/lib/ask-delegate"
-import type {
-  AgentType,
-  AcpAgentStatus,
-  AcpEvent,
-  AskDelegate,
-  ActiveDelegationState,
-  AsyncTaskDelta,
-  AsyncTaskRecord,
-  BackgroundOutstandingTask,
-  AvailableCommandInfo,
-  ConfigStaleKind,
-  ConnectionStatus,
-  ContentBlock,
-  ConversationConnectionInfo,
-  EventEnvelope,
-  FeedbackItem,
-  PlanEntryInfo,
-  PermissionOptionInfo,
-  PendingQuestionState,
-  QuestionAnswer,
-  PendingPlanApprovalState,
-  PlanApprovalAnswer,
-  SessionConfigKindInfo,
-  SessionConfigOptionInfo,
-  SessionConfigSelectOptionInfo,
-  SessionFailureRecord,
-  SessionModeStateInfo,
-  SessionUsageUpdateInfo,
-  PromptCapabilitiesInfo,
-  PromptHandle,
-  PromptInputBlock,
-  RemoteControlInfo,
-  ToolApprovalInfo,
-  ToolCallImageWire,
-  UserMessageBlock,
+import {
+  FORGE_WATCH_CHANGED_EVENT,
+  FORGE_WATCH_SETTINGS_CHANGED_EVENT,
+  type AgentType,
+  type AcpAgentStatus,
+  type AcpEvent,
+  type AskDelegate,
+  type ActiveDelegationState,
+  type AsyncTaskDelta,
+  type AsyncTaskRecord,
+  type BackgroundOutstandingTask,
+  type AvailableCommandInfo,
+  type ConfigStaleKind,
+  type ConnectionStatus,
+  type ContentBlock,
+  type ConversationConnectionInfo,
+  type EventEnvelope,
+  type FeedbackItem,
+  type ForgeWatchChangedPayload,
+  type ForgeWatchSettings,
+  type PlanEntryInfo,
+  type PermissionOptionInfo,
+  type PendingQuestionState,
+  type QuestionAnswer,
+  type PendingPlanApprovalState,
+  type PlanApprovalAnswer,
+  type SessionConfigKindInfo,
+  type SessionConfigOptionInfo,
+  type SessionConfigSelectOptionInfo,
+  type SessionFailureRecord,
+  type SessionModeStateInfo,
+  type SessionUsageUpdateInfo,
+  type PromptCapabilitiesInfo,
+  type PromptHandle,
+  type PromptInputBlock,
+  type RemoteControlInfo,
+  type ToolApprovalInfo,
+  type ToolCallImageWire,
+  type UserMessageBlock,
 } from "@/lib/types"
 import {
   dismissSessionFailures,
@@ -171,7 +177,14 @@ import {
   notifyDesktop,
   withDesktopNotificationsSuppressed,
 } from "@/lib/desktop-notification"
-import { sessionNotificationPayload } from "@/lib/notification-session"
+import {
+  resolveNotificationConversationId,
+  sessionNotificationPayload,
+} from "@/lib/notification-session"
+import {
+  hasActiveForgeWatch,
+  useForgeWatchStore,
+} from "@/stores/forge-watch-store"
 import {
   playEventSound,
   primeNotificationSoundOutput,
@@ -7563,13 +7576,21 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
                 )
                 void requestWindowAttention("error")
               } else {
-                void notifyDesktop(
-                  "turn_complete",
-                  sessionNotification(contextKey, {
-                    body: t("notificationTurnComplete", { agent: agentLabel }),
-                  })
+                const watchedConversationId = resolveNotificationConversationId(
+                  contextKey,
+                  lastConnectParamsRef.current.get(contextKey)?.conversationId
                 )
-                void requestWindowAttention("turn_complete")
+                if (!hasActiveForgeWatch(watchedConversationId)) {
+                  void notifyDesktop(
+                    "turn_complete",
+                    sessionNotification(contextKey, {
+                      body: t("notificationTurnComplete", {
+                        agent: agentLabel,
+                      }),
+                    })
+                  )
+                  void requestWindowAttention("turn_complete")
+                }
               }
             }
           }
@@ -8441,6 +8462,139 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       }
     }
   }, [refreshAttention])
+
+  // Track active session-scoped forge watches and the enabled setting globally
+  // so background sessions sleeping on a PR / workflow-run watch suppress
+  // premature "finished responding" notifications only while forge watching is
+  // enabled, even when their tab header is not mounted or later remounted.
+  useEffect(() => {
+    let disposed = false
+    let settingsGeneration = 0
+    const watchGenerations = new Map<number, number>()
+    let unlistenChanged: (() => void) | undefined
+    let unlistenSettings: (() => void) | undefined
+    let unlistenReconnect: (() => void) | null | undefined
+
+    const syncSettings = () => {
+      const gen = ++settingsGeneration
+      Promise.resolve()
+        .then(() =>
+          typeof getForgeWatchSettings === "function"
+            ? getForgeWatchSettings()
+            : undefined
+        )
+        .then((settings) => {
+          if (
+            !disposed &&
+            gen === settingsGeneration &&
+            settings &&
+            typeof settings.enabled === "boolean"
+          ) {
+            useForgeWatchStore.getState().setEnabled(settings.enabled)
+          }
+        })
+        .catch(() => {})
+    }
+
+    const syncTrackedWatches = () => {
+      const candidateIds = new Set<number>(
+        useForgeWatchStore.getState().activeConversationIds
+      )
+      for (const [contextKey, params] of lastConnectParamsRef.current) {
+        const cid = resolveNotificationConversationId(
+          contextKey,
+          params.conversationId
+        )
+        if (cid != null && cid > 0) {
+          candidateIds.add(cid)
+        }
+      }
+      for (const cid of candidateIds) {
+        const gen = (watchGenerations.get(cid) ?? 0) + 1
+        watchGenerations.set(cid, gen)
+        Promise.resolve()
+          .then(() =>
+            typeof listSessionForgeWatches === "function"
+              ? listSessionForgeWatches(cid)
+              : undefined
+          )
+          .then((watches) => {
+            if (
+              !disposed &&
+              watchGenerations.get(cid) === gen &&
+              Array.isArray(watches)
+            ) {
+              useForgeWatchStore.getState().setConversationWatches(cid, watches)
+            }
+          })
+          .catch(() => {})
+      }
+    }
+
+    syncSettings()
+
+    if (typeof onTransportReconnect === "function") {
+      unlistenReconnect = onTransportReconnect(() => {
+        if (!disposed) {
+          syncSettings()
+          syncTrackedWatches()
+        }
+      })
+    }
+
+    if (typeof subscribe === "function") {
+      Promise.resolve(
+        subscribe<ForgeWatchChangedPayload>(
+          FORGE_WATCH_CHANGED_EVENT,
+          (payload) => {
+            if (payload && typeof payload.conversation_id === "number") {
+              watchGenerations.set(
+                payload.conversation_id,
+                (watchGenerations.get(payload.conversation_id) ?? 0) + 1
+              )
+              useForgeWatchStore
+                .getState()
+                .setConversationWatches(
+                  payload.conversation_id,
+                  payload.watches
+                )
+            }
+          }
+        )
+      )
+        .then((fn) => {
+          if (typeof fn !== "function") return
+          if (disposed) fn()
+          else unlistenChanged = fn
+        })
+        .catch(() => {})
+
+      Promise.resolve(
+        subscribe<ForgeWatchSettings>(
+          FORGE_WATCH_SETTINGS_CHANGED_EVENT,
+          (payload) => {
+            if (payload && typeof payload.enabled === "boolean") {
+              settingsGeneration += 1
+              useForgeWatchStore.getState().setEnabled(payload.enabled)
+            }
+          }
+        )
+      )
+        .then((fn) => {
+          if (typeof fn !== "function") return
+          if (disposed) fn()
+          else unlistenSettings = fn
+        })
+        .catch(() => {})
+    }
+
+    return () => {
+      disposed = true
+      unlistenChanged?.()
+      unlistenSettings?.()
+      unlistenReconnect?.()
+    }
+  }, [])
 
   // Drop every armed window on unmount. Its own effect, because the listener
   // effect above returns early on web / remote-desktop transports — before it

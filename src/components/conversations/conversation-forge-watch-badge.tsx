@@ -19,13 +19,14 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover"
 import { cancelSessionForgeWatch, listSessionForgeWatches } from "@/lib/api"
-import { subscribe } from "@/lib/platform"
+import { onTransportReconnect, subscribe } from "@/lib/platform"
 import {
   FORGE_WATCH_CHANGED_EVENT,
   type ForgeWatchChangedPayload,
   type ForgeWatchSummary,
 } from "@/lib/types"
 import { toErrorMessage } from "@/lib/app-error"
+import { useForgeWatchStore } from "@/stores/forge-watch-store"
 
 interface ConversationForgeWatchBadgeProps {
   conversationId: number | null
@@ -52,68 +53,101 @@ export const ConversationForgeWatchBadge = memo(
         return
       }
       let cancelled = false
-      if (typeof listSessionForgeWatches !== "function") {
-        Promise.resolve().then(() => {
-          if (!cancelled) {
-            setWatches([])
-          }
-        })
-        return () => {
-          cancelled = true
-        }
+      let fetchGeneration = 0
+      let unsubscribe: (() => void) | undefined
+      let unlistenReconnect: (() => void) | null | undefined
+
+      const fetchWatches = () => {
+        const gen = ++fetchGeneration
+        Promise.resolve()
+          .then(() =>
+            typeof listSessionForgeWatches === "function"
+              ? listSessionForgeWatches(conversationId)
+              : undefined
+          )
+          .then((rows) => {
+            if (!cancelled && gen === fetchGeneration && Array.isArray(rows)) {
+              const active = activeOnly(rows)
+              setWatches(active)
+              useForgeWatchStore
+                .getState()
+                .setConversationWatches(conversationId, active)
+            } else if (!cancelled && gen === fetchGeneration && rows == null) {
+              setWatches([])
+            }
+          })
+          .catch(() => {
+            if (!cancelled && gen === fetchGeneration) {
+              setWatches([])
+            }
+          })
       }
-      Promise.resolve()
-        .then(() => listSessionForgeWatches(conversationId))
-        .then((rows) => {
-          if (!cancelled) {
-            setWatches(activeOnly(rows))
-          }
-        })
-        .catch(() => {
-          if (!cancelled) {
-            setWatches([])
-          }
-        })
+
+      fetchWatches()
+
+      if (typeof subscribe === "function") {
+        Promise.resolve(
+          subscribe<ForgeWatchChangedPayload>(
+            FORGE_WATCH_CHANGED_EVENT,
+            (payload) => {
+              if (payload?.conversation_id === conversationId) {
+                fetchGeneration += 1
+                const active = activeOnly(payload.watches)
+                setWatches(active)
+                useForgeWatchStore
+                  .getState()
+                  .setConversationWatches(conversationId, active)
+              }
+            }
+          )
+        )
+          .then((fn) => {
+            if (typeof fn !== "function") return
+            if (cancelled) fn()
+            else unsubscribe = fn
+          })
+          .catch(() => {})
+      }
+
+      try {
+        if (typeof onTransportReconnect === "function") {
+          unlistenReconnect = onTransportReconnect(() => {
+            if (!cancelled) {
+              fetchWatches()
+            }
+          })
+        }
+      } catch {
+        // Ignore partial platform mocks in isolated component tests.
+      }
+
       return () => {
         cancelled = true
-      }
-    }, [conversationId])
-
-    useEffect(() => {
-      if (conversationId == null || typeof subscribe !== "function") return
-      let disposed = false
-      let unsubscribe: (() => void) | undefined
-      Promise.resolve(
-        subscribe<ForgeWatchChangedPayload>(
-          FORGE_WATCH_CHANGED_EVENT,
-          (payload) => {
-            if (payload?.conversation_id === conversationId) {
-              setWatches(activeOnly(payload.watches))
-            }
-          }
-        )
-      )
-        .then((fn) => {
-          if (typeof fn !== "function") return
-          if (disposed) fn()
-          else unsubscribe = fn
-        })
-        .catch(() => {})
-      return () => {
-        disposed = true
         unsubscribe?.()
+        unlistenReconnect?.()
       }
     }, [conversationId])
 
     const handleStop = useCallback(
       async (watchId: string) => {
         const snapshot = watches
+        const remaining = watches.filter((w) => w.watch_id !== watchId)
         setStoppingIds((prev) => ({ ...prev, [watchId]: true }))
-        setWatches((prev) => prev.filter((w) => w.watch_id !== watchId))
+        setWatches(remaining)
+        if (conversationId != null) {
+          useForgeWatchStore
+            .getState()
+            .setConversationWatches(conversationId, remaining)
+        }
         try {
           await cancelSessionForgeWatch(watchId)
         } catch (err) {
           setWatches(snapshot)
+          if (conversationId != null) {
+            useForgeWatchStore
+              .getState()
+              .setConversationWatches(conversationId, snapshot)
+          }
           toast.error(t("stopFailed", { detail: toErrorMessage(err) }))
         } finally {
           setStoppingIds((prev) => {
@@ -123,7 +157,7 @@ export const ConversationForgeWatchBadge = memo(
           })
         }
       },
-      [watches, t]
+      [conversationId, watches, t]
     )
 
     if (conversationId == null || watches.length === 0) {

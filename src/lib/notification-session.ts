@@ -24,15 +24,14 @@ import { useTabStore } from "@/stores/tab-store"
  * connection with no known conversation (a delegated sub-agent's own
  * connection) keeps the old active-folder title.
  */
-function describeNotificationSession(
+export function resolveNotificationConversationId(
   contextKey: string,
-  connectionConversationId: number | null | undefined,
-  activeFolderName: string | null | undefined
-): { sessionTitle: string | null; folderName: string | null } {
-  const workspace = useAppWorkspaceStore.getState()
+  connectionConversationId: number | null | undefined
+): number | null {
   const tab = useTabStore.getState().tabs.find((t) => t.id === contextKey)
-
-  let conversationId = tab ? tab.conversationId : connectionConversationId
+  let conversationId = tab
+    ? (tab.conversationId ?? null)
+    : (connectionConversationId ?? null)
   // The runtime session learns the row id on the first send, which can be
   // before the draft's tab is bound to it.
   if (tab && conversationId == null && tab.runtimeConversationId != null) {
@@ -42,6 +41,21 @@ function describeNotificationSession(
         .byConversationId.get(tab.runtimeConversationId)?.dbConversationId ??
       null
   }
+  return conversationId
+}
+
+function describeNotificationSession(
+  contextKey: string,
+  connectionConversationId: number | null | undefined,
+  activeFolderName: string | null | undefined
+): { sessionTitle: string | null; folderName: string | null } {
+  const workspace = useAppWorkspaceStore.getState()
+  const tab = useTabStore.getState().tabs.find((t) => t.id === contextKey)
+
+  const conversationId = resolveNotificationConversationId(
+    contextKey,
+    connectionConversationId
+  )
   const conversation =
     conversationId != null
       ? workspace.conversations.find((c) => c.id === conversationId)

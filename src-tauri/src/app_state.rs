@@ -354,6 +354,7 @@ impl AppState {
             data_dir.clone(),
             forge_watch_config.clone(),
         ));
+        connection_manager.install_forge_watch(forge_watch_service.clone());
 
         Self {
             voice: crate::voice::VoiceService::new(db.conn.clone(), emitter.clone()),

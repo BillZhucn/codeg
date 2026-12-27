@@ -485,7 +485,15 @@ pub async fn set_codeg_mcp_tool_group(
             &key,
             enabled,
         )
-        .await
+        .await?;
+        if key == "forge_watch" && !enabled {
+            if let Some(svc) =
+                tauri::Manager::try_state::<Arc<crate::forge_watch::ForgeWatchService>>(&app)
+            {
+                svc.reconcile_after_disabled().await;
+            }
+        }
+        Ok(())
     }
     #[cfg(not(feature = "tauri-runtime"))]
     {

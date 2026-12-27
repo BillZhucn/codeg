@@ -10,6 +10,7 @@ import { FORGE_WATCH_CHANGED_EVENT } from "@/lib/types"
 const listSessionForgeWatches = vi.fn<() => Promise<ForgeWatchSummary[]>>()
 const cancelSessionForgeWatch = vi.fn<(id: string) => Promise<boolean>>()
 const handlers = new Map<string, (payload: unknown) => void>()
+const reconnectHandlers = new Set<() => void>()
 
 vi.mock("@/lib/api", () => ({
   listSessionForgeWatches: () => listSessionForgeWatches(),
@@ -21,6 +22,12 @@ vi.mock("@/lib/platform", () => ({
     handlers.set(event, handler)
     return Promise.resolve(() => handlers.delete(event))
   }),
+  onTransportReconnect: vi.fn((handler: () => void) => {
+    reconnectHandlers.add(handler)
+    return () => {
+      reconnectHandlers.delete(handler)
+    }
+  }),
 }))
 
 vi.mock("sonner", () => ({
@@ -28,6 +35,11 @@ vi.mock("sonner", () => ({
 }))
 
 import { ConversationForgeWatchBadge } from "./conversation-forge-watch-badge"
+import {
+  hasActiveForgeWatch,
+  resetForgeWatchStore,
+  useForgeWatchStore,
+} from "@/stores/forge-watch-store"
 
 function makeWatch(
   overrides: Partial<ForgeWatchSummary> = {}
@@ -66,6 +78,8 @@ describe("ConversationForgeWatchBadge", () => {
   beforeEach(() => {
     vi.clearAllMocks()
     handlers.clear()
+    reconnectHandlers.clear()
+    resetForgeWatchStore()
     listSessionForgeWatches.mockResolvedValue([])
     cancelSessionForgeWatch.mockResolvedValue(true)
   })
@@ -146,12 +160,14 @@ describe("ConversationForgeWatchBadge", () => {
       expect(cancelSessionForgeWatch).toHaveBeenCalledWith("fw_1")
     )
     expect(screen.queryByRole("button", { name: "PR #80" })).toBeNull()
+    expect(hasActiveForgeWatch(42)).toBe(false)
 
     // Error rollback test
     listSessionForgeWatches.mockResolvedValue([makeWatch({ watch_id: "fw_2" })])
     cancelSessionForgeWatch.mockRejectedValueOnce(new Error("boom"))
     renderBadge(99)
     fireEvent.click(await screen.findByRole("button", { name: "PR #80" }))
+    expect(hasActiveForgeWatch(99)).toBe(true)
     fireEvent.click(
       await screen.findByRole("button", {
         name: "Stop watching BillZhucn/codeg#80",
@@ -161,6 +177,7 @@ describe("ConversationForgeWatchBadge", () => {
     expect(
       await screen.findByRole("button", { name: "PR #80" })
     ).toBeInTheDocument()
+    expect(hasActiveForgeWatch(99)).toBe(true)
   })
 
   it("updates live on forge-watch://changed events", async () => {
@@ -188,5 +205,41 @@ describe("ConversationForgeWatchBadge", () => {
       } satisfies ForgeWatchChangedPayload)
     })
     expect(screen.queryByRole("button", { name: "PR #100" })).toBeNull()
+  })
+
+  it("does not enable notification suppression when forge watch is disabled in settings", async () => {
+    useForgeWatchStore.getState().setEnabled(false)
+    listSessionForgeWatches.mockResolvedValue([makeWatch()])
+    renderBadge(42)
+
+    expect(
+      await screen.findByRole("button", { name: "PR #80" })
+    ).toBeInTheDocument()
+    expect(hasActiveForgeWatch(42)).toBe(false)
+
+    act(() => {
+      useForgeWatchStore.getState().setEnabled(true)
+    })
+    expect(hasActiveForgeWatch(42)).toBe(true)
+  })
+
+  it("refreshes watches and reconciles store on transport reconnect", async () => {
+    listSessionForgeWatches.mockResolvedValueOnce([makeWatch()])
+    renderBadge(42)
+
+    expect(
+      await screen.findByRole("button", { name: "PR #80" })
+    ).toBeInTheDocument()
+    expect(hasActiveForgeWatch(42)).toBe(true)
+
+    listSessionForgeWatches.mockResolvedValueOnce([])
+    act(() => {
+      for (const cb of reconnectHandlers) cb()
+    })
+
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "PR #80" })).toBeNull()
+    )
+    expect(hasActiveForgeWatch(42)).toBe(false)
   })
 })
