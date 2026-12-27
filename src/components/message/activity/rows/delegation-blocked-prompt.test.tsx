@@ -5,6 +5,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import { ContentPartsRenderer } from "../../content-parts-renderer"
 import { DelegationStatusIndexProvider } from "../../delegation-status-index-context"
+import { resetDisclosureStore } from "../disclosure-store"
+import { useDelegationTaskLive } from "@/hooks/use-delegation-task-live"
 import enMessages from "@/i18n/messages/en.json"
 import type { DelegationBinding } from "@/contexts/delegation-context"
 import type {
@@ -828,5 +830,351 @@ describe("status checks of one transcript — one prompt per task", () => {
 
     expect(screen.queryByTestId("permission-dialog")).not.toBeInTheDocument()
     expect(screen.queryByText("awaiting approval")).not.toBeInTheDocument()
+  })
+})
+
+describe("grouped delegation polls — live status without unmount oscillation", () => {
+  const OTHER = "7bd4d6ff-0000-4000-8000-000000000002"
+  const OTHER_CHILD = "child-conn-2"
+
+  beforeEach(() => {
+    bindings.clear()
+    connections.clear()
+    storeCallbacks = []
+    respondPermission.mockReset()
+    answerQuestion.mockReset()
+    answerPlanApproval.mockReset()
+    resetDisclosureStore()
+  })
+
+  function multiTaskPoll(
+    id: string,
+    tasks: Array<{ taskId: string; blocked?: boolean }>
+  ): AdaptedToolCallPart {
+    const reports = tasks.map(({ taskId, blocked }) => ({
+      task_id: taskId,
+      status: "running",
+      message: blocked ? BLOCKED_TEXT : "Still running.",
+      ...(blocked ? { blocked_on: { kind: "permission" } } : {}),
+    }))
+    return {
+      type: "tool-call",
+      toolCallId: id,
+      toolName: "get_delegation_status",
+      input: JSON.stringify({ task_ids: tasks.map((t) => t.taskId) }),
+      state: "output-available",
+      output: JSON.stringify({
+        content: [{ type: "text", text: JSON.stringify({ tasks: reports }) }],
+        isError: false,
+        structuredContent: { tasks: reports },
+      }),
+    }
+  }
+
+  function renderStreamingReply(parts: AdaptedContentPart[]) {
+    const index = buildDelegationStatusIndex([
+      collectDelegationStatusTasks(parts),
+    ])
+    const ui = (nextParts: AdaptedContentPart[]) => {
+      const nextIndex = buildDelegationStatusIndex([
+        collectDelegationStatusTasks(nextParts),
+      ])
+      return (
+        <NextIntlClientProvider locale="en" messages={enMessages}>
+          <DelegationStatusIndexProvider value={nextIndex}>
+            <ContentPartsRenderer
+              parts={nextParts}
+              role="assistant"
+              isStreaming
+            />
+          </DelegationStatusIndexProvider>
+        </NextIntlClientProvider>
+      )
+    }
+    const view = render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <DelegationStatusIndexProvider value={index}>
+          <ContentPartsRenderer parts={parts} role="assistant" isStreaming />
+        </DelegationStatusIndexProvider>
+      </NextIntlClientProvider>
+    )
+    return {
+      ...view,
+      rerenderParts: (nextParts: AdaptedContentPart[]) =>
+        view.rerender(ui(nextParts)),
+    }
+  }
+
+  it("stays folded after sliding shut when a polled blocking prompt is answered", () => {
+    const computed = window.getComputedStyle
+    const spy = vi
+      .spyOn(window, "getComputedStyle")
+      .mockImplementation((element, pseudo) =>
+        element.classList.contains("activity-detail-shut")
+          ? ({
+              animationName: "activity-detail-shut",
+              animationDuration: "0.24s",
+            } as CSSStyleDeclaration)
+          : computed(element, pseudo)
+      )
+    try {
+      bindingFor(TASK, CHILD)
+      bindingFor(OTHER, OTHER_CHILD)
+      connections.set(CHILD, childState({ pendingPermission: PERMISSION }))
+      connections.set(OTHER_CHILD, {
+        ...childState(),
+        connectionId: OTHER_CHILD,
+        contextKey: OTHER_CHILD,
+      })
+
+      const poll = multiTaskPoll("p-group", [
+        { taskId: TASK, blocked: true },
+        { taskId: OTHER },
+      ])
+      const view = renderStreamingReply([
+        { type: "delegation-status-group", polls: [poll] },
+        { type: "reasoning", content: "waiting for sub-agents" },
+      ])
+
+      const toggle = () =>
+        screen.getByRole("button", { name: /results of 2 tasks/ })
+      const groupLi = () => toggle().closest("li.activity-item")!
+
+      expect(toggle()).toHaveAttribute("aria-expanded", "true")
+      expect(groupLi()).toHaveAttribute("data-status", "awaiting")
+      expect(screen.getByText("needs you")).toBeInTheDocument()
+      expect(screen.getByTestId("permission-dialog")).toBeInTheDocument()
+
+      // User approves the child permission; the group flips to succeeded and
+      // begins sliding shut.
+      act(() => {
+        connections.set(CHILD, childState())
+        notifyStore()
+      })
+
+      expect(toggle()).toHaveAttribute("aria-expanded", "false")
+      expect(groupLi()).toHaveAttribute("data-status", "succeeded")
+      expect(screen.queryByText("needs you")).not.toBeInTheDocument()
+      const panel = view.container.querySelector(".activity-detail-shut")
+      expect(panel).toBeTruthy()
+
+      // Slide animation finishes and unmounts the member rows: the group must
+      // NOT revert to stale polled "waiting" and snap back open.
+      fireEvent.animationEnd(panel!)
+
+      expect(
+        view.container.querySelector(".activity-detail")
+      ).not.toBeInTheDocument()
+      expect(toggle()).toHaveAttribute("aria-expanded", "false")
+      expect(groupLi()).toHaveAttribute("data-status", "succeeded")
+      expect(screen.queryByText("needs you")).not.toBeInTheDocument()
+      expect(screen.queryByTestId("permission-dialog")).not.toBeInTheDocument()
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it("folds immediately without looping when animations are disabled", () => {
+    bindingFor(TASK, CHILD)
+    bindingFor(OTHER, OTHER_CHILD)
+    connections.set(CHILD, childState({ pendingPermission: PERMISSION }))
+    connections.set(OTHER_CHILD, {
+      ...childState(),
+      connectionId: OTHER_CHILD,
+      contextKey: OTHER_CHILD,
+    })
+
+    const poll = multiTaskPoll("p-no-anim", [
+      { taskId: TASK, blocked: true },
+      { taskId: OTHER },
+    ])
+    const view = renderStreamingReply([
+      { type: "delegation-status-group", polls: [poll] },
+      { type: "reasoning", content: "continuing" },
+    ])
+
+    const toggle = () =>
+      screen.getByRole("button", { name: /results of 2 tasks/ })
+    expect(toggle()).toHaveAttribute("aria-expanded", "true")
+
+    act(() => {
+      connections.set(CHILD, childState())
+      notifyStore()
+    })
+
+    expect(toggle()).toHaveAttribute("aria-expanded", "false")
+    expect(toggle().closest("li.activity-item")).toHaveAttribute(
+      "data-status",
+      "succeeded"
+    )
+    expect(
+      view.container.querySelector(".activity-detail")
+    ).not.toBeInTheDocument()
+    expect(screen.queryByText("needs you")).not.toBeInTheDocument()
+  })
+
+  it("keeps a superseded blocked multi-task group folded without oscillating", () => {
+    bindingFor(TASK, CHILD)
+    bindingFor(OTHER, OTHER_CHILD)
+    connections.set(CHILD, childState({ pendingPermission: PERMISSION }))
+    connections.set(OTHER_CHILD, {
+      ...childState(),
+      connectionId: OTHER_CHILD,
+      contextKey: OTHER_CHILD,
+    })
+
+    const older = multiTaskPoll("p-old", [
+      { taskId: TASK, blocked: true },
+      { taskId: OTHER },
+    ])
+    const newer = blockedPoll(TASK, "p-new")
+    renderStreamingReply([
+      { type: "delegation-status-group", polls: [older] },
+      { type: "reasoning", content: "re-checking blocked task" },
+      { type: "delegation-status-group", polls: [newer] },
+    ])
+
+    const toggle = screen.getByRole("button", { name: /results of 2 tasks/ })
+    expect(toggle).toHaveAttribute("aria-expanded", "false")
+    expect(toggle.closest("li.activity-item")).toHaveAttribute(
+      "data-status",
+      "succeeded"
+    )
+    expect(screen.queryByText("needs you")).not.toBeInTheDocument()
+    // The newer single-task poll carries the live prompt.
+    expect(screen.getAllByTestId("permission-dialog")).toHaveLength(1)
+  })
+
+  it("surfaces a live blocking prompt on a folded group and clears it when answered", () => {
+    bindingFor(TASK, CHILD)
+    bindingFor(OTHER, OTHER_CHILD)
+    connections.set(CHILD, childState())
+    connections.set(OTHER_CHILD, {
+      ...childState(),
+      connectionId: OTHER_CHILD,
+      contextKey: OTHER_CHILD,
+    })
+
+    const poll = multiTaskPoll("p-checked", [
+      { taskId: TASK },
+      { taskId: OTHER },
+    ])
+    renderStreamingReply([
+      { type: "delegation-status-group", polls: [poll] },
+      { type: "reasoning", content: "working in parallel" },
+    ])
+
+    const toggle = () =>
+      screen.getByRole("button", { name: /results of 2 tasks/ })
+    const groupLi = () => toggle().closest("li.activity-item")!
+
+    // Starts folded while both tasks are simply running.
+    expect(toggle()).toHaveAttribute("aria-expanded", "false")
+    expect(groupLi()).toHaveAttribute("data-status", "succeeded")
+
+    // Child becomes blocked: folded group detects it live and opens.
+    act(() => {
+      connections.set(CHILD, childState({ pendingPermission: PERMISSION }))
+      notifyStore()
+    })
+
+    expect(groupLi()).toHaveAttribute("data-status", "awaiting")
+    expect(screen.getByText("needs you")).toBeInTheDocument()
+    expect(toggle()).toHaveAttribute("aria-expanded", "true")
+    expect(screen.getByTestId("permission-dialog")).toBeInTheDocument()
+
+    // Manual fold keeps the group closed while still showing "needs you".
+    fireEvent.click(toggle())
+    expect(toggle()).toHaveAttribute("aria-expanded", "false")
+    expect(groupLi()).toHaveAttribute("data-status", "awaiting")
+    expect(screen.getByText("needs you")).toBeInTheDocument()
+
+    // Answered elsewhere: the folded group header clears "needs you".
+    act(() => {
+      connections.set(CHILD, childState())
+      notifyStore()
+    })
+
+    expect(toggle()).toHaveAttribute("aria-expanded", "false")
+    expect(groupLi()).toHaveAttribute("data-status", "succeeded")
+    expect(screen.queryByText("needs you")).not.toBeInTheDocument()
+  })
+
+  it("does not re-render useDelegationTaskLive on unrelated child streaming updates", () => {
+    bindingFor(TASK, CHILD)
+    connections.set(CHILD, {
+      ...childState(),
+      liveMessage: { content: [{ type: "text", text: "chunk 1" }] },
+    })
+
+    let renders = 0
+    function Probe() {
+      renders += 1
+      const live = useDelegationTaskLive(TASK, true)
+      return (
+        <div data-testid="probe">
+          {live.prompts ? "blocked" : live.notWaiting ? "clear" : "unknown"}
+        </div>
+      )
+    }
+
+    render(<Probe />)
+    expect(screen.getByTestId("probe")).toHaveTextContent("clear")
+    expect(renders).toBe(1)
+
+    // Child streams new text tokens (new ConnectionState object, same prompts).
+    act(() => {
+      connections.set(CHILD, {
+        ...childState(),
+        liveMessage: { content: [{ type: "text", text: "chunk 1 chunk 2" }] },
+      })
+      notifyStore()
+    })
+    expect(renders).toBe(1)
+
+    // Blocking prompt appears: re-renders once.
+    act(() => {
+      connections.set(CHILD, childState({ pendingPermission: PERMISSION }))
+      notifyStore()
+    })
+    expect(screen.getByTestId("probe")).toHaveTextContent("blocked")
+    expect(renders).toBe(2)
+  })
+
+  it("keeps snapshot references stable across more than 128 simultaneous child connections", () => {
+    const count = 140
+    const taskIds = Array.from({ length: count }, (_, i) => {
+      const taskId = `task-many-${i}`
+      const connId = `child-many-${i}`
+      bindingFor(taskId, connId)
+      connections.set(connId, {
+        ...childState(),
+        connectionId: connId,
+        contextKey: connId,
+      })
+      return taskId
+    })
+
+    let totalRenders = 0
+    function Probe({ id }: { id: string }) {
+      totalRenders += 1
+      const live = useDelegationTaskLive(id, true)
+      return <span>{live.notWaiting ? "clear" : "waiting"}</span>
+    }
+
+    render(
+      <div>
+        {taskIds.map((id) => (
+          <Probe key={id} id={id} />
+        ))}
+      </div>
+    )
+    expect(totalRenders).toBe(count)
+
+    // Store ticks with unchanged blocking prompts: no subscriber re-renders.
+    act(() => {
+      notifyStore()
+    })
+    expect(totalRenders).toBe(count)
   })
 })

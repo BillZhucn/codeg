@@ -27,6 +27,7 @@ import {
   type DelegationCardModel,
   type DelegationCardSource,
 } from "@/hooks/use-delegation-card-model"
+import { useDelegationRowsBadgeStatus } from "@/hooks/use-delegation-task-live"
 import { useOpenConversationTab } from "@/hooks/use-open-conversation-tab"
 import { useTruncation } from "@/hooks/use-truncation"
 import { previewLine } from "@/lib/activity/format"
@@ -514,22 +515,21 @@ export const DelegationPollsRow = memo(function DelegationPollsRow({
     })
   }, [])
   if (rows.length === 0) return null
-  const status = pollsStatus(
-    rows.map((row) => shown.get(row.key) ?? row.badge.status)
-  )
   if (rows.length > 1) {
     return (
       <DelegationPollsGroup
         stepKey={step.key}
         rows={rows}
         shown={shown}
-        status={status}
         followed={followed}
         onStatusChange={onStatusChange}
         onOpenChange={onOpenChange}
       />
     )
   }
+  const status = pollsStatus(
+    rows.map((row) => shown.get(row.key) ?? row.badge.status)
+  )
   return (
     <PollsLi
       stepKey={step.key}
@@ -562,7 +562,6 @@ function DelegationPollsGroup({
   stepKey,
   rows,
   shown,
-  status,
   followed,
   onStatusChange,
   onOpenChange,
@@ -570,7 +569,6 @@ function DelegationPollsGroup({
   stepKey: string
   rows: DelegationTaskRow[]
   shown: ReadonlyMap<string, BadgeStatus>
-  status: StepStatus
   followed: boolean
   onStatusChange: (key: string, status: BadgeStatus | null) => void
   onOpenChange: (key: string, open: boolean) => void
@@ -578,6 +576,26 @@ function DelegationPollsGroup({
   const t = useTranslations("Folder.chat.activity")
   const statusText = useStatusText()
   const { isStreaming } = useActivityRender()
+  const resolvedStatuses = useDelegationRowsBadgeStatus(rows)
+  // What a row shows: as its mounted row last said (which preserves a held
+  // decision the user started answering on a superseded check), falling back
+  // to the group-level live/superseded resolution when folded so unmounting
+  // members never reverts an answered or superseded "waiting" poll back to
+  // "awaiting" and re-opens the group in a loop.
+  const statusByKey = useMemo(() => {
+    const map = new Map<string, BadgeStatus>()
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i]!
+      map.set(
+        row.key,
+        shown.get(row.key) ?? resolvedStatuses[i] ?? row.badge.status
+      )
+    }
+    return map
+  }, [rows, shown, resolvedStatuses])
+  const statusOf = (row: DelegationTaskRow): BadgeStatus =>
+    statusByKey.get(row.key) ?? row.badge.status
+  const status = pollsStatus(rows.map(statusOf))
   const live = status === "running"
   const awaiting = status === "awaiting"
   const ended = followed && !live && !awaiting
@@ -585,9 +603,6 @@ function DelegationPollsGroup({
   const [open, setOpen] = useDisclosure(`group:${stepKey}`, {
     defaultOpen: isStreaming && !ended,
   })
-  // What a row shows: as it last said, or as its polls say.
-  const statusOf = (row: DelegationTaskRow): BadgeStatus =>
-    shown.get(row.key) ?? row.badge.status
   const failures = rows.filter((row) => statusOf(row) === "err").length
   const allDone = rows.every((row) => statusOf(row) === "ok")
   const renderMember = (row: DelegationTaskRow) => (
