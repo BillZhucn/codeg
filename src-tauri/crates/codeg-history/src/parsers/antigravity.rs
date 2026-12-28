@@ -51,6 +51,8 @@
 //! upstream's to change.
 
 mod failure;
+#[cfg(not(unix))]
+mod usage_snapshot;
 
 pub use failure::{matches_echoed_chunk, ModelCallRetry, TransientFailure};
 
@@ -4053,6 +4055,9 @@ type AgySubagentDep = (
     String,
     Option<PathBuf>,
     super::detail_cache::DependencyState<super::sqlite_ro::SqliteHeaderFingerprint>,
+    // A copied launch can refer to another parent's child. Track its
+    // fingerprint, but never require that file to preserve our own spend.
+    bool,
 );
 
 impl AntigravityParser {
@@ -4344,6 +4349,7 @@ impl AntigravityParser {
                         child_id,
                         None,
                         super::detail_cache::DependencyState::Absent,
+                        false,
                     ));
                 }
                 continue;
@@ -4362,9 +4368,9 @@ impl AntigravityParser {
                 super::detail_cache::DependencyState::Unverifiable
             };
             if recorded_deps.insert(child_id.clone()) {
-                deps.push((child_id.clone(), Some(db_path), dep_state));
+                deps.push((child_id.clone(), Some(db_path), dep_state, false));
             } else if dep_state.is_unverifiable() {
-                if let Some(entry) = deps.iter_mut().find(|(id, _, _)| *id == child_id) {
+                if let Some(entry) = deps.iter_mut().find(|dep| dep.0 == child_id) {
                     entry.2 = super::detail_cache::DependencyState::Unverifiable;
                 }
             }
@@ -4429,6 +4435,11 @@ impl AntigravityParser {
             }
         }
         parsed.seen_response_ids = seen_response_ids;
+        // Only the successful ownership check inserts into seen. A later
+        // edge may have validated a child first reached via a borrowed edge.
+        for dep in &mut deps {
+            dep.3 = seen.contains(&dep.0);
+        }
         (deps, complete)
     }
 
@@ -4529,15 +4540,15 @@ fn read_child_trajectory_checked(
         super::detail_cache::ReaderTag::Statistics,
         || {
             super::sqlite_ro::with_read_tx_tracked(db_path, probe_trajectory_steps, |conn| {
-                let parent = match try_read_trajectory_metadata_from_conn(conn) {
+                let parent = match try_read_trajectory_metadata_from_conn(conn, &mut tx_failed) {
                     Ok(meta) => meta.and_then(|m| m.parent()).filter(|p| p != child_id),
                     Err(_) => {
                         tx_failed = true;
                         None
                     }
                 };
-                let cutoff = read_fork_cutoff(conn);
-                let read = match try_read_steps(conn, db_path) {
+                let cutoff = read_fork_cutoff_tracked(conn, &mut tx_failed);
+                let read = match try_read_steps_tracked(conn, db_path, &mut tx_failed) {
                     Ok(r) => r,
                     Err(_) => {
                         tx_failed = true;
@@ -4772,26 +4783,63 @@ impl AgentParser for AntigravityParser {
     }
 
     fn get_conversation(&self, conversation_id: &str) -> Result<ConversationDetail, ParseError> {
-        self.read_detail(conversation_id, false)
+        self.read_detail(conversation_id, DetailMode::Chat, None).map(|(detail, _)| detail)
     }
 
     fn get_usage_conversation(
         &self,
         conversation_id: &str,
-        _checkpoint: Option<&[u8]>,
+        checkpoint: Option<&[u8]>,
     ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
-        // SQLite can replace a step at the same idx, and later gen_metadata
-        // can rename older calls. Never persist a high-water row number.
-        self.read_detail(conversation_id, true).map(|d| (d, None))
+        self.read_detail(conversation_id, DetailMode::Projection, checkpoint)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DetailMode {
+    Chat,
+    StrictUsage,
+    Projection,
+}
+
+// Keep the public AntigravityParser struct constructible by the ACP reader.
+// Search indexing and an explicit rebuild require the complete chat *and*
+// accounting's fail-closed handling of incomplete database reads.
+struct StrictUsageParser(AntigravityParser);
+
+impl AgentParser for StrictUsageParser {
+    fn list_conversations(&self) -> Result<Vec<ConversationSummary>, ParseError> {
+        self.0.list_conversations()
+    }
+
+    fn get_conversation(&self, id: &str) -> Result<ConversationDetail, ParseError> {
+        self.0.read_detail(id, DetailMode::StrictUsage, None).map(|(detail, _)| detail)
+    }
+
+    fn get_usage_conversation(
+        &self,
+        id: &str,
+        checkpoint: Option<&[u8]>,
+    ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
+        self.0.get_usage_conversation(id, checkpoint)
     }
 }
 
 impl AntigravityParser {
+    pub fn with_strict_usage(self) -> impl AgentParser {
+        StrictUsageParser(self)
+    }
+
     fn read_detail(
         &self,
         conversation_id: &str,
-        usage_only: bool,
-    ) -> Result<ConversationDetail, ParseError> {
+        mode: DetailMode,
+        checkpoint: Option<&[u8]>,
+    ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
+        let usage_only = mode == DetailMode::Projection;
+        let strict = mode != DetailMode::Chat;
+        #[cfg(unix)]
+        let _ = checkpoint;
         let db_path = crate::parsers::is_safe_subagent_id(conversation_id)
             .then(|| self.resolve_db(conversation_id))
             .flatten();
@@ -4813,6 +4861,16 @@ impl AntigravityParser {
         };
 
         #[cfg(not(unix))]
+        let mut previous = usage_snapshot::Previous::default();
+        #[cfg(not(unix))]
+        if let Some(bytes) = checkpoint {
+            if let Some(detail) = previous.restore(
+                self, conversation_id, &db_path, primary_before.verified(), bytes,
+            )? {
+                return Ok((detail, Some(bytes.to_vec())));
+            }
+        }
+        #[cfg(not(unix))]
         if let super::detail_cache::DependencyState::Verified(ref fp_live) = primary_before {
             if usage_only {
                 let cached = agy_usage_cache()
@@ -4822,7 +4880,12 @@ impl AntigravityParser {
                 if let Some(entry) = cached {
                     let (detail, meta) = entry.as_ref();
                     if meta.primary_fp == *fp_live && validate_agy_detail_cache_meta(self, meta) {
-                        return Ok(detail.clone());
+                        previous.check(&meta.subagents)?;
+                        let saved = usage_snapshot::save(&db_path, detail, meta);
+                        return Ok((detail.clone(), saved));
+                    }
+                    if checkpoint.is_none() {
+                        previous.remember(&meta.subagents);
                     }
                 }
             }
@@ -4832,7 +4895,10 @@ impl AntigravityParser {
                 let meta = &entry.metadata;
                 if meta.primary_fp == *fp_live && validate_agy_detail_cache_meta(self, meta) {
                     if usage_only {
-                        return Ok(usage_from_cached_detail(&entry.detail));
+                        previous.check(&meta.subagents)?;
+                        let detail = usage_from_cached_detail(&entry.detail);
+                        let saved = usage_snapshot::save(&db_path, &detail, meta);
+                        return Ok((detail, saved));
                     }
                     let mut detail = entry.detail.clone();
                     let base_has_cwd = meta.base_has_cwd;
@@ -4858,7 +4924,10 @@ impl AntigravityParser {
                     } else {
                         detail.summary.title = base_title;
                     }
-                    return Ok(detail);
+                    return Ok((detail, None));
+                }
+                if usage_only && checkpoint.is_none() {
+                    previous.remember(&meta.subagents);
                 }
                 if !usage_only {
                     super::detail_cache::global_detail_cache_remove(&cache_key);
@@ -4876,21 +4945,25 @@ impl AntigravityParser {
                     &db_path,
                     probe_trajectory_steps,
                     |conn| {
-                        let steps = match try_read_steps(conn, &db_path) {
+                        let steps = match try_read_steps_tracked(conn, &db_path, &mut tx_query_failed) {
                             Ok(s) => s,
                             Err(_) => {
                                 tx_query_failed = true;
                                 TrajectorySteps::default()
                             }
                         };
-                        let gen_models = match read_detail_models(conn, &steps.steps, usage_only) {
+                        let gen_models = match read_detail_models(
+                            conn, &steps.steps, usage_only, &mut tx_query_failed,
+                        ) {
                             Ok(m) => m,
                             Err(_) => {
                                 tx_query_failed = true;
                                 GenModels::default()
                             }
                         };
-                        let trajectory_meta = match try_read_trajectory_metadata_from_conn(conn) {
+                        let trajectory_meta = match try_read_trajectory_metadata_from_conn(
+                            conn, &mut tx_query_failed,
+                        ) {
                             Ok(m) => m,
                             Err(_) => {
                                 tx_query_failed = true;
@@ -4904,7 +4977,7 @@ impl AntigravityParser {
         );
         #[cfg(not(unix))]
         let primary_after = super::sqlite_ro::strict_header_fingerprint(&db_path);
-        if usage_only
+        if strict
             && (tx_query_failed || (outcome.value.is_none() && !is_placeholder_db(&db_path)))
         {
             return Err(ParseError::Io(std::io::Error::other(
@@ -4977,7 +5050,11 @@ impl AntigravityParser {
             self.attach_subagent_stats_tracked_win(conversation_id, &mut parsed);
         // Chat can display a partial transcript. The dashboard must not
         // overwrite existing facts with totals missing a busy child's work.
-        if usage_only && !complete {
+        #[cfg(not(unix))]
+        if usage_only {
+            previous.check(&subagent_deps)?;
+        }
+        if strict && !complete {
             return Err(ParseError::Io(std::io::Error::other(
                 "antigravity descendant usage snapshot unavailable",
             )));
@@ -5042,7 +5119,7 @@ impl AntigravityParser {
                     let est = super::detail_cache::estimate_detail_bytes(&detail);
                     let meta_ok = meta_deps.iter().all(|(_, s)| !s.is_unverifiable());
                     let uploads_ok = upload_deps.iter().all(|(_, s)| !s.is_unverifiable());
-                    let subs_ok = subagent_deps.iter().all(|(_, _, s)| !s.is_unverifiable());
+                    let subs_ok = subagent_deps.iter().all(|dep| !dep.2.is_unverifiable());
                     if meta_ok
                         && uploads_ok
                         && subs_ok
@@ -5057,6 +5134,7 @@ impl AntigravityParser {
                             base_title: base_title.clone(),
                         };
                         if usage_only {
+                            let saved = usage_snapshot::save(&db_path, &detail, &meta);
                             let bytes = est + meta.usage_dependency_bytes();
                             if bytes <= AGY_USAGE_MAX_ENTRY_BYTES {
                                 let entry = Arc::new((detail.clone(), meta));
@@ -5064,7 +5142,7 @@ impl AntigravityParser {
                                     cache.insert(cache_key, entry, bytes);
                                 }
                             }
-                            return Ok(detail);
+                            return Ok((detail, saved));
                         }
                         let dummy_tok = super::detail_cache::StrongFileToken::AppendOnly {
                             size: 0,
@@ -5087,7 +5165,7 @@ impl AntigravityParser {
         }
 
         if usage_only {
-            return Ok(detail);
+            return Ok((detail, None));
         }
 
         // Overlay external `conversation_summaries.db` (and fallback `.meta`)
@@ -5114,7 +5192,7 @@ impl AntigravityParser {
             detail.summary.title = base_title;
         }
 
-        Ok(detail)
+        Ok((detail, None))
     }
 }
 
@@ -5173,6 +5251,7 @@ fn read_detail_models(
     conn: &Connection,
     steps: &[Step],
     usage_only: bool,
+    invalid: &mut bool,
 ) -> Result<GenModels, rusqlite::Error> {
     let needs_model = |step: &Step| {
         step.metadata.as_ref().is_some_and(|m| {
@@ -5184,7 +5263,7 @@ fn read_detail_models(
     if usage_only && !steps.iter().any(needs_model) {
         return Ok(GenModels::default());
     }
-    try_read_gen_models(conn)
+    try_read_gen_models(conn, invalid)
 }
 
 #[cfg(not(unix))]
@@ -5204,7 +5283,8 @@ struct AgyDetailCacheMeta {
 }
 
 // A statistics sweep must not displace open chats from the shared detail
-// cache. The small projections have their own lifetime and never go to disk.
+// cache. In-process projections include local dependency paths; only the
+// separately validated, content-free usage_snapshot can be persisted.
 #[cfg(not(unix))]
 type AgyUsageCache = super::detail_cache::ByteBoundedLru<
     super::detail_cache::DetailCacheKey,
@@ -5253,7 +5333,7 @@ fn validate_agy_detail_cache_meta(parser: &AntigravityParser, meta: &AgyDetailCa
             return false;
         }
     }
-    for (child_id, expected_path, expected_fp) in &meta.subagents {
+    for (child_id, expected_path, expected_fp, _) in &meta.subagents {
         if expected_fp.is_unverifiable() {
             return false;
         }
@@ -5627,7 +5707,7 @@ fn is_missing_table_err(err: &rusqlite::Error) -> bool {
         || err.to_string().contains("no such table")
 }
 
-fn try_read_gen_models(conn: &Connection) -> Result<GenModels, rusqlite::Error> {
+fn try_read_gen_models(conn: &Connection, invalid: &mut bool) -> Result<GenModels, rusqlite::Error> {
     let mut models = GenModels::default();
     let mut stmt = match conn.prepare("SELECT data FROM gen_metadata ORDER BY idx") {
         Ok(stmt) => stmt,
@@ -5638,6 +5718,7 @@ fn try_read_gen_models(conn: &Connection) -> Result<GenModels, rusqlite::Error> 
     for row in rows {
         let data = row?;
         let Ok(gen) = GenMetadata::decode(data.as_slice()) else {
+            *invalid = true;
             continue;
         };
         if let Some((resp_id, model_name)) = extract_response_model(&gen) {
@@ -5671,7 +5752,7 @@ fn try_read_gen_models(conn: &Connection) -> Result<GenModels, rusqlite::Error> 
 /// standalone server's older stores) or an undecodable row just yields fewer
 /// entries — the model is display data, never a reason to drop the session.
 pub fn read_gen_models(conn: &Connection) -> GenModels {
-    try_read_gen_models(conn).unwrap_or_default()
+    try_read_gen_models(conn, &mut false).unwrap_or_default()
 }
 
 /// Give each generated step that carries no `model_info` (every `agy acp`
@@ -5737,6 +5818,16 @@ pub struct TrajectorySteps {
 }
 
 fn try_read_steps(conn: &Connection, db_path: &Path) -> Result<TrajectorySteps, rusqlite::Error> {
+    try_read_steps_tracked(conn, db_path, &mut false)
+}
+
+/// Chat can render unaffected rows after a decode error. Never persist
+/// partial results as a complete accounting snapshot.
+fn try_read_steps_tracked(
+    conn: &Connection,
+    db_path: &Path,
+    invalid: &mut bool,
+) -> Result<TrajectorySteps, rusqlite::Error> {
     let mut stmt = conn.prepare("SELECT idx, step_payload FROM steps ORDER BY idx")?;
     let rows = stmt.query_map([], |row| {
         Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
@@ -5765,6 +5856,7 @@ fn try_read_steps(conn: &Connection, db_path: &Path) -> Result<TrajectorySteps, 
             // One unreadable step must not sink the conversation; the rest of
             // the trajectory still renders.
             Err(err) => {
+                *invalid = true;
                 tracing::debug!(target: "codeg_lib::parsers::antigravity",
                     "[antigravity] skipping undecodable step in {}: {err}",
                     db_path.display()
@@ -5938,13 +6030,18 @@ pub struct ParentReference {
 
 fn try_read_trajectory_metadata_from_conn(
     conn: &Connection,
+    invalid: &mut bool,
 ) -> Result<Option<TrajectoryMetadata>, rusqlite::Error> {
     match conn.query_row(
         "SELECT data FROM trajectory_metadata_blob ORDER BY id = 'main' DESC LIMIT 1",
         [],
         |row| row.get::<_, Vec<u8>>(0),
     ) {
-        Ok(data) => Ok(TrajectoryMetadata::decode(data.as_slice()).ok()),
+        Ok(data) => {
+            let decoded = TrajectoryMetadata::decode(data.as_slice()).ok();
+            *invalid |= decoded.is_none();
+            Ok(decoded)
+        }
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
         Err(err) if is_missing_table_err(&err) => Ok(None),
         Err(err) => Err(err),
@@ -5953,7 +6050,7 @@ fn try_read_trajectory_metadata_from_conn(
 
 /// A CLI session's own record of itself, from its open trajectory connection.
 pub fn read_trajectory_metadata_from_conn(conn: &Connection) -> Option<TrajectoryMetadata> {
-    try_read_trajectory_metadata_from_conn(conn).ok().flatten()
+    try_read_trajectory_metadata_from_conn(conn, &mut false).ok().flatten()
 }
 
 /// A CLI session's own record of itself, from its trajectory `.db`.
@@ -5965,11 +6062,23 @@ pub fn read_trajectory_metadata(db_path: &Path) -> Option<TrajectoryMetadata> {
 /// Highest inclusive inherited step index across the fork rows of
 /// `parent_references` (handles fork-of-fork chains). Returns `None` when the
 /// table is missing or holds no valid fork reference.
-fn read_fork_cutoff(conn: &Connection) -> Option<i64> {
-    let mut stmt = conn.prepare("SELECT data FROM parent_references").ok()?;
-    let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0)).ok()?;
-    rows.flatten()
-        .filter_map(|data| ParentReference::decode(data.as_slice()).ok())
+fn read_fork_cutoff_tracked(conn: &Connection, invalid: &mut bool) -> Option<i64> {
+    let mut stmt = match conn.prepare("SELECT data FROM parent_references") {
+        Ok(stmt) => stmt,
+        Err(err) => {
+            *invalid |= !is_missing_table_err(&err);
+            return None;
+        }
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0)) else {
+        *invalid = true;
+        return None;
+    };
+    rows.filter_map(|row| {
+            let decoded = row.ok().and_then(|data| ParentReference::decode(data.as_slice()).ok());
+            *invalid |= decoded.is_none();
+            decoded
+        })
         .filter(|pr| {
             matches!(
                 pr.reference_type,
@@ -5979,6 +6088,11 @@ fn read_fork_cutoff(conn: &Connection) -> Option<i64> {
         })
         .map(|pr| pr.cutoff_step_idx)
         .max()
+}
+
+#[cfg(test)]
+fn read_fork_cutoff(conn: &Connection) -> Option<i64> {
+    read_fork_cutoff_tracked(conn, &mut false)
 }
 
 impl TrajectoryMetadata {
@@ -11935,7 +12049,7 @@ mod tests {
         let parser = AntigravityParser::with_base_dir(sessions);
         let _guard = test_hooks::install();
         let (fast, cursor) = parser.get_usage_conversation(PARENT, None).unwrap();
-        assert!(cursor.is_none());
+        assert_eq!(cursor.is_some(), cfg!(not(unix)));
         assert_eq!(fast.turns[1].duration_ms, Some(5000));
         assert!(fast.turns[1].blocks.is_empty());
         let io = test_hooks::snapshot_counters();
@@ -11957,7 +12071,8 @@ mod tests {
         assert_same_usage(fast, full);
 
         // An image-only prompt must keep its duration boundary.
-        let (fast, _) = parser.get_usage_conversation(CHILD, None).unwrap();
+        let (fast, image_cursor) = parser.get_usage_conversation(CHILD, None).unwrap();
+        assert!(image_cursor.is_none());
         assert_eq!(fast.turns[1].duration_ms, Some(5000));
         assert_same_usage(fast, parser.get_conversation(CHILD).unwrap());
     }
@@ -11985,6 +12100,154 @@ mod tests {
         db.execute("ALTER TABLE gen_metadata ADD COLUMN data BLOB", []).unwrap();
         let (recovered, _) = parser.get_usage_conversation(PARENT, None).unwrap();
         assert_same_usage(recovered, parser.get_conversation(PARENT).unwrap());
+    }
+
+    #[cfg(not(unix))]
+    fn evict_usage(parser: &AntigravityParser, id: &str) {
+        let key = super::super::detail_cache::DetailCacheKey {
+            agent_type: AgentType::Antigravity,
+            primary_path: parser.resolve_db(id).unwrap(),
+            conversation_id: id.to_owned(),
+            variant: 0,
+            scope_key: parser.base_dir.clone(),
+        };
+        agy_usage_cache().lock().unwrap().remove(&key);
+        super::super::detail_cache::global_detail_cache_remove(&key);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn usage_snapshot_survives_eviction_without_retaining_content_or_trusting_relocations() {
+        use super::super::detail_cache::test_hooks;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("private-session-tree");
+        std::fs::create_dir(&sessions).unwrap();
+        let row = |cost| billed_planner(1_700_000_001, "reply marker", (cost, 5, 2, 1), "r", vec![]);
+        write_steps(&sessions, PARENT, &[user_step(1_700_000_000, "prompt marker"), row(10)]);
+        let parser = AntigravityParser::with_base_dir(sessions.clone());
+        let (first, saved) = parser.get_usage_conversation(PARENT, None).unwrap();
+        let saved = saved.unwrap();
+        let raw = std::str::from_utf8(&saved).unwrap();
+        assert!(!raw.contains("private-session-tree"));
+        assert!(!raw.contains("prompt marker"));
+        assert!(!raw.contains("reply marker"));
+        evict_usage(&parser, PARENT);
+
+        let _guard = test_hooks::install();
+        let parser = AntigravityParser::with_base_dir(sessions.clone());
+        let (restored, again) = parser.get_usage_conversation(PARENT, Some(&saved)).unwrap();
+        assert_same_usage(restored, first);
+        assert_eq!(again.as_deref(), Some(saved.as_slice()));
+        let io = test_hooks::snapshot_counters();
+        assert_eq!(io.primary_sqlite_open_attempts, 0);
+        assert_eq!(io.statistics_open_attempts, 0);
+        assert!(io.windows_fingerprint_opens > 0);
+        let (_, repaired) = parser.get_usage_conversation(PARENT, Some(b"{")).unwrap();
+        assert_eq!(test_hooks::snapshot_counters().primary_sqlite_open_attempts, 1);
+        assert_eq!(repaired.unwrap(), saved);
+
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        write_steps(&other, PARENT, &[row(80)]);
+        let moved = AntigravityParser::with_base_dir(other);
+        let (changed, _) = moved.get_usage_conversation(PARENT, Some(&saved)).unwrap();
+        assert_eq!(total_input_output(&changed), (80, 5));
+
+        let writer = Connection::open(sessions.join(format!("{PARENT}.db"))).unwrap();
+        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+        writer.pragma_update(None, "wal_autocheckpoint", 0i64).unwrap();
+        for cost in [25, 35] {
+            writer.execute(
+                "UPDATE steps SET step_payload = ?1 WHERE idx = 1",
+                [row(cost).encode_to_vec()],
+            ).unwrap();
+            let (changed, next) = parser.get_usage_conversation(PARENT, Some(&saved)).unwrap();
+            assert_eq!(total_input_output(&changed), (cost, 5));
+            assert_ne!(next.as_deref(), Some(saved.as_slice()));
+            assert_same_usage(changed, parser.get_conversation(PARENT).unwrap());
+        }
+        drop(writer);
+        std::fs::write(sessions.join(format!("{PARENT}.db")), []).unwrap();
+        assert!(parser.get_usage_conversation(PARENT, Some(&saved)).is_err());
+    }
+
+    #[test]
+    fn invalid_step_does_not_replace_billed_usage_with_a_partial_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        write_steps(
+            dir.path(),
+            PARENT,
+            &[
+                user_step(1_700_000_000, "read"),
+                billed_planner(1_700_000_001, "ok", (10, 5, 2, 1), "r", vec![]),
+            ],
+        );
+        let parser = AntigravityParser::with_base_dir(dir.path().to_owned());
+        let (_, saved) = parser.get_usage_conversation(PARENT, None).unwrap();
+        let strict = AntigravityParser::with_base_dir(dir.path().to_owned()).with_strict_usage();
+        let full = strict.get_conversation(PARENT).unwrap();
+        assert!(!full.turns[1].blocks.is_empty());
+        let writer = Connection::open(dir.path().join(format!("{PARENT}.db"))).unwrap();
+        writer.execute("UPDATE steps SET step_payload = x'80' WHERE idx = 1", []).unwrap();
+        assert!(strict.get_conversation(PARENT).is_err());
+        assert_eq!(parser.get_conversation(PARENT).unwrap().turns.len(), 1);
+        assert!(parser.get_usage_conversation(PARENT, saved.as_deref()).is_err());
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn changed_sibling_or_parent_never_masks_a_missing_owned_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let parser = AntigravityParser::with_base_dir(dir.path().to_owned());
+        let launch = swarm_call("launch", "add");
+        let edge = |children: &[&str]| swarm_step(3, STEP_STATUS_DONE, &launch, children);
+        let bill = |cost, id: &str| billed_planner(2, "ok", (cost, 3, 0, 0), id, vec![]);
+        let path = |id: &str| dir.path().join(format!("{id}.db"));
+        let update = |id: &str, idx: i64, step: Step| {
+            Connection::open(path(id)).unwrap().execute(
+                "UPDATE steps SET step_payload = ?1 WHERE idx = ?2",
+                rusqlite::params![step.encode_to_vec(), idx],
+            ).unwrap();
+        };
+        write_steps(
+            dir.path(),
+            PARENT,
+            &[user_step(1, "go"), bill(5, "p"), edge(&["first", "second", "borrowed"])],
+        );
+        for (id, cost, parent) in [("first", 10, PARENT), ("second", 20, PARENT), ("borrowed", 30, "elsewhere")] {
+            write_steps(dir.path(), id, &[bill(cost, id)]);
+            write_parent_reference(dir.path(), id, parent);
+        }
+        let (initial, saved) = parser.get_usage_conversation(PARENT, None).unwrap();
+        assert_eq!(total_input_output(&initial), (35, 9));
+        let saved = saved.unwrap();
+        std::fs::remove_file(path("borrowed")).unwrap();
+        let (unchanged, saved) = parser.get_usage_conversation(PARENT, Some(&saved)).unwrap();
+        assert_same_usage(unchanged, initial);
+        let saved = saved.unwrap();
+
+        // Even the stale in-memory entry has evidence that second was billed.
+        update("first", 0, bill(11, "first"));
+        std::fs::remove_file(path("second")).unwrap();
+        assert!(parser.get_usage_conversation(PARENT, None).is_err());
+        evict_usage(&parser, PARENT);
+        assert!(parser.get_usage_conversation(PARENT, Some(&saved)).is_err());
+
+        // Primary changed and the chat cache now holds a partial rendering.
+        update(PARENT, 1, bill(6, "p"));
+        let partial = parser.get_conversation(PARENT).unwrap();
+        assert_eq!(total_input_output(&partial), (17, 6));
+        assert!(parser.get_usage_conversation(PARENT, Some(&saved)).is_err());
+        evict_usage(&parser, PARENT);
+        std::fs::write(path("second"), b"").unwrap();
+        assert!(parser.get_usage_conversation(PARENT, Some(&saved)).is_err());
+
+        // Removing the actual edge makes the smaller total authoritative.
+        update(PARENT, 2, edge(&["first"]));
+        let (fresh, _) = parser.get_usage_conversation(PARENT, Some(&saved)).unwrap();
+        assert_eq!(total_input_output(&fresh), (17, 6));
+        assert_same_usage(fresh, parser.get_conversation(PARENT).unwrap());
     }
 
     #[test]
@@ -12032,6 +12295,7 @@ mod tests {
             }
             assert!(parser.get_usage_conversation(PARENT, None).is_err());
         }
+        let mut previous = None;
         for cost in [10, 20, 25] {
             writer
                 .execute(
@@ -12039,9 +12303,24 @@ mod tests {
                     [child_reply(cost).encode_to_vec()],
                 )
                 .unwrap();
-            let (fast, _) = parser.get_usage_conversation(PARENT, None).unwrap();
+            let (fast, saved) = parser.get_usage_conversation(PARENT, previous.as_deref()).unwrap();
+            #[cfg(not(unix))]
+            {
+                assert!(saved.is_some());
+                assert_ne!(saved, previous);
+                evict_usage(&parser, PARENT);
+                let (restored, _) = parser.get_usage_conversation(PARENT, saved.as_deref()).unwrap();
+                assert_same_usage(restored, fast.clone());
+            }
+            previous = saved;
             assert_eq!(total_input_output(&fast), (5 + cost, 10));
             assert_same_usage(fast, parser.get_conversation(PARENT).unwrap());
+        }
+        #[cfg(not(unix))]
+        {
+            drop(writer);
+            std::fs::write(&child_db, []).unwrap();
+            assert!(parser.get_usage_conversation(PARENT, previous.as_deref()).is_err());
         }
     }
 

@@ -87,8 +87,28 @@ fn edges(file: &mut File, end: u64) -> io::Result<Option<[u8; 32]>> {
     Ok(sample.ends_with(b"\n").then(|| Sha256::digest(sample).into()))
 }
 
+// Keep large streaming reads off the default 8 KiB path. Only the active
+// reader owns a buffer; the buffer is never part of the checkpoint.
+const READ_BUFFER: usize = 256 * 1024;
+type Packed<R> = BufReader<zstd::stream::read::Decoder<'static, BufReader<R>>>;
+
+pub(super) fn decoded<R: Read>(input: R) -> io::Result<Packed<R>> {
+    let mut decoder = zstd::stream::read::Decoder::new(input)?;
+    decoder.window_log_max(27)?;
+    let mut reader = BufReader::with_capacity(READ_BUFFER, decoder);
+    if reader.fill_buf()?.is_empty() {
+        return Err(io::Error::other("empty usage archive"));
+    }
+    Ok(reader)
+}
+
+enum Source {
+    Plain(Take<BufReader<File>>),
+    Packed(Box<Packed<File>>),
+}
+
 pub(super) struct UsageReader {
-    input: Take<BufReader<File>>,
+    input: Source,
     source: [u8; 32],
     modified: SystemTime,
     len: u64,
@@ -103,6 +123,16 @@ impl UsageReader {
         let modified = meta.modified()?;
         let source = source_key(path, &meta);
         let len = meta.len();
+        if path.extension().is_some_and(|ext| ext == "zst") {
+            return Ok(Self {
+                input: Source::Packed(Box::new(decoded(file)?)),
+                source,
+                modified,
+                len,
+                start: 0,
+                path: path.to_owned(),
+            });
+        }
         let mut start = 0;
         if let Some(old) = previous {
             if old.source == source
@@ -116,13 +146,25 @@ impl UsageReader {
         }
         file.seek(SeekFrom::Start(start))?;
         Ok(Self {
-            input: BufReader::new(file).take(len - start),
+            input: Source::Plain(BufReader::with_capacity(READ_BUFFER, file).take(len - start)),
             source,
             modified,
             len,
             start,
             path: path.to_owned(),
         })
+    }
+
+    /// Avoid rewriting an entire multi-page checkpoint for every small
+    /// append. At most two read buffers (and at most 25% of the old file)
+    /// will have to be replayed again. Facts always cover the current EOF.
+    pub(super) fn recent_prefix(&self) -> bool {
+        self.start >= READ_BUFFER as u64
+            && self.len - self.start <= (self.start / 4).min(2 * READ_BUFFER as u64)
+    }
+
+    pub(super) fn is_packed(&self) -> bool {
+        matches!(self.input, Source::Packed(_))
     }
 
     pub(super) fn resumed(&self) -> bool {
@@ -132,11 +174,22 @@ impl UsageReader {
     /// Never bless a short read, an unterminated last record, or a snapshot
     /// changing as we parse it. The caller commits facts and state together.
     pub(super) fn finish(self) -> io::Result<Option<Cursor>> {
-        if self.input.limit() != 0 {
-            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
-        }
-        let mut file = self.input.into_inner().into_inner();
-        let digest = edges(&mut file, self.len)?;
+        let (file, digest) = match self.input {
+            Source::Plain(input) => {
+                if input.limit() != 0 {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                }
+                let mut file = input.into_inner().into_inner();
+                let digest = edges(&mut file, self.len)?;
+                (file, digest)
+            }
+            Source::Packed(mut input) => {
+                if !input.fill_buf()?.is_empty() {
+                    return Err(io::Error::other("incomplete archive read"));
+                }
+                (input.into_inner().finish().into_inner(), None)
+            }
+        };
         for meta in [file.metadata()?, std::fs::metadata(&self.path)?] {
             if meta.len() != self.len
                 || meta.modified()? != self.modified
@@ -156,17 +209,26 @@ impl UsageReader {
 
 impl Read for UsageReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.input.read(buf)
+        match &mut self.input {
+            Source::Plain(reader) => reader.read(buf),
+            Source::Packed(reader) => reader.read(buf),
+        }
     }
 }
 
 impl BufRead for UsageReader {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        self.input.fill_buf()
+        match &mut self.input {
+            Source::Plain(reader) => reader.fill_buf(),
+            Source::Packed(reader) => reader.fill_buf(),
+        }
     }
 
     fn consume(&mut self, amt: usize) {
-        self.input.consume(amt);
+        match &mut self.input {
+            Source::Plain(reader) => reader.consume(amt),
+            Source::Packed(reader) => reader.consume(amt),
+        }
     }
 }
 

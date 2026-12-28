@@ -1564,39 +1564,53 @@ fn clear_rollover_started_at(path: &Path) -> Option<DateTime<Utc>> {
 fn last_record_timestamp(path: &Path) -> Option<DateTime<Utc>> {
     let mut file = fs::File::open(path).ok()?;
     let meta = file.metadata().ok()?;
-    let len = meta.len();
+    let last = timestamp_in_tail(&mut file, meta.len()).ok()?;
+    // A tail window that holds no timestamped record at all (one record larger
+    // than the window; a metadata-only tail — `ai-title`/`mode`/`atis-latch`
+    // carry no timestamp) must not disable the search: fall back to the file's
+    // own mtime, which is the same quantity to within a write.
+    last.or_else(|| meta.modified().ok().map(DateTime::<Utc>::from))
+}
+
+/// Most transcripts end in a short timestamped line. If a 4 KiB suffix
+/// contains a complete one, earlier records cannot supersede it. Otherwise
+/// prepend the missing bytes of the original 64 KiB window exactly once.
+fn timestamp_in_tail(
+    file: &mut (impl Read + Seek),
+    len: u64,
+) -> std::io::Result<Option<DateTime<Utc>>> {
+    fn latest(text: &str) -> Option<DateTime<Utc>> {
+        text.lines().rev().find_map(|line| {
+            let value = serde_json::from_str(line).ok()?;
+            record_timestamp(&value)
+        })
+    }
+
+    let split = len.saturating_sub(4096);
+    file.seek(SeekFrom::Start(split))?;
+    let mut suffix = Vec::new();
+    file.read_to_end(&mut suffix)?;
+    if split == 0 {
+        return Ok(latest(&String::from_utf8_lossy(&suffix)));
+    }
+    // The probe can begin inside a record or a UTF-8 code point.
+    if let Some(newline) = suffix.iter().position(|b| *b == b'\n') {
+        if let Some(ts) = latest(&String::from_utf8_lossy(&suffix[newline + 1..])) {
+            return Ok(Some(ts));
+        }
+    }
     let start = len.saturating_sub(64 * 1024);
-    file.seek(SeekFrom::Start(start)).ok()?;
-    // Bytes, not `read_to_string`: the window starts at a fixed offset, which
-    // lands mid-codepoint on any transcript whose tail holds non-ASCII text.
-    // `read_to_string` fails outright there (`InvalidData`), which would take
-    // the whole detector out on exactly the transcripts most likely to need
-    // it. The first partial line is dropped below anyway.
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = vec![0; (split - start) as usize];
+    file.read_exact(&mut bytes)?;
+    bytes.extend_from_slice(&suffix);
     let buf = String::from_utf8_lossy(&bytes);
     let text = if start > 0 {
         buf.split_once('\n').map(|(_, rest)| rest).unwrap_or(&buf)
     } else {
         buf.as_ref()
     };
-    let mut last = None;
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if let Some(ts) = record_timestamp(&value) {
-            last = Some(ts);
-        }
-    }
-    // A tail window that holds no timestamped record at all (one record larger
-    // than the window; a metadata-only tail — `ai-title`/`mode`/`atis-latch`
-    // carry no timestamp) must not disable the search: fall back to the file's
-    // own mtime, which is the same quantity to within a write.
-    last.or_else(|| meta.modified().ok().map(DateTime::<Utc>::from))
+    Ok(latest(text))
 }
 
 impl ClaudeParser {
@@ -11831,6 +11845,22 @@ mod tests {
             ClaudeParser::for_env(&env).base_dir,
             PathBuf::from("/relocated/claude").join("projects")
         );
+    }
+
+    #[test]
+    fn rollover_timestamp_uses_a_short_suffix_or_joins_a_split_record() {
+        let stamp = "2025-01-01T00:00:00.987654321Z";
+        let expected = stamp.parse::<DateTime<Utc>>().unwrap();
+        for payload in ["ok".to_owned(), "猫".repeat(6000)] {
+            let row = json!({"timestamp": stamp, "value": payload});
+            let data = format!("{}\n{row}\n{{}}\n", "string".repeat(12000));
+            let len = data.len() as u64;
+            let mut file = std::io::Cursor::new(data.as_bytes());
+            assert_eq!(timestamp_in_tail(&mut file, len).unwrap(), Some(expected));
+            // On fallback the final read is the prefix ending at the split.
+            let end = if payload == "ok" { len } else { len - 4096 };
+            assert_eq!(file.position(), end);
+        }
     }
 
     #[test]

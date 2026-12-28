@@ -216,6 +216,40 @@ pub(super) struct SqliteHeaderFingerprint {
     wal: WalFingerprint,
 }
 
+/// Stable key for an already verified Windows usage snapshot. Require both
+/// file identity metadata and all the evidence for an active WAL. Empty DBs,
+/// incomplete stamps and live changes are never persisted. Unlike a cached
+/// path, the digest does not disclose the AGY store's location.
+#[cfg(not(unix))]
+impl SqliteHeaderFingerprint {
+    pub(super) fn usage_digest(&self, path: &Path) -> Option<[u8; 32]> {
+        let meta = std::fs::metadata(path).ok()?;
+        let modified = self.db_mtime?;
+        if !meta.is_file() || meta.len() != self.db_size || meta.modified().ok()? != modified {
+            return None;
+        }
+        let (counter, valid_for) = self.db_change_tokens?;
+        let nanos = |t: SystemTime| t.duration_since(SystemTime::UNIX_EPOCH).ok().map(|d| d.as_nanos());
+        let mut digest = Sha256::new();
+        digest.update(Sha256::digest(path.as_os_str().as_encoded_bytes()));
+        digest.update(nanos(meta.created().ok()?)?.to_le_bytes());
+        digest.update(nanos(modified)?.to_le_bytes());
+        digest.update(self.db_size.to_le_bytes());
+        digest.update(counter);
+        digest.update(valid_for);
+        if let Some((mtime, size)) = self.wal.token {
+            digest.update(nanos(mtime?)?.to_le_bytes());
+            digest.update(size.to_le_bytes());
+            if size > 0 {
+                digest.update(self.wal.header?);
+                digest.update(self.wal.frames_digest?);
+                digest.update(self.wal.shm_index_hdr?);
+            }
+        }
+        Some(digest.finalize().into())
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct WalFingerprint {
     token: Option<(Option<SystemTime>, u64)>,

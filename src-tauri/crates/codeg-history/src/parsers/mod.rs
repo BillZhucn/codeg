@@ -478,6 +478,24 @@ pub fn build_agent_parser(agent_type: AgentType, env: &AgentEnv) -> Box<dyn Agen
     build_agent_parser_with_text(agent_type, env, codex::CodexText::Display)
 }
 
+/// Only a usage sync may discover archived rollouts. Never put these paths
+/// into the normal sidebar, transcript cache, or editing workflow.
+pub fn build_usage_parser(
+    agent_type: AgentType,
+    env: &AgentEnv,
+    batch: codex::UsageBatch,
+) -> Box<dyn AgentParser> {
+    if agent_type == AgentType::Codex {
+        let parser = codex::CodexParser::for_env(env).with_usage_batch(batch);
+        Box::new(RouteSanitized(Box::new(parser)))
+    } else if agent_type == AgentType::Antigravity {
+        let parser = antigravity::AntigravityParser::for_env(env).with_strict_usage();
+        Box::new(RouteSanitized(Box::new(parser)))
+    } else {
+        build_agent_parser(agent_type, env)
+    }
+}
+
 pub fn build_agent_parser_with_text(
     agent_type: AgentType,
     env: &AgentEnv,

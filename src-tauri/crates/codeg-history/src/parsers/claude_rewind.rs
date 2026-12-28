@@ -134,12 +134,18 @@ impl<'de> Deserialize<'de> for PromptShape {
 
 #[derive(serde::Serialize, Deserialize)]
 pub(super) struct Node<'a> {
-    uuid: Cow<'a, str>,
+    #[serde(rename = "u")]
+    pub(super) uuid: Cow<'a, str>,
+    #[serde(rename = "p", skip_serializing_if = "Option::is_none")]
     parent: Option<Cow<'a, str>>,
+    #[serde(rename = "l", skip_serializing_if = "Option::is_none")]
     logical_parent: Option<Cow<'a, str>>,
     /// `compactMetadata.preservedSegment.tailUuid` of a `compact_boundary`.
+    #[serde(rename = "t", skip_serializing_if = "Option::is_none")]
     preserved_tail: Option<String>,
+    #[serde(rename = "q", default, skip_serializing_if = "std::ops::Not::not")]
     is_prompt: bool,
+    #[serde(rename = "a", default, skip_serializing_if = "std::ops::Not::not")]
     is_attachment: bool,
 }
 

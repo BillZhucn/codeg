@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const MAX_EVENTS_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -18,6 +18,7 @@ struct Checkpoint {
     cursor: Cursor,
     events: Vec<String>,
     tools: Tools,
+    shell: Shell,
 }
 
 pub(super) struct Records {
@@ -28,24 +29,40 @@ pub(super) struct Records {
     events: Vec<String>,
     bytes: usize,
     tools: Tools,
+    shell: Shell,
     checkpointable: bool,
     retry_cold: bool,
 }
 
 impl Records {
     fn open(path: &Path, checkpoint: Option<&[u8]>) -> Result<Option<Self>, ParseError> {
+        // Compressed archives are immutable snapshots. Their byte
+        // offsets cannot address decompressed JSONL records.
+        let checkpointable = !is_packed(path);
         let previous = checkpoint
+            .filter(|_| checkpointable)
             .and_then(|v| serde_json::from_slice::<Checkpoint>(v).ok())
             .filter(|c| c.version == VERSION);
         let mut source = UsageReader::open(path, previous.as_ref().map(|c| &c.cursor))?;
-        let (prefix, tools) = match previous.filter(|_| source.resumed()) {
-            Some(saved) => (saved.events, saved.tools),
+        let (prefix, tools, shell) = match previous.filter(|_| source.resumed()) {
+            Some(saved) => {
+                // An answer to an open script can require its exact source.
+                // Rebuild once on extension and allow the next checkpoint
+                // to resume normally once this script has completed.
+                if saved.shell.partial && !source.fill_buf()?.is_empty() {
+                    drop(source);
+                    return Self::open(path, None);
+                }
+                (saved.events, saved.tools, saved.shell)
+            }
             None => {
                 let mut header = Vec::new();
                 for line in (&mut source).lines().take(FORK_HEADER_SCAN_LINES) {
                     match line {
                         Ok(line) => header.push(line),
-                        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Ok(None),
+                        Err(e) if checkpointable && e.kind() == std::io::ErrorKind::InvalidData => {
+                            return Ok(None);
+                        }
                         Err(e) => return Err(e.into()),
                     }
                 }
@@ -56,7 +73,7 @@ impl Records {
                 {
                     return Ok(None);
                 }
-                (header, Tools::default())
+                (header, Tools::default(), Shell::default())
             }
         };
         Ok(Some(Self {
@@ -65,7 +82,8 @@ impl Records {
             events: Vec::new(),
             bytes: 0,
             tools,
-            checkpointable: true,
+            shell,
+            checkpointable,
             retry_cold: false,
         }))
     }
@@ -91,7 +109,7 @@ impl Records {
                 match self.source.read_line(&mut line) {
                     Ok(0) => return Ok(None),
                     Ok(_) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    Err(e) if !self.source.is_packed() && e.kind() == std::io::ErrorKind::InvalidData => {
                         // A torn UTF-8 scalar follows the original reader's
                         // stop-at-last-valid-line rule, without a new cursor.
                         return self.retry_without_checkpoint();
@@ -104,6 +122,9 @@ impl Records {
                 continue;
             }
             let Ok(mut value) = serde_json::from_str::<Value>(&line) else {
+                if self.source.is_packed() {
+                    return Err(ParseError::InvalidData("malformed archived Codex record".into()));
+                }
                 // Keep malformed records out of persistent state. They
                 // interrupt item pairing but don't advance the ordinal.
                 if self.source.resumed() {
@@ -126,6 +147,15 @@ impl Records {
                         self.checkpointable = false;
                     }
                     if self.source.resumed() {
+                        // New shell events must follow the native parser:
+                        // only its actual decomposition knows which polls
+                        // fold. Match ids against the projected prefix.
+                        if let Some(id) = event["payload"]["call_id"].as_str() {
+                            if matches!(self.tools.calls.get(id), Some(Tool::Script | Tool::Shell)) {
+                                value["payload"]["call_id"] = json!(id);
+                                return Ok(Some(value));
+                            }
+                        }
                         return Ok(Some(event));
                     }
                 } else if self.source.resumed() {
@@ -150,20 +180,118 @@ impl Records {
         }
     }
 
-    fn finish(self) -> Result<Option<Vec<u8>>, ParseError> {
+    fn finish(self, previous: Option<&[u8]>) -> Result<Option<Vec<u8>>, ParseError> {
+        let recent = self.source.recent_prefix();
         let Some(cursor) = self.source.finish()? else {
             return Ok(None);
         };
         if !self.checkpointable || self.bytes > MAX_EVENTS_BYTES {
             return Ok(None);
         }
+        // Reuse the exact verified prefix bytes. Even when later records
+        // change a prior turn, this is safe: they are replayed, never added
+        // on top of the previous totals. A truncated or replaced file can't
+        // take this branch, nor can an unterminated record advance a cursor.
+        if recent {
+            if let Some(saved) = previous {
+                return Ok(Some(saved.to_vec()));
+            }
+        }
         let state = Checkpoint {
             version: VERSION,
             cursor,
             events: self.events,
             tools: self.tools,
+            shell: self.shell,
         };
         Ok(Some(serde_json::to_vec(&state)?))
+    }
+}
+
+
+// Output may determine that the command and its poll share the same
+// display card. Keep the native parser's decision rather than trying to
+// reconstruct shell commands from a redacted script.
+#[derive(Default, Serialize, Deserialize)]
+struct Shell {
+    aliases: std::collections::BTreeMap<String, String>,
+    folds: std::collections::BTreeMap<String, String>,
+    partial: bool,
+}
+
+impl Records {
+    pub(super) fn restore_shell(
+        &self,
+        sessions: &mut HashMap<String, ShellSession>,
+        polls: &mut HashMap<String, String>,
+    ) {
+        for (cell, origin) in &self.shell.aliases {
+            sessions.insert(cell.clone(), ShellSession {
+                command: String::new(),
+                origin: Some(origin.clone()),
+            });
+        }
+        polls.extend(self.shell.folds.clone());
+    }
+
+    pub(super) fn capture_shell(
+        &mut self,
+        messages: &[UnifiedMessage],
+        sessions: &HashMap<String, ShellSession>,
+        polls: &HashMap<String, String>,
+        partial: bool,
+    ) {
+        let partial = partial || !self.tools.pending_polls.is_empty();
+        if !self.checkpointable || (sessions.is_empty() && polls.is_empty() && !partial) {
+            return;
+        }
+        let resumed = self.source.resumed();
+        // A code-mode script has one use/result MESSAGE even when the
+        // native reader splits each into several blocks ("id#index").
+        // Replay has just one block. It disappears only if all did.
+        let key = |id: &str| {
+            let root = id.split_once('#').map_or(id, |(base, _)| base);
+            if resumed { root.to_owned() } else { opaque_id(root) }
+        };
+        let results: HashSet<&str> = messages.iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult { tool_use_id: Some(id), .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        // fold_shell_session_polls ignores an origin that re-decomposed
+        // out of existence, or which is itself a poll.
+        let live = |origin: &str| results.contains(origin) && !polls.contains_key(origin);
+        let mut shell = Shell { partial, ..Shell::default() };
+        if !polls.is_empty() {
+            let mut kept = HashSet::new();
+            for id in &results {
+                if let Some(origin) = polls.get(*id).filter(|id| live(id)) {
+                    shell.folds.insert(key(id), key(origin));
+                } else {
+                    kept.insert(key(id));
+                }
+            }
+            shell.folds.retain(|id, _| !kept.contains(id));
+        }
+        let mut origins = HashMap::new();
+        for (cell, session) in sessions {
+            let Some(origin) = session.origin.as_deref().filter(|id| live(id)) else {
+                continue;
+            };
+            // Two active shell commands from one script must not share
+            // a synthetic origin: cancelling a poll on one would close both.
+            let root = key(origin);
+            if cell.len() > 64 || !cell.bytes().all(|b| b.is_ascii_hexdigit())
+                || origins.insert(root.clone(), origin).is_some_and(|old| old != origin)
+            {
+                self.checkpointable = false;
+                return;
+            }
+            shell.aliases.insert(cell.clone(), root);
+        }
+        self.shell = shell;
     }
 }
 
@@ -173,10 +301,10 @@ impl CodexParser {
         id: &str,
         checkpoint: Option<&[u8]>,
     ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
-        let snapshot = scan_rollout_snapshot(&self.base_dir);
+        let snapshot = self.usage_snapshot()?;
         let path = snapshot.path_for_thread(id)
             .ok_or_else(|| ParseError::ConversationNotFound(id.to_owned()))?;
-        let active = snapshot.complete.then_some(&snapshot);
+        let active = snapshot.complete.then_some(snapshot.as_ref());
         let candidate = if active.is_some() {
             Records::open(path, checkpoint)?
         } else {
@@ -189,7 +317,7 @@ impl CodexParser {
                     drop(input);
                     (self.parse_records(path, id, active, None)?, None)
                 } else {
-                    (parsed?, input.finish()?)
+                    (parsed?, input.finish(checkpoint)?)
                 }
             }
             None => (self.parse_records(path, id, active, None)?, None),
@@ -270,13 +398,17 @@ fn count_payload(p: &Value) -> Value {
 struct Tools {
     calls: std::collections::BTreeMap<String, Tool>,
     running: std::collections::BTreeSet<String>,
+    pending_scripts: std::collections::BTreeSet<String>,
+    pending_polls: std::collections::BTreeSet<String>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 enum Tool {
     Plain,
     Script,
+    Shell,
     Reserved,
+    Question(usize),
     Spawn,
     Wait,
     List,
@@ -296,34 +428,66 @@ impl Tools {
             // A poll can remove both cards from the transcript. A plain
             // script, including a multi-call script, always produces one
             // message pair regardless of the number of blocks inside.
-            if name == "wait" {
-                // Collecting a deferred script contributes no new card.
-                // Other waits/polls may consolidate earlier shell cards.
+            if is_shell_session_tool(name) {
                 let args = parse_codex_json_arg(p)?;
                 let cell = shell_session_id(args.as_object()?)?;
-                if !self.running.remove(&cell)
-                    || self.calls.insert(id.clone(), Tool::Script).is_some()
-                {
+                if name == "wait" && self.running.remove(&cell) {
+                    // A deferred script's wait produces no card at all.
+                    if self.calls.insert(id.clone(), Tool::Script).is_some() {
+                        return None;
+                    }
+                    self.pending_scripts.insert(id.clone());
+                    return Some(json!({"type":"function_call", "name":"wait", "call_id":id,
+                        "arguments":{"cell_id":cell}}));
+                }
+                if self.calls.insert(id.clone(), Tool::Shell).is_some() {
                     return None;
                 }
-                return Some(json!({"type":"function_call", "name":"wait", "call_id":id,
-                    "arguments":{"cell_id":cell}}));
+                self.pending_polls.insert(id.clone());
+                return Some(json!({"type":"function_call","name":"tool","call_id":id}));
             }
-            if is_shell_session_tool(name)
-                || name == codex_async_questions::TOOL_NAME
-                || name == CODEX_COMPACTION_TOOL_NAME
-            {
+            if matches!(name, "exec_command" | "shell" | "shell_command") {
+                let args = parse_codex_json_arg(p);
+                let command = if name == "exec_command" {
+                    args.as_ref().and_then(|a| a["cmd"].as_str()).is_some_and(|s| !s.trim().is_empty())
+                } else {
+                    args.as_ref().and_then(extract_codex_command_field).is_some()
+                };
+                if self.calls.insert(id.clone(), Tool::Shell).is_some() {
+                    return None;
+                }
+                // Preserve command existence (for session announcements),
+                // not its contents, if output lands after the checkpoint.
+                return Some(json!({"type":"function_call", "name":"exec_command",
+                    "call_id":id, "arguments":{"cmd":command.then_some(".")}}));
+            }
+            if name == codex_async_questions::TOOL_NAME {
+                // The parser only needs to know which answers belong to
+                // questions asked here. Keep a single dummy question for
+                // replay and the number of addressable questions for checks.
+                let args = parse_codex_json_arg(p)?;
+                let call = AsyncQuestionCall::from_arguments(&args)?;
+                let count = call.question_count();
+                if self.calls.insert(id.clone(), Tool::Question(count)).is_some() {
+                    return None;
+                }
+                return Some(json!({
+                    "type":"function_call", "name":name, "call_id":id,
+                    "arguments":{"questions":[{"title":"."}]}
+                }));
+            }
+            if name == CODEX_COMPACTION_TOOL_NAME {
                 return None;
             }
             if is_code_mode_call(name) {
                 let source = p.get("input").or_else(|| p.get("arguments"))?.as_str()?;
                 let script = parse_code_mode_script(source);
-                if script.calls.as_deref().unwrap_or_default().iter().any(|call| {
-                    is_shell_session_tool(&call.tool_name)
-                        || call.tool_name == CODEX_COMPACTION_TOOL_NAME
-                }) {
+                if script.calls.as_deref().unwrap_or_default().iter()
+                    .any(|call| call.tool_name == CODEX_COMPACTION_TOOL_NAME)
+                {
                     return None;
                 }
+                self.pending_scripts.insert(id.clone());
             }
             let (kind, label) = match name {
                 "spawn_agent" => (Tool::Spawn, name),
@@ -341,7 +505,11 @@ impl Tools {
         let mut output = json!({"type":"function_call_output", "call_id": id});
         match *self.calls.get(&id)? {
             Tool::Reserved => return None,
+            Tool::Shell => {
+                self.pending_polls.remove(&id);
+            }
             Tool::Script => {
+                self.pending_scripts.remove(&id);
                 // Only the leading line controls whether a later wait
                 // collects this call. Don't clone multi-MiB script output.
                 let header = first_output_line(p.get("output"));
@@ -379,9 +547,41 @@ impl Tools {
                     output["output"] = json!({"status":{"agent":"completed"}});
                 }
             }
-            Tool::Plain | Tool::Close => {}
+            Tool::Plain | Tool::Close | Tool::Question(_) => {}
         }
         Some(output)
+    }
+
+    // Only a complete, matched reply disappears into the original card.
+    // Unmatched/malformed replies need the full parser for their display
+    // text and user-turn deduplication. The original channel still matters
+    // for task boundaries, so replay one matched anonymous answer there.
+    fn answered_envelope(&self, text: &str) -> Option<String> {
+        const OPEN: &str = "<send_user_message_question_reply>";
+        const CLOSE: &str = "</send_user_message_question_reply>";
+        if !matches!(
+            codex_async_questions::take_reply(text, &mut HashMap::new()),
+            ReplyMessage::Display(_)
+        ) {
+            return None;
+        }
+        let body = text.trim().strip_prefix(OPEN)?.strip_suffix(CLOSE)?;
+        let parsed: Value = serde_json::from_str(body).ok()?;
+        let replies = parsed.as_array().map_or(std::slice::from_ref(&parsed), Vec::as_slice);
+        let mut matched = None;
+        for reply in replies {
+            let raw = reply["questionItemId"].as_str()?;
+            let [name, call, index]: [Value; 3] = serde_json::from_str(raw).ok()?;
+            let id = call_key(call.as_str()?)?;
+            let Tool::Question(count) = self.calls.get(&id)? else { return None };
+            if name != codex_async_questions::TOOL_NAME || index.as_u64()? >= *count as u64 {
+                return None;
+            }
+            matched = Some(id);
+        }
+        let target = json!([codex_async_questions::TOOL_NAME, matched?, 0]).to_string();
+        let answer = json!({"questionItemId":target, "question":".", "answer":"."});
+        Some(format!("{OPEN}{answer}{CLOSE}"))
     }
 }
 
@@ -435,19 +635,31 @@ fn event_payload(p: &Value, tools: &mut Tools) -> Option<Value> {
         }
         "user_message" => {
             let text = p["message"].as_str()?;
-            if contains_only_internal_frames(text)
-                || text.contains("<send_user_message_question_reply>")
-                || p["images"].as_array().is_some_and(|images| !images.is_empty())
-            {
+            if text.contains("<send_user_message_question_reply>") {
+                return Some(json!({"type":kind,"message":tools.answered_envelope(text)?}));
+            }
+            if p["images"].as_array().is_some_and(|images| !images.is_empty()) {
+                let (message, images) = image_keys(UserTurnFingerprint::from_event_message(p))?;
+                return Some(json!({"type":kind, "message":message, "images":images}));
+            }
+            if contains_only_internal_frames(text) {
                 return None;
             }
             let key = UserTurnFingerprint::from_event_message(p).text?;
             Some(json!({"type":kind,"message":user_key(&key)?}))
         }
-        "task_complete" if codex_turn_failure(p).is_some() => None,
+        // A nonblank failure closes on a system turn. Its diagnostic is
+        // display data and is deliberately absent from the checkpoint.
+        "task_complete" => {
+            let failed = codex_turn_failure(p).is_some_and(|s| !s.trim().is_empty());
+            Some(json!({"type":kind, "error":failed.then_some(".")}))
+        }
         "item_completed" => {
             let item = &p["item"];
             match item["type"].as_str()? {
+                // A direct MCP call and its completion can have the same
+                // id. No script is available for this item to rewrite.
+                "McpToolCall" if tools.pending_scripts.is_empty() && tools.running.is_empty() => {}
                 "McpToolCall" | "ContextCompaction" => {
                     // A script may replace its entire pair of cards with
                     // these ids. This preserves the turn layout provided
@@ -465,7 +677,7 @@ fn event_payload(p: &Value, tools: &mut Tools) -> Option<Value> {
             }
             Some(json!({"type":kind}))
         }
-        "context_compacted" | "task_complete" | "turn_aborted" |
+        "context_compacted" | "turn_aborted" | "raw_response_completed" |
         "thread_settings_applied" | "thread_name_updated" | "item_started" |
         "exec_command_begin" | "exec_command_end" | "patch_apply_begin" | "patch_apply_end" |
         "mcp_tool_call_begin" | "mcp_tool_call_end" | "web_search_begin" | "web_search_end" |
@@ -480,6 +692,20 @@ fn user_key(text: &str) -> Option<String> {
     crate::parsers::sanitize_text(&mut visible);
     crate::parsers::take_degraded_frames(&mut visible, &mut None);
     (!visible.trim().is_empty()).then(|| opaque_id(text))
+}
+
+// Image prompts bypass promotion and are deduped across channels on
+// normalized text and ordered (MIME, data) pairs. Reuse the same keys
+// on both sides. No image data or filename is stored.
+fn image_keys(prompt: UserTurnFingerprint) -> Option<(String, Vec<String>)> {
+    if prompt.images.is_empty() {
+        return None;
+    }
+    let message = prompt.text.as_deref().map(opaque_id).unwrap_or_default();
+    let images = prompt.images.into_iter().map(|(mime, data)| {
+        format!("data:image/png;base64,{}{}", opaque_id(&mime), opaque_id(&data))
+    }).collect();
+    Some((message, images))
 }
 
 fn response_payload(p: &Value, tools: &mut Tools) -> Option<Value> {
@@ -500,7 +726,15 @@ fn response_payload(p: &Value, tools: &mut Tools) -> Option<Value> {
             }
             let user = role == "user";
             if response_item_user_has_image(p) {
-                return None;
+                if !user {
+                    return None;
+                }
+                let (message, images) = image_keys(UserTurnFingerprint::from_response_item(p))?;
+                let mut content = vec![json!({"type":"input_text", "text":message})];
+                content.extend(images.into_iter().map(|url| {
+                    json!({"type":"input_image","image_url":url})
+                }));
+                return Some(json!({"type":"message","role":role,"content":content}));
             }
             let content = match extract_response_item_message_blocks(p, user) {
                 None => String::new(),
@@ -508,9 +742,8 @@ fn response_payload(p: &Value, tools: &mut Tools) -> Option<Value> {
                     let text = first_text_block(&blocks)?;
                     if user {
                         if text.contains("<send_user_message_question_reply>") {
-                            return None;
-                        }
-                        if is_promotable_user_text(&text) {
+                            tools.answered_envelope(&text)?
+                        } else if is_promotable_user_text(&text) {
                             user_key(&text)?
                         } else {
                             String::new()
@@ -527,8 +760,12 @@ fn response_payload(p: &Value, tools: &mut Tools) -> Option<Value> {
         }
         "function_call" | "custom_tool_call" => tools.project(p, true),
         "function_call_output" | "custom_tool_call_output" => tools.project(p, false),
-        "agent_message" | "web_search_call" | "configuration_update"
-        | "local_shell_call" | "function_call_output_delta" | "compaction" => Some(json!({"type":kind})),
+        // The additional_tools catalogue is passive, but the record
+        // boundary still closes a reasoning run and breaks adjacency.
+        "agent_message" | "web_search_call" | "configuration_update" | "additional_tools"
+        | "local_shell_call" | "function_call_output_delta" | "compaction" => {
+            Some(json!({"type":kind}))
+        }
         _ => None,
     }
 }
@@ -536,12 +773,20 @@ fn response_payload(p: &Value, tools: &mut Tools) -> Option<Value> {
 fn project(v: &Value, tools: &mut Tools) -> Option<Value> {
     let kind = v["type"].as_str()?;
     let p = &v["payload"];
-    let timestamp = parse_codex_timestamp(v)?;
+    let timestamp = parse_codex_timestamp(v);
+    if timestamp.is_none() && matches!(kind, "event_msg" | "response_item" | "compacted") {
+        // These three channels can synthesize a turn with Utc::now().
+        return None;
+    }
     let payload = match kind {
         // This path never resolves a fork or trims an inherited prefix.
         "session_meta" if !p["history_base"].is_null() || !p["forked_from_id"].is_null()
             || !p["subagent_history_start_ordinal"].is_null() => return None,
-        "session_meta" | "token_usage_record" => Value::Null,
+        // All three metadata records advance the ordinal. token_usage_record
+        // is transparent to compaction adjacency, world_state and inter-agent
+        // metadata break it. Preserve their kinds even without a timestamp.
+        "session_meta" | "token_usage_record" | "world_state"
+        | "inter_agent_communication_metadata" => Value::Null,
         "turn_context" if turn_collaboration_mode(v) == Some("plan") => return None,
         "turn_context" => json!({"model":p["model"].as_str()}),
         "event_msg" => event_payload(p, tools)?,
@@ -588,6 +833,31 @@ mod tests {
         }
         assert_eq!(json!(reference.session_stats), json!(actual.session_stats));
         next
+    }
+
+    #[test]
+    fn small_appends_reuse_the_prefix_without_delaying_new_facts() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rollout-2026-11-20T10-30-00-thread.jsonl");
+        let parser = CodexParser::with_base_dir(root.path().to_owned());
+        let tools = |n| row(1, "response_item", json!({"type":"additional_tools","data":"x".repeat(n)}));
+        fs::write(&path, [
+            row(0, "session_meta", json!({"id":"thread"})),
+            tools(300 * 1024),
+            row(2, "event_msg", json!({"type":"agent_message","message":"start"})),
+            tokens(3, 100),
+        ].concat()).unwrap();
+        let original = assert_same_usage(&parser, None).unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(tokens(4, 110).as_bytes()).unwrap();
+        let small = assert_same_usage(&parser, Some(&original)).unwrap();
+        assert_eq!(small, original);
+        file.write_all(tokens(5, 120).as_bytes()).unwrap();
+        assert_eq!(assert_same_usage(&parser, Some(&small)).unwrap(), original);
+        file.write_all(tools(600 * 1024).as_bytes()).unwrap();
+        let advanced = assert_same_usage(&parser, Some(&original)).unwrap();
+        assert_ne!(advanced, original);
+        assert_eq!(assert_same_usage(&parser, Some(&advanced)).unwrap(), advanced);
     }
 
     #[test]
@@ -704,11 +974,14 @@ mod tests {
             row(0, "session_meta", json!({"id":"thread"})),
             row(1, "event_msg", json!({"type":"task_started","turn_id":"turn1"})),
             row(2, "turn_context", json!({"model":"model-a","collaboration_mode":{"mode":"default"}})),
+            row(2, "response_item", json!({"type":"additional_tools",
+                "tools":[{"name":"do-not-save-tool","description":"x".repeat(256*1024)}]})),
             completion(3, json!({"type":"UserMessage","content":"do-not-save-prompt"})),
             row(4, "response_item", json!({"type":"message","role":"user",
                 "content":[{"type":"input_text","text":"do-not-save-prompt"}]})),
             completion(5, json!({"type":"Reasoning","id":"r1"})),
-            row(6, "response_item", json!({"type":"reasoning","summary":[]})),
+            row(6, "response_item", json!({"type":"reasoning","summary":[{"text":"do-not-save-reasoning"}]})),
+            row(6, "response_item", json!({"type":"additional_tools","tools":[]})),
             row(7, "response_item", json!({"type":"custom_tool_call", "call_id":"script1",
                 "name":"exec","input":"text(await tools.exec_command({cmd:'do-not-save-cmd'}))"})),
             completion(8, json!({"type":"CommandExecution","id":"command1"})),
@@ -718,6 +991,7 @@ mod tests {
         ].concat();
         fs::write(&path, initial).unwrap();
         let saved = assert_same_usage(&parser, None).unwrap();
+        assert!(saved.len() < 8192);
         assert!(!String::from_utf8_lossy(&saved).contains("do-not-save"));
         let parser = CodexParser::with_base_dir(root.path().to_owned());
         let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
@@ -742,6 +1016,141 @@ mod tests {
         ].concat();
         file.write_all(tail.as_bytes()).unwrap();
         let next = assert_same_usage(&parser, Some(&saved)).unwrap();
+        assert!(!String::from_utf8_lossy(&next).contains("do-not-save"));
+        assert_eq!(assert_same_usage(&parser, Some(&next)).unwrap(), next);
+    }
+
+    #[test]
+    fn acp_metadata_and_matched_async_questions_resume_without_content() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rollout-2026-11-20T10-30-00-thread.jsonl");
+        let parser = CodexParser::with_base_dir(root.path().to_owned());
+        let initial = [
+            row(0, "session_meta", json!({"id":"thread"})),
+            row(1, "world_state", json!({"instructions":"do-not-save-policy"})),
+            row(2, "event_msg", json!({"type":"task_started"})),
+            row(3, "turn_context", json!({"model":"model-a"})),
+            row(4, "response_item", json!({"type":"message","role":"user","content":"hello"})),
+            row(5, "response_item", json!({"type":"reasoning","summary":[{"text":"planning"}]})),
+            row(6, "event_msg", json!({"type":"raw_response_completed","response":"do-not-save-response"})),
+            row(7, "response_item", json!({"type":"function_call", "name":"request_user_input_async",
+                "call_id":"do-not-save-id","arguments":{"questions":[{"title":"first"},{"title":"do-not-save-question"}]}})),
+            row(8, "response_item", json!({"type":"function_call_output","call_id":"do-not-save-id",
+                "output":"accepted"})),
+            row(9, "token_usage_record", json!({"input_tokens":9999,"account":"do-not-save-account"})),
+            tokens(10, 33),
+        ].concat();
+        fs::write(&path, initial).unwrap();
+        let saved = assert_same_usage(&parser, None).unwrap();
+        let reply = |index| {
+            let id = json!(["request_user_input_async","do-not-save-id",index]).to_string();
+            let answer = json!([{"questionItemId":id,"answer":"do-not-save-answer","question":"second"}]);
+            format!("<send_user_message_question_reply>{answer}</send_user_message_question_reply>")
+        };
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let tail = [
+            row(11, "inter_agent_communication_metadata", json!({"sender":"do-not-save-sender"})),
+            row(12, "event_msg", json!({"type":"user_message","message":reply(1)})),
+            row(13, "response_item", json!({"type":"message","role":"user","content":reply(1)})),
+            row(14, "response_item", json!({"type":"message","role":"assistant","content":"done"})),
+            tokens(15, 55),
+            row(16, "event_msg", json!({"type":"task_complete","error":{"message":"do-not-save-error"}})),
+        ].concat();
+        file.write_all(tail.as_bytes()).unwrap();
+        let next = assert_same_usage(&parser, Some(&saved)).unwrap();
+        assert!(!String::from_utf8_lossy(&next).contains("do-not-save"));
+        assert_eq!(assert_same_usage(&parser, Some(&next)).unwrap(), next);
+
+        // A reply to a missing question is rendered instead of folded.
+        let unmatched = row(17, "event_msg", json!({"type":"user_message","message":reply(2)}));
+        file.write_all(unmatched.as_bytes()).unwrap();
+        assert!(assert_same_usage(&parser, Some(&next)).is_none());
+    }
+
+    #[test]
+    fn script_polls_preserve_folding_across_checkpoint_and_new_shell_actions() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rollout-2026-11-20T10-30-00-thread.jsonl");
+        let parser = CodexParser::with_base_dir(root.path().to_owned());
+        let script = |second, id: &str, input: &str| {
+            row(second, "response_item", json!({"type":"custom_tool_call",
+                "name":"exec", "call_id":id, "input":input}))
+        };
+        let output = |second, id: &str, text: &str| {
+            row(second, "response_item", json!({"type":"custom_tool_call_output",
+                "call_id":id, "output":[
+                    {"type":"input_text", "text":"Script completed\nWall time: 1\nOutput:\n"},
+                    {"type":"input_text", "text":text}
+                ]}))
+        };
+        let start = [
+            row(0, "session_meta", json!({"id":"thread"})),
+            row(1, "event_msg", json!({"type":"task_started"})),
+            script(2, "start", r#"text(await tools.exec_command({cmd:"do-not-save-cmd"}));"#),
+            output(3, "start", "Chunk ID: 1a\nProcess running with session ID 42\nOutput:\nstart"),
+            tokens(4, 13),
+        ].concat();
+        fs::write(&path, start).unwrap();
+        let first = assert_same_usage(&parser, None).unwrap();
+        let before: Checkpoint = serde_json::from_slice(&first).unwrap();
+        assert!(before.shell.aliases.contains_key("42"));
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let poll = [
+            script(5, "poll", r#"text(await tools.write_stdin({session_id:42, chars:""}));"#),
+            output(6, "poll", "do-not-save-chunk"),
+            tokens(7, 29),
+        ].concat();
+        file.write_all(poll.as_bytes()).unwrap();
+        assert!(Records::open(&path, Some(&first)).unwrap().unwrap().source.resumed());
+        let second = assert_same_usage(&parser, Some(&first)).unwrap();
+        let after: Checkpoint = serde_json::from_slice(&second).unwrap();
+        assert_eq!(after.shell.folds.len(), 1);
+        assert_eq!(assert_same_usage(&parser, Some(&second)).unwrap(), second);
+
+        // Keystrokes end folding for both the numeric session and its alias.
+        let action = [
+            script(8, "keys", r#"text(await tools.write_stdin({session_id:42, chars:"do-not-save-input"}));"#),
+            output(9, "keys", "do-not-save-echo"),
+            tokens(10, 51),
+            row(11, "response_item", json!({"type":"function_call", "name":"wait",
+                "call_id":"after", "arguments":{"cell_id":"1a"}})),
+            row(12, "response_item", json!({"type":"function_call_output","call_id":"after","output":"done"})),
+            tokens(13, 66),
+        ].concat();
+        file.write_all(action.as_bytes()).unwrap();
+        let last = assert_same_usage(&parser, Some(&second)).unwrap();
+        assert!(!String::from_utf8_lossy(&last).contains("do-not-save"));
+        assert_eq!(assert_same_usage(&parser, Some(&last)).unwrap(), last);
+    }
+
+    #[test]
+    fn paired_image_prompts_and_direct_mcp_ids_survive_replay() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rollout-2026-11-20T10-30-00-thread.jsonl");
+        let parser = CodexParser::with_base_dir(root.path().to_owned());
+        let image = "data:image/png;base64,do-not-save-image";
+        let initial = [
+            row(0, "session_meta", json!({"id":"thread"})),
+            row(1, "event_msg", json!({"type":"task_started"})),
+            row(2, "response_item", json!({"type":"message","role":"user","content":[
+                {"type":"input_text","text":"do-not-save-text"},
+                {"type":"input_image","image_url":image}
+            ]})),
+        ].concat();
+        fs::write(&path, initial).unwrap();
+        let first = assert_same_usage(&parser, None).unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let tail = [
+            row(3, "event_msg", json!({"type":"user_message","images":[image],"message":"do-not-save-text"})),
+            row(4, "response_item", json!({"type":"function_call","name":"mcp__example__read","call_id":"one"})),
+            row(5, "event_msg", json!({"type":"item_completed","item":{
+                "type":"McpToolCall", "id":"one","server":"example","tool":"read"
+            }})),
+            row(6, "response_item", json!({"type":"function_call_output","call_id":"one","output":"do-not-save-data"})),
+            tokens(7, 22),
+        ].concat();
+        file.write_all(tail.as_bytes()).unwrap();
+        let next = assert_same_usage(&parser, Some(&first)).unwrap();
         assert!(!String::from_utf8_lossy(&next).contains("do-not-save"));
         assert_eq!(assert_same_usage(&parser, Some(&next)).unwrap(), next);
     }

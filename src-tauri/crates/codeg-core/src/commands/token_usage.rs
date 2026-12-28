@@ -47,7 +47,7 @@ use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 
 use crate::app_error::AppCommandError;
-use crate::commands::conversation_ops::{get_folder_conversation_core, get_usage_projection};
+use crate::commands::conversation_ops::{get_usage_conversation, UsageRead};
 use crate::db::entities::folder;
 use crate::db::service::app_metadata_service;
 use crate::db::service::token_usage_service::{
@@ -61,6 +61,7 @@ use crate::models::token_usage::{
     TokenUsageReport, TokenUsageStreak, TokenUsageSyncProgress, TokenUsageSyncResult,
     TokenUsageSyncStatus, TokenUsageTotals,
 };
+use crate::parsers::codex::UsageBatch;
 use crate::web::event_bridge::{emit_event, EventEmitter, TOKEN_USAGE_SYNC_PROGRESS_EVENT};
 
 use sea_orm::EntityTrait;
@@ -258,10 +259,10 @@ static SYNC_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TokenUsageSyncMode {
-    /// Re-parse only conversations whose row moved since their last parse.
+    /// Re-parse conversations with a changed source or accounting revision.
     #[default]
     Incremental,
-    /// Drop everything and re-parse every conversation. The escape hatch for a
+    /// Re-parse every conversation from source. The escape hatch for a
     /// transcript that grew without codeg noticing.
     Full,
 }
@@ -1162,23 +1163,27 @@ pub async fn token_usage_sync_core_with(
     // When search needs the same read, give it actual messages, not a
     // projection. In either case the one complete parse supplies the facts.
     let project = mode == TokenUsageSyncMode::Incremental && also.is_none();
-    let mut parsed = stream::iter(stale.into_iter().map(|candidate| async move {
-        let detail = if project {
-            let previous = if candidate.synced_revision.is_some() && !candidate.revision_changed() {
-                usage_service::load_checkpoint(conn, candidate.id).await
+    // A single inventory per pass, never retained across syncs. Build it
+    // lazily so an all-current or non-Codex pass walks no rollout tree.
+    let batch = UsageBatch::default();
+    let mut parsed = stream::iter(stale.into_iter().map(|candidate| {
+        let batch = batch.clone();
+        async move {
+            let read = if !project {
+                Ok(UsageRead::Full)
+            } else if candidate.synced_revision.is_some() && !candidate.revision_changed() {
+                usage_service::load_checkpoint(conn, candidate.id)
+                    .await
+                    .map(UsageRead::Projection)
             } else {
-                Ok(None)
+                Ok(UsageRead::Projection(None))
             };
-            match previous {
-                Ok(bytes) => get_usage_projection(conn, candidate.id, bytes).await,
+            let detail = match read {
+                Ok(mode) => get_usage_conversation(conn, &candidate, batch, mode).await,
                 Err(error) => Err(AppCommandError::from(error)),
-            }
-        } else {
-            get_folder_conversation_core(conn, candidate.id)
-                .await
-                .map(|(detail, _)| (detail, None))
-        };
-        (candidate, detail)
+            };
+            (candidate, detail)
+        }
     }))
     .buffered(PARSE_CONCURRENCY);
 
@@ -1186,7 +1191,7 @@ pub async fn token_usage_sync_core_with(
         done += 1;
         match detail {
             Ok((detail, _)) if parse_lost_a_readable_source(&detail, &candidate) => {
-                // `get_folder_conversation_core` reports a transcript it can no
+                // `get_usage_conversation` reports a transcript it can no
                 // longer find as a *successful* parse with zero turns (see its
                 // `ConversationNotFound` arm). Writing that through would delete
                 // real recorded usage, so the fact rows are left alone.
@@ -1576,7 +1581,7 @@ mod tests {
         usage_service::SyncCandidate {
             id: 1,
             agent_type: "codex".to_owned(),
-            synced_revision: None,
+            synced_revision: Some(usage_service::accounting_revision("codex")),
             generation: None,
             title: None,
             updated_at: ts("2026-08-01T12:00:00Z"),

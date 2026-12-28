@@ -13,7 +13,7 @@ use crate::db::service::{
     agent_setting_service, conversation_service, folder_service, tool_approval_service,
 };
 use crate::models::*;
-use crate::parsers::codex::CodexText;
+use crate::parsers::codex::{CodexText, UsageBatch};
 use crate::parsers::{path_eq_for_matching, ParseError};
 use crate::web::event_bridge::{
     emit_event, ConversationChange, EventEmitter, CONVERSATION_CHANGED_EVENT,
@@ -508,44 +508,53 @@ pub async fn get_folder_conversation_with_text(
     conversation_id: i32,
     text: CodexText,
 ) -> Result<(DbConversationDetail, Option<String>), AppCommandError> {
-    let (detail, title, _) =
-        read_conversation(conn, conversation_id, text, ReadPurpose::Display).await?;
+    let summary = conversation_service::get_by_id(conn, conversation_id).await?;
+    let (detail, title, _) = read_conversation(conn, summary, ReadPurpose::Display(text)).await?;
     Ok((detail, title))
 }
 
 enum ReadPurpose {
-    Display,
-    Usage(Option<Vec<u8>>),
+    Display(CodexText),
+    Usage(UsageBatch, UsageRead),
 }
 
-/// Only for accounting. Never send a usage projection to the timeline or to
-/// search indexing, which require the original messages and tool metadata.
+pub(super) enum UsageRead {
+    /// Manual rebuilds and search indexing require real messages and tools.
+    Full,
+    Projection(Option<Vec<u8>>),
+}
+
+/// Only statistics reads share a rollout inventory, including full rebuilds.
 #[codeg_macros::boxed_async]
-pub(super) async fn get_usage_projection(
+pub(super) async fn get_usage_conversation(
     conn: &sea_orm::DatabaseConnection,
-    conversation_id: i32,
-    checkpoint: Option<Vec<u8>>,
+    candidate: &crate::db::service::token_usage_service::SyncCandidate,
+    batch: UsageBatch,
+    read: UsageRead,
 ) -> Result<(DbConversationDetail, Option<Vec<u8>>), AppCommandError> {
-    let (detail, _, next) = read_conversation(
-        conn,
-        conversation_id,
-        CodexText::Display,
-        ReadPurpose::Usage(checkpoint),
-    )
-    .await?;
+    // Only the accounting projection can skip sidebar metadata. Both
+    // lookups use the same live-row filter and conversation summary mapper.
+    let summary = if matches!(read, UsageRead::Projection(_))
+        && matches!(candidate.agent_type.as_str(), "codex" | "claude_code" | "antigravity")
+    {
+        conversation_service::list_by_ids(conn, &[candidate.id])
+            .await?
+            .pop()
+            .ok_or_else(|| AppCommandError::not_found("Conversation no longer available"))?
+    } else {
+        conversation_service::get_by_id(conn, candidate.id).await?
+    };
+    let (detail, _, next) = read_conversation(conn, summary, ReadPurpose::Usage(batch, read)).await?;
     Ok((detail, next))
 }
 
 async fn read_conversation(
     conn: &sea_orm::DatabaseConnection,
-    conversation_id: i32,
-    text: CodexText,
+    summary: DbConversationSummary,
     purpose: ReadPurpose,
 ) -> Result<(DbConversationDetail, Option<String>, Option<Vec<u8>>), AppCommandError> {
-    let usage_only = matches!(purpose, ReadPurpose::Usage(_));
-    let summary = conversation_service::get_by_id(conn, conversation_id)
-        .await
-        .map_err(AppCommandError::from)?;
+    let usage_only = matches!(purpose, ReadPurpose::Usage(_, UsageRead::Projection(_)));
+    let conversation_id = summary.id;
 
     let (
         mut turns,
@@ -580,10 +589,19 @@ async fn read_conversation(
         // the default directory codeg's own environment names.
         let agent_env = agent_setting_service::load_agent_env(conn, at).await;
         tokio::task::spawn_blocking(move || -> Result<_, AppCommandError> {
-            let parser = crate::parsers::build_agent_parser_with_text(at, &agent_env, text);
-            let result = match purpose {
-                ReadPurpose::Display => parser.get_conversation(&eid).map(|d| (d, None)),
-                ReadPurpose::Usage(checkpoint) => {
+            let (parser, read) = match purpose {
+                ReadPurpose::Display(text) => (
+                    crate::parsers::build_agent_parser_with_text(at, &agent_env, text),
+                    UsageRead::Full,
+                ),
+                ReadPurpose::Usage(batch, read) => (
+                    crate::parsers::build_usage_parser(at, &agent_env, batch),
+                    read,
+                ),
+            };
+            let result = match read {
+                UsageRead::Full => parser.get_conversation(&eid).map(|d| (d, None)),
+                UsageRead::Projection(checkpoint) => {
                     parser.get_usage_conversation(&eid, checkpoint.as_deref())
                 }
             };

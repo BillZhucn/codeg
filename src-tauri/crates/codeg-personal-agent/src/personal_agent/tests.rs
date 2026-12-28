@@ -8641,24 +8641,6 @@ async fn usage_and_activity_are_read_by_the_local_day() {
     svc::update_dispatch(conn, id, None, DispatchWrite { conversation_id: Some(handed), ..Default::default() })
         .await
         .unwrap();
-    for (conv, tokens) in [(brain_conv, 1000), (handed, 5000), (mine, 20_000)] {
-        crate::db::entities::token_usage_turn::ActiveModel {
-            conversation_id: Set(conv),
-            turn_key: Set(format!("t{conv}")),
-            occurred_at: Set(now),
-            model: Set(Some("m".into())),
-            input_tokens: Set(tokens),
-            output_tokens: Set(0),
-            cache_creation_tokens: Set(0),
-            cache_read_tokens: Set(0),
-            total_tokens: Set(tokens),
-            duration_ms: Set(0),
-            ..Default::default()
-        }
-        .insert(conn)
-        .await
-        .unwrap();
-    }
     // Every conversation counted as of now: no sync is started.
     crate::db::service::app_metadata_service::upsert_value(
         conn,
@@ -8668,17 +8650,23 @@ async fn usage_and_activity_are_read_by_the_local_day() {
     .await
     .unwrap();
     for c in crate::db::entities::conversation::Entity::find().all(conn).await.unwrap() {
-        crate::db::entities::token_usage_sync::ActiveModel {
-            conversation_id: Set(c.id),
-            source_updated_at: Set(c.updated_at),
-            turn_count: Set(1),
-            total_tokens: Set(0),
-            synced_at: Set(now),
-            generation: Set(0),
-        }
-        .insert(conn)
-        .await
-        .unwrap();
+        use crate::db::service::token_usage_service::{replace_conversation_facts, UsageFact};
+        // Use the production stamp, including each parser's revision.
+        let facts: Vec<_> = [(brain_conv, 1000), (handed, 5000), (mine, 20_000)]
+            .into_iter()
+            .filter(|(id, _)| *id == c.id)
+            .map(|(id, tokens)| UsageFact {
+                turn_key: format!("t{id}"),
+                occurred_at: now,
+                model: Some("m".into()),
+                input_tokens: tokens,
+                output_tokens: 0,
+                cache_creation_tokens: 0,
+                cache_read_tokens: 0,
+                duration_ms: 0,
+            })
+            .collect();
+        replace_conversation_facts(conn, c.id, c.updated_at, &facts).await.unwrap();
     }
     let out = call_tool(&engine, "usage_summary", serde_json::json!({ "days": 2 })).await;
     assert!(out.ok, "{}", out.text);

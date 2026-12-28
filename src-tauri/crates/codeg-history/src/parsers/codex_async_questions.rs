@@ -71,6 +71,10 @@ pub struct AsyncQuestionCall {
 }
 
 impl AsyncQuestionCall {
+    pub(super) fn question_count(&self) -> usize {
+        self.questions.len()
+    }
+
     /// The call from its `function_call` arguments; `None` when they hold no
     /// question.
     pub fn from_arguments(args: &Value) -> Option<Self> {

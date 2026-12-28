@@ -7,18 +7,21 @@ use crate::parsers::{
     self, claude_rewind,
     usage_cursor::{Cursor, UsageReader},
 };
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::mem::take;
 
-const VERSION: u8 = 1;
+// Private resume format only. A stale version causes a cold read of the
+// next changed session without invalidating unrelated usage facts.
+const VERSION: u8 = 2;
 
 // Stable equality keys only. In particular, don't store a child path, a
 // user-supplied tool ID, or the prompt referenced by a record.
 fn key(id: &str) -> String {
-    format!("{:x}", Sha256::digest(id.as_bytes()))[..32].to_owned()
+    URL_SAFE_NO_PAD.encode(&Sha256::digest(id.as_bytes())[..16])
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -30,7 +33,11 @@ struct State {
     // Structural blocks only (see project). Sorted maps keep a no-op resume
     // byte-for-byte stable across processes.
     messages: Vec<UnifiedMessage>,
-    seen: BTreeSet<String>,
+    // A missing stored completion normally means the opening timestamp.
+    // Keep genuine missing values distinct from this common case.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    missing_ends: Vec<usize>,
+    seen_delta: BTreeSet<String>,
     owners: BTreeMap<String, usize>,
     pending_assistant: Option<String>,
     open_goal: bool,
@@ -43,10 +50,39 @@ struct State {
 }
 
 impl State {
+    // Branch parsing and the message accumulator normally see the same
+    // UUIDs. Store only the symmetric difference. The parsers can disagree
+    // on malformed records, so deriving the set from edges alone is unsafe.
+    fn branch_ids(&self) -> HashSet<String> {
+        self.nodes
+            .iter()
+            .flatten()
+            .map(|node| node.uuid.to_string())
+            .collect()
+    }
+
+    fn take_messages(&mut self) -> Vec<UnifiedMessage> {
+        let mut messages = take(&mut self.messages);
+        for msg in &mut messages {
+            msg.completed_at.get_or_insert(msg.timestamp);
+        }
+        for idx in take(&mut self.missing_ends) {
+            if let Some(msg) = messages.get_mut(idx) {
+                msg.completed_at = None;
+            }
+        }
+        messages
+    }
+
     fn resume(&mut self, path: &Path) -> ClaudeRecordAccumulator {
         let mut acc = ClaudeRecordAccumulator::new(path.to_owned());
-        acc.messages = take(&mut self.messages);
-        acc.seen_record_uuids = take(&mut self.seen).into_iter().collect();
+        acc.messages = self.take_messages();
+        acc.seen_record_uuids = self.branch_ids();
+        for id in take(&mut self.seen_delta) {
+            if !acc.seen_record_uuids.remove(&id) {
+                acc.seen_record_uuids.insert(id);
+            }
+        }
         acc.usage_owner_by_message_id = take(&mut self.owners).into_iter().collect();
         acc.pending_assistant_message_id = self.pending_assistant.take();
         acc.open_goal = self.open_goal.then(String::new);
@@ -62,7 +98,18 @@ impl State {
     fn capture(&mut self, acc: ClaudeRecordAccumulator) {
         self.version = VERSION;
         self.messages = acc.messages;
-        self.seen = acc.seen_record_uuids.into_iter().collect();
+        for (idx, msg) in self.messages.iter_mut().enumerate() {
+            if msg.completed_at.is_none() {
+                self.missing_ends.push(idx);
+            } else if msg.completed_at == Some(msg.timestamp) {
+                msg.completed_at = None;
+            }
+        }
+        self.seen_delta = self
+            .branch_ids()
+            .symmetric_difference(&acc.seen_record_uuids)
+            .cloned()
+            .collect();
         self.owners = acc.usage_owner_by_message_id.into_iter().collect();
         self.pending_assistant = acc.pending_assistant_message_id;
         self.open_goal = acc.open_goal.is_some();
@@ -247,7 +294,11 @@ pub(super) fn read(
         let Ok(line) = std::str::from_utf8(&buf) else {
             continue;
         };
-        state.nodes.push(claude_rewind::usage_node(line, key));
+        // Only relative order between branch nodes matters for the rewind
+        // predicate. Lines without an edge need no saved position.
+        if let Some(node) = claude_rewind::usage_node(line, key) {
+            state.nodes.push(Some(node));
+        }
         let Ok(record) = serde_json::from_str::<Value>(line) else {
             continue;
         };
@@ -297,7 +348,7 @@ pub(super) fn read(
     let mut children = BTreeMap::new();
     let mut extras = Vec::new();
     for child in parsers::subagent_transcript_paths_checked(path).map_err(|e| e.into_io_error())? {
-        let name = format!("{:x}", Sha256::digest(child.as_os_str().as_encoded_bytes()));
+        let name = URL_SAFE_NO_PAD.encode(Sha256::digest(child.as_os_str().as_encoded_bytes()));
         let source = state.children.remove(&name).unwrap_or_default().read(&child)?;
         if let Some(usage) = sum_subagent_usage(source.owners.values().cloned()) {
             extras.push((source.started_at, usage));
@@ -313,7 +364,7 @@ pub(super) fn read(
         None
     };
 
-    let mut turns = group_into_turns(state.messages);
+    let mut turns = group_into_turns(state.take_messages());
     parsers::relocate_orphaned_tool_results(&mut turns);
     parsers::backfill_turn_durations(&mut turns, &starts);
     let used = latest_claude_context_window_used_tokens(&turns);
@@ -415,6 +466,50 @@ mod tests {
             assert!(!text.contains("private-project"));
         }
         next
+    }
+
+    #[test]
+    fn compact_state_reconstructs_seen_ids_and_only_saves_exceptional_ends() {
+        let (_root, parser, path) = fixture();
+        // This shape is fine for the accumulator but not the rewind pass.
+        let mut malformed = reply("odd", "u", "first", 11);
+        malformed["isMeta"] = json!("invalid-boolean");
+        append(&path, &[prompt("u", "root"), malformed]);
+        let saved = compare(&parser, None).unwrap();
+        let mut state: State = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(state.seen_delta, BTreeSet::from([key("odd")]));
+        assert!(state.messages.iter().all(|m| m.completed_at.is_none()));
+        state.version -= 1;
+        let old = serde_json::to_vec(&state).unwrap();
+        compare(&parser, Some(&old)).unwrap();
+        assert_eq!(RECORDS.get(), 2);
+
+        let mut fragment = reply("second", "odd", "first", 14);
+        fragment["timestamp"] = json!("2025-01-01T00:00:03.123456789Z");
+        append(&path, &[reply("odd", "u", "replayed", 999), fragment]);
+        let next = compare(&parser, Some(&saved)).unwrap();
+        assert_eq!(RECORDS.get(), 2);
+        let state: State = serde_json::from_slice(&next).unwrap();
+        assert!(state.seen_delta.is_empty());
+        assert!(state.messages.last().unwrap().completed_at.is_some());
+        assert_eq!(compare(&parser, Some(&next)).unwrap(), next);
+    }
+
+    #[test]
+    fn pending_goal_never_saves_its_body_and_open_goal_survives_resume() {
+        let (_root, parser, path) = fixture();
+        let mut goal = json!({
+            "type":"attachment", "timestamp":"2025-01-01T00:00:00Z",
+            "attachment":{"type":"goal_status", "sentinel":true, "condition":"SECRET GOAL"}
+        });
+        append(&path, std::slice::from_ref(&goal));
+        assert!(compare(&parser, None).is_none());
+        append(&path, &[reply("a", "root", "first", 11)]);
+        let saved = compare(&parser, None).unwrap();
+        goal["attachment"]["sentinel"] = json!(false);
+        append(&path, &[goal, reply("b", "a", "second", 12)]);
+        compare(&parser, Some(&saved)).unwrap();
+        assert_eq!(RECORDS.get(), 2);
     }
 
     #[test]

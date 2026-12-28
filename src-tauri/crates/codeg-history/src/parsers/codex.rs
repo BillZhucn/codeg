@@ -40,9 +40,15 @@ impl CodexText {
     }
 }
 
+mod archive;
 mod usage;
+use archive::{is_packed, rollout_reader};
+pub use archive::UsageBatch;
+#[cfg(any(test, feature = "test-utils"))]
+pub use archive::write_packed_usage_fixture;
 
 pub struct CodexParser {
+    usage_batch: Option<UsageBatch>,
     base_dir: PathBuf,
     text: CodexText,
 }
@@ -69,11 +75,8 @@ struct RolloutFileName<'a> {
 
 impl<'a> RolloutFileName<'a> {
     fn parse(path: &'a Path) -> Option<Self> {
-        let core = path
-            .file_name()?
-            .to_str()?
-            .strip_prefix("rollout-")?
-            .strip_suffix(".jsonl")?;
+        let file = path.file_name()?.to_str()?.strip_prefix("rollout-")?;
+        let core = file.strip_suffix(".jsonl").or_else(|| file.strip_suffix(".jsonl.zst"))?;
         let timestamp = core.get(..19)?;
         chrono::NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%dT%H-%M-%S").ok()?;
         let ids = core.get(19..)?.strip_prefix('-')?;
@@ -177,18 +180,27 @@ fn attached_thread_forked_from_id(lines: &[String]) -> Option<String> {
 
 /// Read one rollout file's own lines, dropping any seeded sub-agent replay prefix.
 fn read_own_rollout_lines(path: &Path) -> Result<Vec<String>, ParseError> {
-    let (file, _) =
+    let (file, before) =
         detail_cache::open_checked_regular_file(path).map_err(|e| e.into_io_error())?;
     let mut own = Vec::new();
-    for line in BufReader::new(file).lines() {
+    let packed = is_packed(path);
+    for line in rollout_reader(path, &file)?.lines() {
         match line {
-            Ok(line) => own.push(line),
+            Ok(line) => {
+                if packed && !line.trim().is_empty() {
+                    serde_json::from_str::<serde::de::IgnoredAny>(&line)?;
+                }
+                own.push(line);
+            }
             // Preserve tolerance for trailing invalid UTF-8 while propagating
             // real OS I/O errors so `get_or_parse_codex` never caches
             // a transient read failure as `Ok(None)`.
-            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => break,
+            Err(err) if !packed && err.kind() == std::io::ErrorKind::InvalidData => break,
             Err(err) => return Err(err.into()),
         }
+    }
+    if packed {
+        archive::check_archive(path, &file, &before, own.is_empty())?;
     }
     Ok(trim_subagent_replay_prefix(own))
 }
@@ -197,6 +209,9 @@ fn read_own_rollout_lines(path: &Path) -> Result<Vec<String>, ParseError> {
 fn read_own_rollout_lines_with_token(
     path: &Path,
 ) -> Result<(Vec<String>, Option<detail_cache::StrongFileToken>), ParseError> {
+    if is_packed(path) {
+        return read_own_rollout_lines(path).map(|lines| (lines, None));
+    }
     let (mut file, meta_before) =
         detail_cache::open_checked_regular_file(path).map_err(|e| e.into_io_error())?;
     let mut bytes = Vec::new();
@@ -255,6 +270,7 @@ const CODEX_PATH_CACHE_MAX_DIRS: usize = 512;
 const CODEX_PATH_CACHE_MIN_DIR_AGE: std::time::Duration = std::time::Duration::from_secs(2);
 
 struct RolloutSnapshot {
+    accounting: bool,
     /// FIRST-MATCH map matching `find_rollout_by_rollout_id`.
     by_rollout_id: HashMap<String, PathBuf>,
     /// LAST-MAX map matching `find_current_rollout` (`max_by` tie-break).
@@ -278,13 +294,19 @@ impl RolloutSnapshot {
             .get(conversation_id)
             .map(|(_, path)| path.as_path())
             .or_else(|| {
+                if self.accounting && conversation_id.is_empty() {
+                    return None;
+                }
                 self.all_jsonl
                     .iter()
                     .find(|path| {
-                        path.file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .contains(conversation_id)
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        if self.accounting {
+                            let stem = name.trim_end_matches(".zst").trim_end_matches(".jsonl");
+                            stem.strip_prefix("rollout-").unwrap_or(stem) == conversation_id
+                        } else {
+                            name.contains(conversation_id)
+                        }
                     })
                     .map(PathBuf::as_path)
             })
@@ -292,10 +314,15 @@ impl RolloutSnapshot {
 }
 
 fn scan_rollout_snapshot(base_dir: &Path) -> RolloutSnapshot {
+    scan_rollouts(base_dir, false)
+}
+
+fn scan_rollouts(base_dir: &Path, accounting: bool) -> RolloutSnapshot {
     #[cfg(test)]
     detail_cache::test_hooks::record_tree_walk();
 
     let mut snap = RolloutSnapshot {
+        accounting,
         by_rollout_id: HashMap::new(),
         current_last_max: HashMap::new(),
         current_first_max: HashMap::new(),
@@ -307,6 +334,25 @@ fn scan_rollout_snapshot(base_dir: &Path) -> RolloutSnapshot {
         tracked_dirs_complete: true,
     };
 
+    let mut packed = Vec::new();
+    if !accounting || base_dir.try_exists().unwrap_or(true) {
+        collect_rollouts(base_dir, &mut snap, &mut packed);
+    }
+    // A compressor may briefly leave both names. Index the plain copy
+    // first and never give its identical packed twin a second vote.
+    if accounting && base_dir.file_name().is_some_and(|n| n == "sessions") {
+        let archived = base_dir.with_file_name("archived_sessions");
+        if archived.try_exists().unwrap_or(true) {
+            collect_rollouts(&archived, &mut snap, &mut packed);
+        }
+    }
+    for path in packed {
+        snap.index_rollout(path, true);
+    }
+    snap
+}
+
+fn collect_rollouts(base_dir: &Path, snap: &mut RolloutSnapshot, packed: &mut Vec<PathBuf>) {
     #[cfg(test)]
     let dir_error = std::cell::Cell::new(false);
     let walker = WalkDir::new(base_dir).into_iter().filter_entry(|entry| {
@@ -350,10 +396,25 @@ fn scan_rollout_snapshot(base_dir: &Path) -> RolloutSnapshot {
             }
             continue;
         }
-        let path = entry.into_path();
-        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+        if snap.accounting && !entry.file_type().is_file() {
             continue;
         }
+        let path = entry.into_path();
+        if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            snap.index_rollout(path, false);
+        } else if snap.accounting && is_packed(&path) {
+            packed.push(path);
+        }
+    }
+
+    #[cfg(test)]
+    if dir_error.get() {
+        snap.complete = false;
+    }
+}
+
+impl RolloutSnapshot {
+    fn index_rollout(&mut self, path: PathBuf, packed: bool) {
         let is_rollout = path
             .file_name()
             .unwrap_or_default()
@@ -361,36 +422,33 @@ fn scan_rollout_snapshot(base_dir: &Path) -> RolloutSnapshot {
             .starts_with("rollout-");
         if is_rollout {
             if let Some(name) = RolloutFileName::parse(&path) {
-                snap.by_rollout_id
+                self.by_rollout_id
                     .entry(name.rollout_id.to_string())
                     .or_insert_with(|| path.clone());
                 let recency = (name.timestamp.to_string(), name.rollout_id.to_string());
                 let thread = name.thread_id.to_string();
-                match snap.current_last_max.get(&thread) {
-                    Some((best, _)) if *best > recency => {}
+                match self.current_last_max.get(&thread) {
+                    Some((best, old)) if *best > recency
+                        || (*best == recency && packed && !is_packed(old)) => {}
                     _ => {
-                        snap.current_last_max
+                        self.current_last_max
                             .insert(thread.clone(), (recency.clone(), path.clone()));
                     }
                 }
-                match snap.current_first_max.get(&thread) {
+                match self.current_first_max.get(&thread) {
                     Some((best, _)) if *best >= recency => {}
                     _ => {
-                        snap.current_first_max
+                        self.current_first_max
                             .insert(thread, (recency, path.clone()));
                     }
                 }
+                if self.accounting {
+                    return;
+                }
             }
         }
-        snap.all_jsonl.push(path);
+        self.all_jsonl.push(path);
     }
-
-    #[cfg(test)]
-    if dir_error.get() {
-        snap.complete = false;
-    }
-
-    snap
 }
 
 #[cfg(unix)]
@@ -576,6 +634,7 @@ fn read_compact_attribution_file(
         detail_cache::open_checked_regular_file(path).map_err(|e| e.into_io_error())?;
 
     struct Builder {
+        bad_json: bool,
         post_trim_idx: usize,
         header: Option<CompactHeader>,
         header_seen: bool,
@@ -590,6 +649,7 @@ fn read_compact_attribution_file(
     impl Builder {
         fn new() -> Self {
             Self {
+                bad_json: false,
                 post_trim_idx: 0,
                 header: None,
                 header_seen: false,
@@ -609,6 +669,7 @@ fn read_compact_attribution_file(
                 return;
             }
             let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                self.bad_json = true;
                 return;
             };
             let ord = value.get("ordinal").and_then(serde_json::Value::as_u64);
@@ -857,10 +918,10 @@ fn read_compact_attribution_file(
     let mut raw_idx: usize = 0;
 
     #[cfg(not(unix))]
-    let mut hasher_bytes: Option<Vec<u8>> = (meta_before.len() <= 32 * 1024 * 1024)
+    let mut hasher_bytes: Option<Vec<u8>> = (!is_packed(path) && meta_before.len() <= 32 * 1024 * 1024)
         .then(|| Vec::with_capacity(meta_before.len() as usize));
 
-    let mut reader = BufReader::new(file);
+    let mut reader = rollout_reader(path, &file)?;
     let mut line_buf = Vec::new();
     let feed_trimmed = |line: &str,
                             r_idx: usize,
@@ -892,7 +953,7 @@ fn read_compact_attribution_file(
         line_buf.clear();
         let n = match reader.read_until(b'\n', &mut line_buf) {
             Ok(n) => n,
-            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => break,
+            Err(err) if !is_packed(path) && err.kind() == std::io::ErrorKind::InvalidData => break,
             Err(err) => return Err(err.into()),
         };
         if n == 0 {
@@ -910,6 +971,9 @@ fn read_compact_attribution_file(
             line_buf.pop();
         }
         let Ok(line_str) = std::str::from_utf8(&line_buf) else {
+            if is_packed(path) {
+                return Err(ParseError::InvalidData("invalid UTF-8 in archived child".into()));
+            }
             break;
         };
 
@@ -1007,7 +1071,14 @@ fn read_compact_attribution_file(
         }
     }
 
-    let file_inner = reader.into_inner();
+    drop(reader);
+    if is_packed(path) {
+        archive::check_archive(path, &file, &meta_before, raw_idx == 0)?;
+        if builder.bad_json {
+            return Err(ParseError::InvalidData("invalid record in archived child".into()));
+        }
+    }
+    let file_inner = file;
     #[cfg(unix)]
     let token = {
         let before = UnixStatToken::from_metadata(&meta_before);
@@ -1409,6 +1480,7 @@ impl CodexParser {
         Self {
             base_dir: resolve_codex_home_dir_for_env(env).join("sessions"),
             text: CodexText::Display,
+            usage_batch: None,
         }
     }
 
@@ -1424,6 +1496,7 @@ impl CodexParser {
         Self {
             base_dir,
             text: CodexText::Display,
+            usage_batch: None,
         }
     }
 
@@ -3407,6 +3480,15 @@ impl AgentParser for CodexParser {
     }
 
     fn get_conversation(&self, conversation_id: &str) -> Result<ConversationDetail, ParseError> {
+        if self.usage_batch.is_some() {
+            let snapshot = self.usage_snapshot()?;
+            let path = snapshot.path_for_thread(conversation_id)
+                .ok_or_else(|| ParseError::ConversationNotFound(conversation_id.to_owned()))?;
+            let result = self.parse_records(path, conversation_id, Some(&snapshot), None)?;
+            #[cfg(unix)]
+            let result = result.0;
+            return Ok(result);
+        }
         if !self.base_dir.exists() {
             return Err(ParseError::ConversationNotFound(
                 conversation_id.to_string(),
@@ -6489,6 +6571,7 @@ impl CodexParser {
         mut stream: Option<&mut usage::Records>,
     ) -> Result<CodexDetailParseOut, ParseError> {
         let usage_only = stream.is_some();
+        let accounting = active_snapshot.filter(|s| s.accounting);
         #[cfg(not(unix))]
         let cache_key = detail_cache::DetailCacheKey {
             agent_type: AgentType::Codex,
@@ -6498,7 +6581,7 @@ impl CodexParser {
             scope_key: self.base_dir.clone(),
         };
         #[cfg(not(unix))]
-        if let Some(snap) = active_snapshot.filter(|_| !usage_only) {
+        if let Some(snap) = active_snapshot.filter(|_| accounting.is_none()) {
             if let Some(entry) =
                 detail_cache::global_detail_cache_get::<CodexLineageMeta>(&cache_key)
             {
@@ -6803,6 +6886,9 @@ impl CodexParser {
         // By-reference forks replay ancestor headers before the child's own records.
         let mut source_threads = HashSet::from([conversation_id.to_owned()]);
 
+        if let Some(records) = stream.as_deref() {
+            records.restore_shell(&mut shell_sessions, &mut poll_origins);
+        }
         let mut lines = lines.into_iter();
         let mut stripped = 0usize;
         loop {
@@ -9081,6 +9167,16 @@ impl CodexParser {
         } else {
             &task_start_markers
         };
+        if let Some(records) = stream {
+            records.capture_shell(
+                &messages,
+                &shell_sessions,
+                &poll_origins,
+                !pending_exec_scripts.is_empty()
+                    || !deferred_scripts.is_empty()
+                    || !deferred_waits.is_empty(),
+            );
+        }
         fold_shell_session_polls(&mut messages, &poll_origins);
         if !usage_only {
             collect_shell_codex_external_links(
@@ -9113,8 +9209,19 @@ impl CodexParser {
         reconcile_turn_usage(&mut turns, &recorded_round_usage);
 
         // After the reconcile, whose invariant is the thread's OWN counter.
+        if let Some(snapshot) = accounting {
+            let ended = self.account_usage_children(
+                &mut turns,
+                conversation_id,
+                std::mem::take(&mut spawned_threads),
+                snapshot,
+            )?;
+            stamp_codex_subagent_ends(&mut turns, &ended);
+        }
         #[cfg(unix)]
-        let deferred_phase_b = {
+        let deferred_phase_b = if accounting.is_some() {
+            None
+        } else {
             let pre_assistant_slots: Vec<(String, DateTime<Utc>)> = turns
                 .iter()
                 .filter(|t| matches!(t.role, TurnRole::Assistant))
@@ -9137,7 +9244,7 @@ impl CodexParser {
             )
         };
         #[cfg(not(unix))]
-        {
+        if accounting.is_none() {
             let ended = self.attribute_subagent_usage_tracked_win(
                 &mut turns,
                 conversation_id,
@@ -9227,7 +9334,7 @@ impl CodexParser {
         };
 
         #[cfg(not(unix))]
-        if attr_tracker.deps_complete && !deps_unresolved {
+        if accounting.is_none() && attr_tracker.deps_complete && !deps_unresolved {
             if let Some(primary_token) = primary_token {
                 let consulted_attribution_children = attr_tracker.consulted_children;
                 let consulted_child_ancestors = attr_tracker.consulted_child_ancestors;
@@ -12674,10 +12781,23 @@ mod tests {
             ],
         );
 
-        let detail = CodexParser::with_base_dir(sessions_dir)
-            .get_conversation(parent)
-            .expect("parent parses");
+        let parser = CodexParser::with_base_dir(sessions_dir.clone());
+        let detail = parser.get_conversation(parent).expect("parent parses");
         assert_eq!(turn_usage_total(&detail), 1_010 + 505 + 77 + 6_600);
+        let dir = sessions_dir.join("2026/09/21");
+        let mut packed = Vec::new();
+        for (second, id) in [("04", child), ("06", grandchild)] {
+            let path = dir.join(format!("rollout-2026-09-21T10-00-{second}-{id}.jsonl"));
+            let target = path.with_extension("jsonl.zst");
+            super::write_packed_usage_fixture(&target, &fs::read_to_string(&path).unwrap());
+            fs::remove_file(path).unwrap();
+            packed.push(target);
+        }
+        let (usage, _) = parser.get_usage_conversation(parent, None).unwrap();
+        assert_eq!(turn_usage_total(&usage), turn_usage_total(&detail));
+        // A corrupt grandchild must not silently shrink the parent's bill.
+        fs::write(&packed[1], b"not a frame").unwrap();
+        assert!(parser.get_usage_conversation(parent, None).is_err());
     }
 
     /// A fork's copy of the history it forked from carries that thread's
@@ -12730,6 +12850,15 @@ mod tests {
         // The base still counts its own, all of it.
         let original = parser.get_conversation(base).expect("base parses");
         assert_eq!(turn_usage_total(&original), 30_000);
+
+        let rollouts = parser.base_dir.join("2026/09/21");
+        let base_file = rollouts.join(format!("rollout-2026-09-21T10-00-00-{base}.jsonl"));
+        super::write_packed_usage_fixture(
+            &base_file.with_extension("jsonl.zst"), &fs::read_to_string(&base_file).unwrap(),
+        );
+        fs::remove_file(base_file).unwrap();
+        let (usage, _) = parser.get_usage_conversation(fork, None).unwrap();
+        assert_eq!(turn_usage_total(&usage), turn_usage_total(&forked));
     }
 
     /// A fork that has done nothing yet spent nothing — not even through the
@@ -12994,8 +13123,19 @@ mod tests {
             )),
             Some(("2026-09-21T10-05-00".into(), thread.into(), revert.into()))
         );
+        // The usage inventory can read both forms. Transcript discovery
+        // still filters by .jsonl before calling the filename parser.
+        assert_eq!(
+            parsed(format!("rollout-2026-09-21T10-00-00-{thread}.jsonl.zst")),
+            Some(("2026-09-21T10-00-00".into(), thread.into(), thread.into()))
+        );
+        assert_eq!(
+            parsed(format!("rollout-2026-09-21T10-05-00-{thread}_{revert}.jsonl.zst")),
+            Some(("2026-09-21T10-05-00".into(), thread.into(), revert.into()))
+        );
         for name in [
-            format!("rollout-2026-09-21T10-00-00-{thread}.jsonl.zst"),
+            format!("rollout-2026-09-21T10-00-00-{thread}.jsonl.zst.tmp"),
+            format!("rollout-2026-09-21T10-00-00-{thread}.zst"),
             format!("rollout-2026-13-45T10-00-00-{thread}.jsonl"),
             format!("rollout-{thread}.jsonl"),
             format!("agent-{thread}.jsonl"),

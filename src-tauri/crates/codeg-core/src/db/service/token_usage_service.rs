@@ -107,15 +107,20 @@ pub fn force_reparse_marker() -> DateTime<Utc> {
     DateTime::UNIX_EPOCH
 }
 
+/// Revision zero includes pre-checkpoint facts. Keep parser-specific
+/// corrections here so other agents keep their valid facts and cursors.
+pub(crate) fn accounting_revision(agent_type: &str) -> i32 {
+    match agent_type {
+        // Older Codex reads could miss packed rollouts, including descendants
+        // of ordinary JSONL sessions. Revisit parents as well as empty rows.
+        "codex" => 1,
+        _ => 0,
+    }
+}
+
 impl SyncCandidate {
-    /// Add an override for a change to one parser's accounting. Revision
-    /// zero denotes pre-checkpoint facts. No mass rebuild on this upgrade.
     pub fn revision(&self) -> i32 {
-        const OVERRIDES: &[(&str, i32)] = &[];
-        OVERRIDES
-            .iter()
-            .find_map(|&(key, version)| (key == self.agent_type).then_some(version))
-            .unwrap_or(0)
+        accounting_revision(&self.agent_type)
     }
 
     pub fn revision_changed(&self) -> bool {
@@ -351,7 +356,25 @@ pub async fn replace_conversation_facts(
     source_updated_at: DateTime<Utc>,
     facts: &[UsageFact],
 ) -> Result<(u32, i64), DbError> {
-    commit_usage(conn, conversation_id, source_updated_at, facts, 0, None, None).await
+    // The normal sync already has the agent in its candidate. This helper
+    // needs only the single row's agent to stamp the same accounting version.
+    let agent: String = conversation::Entity::find_by_id(conversation_id)
+        .select_only()
+        .column(conversation::Column::AgentType)
+        .into_tuple()
+        .one(conn)
+        .await?
+        .ok_or_else(|| DbError::NotFound(format!("conversation {conversation_id}")))?;
+    commit_usage(
+        conn,
+        conversation_id,
+        source_updated_at,
+        facts,
+        accounting_revision(&agent),
+        None,
+        None,
+    )
+    .await
 }
 
 pub async fn load_checkpoint(
