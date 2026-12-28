@@ -30,6 +30,7 @@ mod sqlite_ro;
 mod summary_cache;
 mod tool_turns;
 mod trae_usage;
+pub mod usage_blocks;
 mod usage_cursor;
 
 use std::collections::{HashMap, HashSet};
@@ -428,6 +429,39 @@ pub trait AgentParser {
         self.get_conversation(conversation_id).map(|detail| (detail, None))
     }
 
+    /// Storage boundary for accounting only. Most parsers use a single
+    /// compressed frame. Codex additionally tracks independently changing workers.
+    fn get_stored_usage(
+        &self,
+        conversation_id: &str,
+        checkpoint: Option<&[u8]>,
+    ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
+        let raw = checkpoint.and_then(|data| usage_cursor::unpack(conversation_id, data));
+        let (detail, next) = self.get_usage_conversation(conversation_id, raw.as_deref())?;
+        // Preserve a verified unchanged frame byte for byte, including
+        // frames written with an older compression level.
+        let packed = match (checkpoint, raw.as_deref(), next) {
+            (Some(frame), Some(old), Some(data)) if old == data => Some(frame.to_vec()),
+            (_, _, Some(data)) => usage_cursor::pack(
+                conversation_id,
+                &data,
+                detail.summary.agent_type == AgentType::Codex,
+            ),
+            _ => None,
+        };
+        Ok((detail, packed))
+    }
+
+    /// Recompute the actual transcript. Old state can establish dependency
+    /// ownership but must never supply the numbers on this path.
+    fn get_usage_full(
+        &self,
+        id: &str,
+        _previous: Option<&[u8]>,
+    ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
+        self.get_conversation(id).map(|detail| (detail, None))
+    }
+
     /// Whether the AGENT'S OWN record of `conversation_id` holds `needle`
     /// verbatim — read raw, before anything strips codeg's internal frames
     /// out of it. The personal agent's ledger asks it for a send's operation
@@ -601,19 +635,16 @@ impl AgentParser for RouteSanitized {
         conversation_id: &str,
         checkpoint: Option<&[u8]>,
     ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
-        let raw = checkpoint.and_then(|data| usage_cursor::unpack(conversation_id, data));
-        let (detail, next) = self.0.get_usage_conversation(conversation_id, raw.as_deref())?;
-        // Preserve a verified unchanged frame byte for byte, including
-        // frames written with an older compression level.
-        let packed = match (checkpoint, raw.as_deref(), next) {
-            (Some(frame), Some(old), Some(data)) if old == data => Some(frame.to_vec()),
-            (_, _, Some(data)) => usage_cursor::pack(
-                conversation_id,
-                &data,
-                detail.summary.agent_type == AgentType::Codex,
-            ),
-            _ => None,
-        };
+        let (detail, packed) = self.0.get_stored_usage(conversation_id, checkpoint)?;
+        Ok((sanitize_detail(detail), packed))
+    }
+
+    fn get_usage_full(
+        &self,
+        id: &str,
+        previous: Option<&[u8]>,
+    ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
+        let (detail, packed) = self.0.get_usage_full(id, previous)?;
         Ok((sanitize_detail(detail), packed))
     }
 }

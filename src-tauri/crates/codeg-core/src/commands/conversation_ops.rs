@@ -519,8 +519,9 @@ enum ReadPurpose {
 }
 
 pub(super) enum UsageRead {
-    /// Manual rebuilds and search indexing require real messages and tools.
-    Full,
+    /// Rebuilds and search indexing need real messages and tools. Codex
+    /// uses the previous dependency list only to guard against lost spend.
+    Full(Option<Vec<u8>>),
     Projection(Option<Vec<u8>>),
 }
 
@@ -592,16 +593,19 @@ async fn read_conversation(
             let (parser, read) = match purpose {
                 ReadPurpose::Display(text) => (
                     crate::parsers::build_agent_parser_with_text(at, &agent_env, text),
-                    UsageRead::Full,
+                    None,
                 ),
                 ReadPurpose::Usage(batch, read) => (
                     crate::parsers::build_usage_parser(at, &agent_env, batch),
-                    read,
+                    Some(read),
                 ),
             };
             let result = match read {
-                UsageRead::Full => parser.get_conversation(&eid).map(|d| (d, None)),
-                UsageRead::Projection(checkpoint) => {
+                None => parser.get_conversation(&eid).map(|d| (d, None)),
+                // Search indexing and manual rebuilds need original messages
+                // and the dependency watch that keeps their facts current.
+                Some(UsageRead::Full(old)) => parser.get_usage_full(&eid, old.as_deref()),
+                Some(UsageRead::Projection(checkpoint)) => {
                     parser.get_usage_conversation(&eid, checkpoint.as_deref())
                 }
             };

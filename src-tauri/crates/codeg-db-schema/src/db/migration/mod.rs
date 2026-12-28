@@ -76,6 +76,7 @@ mod m20261218_000001_conversation_read_state;
 mod m20261220_000001_device_group;
 mod m20261221_000001_native_push;
 mod m20261227_000001_token_usage_checkpoint;
+mod m20261228_000001_token_usage_checkpoint_block;
 
 /// What some migrations froze of the app's code as it was when they were
 /// written, so what they convert never changes with it. Public so the root
@@ -168,6 +169,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261220_000001_device_group::Migration),
             Box::new(m20261221_000001_native_push::Migration),
             Box::new(m20261227_000001_token_usage_checkpoint::Migration),
+            Box::new(m20261228_000001_token_usage_checkpoint_block::Migration),
         ]
     }
 }
@@ -285,6 +287,7 @@ mod tests {
             "m20261220_000001_device_group",
             "m20261221_000001_native_push",
             "m20261227_000001_token_usage_checkpoint",
+            "m20261228_000001_token_usage_checkpoint_block",
         ];
         assert_eq!(names, released);
     }

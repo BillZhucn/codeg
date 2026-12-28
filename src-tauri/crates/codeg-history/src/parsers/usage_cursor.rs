@@ -61,6 +61,22 @@ pub(super) struct Cursor {
     edges: [u8; 32],
 }
 
+/// Cheap dependency check for child-only changes between usage syncs.
+/// The parser revalidates file edges when it actually resumes.
+pub(super) fn file_stamp(path: &Path) -> io::Result<[u8; 32]> {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(io::Error::other("not a usage file"));
+    }
+    let modified = meta.modified()?.duration_since(SystemTime::UNIX_EPOCH)
+        .map_err(io::Error::other)?;
+    let mut hash = Sha256::new();
+    hash.update(source_key(path, &meta));
+    hash.update(modified.as_nanos().to_le_bytes());
+    hash.update(meta.len().to_le_bytes());
+    Ok(hash.finalize().into())
+}
+
 fn source_key(path: &Path, meta: &Metadata) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(path.as_os_str().as_encoded_bytes());

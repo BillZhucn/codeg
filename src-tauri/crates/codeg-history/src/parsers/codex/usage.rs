@@ -350,6 +350,7 @@ impl CodexParser {
         &self,
         id: &str,
         checkpoint: Option<&[u8]>,
+        mut workers: Option<&mut worker_cache::Workers>,
     ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
         let snapshot = self.usage_snapshot()?;
         let path = snapshot.path_for_thread(id)
@@ -362,15 +363,15 @@ impl CodexParser {
         };
         let (result, next) = match candidate {
             Some(mut input) => {
-                let parsed = self.parse_records(path, id, active, Some(&mut input));
+                let parsed = self.parse_records(path, id, active, Some(&mut input), workers.as_deref_mut());
                 if input.retry_cold {
                     drop(input);
-                    (self.parse_records(path, id, active, None)?, None)
+                    (self.parse_records(path, id, active, None, workers)?, None)
                 } else {
                     (parsed?, input.finish(checkpoint)?)
                 }
             }
-            None => (self.parse_records(path, id, active, None)?, None),
+            None => (self.parse_records(path, id, active, None, workers)?, None),
         };
         #[cfg(unix)]
         let result = {

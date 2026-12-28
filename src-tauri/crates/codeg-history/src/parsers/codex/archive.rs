@@ -79,6 +79,7 @@ impl CodexParser {
         root: &str,
         spawned: BTreeSet<String>,
         snapshot: &RolloutSnapshot,
+        mut workers: Option<&mut worker_cache::Workers>,
     ) -> Result<HashMap<String, &'static str>, ParseError> {
         let mut ended = HashMap::new();
         if spawned.is_empty() {
@@ -91,17 +92,30 @@ impl CodexParser {
                 continue;
             }
             let Some((_, path)) = snapshot.current_first_max.get(&id) else {
-                // An announced worker may never have produced a transcript.
+                if let Some(cache) = workers.as_deref_mut() {
+                    cache.missing(&parent, &id)?;
+                }
                 continue;
             };
-            let by_id = Some(&snapshot.by_rollout_id);
-            #[cfg(unix)]
-            let parsed = self.read_child_rollout_unix_snapshot(
-                path, by_id, None, None, detail_cache::ReaderTag::AttributionPhaseA,
-            )?;
-            #[cfg(not(unix))]
-            let parsed = self.read_child_rollout_tracked_win(path, by_id)?;
-            let child = &parsed.rollout;
+            let cached;
+            let native;
+            let child: &CodexChildRollout = if let Some(cache) = workers.as_deref_mut() {
+                cached = cache.read(self, snapshot, &parent, &id, path)?;
+                &cached
+            } else {
+                let by_id = Some(&snapshot.by_rollout_id);
+                #[cfg(unix)]
+                {
+                    native = self.read_child_rollout_unix_snapshot(
+                        path, by_id, None, None, detail_cache::ReaderTag::AttributionPhaseA,
+                    )?;
+                }
+                #[cfg(not(unix))]
+                {
+                    native = self.read_child_rollout_tracked_win(path, by_id)?;
+                }
+                &native.rollout
+            };
             if child.parent.as_deref() != Some(parent.as_str()) {
                 continue;
             }

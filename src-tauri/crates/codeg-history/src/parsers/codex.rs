@@ -41,6 +41,9 @@ impl CodexText {
 }
 
 mod archive;
+mod child_usage;
+mod worker_cache;
+pub(in crate::parsers) mod main_blocks;
 mod fork_usage;
 mod usage;
 use archive::{is_packed, rollout_reader};
@@ -491,19 +494,26 @@ fn read_unix_stat_retry_once(path: &Path) -> Option<UnixStatToken> {
         .then(|| UnixStatToken::from_metadata(&meta))
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct CompactHeader {
     parent: Option<String>,
     inherited_history_pointer: Option<(String, u64)>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum CompactTokenInfo {
     Total(TurnUsage),
     Last(TurnUsage),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum WorkerEnd {
+    Completed,
+    Interrupted,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 enum CompactEventKind {
     SessionMeta { parent: Option<String> },
     SubagentActivity { thread_id: String },
@@ -511,18 +521,20 @@ enum CompactEventKind {
         timestamp: Option<DateTime<Utc>>,
         info: CompactTokenInfo,
     },
-    TurnState { ended: Option<&'static str> },
+    TurnState {
+        ended: Option<WorkerEnd>,
+    },
     SpawnAgentCall { call_id: String },
     SpawnAgentOutput { call_id: String, agent_id: String },
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct CompactEvent {
     ordinal: Option<u64>,
     kind: CompactEventKind,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct CompactAttributionFile {
     header: Option<CompactHeader>,
     events: Vec<CompactEvent>,
@@ -621,6 +633,287 @@ type CompactAttributionToken = Option<UnixStatToken>;
 #[cfg(not(unix))]
 type CompactAttributionToken = Option<detail_cache::StrongFileToken>;
 
+struct CompactBuilder {
+    bad_json: bool,
+    post_trim_idx: usize,
+    header: Option<CompactHeader>,
+    header_seen: bool,
+    events: Vec<CompactEvent>,
+    last_token_by_region: [Option<(Option<u64>, CompactTokenInfo)>; 2],
+    seen_subagent: HashMap<(u8, String), Option<u64>>,
+    seen_spawn_calls_min: HashMap<(u8, String), Option<u64>>,
+    seen_spawn_call_ids: HashSet<String>,
+    seen_spawn_outputs: HashMap<(u8, String, String), Option<u64>>,
+}
+
+impl CompactBuilder {
+    fn new() -> Self {
+        Self {
+            bad_json: false,
+            post_trim_idx: 0,
+            header: None,
+            header_seen: false,
+            events: Vec::new(),
+            last_token_by_region: [None, None],
+            seen_subagent: HashMap::new(),
+            seen_spawn_calls_min: HashMap::new(),
+            seen_spawn_call_ids: HashSet::new(),
+            seen_spawn_outputs: HashMap::new(),
+        }
+    }
+
+    fn feed_post_trim(&mut self, line: &str) {
+        self.feed_post_trim_with(line, str::to_owned);
+    }
+
+    fn feed_post_trim_with(&mut self, line: &str, key: fn(&str) -> String) {
+        let idx = self.post_trim_idx;
+        self.post_trim_idx = self.post_trim_idx.saturating_add(1);
+        if line.trim().is_empty() {
+            return;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            self.bad_json = true;
+            return;
+        };
+        let ord = value.get("ordinal").and_then(serde_json::Value::as_u64);
+        let msg_type = value
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let Some(payload) = value.get("payload") else {
+            return;
+        };
+
+        if idx < FORK_HEADER_SCAN_LINES && self.header.is_none() && msg_type == "session_meta" {
+            self.header = extract_header_from_session_meta(&value);
+        }
+
+        let can_coalesce =
+            self.post_trim_idx >= FORK_HEADER_SCAN_LINES || self.header.is_some();
+        let self_cut = self
+            .header
+            .as_ref()
+            .and_then(|h| h.inherited_history_pointer.as_ref().map(|(_, c)| *c));
+        let header_confirmed_none = self.post_trim_idx >= FORK_HEADER_SCAN_LINES
+            && self
+                .header
+                .as_ref()
+                .is_none_or(|h| h.inherited_history_pointer.is_none());
+        let region = compact_region(ord, self_cut);
+
+        match msg_type {
+            "session_meta" if !self.header_seen => {
+                self.header_seen = true;
+                let parent = codex_parent_thread_id(payload);
+                self.events.push(CompactEvent {
+                    ordinal: ord,
+                    kind: CompactEventKind::SessionMeta { parent },
+                });
+            }
+            "event_msg" => {
+                let payload_type = payload
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if let Some(activity) = codex_subagent_activity_record(payload_type, payload) {
+                    let key = (region, activity.thread_id.to_string());
+                    if !can_coalesce {
+                        self.events.push(CompactEvent {
+                            ordinal: ord,
+                            kind: CompactEventKind::SubagentActivity { thread_id: key.1 },
+                        });
+                    } else {
+                        let dominated = self
+                            .seen_subagent
+                            .get(&key)
+                            .is_some_and(|prev| compact_ord_dominates(*prev, ord));
+                        if !dominated {
+                            let new_min = match self.seen_subagent.get(&key) {
+                                Some(prev) if compact_ord_dominates(ord, *prev) => ord,
+                                Some(prev) => *prev,
+                                None => ord,
+                            };
+                            self.seen_subagent.insert(key.clone(), new_min);
+                            self.events.push(CompactEvent {
+                                ordinal: ord,
+                                kind: CompactEventKind::SubagentActivity { thread_id: key.1 },
+                            });
+                        }
+                    }
+                }
+                match payload_type {
+                    "task_started" => {
+                        self.events.push(CompactEvent {
+                            ordinal: ord,
+                            kind: CompactEventKind::TurnState { ended: None },
+                        });
+                    }
+                    "task_complete" => {
+                        let ended = payload
+                            .get("error")
+                            .is_none_or(serde_json::Value::is_null)
+                            .then_some(WorkerEnd::Completed);
+                        self.events.push(CompactEvent {
+                            ordinal: ord,
+                            kind: CompactEventKind::TurnState { ended },
+                        });
+                    }
+                    "turn_aborted" => {
+                        let ended = (payload.get("reason").and_then(|r| r.as_str())
+                            == Some("interrupted"))
+                        .then_some(WorkerEnd::Interrupted);
+                        self.events.push(CompactEvent {
+                            ordinal: ord,
+                            kind: CompactEventKind::TurnState { ended },
+                        });
+                    }
+                    _ => {}
+                }
+                if payload_type == "token_count" {
+                    if let Some(info) = payload.get("info").filter(|info| !info.is_null()) {
+                        let token_info = if let Some(total) = info.get("total_token_usage") {
+                            Some(CompactTokenInfo::Total(codex_usage_counters(total)))
+                        } else {
+                            info.get("last_token_usage")
+                                .map(|last| CompactTokenInfo::Last(codex_usage_counters(last)))
+                        };
+                        if let Some(token_info) = token_info {
+                            let r_idx = region as usize;
+                            if !can_coalesce {
+                                self.events.push(CompactEvent {
+                                    ordinal: ord,
+                                    kind: CompactEventKind::TokenCount {
+                                        timestamp: parse_codex_timestamp(&value),
+                                        info: token_info,
+                                    },
+                                });
+                            } else {
+                                let dominated = self.last_token_by_region[r_idx]
+                                    .as_ref()
+                                    .is_some_and(|(prev_ord, prev_info)| {
+                                        prev_info == &token_info
+                                            && compact_ord_dominates(*prev_ord, ord)
+                                    });
+                                if !dominated {
+                                    self.last_token_by_region[r_idx] =
+                                        Some((ord, token_info.clone()));
+                                    self.events.push(CompactEvent {
+                                        ordinal: ord,
+                                        kind: CompactEventKind::TokenCount {
+                                            timestamp: parse_codex_timestamp(&value),
+                                            info: token_info,
+                                        },
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "response_item" => {
+                let call_id = || {
+                    payload
+                        .get("call_id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(key)
+                };
+                match payload.get("type").and_then(serde_json::Value::as_str) {
+                    Some("function_call")
+                        if payload.get("name").and_then(serde_json::Value::as_str)
+                            == Some("spawn_agent") =>
+                    {
+                        if let Some(cid) = call_id() {
+                            let key = (region, cid.clone());
+                            if !can_coalesce {
+                                self.seen_spawn_call_ids.insert(cid.clone());
+                                self.seen_spawn_outputs
+                                    .retain(|(_, existing_cid, _), _| existing_cid != &cid);
+                                self.events.push(CompactEvent {
+                                    ordinal: ord,
+                                    kind: CompactEventKind::SpawnAgentCall { call_id: cid },
+                                });
+                            } else {
+                                let dominated = self
+                                    .seen_spawn_calls_min
+                                    .get(&key)
+                                    .is_some_and(|prev| compact_ord_dominates(*prev, ord));
+                                if !dominated {
+                                    let new_min = match self.seen_spawn_calls_min.get(&key) {
+                                        Some(prev) if compact_ord_dominates(ord, *prev) => ord,
+                                        Some(prev) => *prev,
+                                        None => ord,
+                                    };
+                                    self.seen_spawn_calls_min.insert(key, new_min);
+                                    self.seen_spawn_call_ids.insert(cid.clone());
+                                    // Non-dominated kept SpawnAgentCall clears
+                                    // seen_spawn_outputs for `call_id` across BOTH regions.
+                                    self.seen_spawn_outputs
+                                        .retain(|(_, existing_cid, _), _| existing_cid != &cid);
+                                    self.events.push(CompactEvent {
+                                        ordinal: ord,
+                                        kind: CompactEventKind::SpawnAgentCall { call_id: cid },
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Some("function_call_output") => {
+                        if let Some(cid) = call_id() {
+                            // Exact rule: drop locally unmatched ONLY AFTER header resolution
+                            // (`post_trim_idx >= 4`) confirms `inherited_history_pointer == None`.
+                            if header_confirmed_none && !self.seen_spawn_call_ids.contains(&cid)
+                            {
+                                return;
+                            }
+                            if let Some(agent_id) = parse_codex_json_output(payload)
+                                .as_ref()
+                                .and_then(|output| output.get("agent_id"))
+                                .and_then(serde_json::Value::as_str)
+                            {
+                                let key = (region, cid.clone(), agent_id.to_string());
+                                if !can_coalesce {
+                                    self.events.push(CompactEvent {
+                                        ordinal: ord,
+                                        kind: CompactEventKind::SpawnAgentOutput {
+                                            call_id: key.1,
+                                            agent_id: key.2,
+                                        },
+                                    });
+                                } else {
+                                    let dominated = self
+                                        .seen_spawn_outputs
+                                        .get(&key)
+                                        .is_some_and(|prev| compact_ord_dominates(*prev, ord));
+                                    if !dominated {
+                                        let new_min = match self.seen_spawn_outputs.get(&key) {
+                                            Some(prev) if compact_ord_dominates(ord, *prev) => {
+                                                ord
+                                            }
+                                            Some(prev) => *prev,
+                                            None => ord,
+                                        };
+                                        self.seen_spawn_outputs.insert(key.clone(), new_min);
+                                        self.events.push(CompactEvent {
+                                            ordinal: ord,
+                                            kind: CompactEventKind::SpawnAgentOutput {
+                                                call_id: key.1,
+                                                agent_id: key.2,
+                                            },
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Streaming compact reader for attribution rollouts (both OSes).
 ///
 /// Runs `trim_subagent_replay_prefix` on the raw line stream BEFORE filtering,
@@ -634,284 +927,7 @@ fn read_compact_attribution_file(
     let (file, meta_before) =
         detail_cache::open_checked_regular_file(path).map_err(|e| e.into_io_error())?;
 
-    struct Builder {
-        bad_json: bool,
-        post_trim_idx: usize,
-        header: Option<CompactHeader>,
-        header_seen: bool,
-        events: Vec<CompactEvent>,
-        last_token_by_region: [Option<(Option<u64>, CompactTokenInfo)>; 2],
-        seen_subagent: HashMap<(u8, String), Option<u64>>,
-        seen_spawn_calls_min: HashMap<(u8, String), Option<u64>>,
-        seen_spawn_call_ids: HashSet<String>,
-        seen_spawn_outputs: HashMap<(u8, String, String), Option<u64>>,
-    }
-
-    impl Builder {
-        fn new() -> Self {
-            Self {
-                bad_json: false,
-                post_trim_idx: 0,
-                header: None,
-                header_seen: false,
-                events: Vec::new(),
-                last_token_by_region: [None, None],
-                seen_subagent: HashMap::new(),
-                seen_spawn_calls_min: HashMap::new(),
-                seen_spawn_call_ids: HashSet::new(),
-                seen_spawn_outputs: HashMap::new(),
-            }
-        }
-
-        fn feed_post_trim(&mut self, line: &str) {
-            let idx = self.post_trim_idx;
-            self.post_trim_idx = self.post_trim_idx.saturating_add(1);
-            if line.trim().is_empty() {
-                return;
-            }
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-                self.bad_json = true;
-                return;
-            };
-            let ord = value.get("ordinal").and_then(serde_json::Value::as_u64);
-            let msg_type = value
-                .get("type")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            let Some(payload) = value.get("payload") else {
-                return;
-            };
-
-            if idx < FORK_HEADER_SCAN_LINES && self.header.is_none() && msg_type == "session_meta" {
-                self.header = extract_header_from_session_meta(&value);
-            }
-
-            let can_coalesce =
-                self.post_trim_idx >= FORK_HEADER_SCAN_LINES || self.header.is_some();
-            let self_cut = self
-                .header
-                .as_ref()
-                .and_then(|h| h.inherited_history_pointer.as_ref().map(|(_, c)| *c));
-            let header_confirmed_none = self.post_trim_idx >= FORK_HEADER_SCAN_LINES
-                && self
-                    .header
-                    .as_ref()
-                    .is_none_or(|h| h.inherited_history_pointer.is_none());
-            let region = compact_region(ord, self_cut);
-
-            match msg_type {
-                "session_meta" if !self.header_seen => {
-                    self.header_seen = true;
-                    let parent = codex_parent_thread_id(payload);
-                    self.events.push(CompactEvent {
-                        ordinal: ord,
-                        kind: CompactEventKind::SessionMeta { parent },
-                    });
-                }
-                "event_msg" => {
-                    let payload_type = payload
-                        .get("type")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("");
-                    if let Some(activity) = codex_subagent_activity_record(payload_type, payload) {
-                        let key = (region, activity.thread_id.to_string());
-                        if !can_coalesce {
-                            self.events.push(CompactEvent {
-                                ordinal: ord,
-                                kind: CompactEventKind::SubagentActivity { thread_id: key.1 },
-                            });
-                        } else {
-                            let dominated = self
-                                .seen_subagent
-                                .get(&key)
-                                .is_some_and(|prev| compact_ord_dominates(*prev, ord));
-                            if !dominated {
-                                let new_min = match self.seen_subagent.get(&key) {
-                                    Some(prev) if compact_ord_dominates(ord, *prev) => ord,
-                                    Some(prev) => *prev,
-                                    None => ord,
-                                };
-                                self.seen_subagent.insert(key.clone(), new_min);
-                                self.events.push(CompactEvent {
-                                    ordinal: ord,
-                                    kind: CompactEventKind::SubagentActivity { thread_id: key.1 },
-                                });
-                            }
-                        }
-                    }
-                    match payload_type {
-                        "task_started" => {
-                            self.events.push(CompactEvent {
-                                ordinal: ord,
-                                kind: CompactEventKind::TurnState { ended: None },
-                            });
-                        }
-                        "task_complete" => {
-                            let ended = payload
-                                .get("error")
-                                .is_none_or(serde_json::Value::is_null)
-                                .then_some("completed");
-                            self.events.push(CompactEvent {
-                                ordinal: ord,
-                                kind: CompactEventKind::TurnState { ended },
-                            });
-                        }
-                        "turn_aborted" => {
-                            let ended = (payload.get("reason").and_then(|r| r.as_str())
-                                == Some("interrupted"))
-                            .then_some("interrupted");
-                            self.events.push(CompactEvent {
-                                ordinal: ord,
-                                kind: CompactEventKind::TurnState { ended },
-                            });
-                        }
-                        _ => {}
-                    }
-                    if payload_type == "token_count" {
-                        if let Some(info) = payload.get("info").filter(|info| !info.is_null()) {
-                            let token_info = if let Some(total) = info.get("total_token_usage") {
-                                Some(CompactTokenInfo::Total(codex_usage_counters(total)))
-                            } else {
-                                info.get("last_token_usage")
-                                    .map(|last| CompactTokenInfo::Last(codex_usage_counters(last)))
-                            };
-                            if let Some(token_info) = token_info {
-                                let r_idx = region as usize;
-                                if !can_coalesce {
-                                    self.events.push(CompactEvent {
-                                        ordinal: ord,
-                                        kind: CompactEventKind::TokenCount {
-                                            timestamp: parse_codex_timestamp(&value),
-                                            info: token_info,
-                                        },
-                                    });
-                                } else {
-                                    let dominated = self.last_token_by_region[r_idx]
-                                        .as_ref()
-                                        .is_some_and(|(prev_ord, prev_info)| {
-                                            prev_info == &token_info
-                                                && compact_ord_dominates(*prev_ord, ord)
-                                        });
-                                    if !dominated {
-                                        self.last_token_by_region[r_idx] =
-                                            Some((ord, token_info.clone()));
-                                        self.events.push(CompactEvent {
-                                            ordinal: ord,
-                                            kind: CompactEventKind::TokenCount {
-                                                timestamp: parse_codex_timestamp(&value),
-                                                info: token_info,
-                                            },
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                "response_item" => {
-                    let call_id = || {
-                        payload
-                            .get("call_id")
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_string)
-                    };
-                    match payload.get("type").and_then(serde_json::Value::as_str) {
-                        Some("function_call")
-                            if payload.get("name").and_then(serde_json::Value::as_str)
-                                == Some("spawn_agent") =>
-                        {
-                            if let Some(cid) = call_id() {
-                                let key = (region, cid.clone());
-                                if !can_coalesce {
-                                    self.seen_spawn_call_ids.insert(cid.clone());
-                                    self.seen_spawn_outputs
-                                        .retain(|(_, existing_cid, _), _| existing_cid != &cid);
-                                    self.events.push(CompactEvent {
-                                        ordinal: ord,
-                                        kind: CompactEventKind::SpawnAgentCall { call_id: cid },
-                                    });
-                                } else {
-                                    let dominated = self
-                                        .seen_spawn_calls_min
-                                        .get(&key)
-                                        .is_some_and(|prev| compact_ord_dominates(*prev, ord));
-                                    if !dominated {
-                                        let new_min = match self.seen_spawn_calls_min.get(&key) {
-                                            Some(prev) if compact_ord_dominates(ord, *prev) => ord,
-                                            Some(prev) => *prev,
-                                            None => ord,
-                                        };
-                                        self.seen_spawn_calls_min.insert(key, new_min);
-                                        self.seen_spawn_call_ids.insert(cid.clone());
-                                        // Non-dominated kept SpawnAgentCall clears
-                                        // seen_spawn_outputs for `call_id` across BOTH regions.
-                                        self.seen_spawn_outputs
-                                            .retain(|(_, existing_cid, _), _| existing_cid != &cid);
-                                        self.events.push(CompactEvent {
-                                            ordinal: ord,
-                                            kind: CompactEventKind::SpawnAgentCall { call_id: cid },
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                        Some("function_call_output") => {
-                            if let Some(cid) = call_id() {
-                                // Exact rule: drop locally unmatched ONLY AFTER header resolution
-                                // (`post_trim_idx >= 4`) confirms `inherited_history_pointer == None`.
-                                if header_confirmed_none && !self.seen_spawn_call_ids.contains(&cid)
-                                {
-                                    return;
-                                }
-                                if let Some(agent_id) = parse_codex_json_output(payload)
-                                    .as_ref()
-                                    .and_then(|output| output.get("agent_id"))
-                                    .and_then(serde_json::Value::as_str)
-                                {
-                                    let key = (region, cid.clone(), agent_id.to_string());
-                                    if !can_coalesce {
-                                        self.events.push(CompactEvent {
-                                            ordinal: ord,
-                                            kind: CompactEventKind::SpawnAgentOutput {
-                                                call_id: key.1,
-                                                agent_id: key.2,
-                                            },
-                                        });
-                                    } else {
-                                        let dominated = self
-                                            .seen_spawn_outputs
-                                            .get(&key)
-                                            .is_some_and(|prev| compact_ord_dominates(*prev, ord));
-                                        if !dominated {
-                                            let new_min = match self.seen_spawn_outputs.get(&key) {
-                                                Some(prev) if compact_ord_dominates(ord, *prev) => {
-                                                    ord
-                                                }
-                                                Some(prev) => *prev,
-                                                None => ord,
-                                            };
-                                            self.seen_spawn_outputs.insert(key.clone(), new_min);
-                                            self.events.push(CompactEvent {
-                                                ordinal: ord,
-                                                kind: CompactEventKind::SpawnAgentOutput {
-                                                    call_id: key.1,
-                                                    agent_id: key.2,
-                                                },
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let mut builder = Builder::new();
+    let mut builder = CompactBuilder::new();
     let mut header_window: Vec<String> = Vec::with_capacity(FORK_HEADER_SCAN_LINES);
     let mut trim_resolved = false;
     let mut trim_spec: Option<(usize, u64)> = None;
@@ -929,7 +945,7 @@ fn read_compact_attribution_file(
                             spec: (usize, u64),
                             window: &[String],
                             b_found: &mut bool,
-                            b: &mut Builder| {
+                            b: &mut CompactBuilder| {
         if *b_found {
             b.feed_post_trim(line);
             return;
@@ -1163,7 +1179,10 @@ fn evaluate_compact_chain(
                 }
             }
             CompactEventKind::TurnState { ended } if !inherited => {
-                read.ended = *ended;
+                read.ended = ended.map(|state| match state {
+                    WorkerEnd::Completed => "completed",
+                    WorkerEnd::Interrupted => "interrupted",
+                });
             }
             CompactEventKind::SpawnAgentCall { call_id } if !inherited => {
                 spawn_calls.insert(call_id.as_str());
@@ -3456,7 +3475,23 @@ impl AgentParser for CodexParser {
         conversation_id: &str,
         checkpoint: Option<&[u8]>,
     ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
-        self.read_usage(conversation_id, checkpoint)
+        self.read_usage(conversation_id, checkpoint, None)
+    }
+
+    fn get_stored_usage(
+        &self,
+        id: &str,
+        previous: Option<&[u8]>,
+    ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
+        self.account_with_cache(id, previous, false)
+    }
+
+    fn get_usage_full(
+        &self,
+        id: &str,
+        previous: Option<&[u8]>,
+    ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
+        self.account_with_cache(id, previous, true)
     }
 
     /// Every rollout Codex wrote for the thread, read raw (a revert moves a
@@ -3485,7 +3520,7 @@ impl AgentParser for CodexParser {
             let snapshot = self.usage_snapshot()?;
             let path = snapshot.path_for_thread(conversation_id)
                 .ok_or_else(|| ParseError::ConversationNotFound(conversation_id.to_owned()))?;
-            let result = self.parse_records(path, conversation_id, Some(&snapshot), None)?;
+            let result = self.parse_records(path, conversation_id, Some(&snapshot), None, None)?;
             #[cfg(unix)]
             let result = result.0;
             return Ok(result);
@@ -6558,7 +6593,7 @@ impl CodexParser {
         conversation_id: &str,
         active_snapshot: Option<&RolloutSnapshot>,
     ) -> Result<CodexDetailParseOut, ParseError> {
-        self.parse_records(path, conversation_id, active_snapshot, None)
+        self.parse_records(path, conversation_id, active_snapshot, None, None)
     }
 
     // Accounting and display must agree on every turn boundary, including
@@ -6570,6 +6605,7 @@ impl CodexParser {
         conversation_id: &str,
         active_snapshot: Option<&RolloutSnapshot>,
         mut stream: Option<&mut usage::Records>,
+        workers: Option<&mut worker_cache::Workers>,
     ) -> Result<CodexDetailParseOut, ParseError> {
         let usage_only = stream.is_some();
         let accounting = active_snapshot.filter(|s| s.accounting);
@@ -9216,6 +9252,7 @@ impl CodexParser {
                 conversation_id,
                 std::mem::take(&mut spawned_threads),
                 snapshot,
+                workers,
             )?;
             stamp_codex_subagent_ends(&mut turns, &ended);
         }

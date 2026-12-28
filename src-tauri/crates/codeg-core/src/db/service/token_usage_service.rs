@@ -11,7 +11,10 @@
 //! Every read joins `conversation` rather than reading a denormalized copy, so
 //! a folder move, an agent change or a soft delete shows up without a re-sync.
 
+mod checkpoint_store;
 mod delta;
+
+pub use checkpoint_store::{load_checkpoint, watched_children};
 
 use std::collections::HashMap;
 
@@ -113,7 +116,9 @@ pub(crate) fn accounting_revision(agent_type: &str) -> i32 {
     match agent_type {
         // Older Codex reads could miss packed rollouts, including descendants
         // of ordinary JSONL sessions. Revisit parents as well as empty rows.
-        "codex" => 1,
+        // v2 installs dependency watches on existing Codex parents once.
+        // A v1 parent projection is still usable for this discovery pass.
+        "codex" => 2,
         _ => 0,
     }
 }
@@ -377,40 +382,6 @@ pub async fn replace_conversation_facts(
     .await
 }
 
-pub async fn load_checkpoint(
-    conn: &DatabaseConnection,
-    conversation_id: i32,
-) -> Result<Option<Vec<u8>>, DbError> {
-    Ok(checkpoint::Entity::find_by_id(conversation_id)
-        .one(conn)
-        .await?
-        .and_then(|row| row.data))
-}
-
-async fn save_checkpoint(
-    txn: &sea_orm::DatabaseTransaction,
-    id: i32,
-    revision: i32,
-    data: Option<Vec<u8>>,
-) -> Result<(), DbError> {
-    use sea_orm::{ConnectionTrait, DbBackend, Statement};
-
-    if data.is_none() && revision == 0 {
-        checkpoint::Entity::delete_by_id(id).exec(txn).await?;
-    } else {
-        txn.execute_raw(Statement::from_sql_and_values(
-            DbBackend::Sqlite,
-            "INSERT INTO token_usage_checkpoint (conversation_id, revision, data)
-             VALUES (?, ?, ?) ON CONFLICT(conversation_id) DO UPDATE SET
-             revision = excluded.revision, data = excluded.data
-             WHERE revision != excluded.revision OR data IS NOT excluded.data",
-            [id.into(), revision.into(), data.into()],
-        ))
-        .await?;
-    }
-    Ok(())
-}
-
 /// The facts, parser state and source stamp are a single generation. Acquire
 /// the SQLite writer lock with the stamp before reading rows for comparison.
 pub async fn commit_usage(
@@ -425,6 +396,7 @@ pub async fn commit_usage(
     let now = Utc::now();
     let total_tokens: i64 = facts.iter().map(|f| f.total_tokens()).sum();
     let turn_count = facts.len() as u32;
+    let checkpoint = checkpoint_store::Prepared::new(checkpoint);
 
     let txn = conn.begin().await?;
 
@@ -468,7 +440,7 @@ pub async fn commit_usage(
     }
 
     delta::replace(&txn, conversation_id, facts).await?;
-    save_checkpoint(&txn, conversation_id, revision, checkpoint).await?;
+    checkpoint.save(&txn, conversation_id, revision).await?;
     txn.commit().await?;
     Ok((turn_count, total_tokens))
 }
@@ -541,18 +513,20 @@ pub async fn prune_orphaned_facts(conn: &DatabaseConnection) -> Result<u32, DbEr
     let pruned = orphans.len() as u32;
     // Chunked so a large orphan set cannot blow SQLite's variable limit.
     for chunk in orphans.chunks(INSERT_CHUNK) {
+        let txn = conn.begin().await?;
         checkpoint::Entity::delete_many()
-            .filter(checkpoint::Column::ConversationId.is_in(chunk.to_vec()))
-            .exec(conn)
+            .filter(checkpoint::Column::ConversationId.is_in(chunk.iter().copied()))
+            .exec(&txn)
             .await?;
         token_usage_turn::Entity::delete_many()
-            .filter(token_usage_turn::Column::ConversationId.is_in(chunk.to_vec()))
-            .exec(conn)
+            .filter(token_usage_turn::Column::ConversationId.is_in(chunk.iter().copied()))
+            .exec(&txn)
             .await?;
         token_usage_sync::Entity::delete_many()
-            .filter(token_usage_sync::Column::ConversationId.is_in(chunk.to_vec()))
-            .exec(conn)
+            .filter(token_usage_sync::Column::ConversationId.is_in(chunk.iter().copied()))
+            .exec(&txn)
             .await?;
+        txn.commit().await?;
     }
     Ok(pruned)
 }
@@ -605,7 +579,7 @@ pub async fn invalidate_imported_source(
 ) -> Result<(), DbError> {
     let txn = conn.begin().await?;
     mark_stale_for_reparse(&txn, conversation_id).await?;
-    checkpoint::Entity::delete_by_id(conversation_id).exec(&txn).await?;
+    checkpoint_store::invalidate(&txn, conversation_id).await?;
     txn.commit().await?;
     Ok(())
 }
@@ -672,7 +646,9 @@ pub async fn settle_lost_source(
     if result.rows_affected == 0 {
         return Err(DbError::Conflict("usage source invalidated during sync".into()));
     }
-    save_checkpoint(&txn, candidate.id, candidate.revision(), None).await?;
+    checkpoint_store::Prepared::default()
+        .save(&txn, candidate.id, candidate.revision())
+        .await?;
     txn.commit().await?;
     Ok(())
 }
@@ -689,6 +665,9 @@ pub struct SyncCounts {
     pub total_conversations: u64,
     pub synced_conversations: u64,
     pub stale_conversations: u64,
+    /// Status may discover additional stale parents through a growing child.
+    /// Reuse this pass to exclude parents already counted as stale.
+    pub(crate) current_codex: std::collections::HashSet<i32>,
     pub fact_rows: u64,
     pub last_synced_at: Option<DateTime<Utc>>,
 }
@@ -696,11 +675,19 @@ pub struct SyncCounts {
 pub async fn sync_counts(conn: &DatabaseConnection) -> Result<SyncCounts, DbError> {
     let candidates = list_sync_candidates(conn).await?;
     let total = candidates.len() as u64;
-    let stale = candidates.iter().filter(|c| c.is_stale()).count() as u64;
-    let synced = candidates
-        .iter()
-        .filter(|c| c.synced_source_updated_at.is_some())
-        .count() as u64;
+    let mut stale = 0;
+    let mut synced = 0;
+    let mut current_codex = std::collections::HashSet::new();
+    for row in candidates {
+        if row.synced_source_updated_at.is_some() {
+            synced += 1;
+        }
+        if row.is_stale() {
+            stale += 1;
+        } else if row.agent_type == "codex" {
+            current_codex.insert(row.id);
+        }
+    }
 
     let fact_rows = token_usage_turn::Entity::find().count(conn).await?;
 
@@ -714,6 +701,7 @@ pub async fn sync_counts(conn: &DatabaseConnection) -> Result<SyncCounts, DbErro
         total_conversations: total,
         synced_conversations: synced,
         stale_conversations: stale,
+        current_codex,
         fact_rows,
         last_synced_at,
     })

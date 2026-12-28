@@ -21,7 +21,11 @@
 //!     because a re-import deliberately does not bump `updated_at` and is
 //!     precisely the moment a CLI-grown transcript comes back into view.
 //!
-//! One case it does NOT cover: a transcript that grows in the agent's own CLI
+//! Codex workers have no conversation row to bump. For a parent that still
+//! looks current, check its saved child metadata on status and incremental
+//! sync. The latter shares its rollout inventory with the accounting reads.
+//!
+//! One case it does NOT cover: a primary log that grows in the agent's own CLI
 //! and is then never re-imported and never touched inside codeg. Nothing in the
 //! database moves, so nothing marks it stale. Closing that automatically would
 //! need a per-conversation transcript fingerprint the parser layer does not
@@ -1000,6 +1004,67 @@ pub async fn token_usage_facets_core(
     })
 }
 
+#[derive(Default)]
+struct WorkerCheck {
+    changed: HashSet<i32>,
+    // Full reads use only the watch. Never load or decompress old counters
+    // and replay data for a manual rebuild or a search index pass.
+    previous: HashMap<i32, Vec<u8>>,
+}
+
+/// A stale parent will be parsed anyway. Excluding it from the probe prevents
+/// counting one parent twice when both it and its workers changed.
+async fn check_codex_workers(
+    conn: &sea_orm::DatabaseConnection,
+    batch: &UsageBatch,
+    current: &HashSet<i32>,
+    keep_watches: bool,
+) -> Result<WorkerCheck, AppCommandError> {
+    let mut check = WorkerCheck::default();
+    if current.is_empty() && !keep_watches {
+        return Ok(check);
+    }
+    let mut watches = usage_service::watched_children(conn).await?;
+    if keep_watches {
+        for (id, _, data) in &mut watches {
+            let prior = if current.contains(id) {
+                data.clone()
+            } else {
+                std::mem::take(data)
+            };
+            check.previous.insert(*id, prior);
+        }
+    }
+    watches.retain(|(id, _, _)| current.contains(id));
+    if watches.is_empty() {
+        return Ok(check);
+    }
+
+    let env = crate::db::service::agent_setting_service::load_agent_env(
+        conn,
+        crate::models::AgentType::Codex,
+    )
+    .await;
+    let batch = batch.clone();
+    let result = tokio::task::spawn_blocking(move || batch.changed_children(&env, &watches))
+        .await
+        .map_err(|error| {
+            AppCommandError::task_execution_failed("Failed to inspect Codex worker metadata")
+                .with_detail(error.to_string())
+        })?;
+    match result {
+        Ok(ids) => check.changed = ids,
+        Err(error) => {
+            // An unavailable inventory is not evidence of missing workers.
+            // Keep prior facts and watches, and still sync unrelated agents.
+            tracing::warn!(target: "codeg_lib::commands::token_usage",
+                %error, "token usage: Codex worker check deferred"
+            );
+        }
+    }
+    Ok(check)
+}
+
 #[codeg_macros::boxed_async]
 pub async fn token_usage_status_core(
     conn: &sea_orm::DatabaseConnection,
@@ -1016,7 +1081,10 @@ pub async fn token_usage_status_core(
         stale_conversations: if schema.as_deref() != Some(FACT_SCHEMA_VERSION) {
             counts.total_conversations
         } else {
-            counts.stale_conversations
+            let workers = check_codex_workers(
+                conn, &UsageBatch::default(), &counts.current_codex, false,
+            ).await?;
+            counts.stale_conversations + workers.changed.len() as u64
         },
         fact_rows: counts.fact_rows,
         last_synced_at: counts.last_synced_at,
@@ -1135,9 +1203,19 @@ pub async fn token_usage_sync_core_with(
         .map_err(AppCommandError::from)?;
     result.scanned = candidates.len() as u32;
 
+    // The lazy batch builds at most one inventory per root for this pass.
+    // Without watchers or stale Codex sources there is no filesystem walk.
+    let batch = UsageBatch::default();
+    let project = mode == TokenUsageSyncMode::Incremental && also.is_none();
+    let current = candidates.iter()
+        .filter(|c| c.agent_type == "codex" && !should_reparse(c, mode))
+        .map(|c| c.id)
+        .collect();
+    let keep_watches = !project && candidates.iter().any(|c| c.agent_type == "codex");
+    let mut workers = check_codex_workers(conn, &batch, &current, keep_watches).await?;
     let stale: Vec<_> = candidates
         .into_iter()
-        .filter(|c| should_reparse(c, mode))
+        .filter(|c| should_reparse(c, mode) || workers.changed.contains(&c.id))
         .collect();
     result.skipped = result.scanned - stale.len() as u32;
 
@@ -1162,16 +1240,16 @@ pub async fn token_usage_sync_core_with(
     // A full rebuild is also the recovery path for a suspect checkpoint.
     // When search needs the same read, give it actual messages, not a
     // projection. In either case the one complete parse supplies the facts.
-    let project = mode == TokenUsageSyncMode::Incremental && also.is_none();
-    // A single inventory per pass, never retained across syncs. Build it
-    // lazily so an all-current or non-Codex pass walks no rollout tree.
-    let batch = UsageBatch::default();
     let mut parsed = stream::iter(stale.into_iter().map(|candidate| {
         let batch = batch.clone();
+        let watch = workers.previous.remove(&candidate.id);
         async move {
             let read = if !project {
-                Ok(UsageRead::Full)
-            } else if candidate.synced_revision.is_some() && !candidate.revision_changed() {
+                Ok(UsageRead::Full(watch.and_then(crate::parsers::usage_blocks::watch_only)))
+            } else if candidate.synced_revision.is_some() && (!candidate.revision_changed()
+                || (candidate.agent_type == "codex" && candidate.synced_revision == Some(1)
+                    && candidate.revision() == 2))
+            {
                 usage_service::load_checkpoint(conn, candidate.id)
                     .await
                     .map(UsageRead::Projection)

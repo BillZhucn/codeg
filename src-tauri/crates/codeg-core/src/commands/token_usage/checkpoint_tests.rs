@@ -2,10 +2,11 @@ use super::*;
 use crate::db::entities::{agent_setting, token_usage_turn};
 use crate::db::service::{agent_setting_service, conversation_service};
 use crate::db::test_helpers::{fresh_in_memory_db, seed_conversation, seed_folder};
-use crate::models::AgentType;
+use crate::models::{AgentType, ContentBlock};
 use sea_orm::sea_query::Expr;
 use sea_orm::{ConnectionTrait, QueryOrder};
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[tokio::test]
 async fn incremental_usage_survives_reopen_rollback_and_manual_rebuild() {
@@ -148,27 +149,169 @@ async fn accounting_revision_only_invalidates_affected_rows() {
     assert!(usage_service::load_checkpoint(&db.conn, claude).await.unwrap().is_none());
 }
 
+struct Index(&'static str, AtomicBool);
+
+#[async_trait::async_trait]
+impl ParsedConversation for Index {
+    async fn parsed(&self, _: i32, _: DateTime<Utc>, detail: &DbConversationDetail) {
+        assert!(detail.turns.iter().flat_map(|turn| &turn.blocks).any(
+            |block| matches!(block, ContentBlock::Text { text } if text.contains(self.0))
+        ));
+        self.1.store(true, Ordering::Relaxed);
+    }
+}
+
+async fn seed_codex_session(
+    db: &crate::db::AppDatabase,
+    home: &std::path::Path,
+    thread: &str,
+) -> i32 {
+    let conn = &db.conn;
+    agent_setting_service::ensure_defaults(
+        conn,
+        &[agent_setting_service::AgentDefaultInput {
+            agent_type: AgentType::Codex,
+            registry_id: "codex".into(),
+            default_sort_order: 0,
+        }],
+    )
+    .await
+    .unwrap();
+    let env = serde_json::json!({"CODEX_HOME": home});
+    agent_setting::Entity::update_many()
+        .col_expr(agent_setting::Column::EnvJson, Expr::value(env.to_string()))
+        .exec(conn)
+        .await
+        .unwrap();
+    let folder = seed_folder(db, "/tmp/tu-archive").await;
+    let id = seed_conversation(db, folder, AgentType::Codex).await;
+    conversation_service::bind_external_id(conn, id, thread, &[]).await.unwrap();
+    id
+}
+
+/// A worker can continue after its parent stopped. Neither the parent log
+/// nor its database row is touched between the first and second sync.
+#[tokio::test]
+async fn worker_only_changes_refresh_once_and_a_missing_worker_preserves_spend() {
+    use sea_orm::{DbBackend, Statement};
+    use serde_json::json;
+    use std::fs;
+
+    let _serial = SYNC_TESTS_SERIAL.lock().await;
+    let db = fresh_in_memory_db().await;
+    let conn = &db.conn;
+    let home = tempfile::tempdir().unwrap();
+    let sessions = home.path().join("sessions");
+    fs::create_dir(&sessions).unwrap();
+    let parent = "01a0e500-0000-7000-8000-000000000001";
+    let child = "01a0e501-0000-7000-8000-000000000002";
+    let path = |second, id| sessions.join(format!("rollout-2026-09-21T10-00-0{second}-{id}.jsonl"));
+    let row = |ordinal: u32, kind: &str, payload: serde_json::Value| {
+        let timestamp = format!("2026-09-21T02:00:{ordinal:02}Z");
+        format!("{}\n", json!({"type":kind, "timestamp":timestamp, "ordinal":ordinal, "payload":payload}))
+    };
+    let tokens = |ord, input: i64| {
+        row(ord, "event_msg", json!({"type":"token_count","info":{"total_token_usage":{
+            "input_tokens":input, "output_tokens":input / 10, "cached_input_tokens":0
+        }}}))
+    };
+    fs::write(path(0, parent), [
+        row(0, "session_meta", json!({"id":parent})),
+        row(1, "event_msg", json!({"type":"user_message","message":"delegate"})),
+        row(2, "event_msg", json!({"type":"agent_message","message":"running"})),
+        tokens(3, 100),
+        row(4, "event_msg", json!({"type":"item_completed","item":{
+            "type":"SubAgentActivity","id":"call-1","agent_thread_id":child,"kind":"started"
+        }})),
+    ].concat()).unwrap();
+    let worker = path(1, child);
+    let append = |ord, input| {
+        fs::OpenOptions::new().append(true).open(&worker).unwrap()
+            .write_all(tokens(ord, input).as_bytes()).unwrap();
+    };
+    let id = seed_codex_session(&db, home.path(), parent).await;
+    let updated = conversation_service::get_by_id(conn, id).await.unwrap().updated_at;
+    let emitter = EventEmitter::Noop;
+    let sync = |mode| token_usage_sync_core(conn, &emitter, mode);
+    let stale = || async { token_usage_status_core(conn).await.unwrap().stale_conversations };
+    let changes = || async {
+        conn.query_one_raw(Statement::from_string(
+            DbBackend::Sqlite, "SELECT total_changes() AS n".to_owned(),
+        )).await.unwrap().unwrap().try_get::<i64>("", "n").unwrap()
+    };
+    // An older installation could have set a current stamp without a
+    // worker watch. Upgrade only that Codex parent to discover its edges.
+    app_metadata_service::upsert_value(conn, FACT_SCHEMA_VERSION_KEY, FACT_SCHEMA_VERSION)
+        .await.unwrap();
+    usage_service::commit_usage(conn, id, updated, &[], 1, None, None).await.unwrap();
+    assert_eq!(stale().await, 1);
+
+    // An announced worker may not have created its log yet. Its first
+    // appearance should be detected without writing the parent's stamp.
+    assert_eq!(sync(TokenUsageSyncMode::Incremental).await.unwrap().tokens_written, 110);
+    assert_eq!(stale().await, 0);
+    fs::write(&worker, [
+        row(0, "session_meta", json!({"id":child,"parent_thread_id":parent})),
+        tokens(5, 20),
+    ].concat()).unwrap();
+    assert_eq!(stale().await, 1);
+    let first = sync(TokenUsageSyncMode::Incremental).await.unwrap();
+    assert_eq!((first.synced, first.tokens_written), (1, 132));
+    assert_eq!(usage_service::watched_children(conn).await.unwrap().len(), 1);
+    let before = changes().await;
+    assert_eq!(stale().await, 0);
+    assert_eq!(sync(TokenUsageSyncMode::Incremental).await.unwrap().skipped, 1);
+    assert_eq!(changes().await, before, "a clean status and sync must not write");
+
+    append(6, 50);
+    assert_eq!(stale().await, 1);
+    assert_eq!(changes().await, before, "status is a read-only probe");
+    let grown = sync(TokenUsageSyncMode::Incremental).await.unwrap();
+    assert_eq!((grown.synced, grown.tokens_written), (1, 165));
+    assert_eq!(conversation_service::get_by_id(conn, id).await.unwrap().updated_at, updated);
+    assert_eq!(stale().await, 0);
+
+    // Already stale by its own stamp as well. The indexing path must
+    // return the original transcript and retain a watch for the next pass.
+    append(7, 60);
+    usage_service::mark_stale_for_reparse(conn, id).await.unwrap();
+    assert_eq!(stale().await, 1);
+    let index = Index("running", AtomicBool::new(false));
+    let indexed = token_usage_sync_core_with(
+        conn, &emitter, TokenUsageSyncMode::Incremental, Some(&index),
+    ).await.unwrap();
+    assert_eq!(indexed.tokens_written, 176);
+    assert!(index.1.load(Ordering::Relaxed));
+    assert_eq!(stale().await, 0);
+
+    append(8, 70);
+    assert_eq!(stale().await, 1);
+    assert_eq!(sync(TokenUsageSyncMode::Full).await.unwrap().tokens_written, 187);
+    assert_eq!(stale().await, 0);
+    let saved = token_usage_turn::Entity::find().order_by_asc(token_usage_turn::Column::Id)
+        .all(conn).await.unwrap();
+    fs::remove_file(&worker).unwrap();
+    assert_eq!(stale().await, 1);
+    for mode in [TokenUsageSyncMode::Incremental, TokenUsageSyncMode::Full] {
+        let result = sync(mode).await.unwrap();
+        assert_eq!((result.failed, result.synced), (1, 0));
+        assert_eq!(token_usage_turn::Entity::find().order_by_asc(token_usage_turn::Column::Id)
+            .all(conn).await.unwrap(), saved);
+        assert_eq!(stale().await, 1, "the missing dependency remains retryable");
+    }
+    // Re-import must clear replay data, not forget a billed dependency.
+    usage_service::invalidate_imported_source(conn, id).await.unwrap();
+    assert_eq!(sync(TokenUsageSyncMode::Incremental).await.unwrap().failed, 1);
+    assert_eq!(token_usage_turn::Entity::find().order_by_asc(token_usage_turn::Column::Id)
+        .all(conn).await.unwrap(), saved);
+}
+
 /// A real packed source outside sessions/ must be charged on upgrade, indexed
 /// without projecting the answer away and left out of ordinary chat reads.
 #[tokio::test]
 async fn codex_archive_revision_backfills_once_and_preserves_the_original_for_search() {
     use crate::commands::conversation_ops::get_folder_conversation_core;
-    use crate::models::ContentBlock;
     use crate::parsers::codex::write_packed_usage_fixture;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    struct Index(AtomicBool);
-
-    #[async_trait::async_trait]
-    impl ParsedConversation for Index {
-        async fn parsed(&self, _: i32, _: DateTime<Utc>, detail: &DbConversationDetail) {
-            assert!(detail.turns.iter().flat_map(|turn| &turn.blocks).any(
-                |block| matches!(block, ContentBlock::Text { text } if text.contains("archive answer"))
-            ));
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
-
     let _serial = SYNC_TESTS_SERIAL.lock().await;
     let db = fresh_in_memory_db().await;
     let conn = &db.conn;
@@ -183,25 +326,7 @@ async fn codex_archive_revision_backfills_once_and_preserves_the_original_for_se
 {"timestamp":"2026-11-20T10:30:04Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":33,"cached_input_tokens":2,"cache_write_input_tokens":3,"output_tokens":5,"total_tokens":38}}}}
 "#;
     write_packed_usage_fixture(&path, jsonl);
-    agent_setting_service::ensure_defaults(
-        conn,
-        &[agent_setting_service::AgentDefaultInput {
-            agent_type: AgentType::Codex,
-            registry_id: "codex".into(),
-            default_sort_order: 0,
-        }],
-    )
-    .await
-    .unwrap();
-    let env = serde_json::json!({"CODEX_HOME": home.path()});
-    agent_setting::Entity::update_many()
-        .col_expr(agent_setting::Column::EnvJson, Expr::value(env.to_string()))
-        .exec(conn)
-        .await
-        .unwrap();
-    let folder = seed_folder(&db, "/tmp/tu-archive").await;
-    let id = seed_conversation(&db, folder, AgentType::Codex).await;
-    conversation_service::bind_external_id(conn, id, "thread", &[]).await.unwrap();
+    let id = seed_codex_session(&db, home.path(), "thread").await;
     let updated = conversation_service::get_by_id(conn, id).await.unwrap().updated_at;
     app_metadata_service::upsert_value(conn, FACT_SCHEMA_VERSION_KEY, FACT_SCHEMA_VERSION)
         .await
@@ -226,12 +351,12 @@ async fn codex_archive_revision_backfills_once_and_preserves_the_original_for_se
     assert!(get_folder_conversation_core(conn, id).await.unwrap().0.turns.is_empty());
 
     usage_service::mark_stale_for_reparse(conn, id).await.unwrap();
-    let index = Index(AtomicBool::new(false));
+    let index = Index("archive answer", AtomicBool::new(false));
     let indexed = token_usage_sync_core_with(
         conn, &emitter, TokenUsageSyncMode::Incremental, Some(&index),
     ).await.unwrap();
     assert_eq!(indexed.tokens_written, 38);
-    assert!(index.0.load(Ordering::Relaxed));
+    assert!(index.1.load(Ordering::Relaxed));
     assert_eq!(sync(TokenUsageSyncMode::Full).await.unwrap().tokens_written, 38);
     assert_eq!(token_usage_turn::Entity::find().all(conn).await.unwrap(), saved);
 
