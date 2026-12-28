@@ -20,6 +20,8 @@ struct Checkpoint {
 
 #[derive(Serialize, Deserialize)]
 struct Layer {
+    #[serde(default)]
+    rollout_id: Option<String>,
     source: Option<Source>,
     compact: CompactAttributionFile,
     post_trim_idx: usize,
@@ -53,7 +55,7 @@ fn valid_call_key(id: &str) -> bool {
 }
 
 fn cacheable(layer: &Layer) -> bool {
-    if layer.source.is_none() {
+    if layer.source.is_none() || layer.rollout_id.as_deref().is_some_and(|id| !valid_id(id)) {
         return false;
     }
     if let Some(h) = &layer.compact.header {
@@ -287,6 +289,7 @@ fn read_layer(
     };
     Ok((
         Layer {
+            rollout_id: None,
             source,
             compact,
             post_trim_idx: b.post_trim_idx,
@@ -342,7 +345,18 @@ pub(super) fn read(
             && state.ancestors.iter().all(|id| valid_id(id))
             && state.layers.iter().all(cacheable));
     let mut reuse = old.is_some();
-    let mut saved = old.map(|state| state.layers).unwrap_or_default().into_iter();
+    let (old_ancestors, mut saved_layers) = match old {
+        Some(state) => (state.ancestors, state.layers),
+        None => (Vec::new(), Vec::new()),
+    };
+    let old_len = saved_layers.len();
+    let any_previously_metered = saved_layers.iter().any(|l| has_meter(&l.compact));
+    let had_rollout_ids = saved_layers.iter().all(|l| l.rollout_id.is_some());
+    for (layer, ancestor_id) in saved_layers.iter_mut().skip(1).zip(old_ancestors.iter()) {
+        if layer.rollout_id.is_none() {
+            layer.rollout_id = Some(ancestor_id.clone());
+        }
+    }
     let mut current = Checkpoint {
         version: VERSION,
         ancestors: Vec::new(),
@@ -360,9 +374,30 @@ pub(super) fn read(
     // applies to its entire assembled base, not just to the adjacent file.
     loop {
         stamps.push((file, file_stamp(file)?));
-        let prior = saved.next();
+        let file_rollout_id = RolloutFileName::parse(file).map(|n| n.rollout_id.to_owned());
+        let prior_idx = file_rollout_id
+            .as_deref()
+            .and_then(|rid| {
+                saved_layers
+                    .iter()
+                    .position(|layer| layer.rollout_id.as_deref() == Some(rid))
+            })
+            .or_else(|| {
+                saved_layers.iter().position(|layer| {
+                    layer.rollout_id.is_none()
+                        && match &layer.source {
+                            Some(Source::Plain(cursor)) => cursor.matches_path(file),
+                            Some(Source::Packed(old_stamp)) => {
+                                is_packed(file) && archive_stamp(file).ok() == Some(*old_stamp)
+                            }
+                            None => false,
+                        }
+                })
+            });
+        let prior = prior_idx.map(|idx| saved_layers.remove(idx));
         let metered = prior.as_ref().is_some_and(|layer| has_meter(&layer.compact));
-        let (layer, unchanged) = read_layer(file, prior, previous_bytes)?;
+        let (mut layer, unchanged) = read_layer(file, prior, previous_bytes)?;
+        layer.rollout_id = file_rollout_id;
         validate_layer(&layer.compact, !current.layers.is_empty(), metered)?;
         reuse &= unchanged;
         let next = layer.compact.header.as_ref()
@@ -379,6 +414,10 @@ pub(super) fn read(
         foreign = source.zip(RolloutFileName::parse(file))
             .is_some_and(|(child, base)| child.thread_id != base.thread_id);
     }
+    if any_previously_metered && !current.layers.iter().any(|l| has_meter(&l.compact)) {
+        return Err(ParseError::InvalidData("empty or truncated child history".into()));
+    }
+    reuse &= saved_layers.is_empty() && current.layers.len() == old_len && had_rollout_ids;
     if stamps.len() > 1 {
         for (file, before) in stamps {
             if file_stamp(file)? != before {
@@ -684,5 +723,48 @@ mod tests {
         // evidence, but even there an unsafe identifier must not persist.
         assert!(read(&parser, &path, &snapshot, Some(&saved)).is_err());
         assert!(compare(&path, None).1.is_none());
+    }
+
+    #[test]
+    fn metered_worker_continuation_without_new_tokens_reuses_ancestor_layer() {
+        let root = tempfile::tempdir().unwrap();
+        let v0 = root.path().join("rollout-2026-12-20T12-00-00-worker.jsonl");
+        let v1 = root.path().join("rollout-2026-12-20T12-00-05-worker_rev1.jsonl");
+        fs::write(&v0, [header(), count(1, 40)].concat()).unwrap();
+        let (first, saved_v0) = compare(&v0, None);
+        let saved_v0 = saved_v0.unwrap();
+
+        // A continuation/revert file linked to `worker` may not have recorded
+        // a new token_count yet. Positional layer matching must not reject it,
+        // and the cached `worker` layer must still be enforced at layer 1.
+        fs::write(
+            &v1,
+            [row(
+                0,
+                "session_meta",
+                json!({
+                    "parent_thread_id": "root",
+                    "history_base": { "thread_id": "worker", "end_ordinal_exclusive": 5 }
+                }),
+            )]
+            .concat(),
+        )
+        .unwrap();
+        let (continued, saved_v1) = compare(&v1, Some(&saved_v0));
+        assert_eq!(continued.rounds, first.rounds);
+        let saved_v1 = saved_v1.unwrap();
+        let state: Checkpoint = serde_json::from_slice(&saved_v1).unwrap();
+        assert_eq!(state.ancestors, ["worker"]);
+        assert_eq!(
+            state.layers[0].rollout_id.as_deref(),
+            Some("rev1")
+        );
+        assert_eq!(state.layers[1].rollout_id.as_deref(), Some("worker"));
+
+        // Truncating the metered ancestor still fails closed.
+        let parser = CodexParser::with_base_dir(root.path().to_owned());
+        let snapshot = parser.usage_snapshot().unwrap();
+        fs::write(&v0, header()).unwrap();
+        assert!(read(&parser, &v1, &snapshot, Some(&saved_v1)).is_err());
     }
 }

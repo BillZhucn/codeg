@@ -954,6 +954,12 @@ function TokenUsageView() {
     [range, now, t, shareTheme]
   )
 
+  const awaitingEmptyCheck =
+    report != null &&
+    report.totals.total_tokens === 0 &&
+    status === null &&
+    statusError === null
+
   const isEmpty =
     !loading &&
     report != null &&
@@ -968,7 +974,7 @@ function TokenUsageView() {
   // of controls on screen only to retract it a moment later reads worse than
   // letting it arrive together with the content. An error leaves `report` null
   // with `loading` false, so the toolbar (the only way to retry) comes back.
-  const showToolbar = !isEmpty && !initial
+  const showToolbar = !isEmpty && !initial && !awaitingEmptyCheck
 
   const fresh = totals ? freshTokens(totals) : 0
   const idle = report ? idleDays(report) : null
@@ -1255,7 +1261,7 @@ function TokenUsageView() {
                   </p>
                 )}
 
-                {loading && !report ? (
+                {(loading && !report) || awaitingEmptyCheck ? (
                   <LoadingSkeleton />
                 ) : (
                   totals &&

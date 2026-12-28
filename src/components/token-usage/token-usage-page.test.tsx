@@ -524,3 +524,61 @@ describe("Token Usage API list estimate", () => {
     expect(screen.getAllByText(/≈ \$6\.00 API list/)).toHaveLength(2)
   })
 })
+
+describe("Token Usage first-run empty state", () => {
+  it("withholds the toolbar while status is still pending for a zero-token report", async () => {
+    vi.clearAllMocks()
+    h.agents = []
+    h.facets.mockResolvedValue({
+      folders: [],
+      agents: [],
+      models: [],
+      data_start: null,
+      data_end: null,
+    })
+    h.report.mockResolvedValue({
+      ...report,
+      totals: {
+        ...report.totals,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_creation_tokens: 0,
+        cache_read_tokens: 0,
+        total_tokens: 0,
+        turn_count: 0,
+        conversation_count: 0,
+        active_days: 0,
+      },
+    })
+    let resolveStatus: ((value: unknown) => void) | null = null
+    h.status.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveStatus = resolve
+        })
+    )
+
+    render(page())
+    await waitFor(() => expect(h.report).toHaveBeenCalled())
+    expect(
+      screen.queryByRole("button", { name: en.TokenUsage.moreActions })
+    ).toBeNull()
+
+    await act(async () => {
+      resolveStatus?.({
+        total_conversations: 0,
+        synced_conversations: 0,
+        stale_conversations: 0,
+        fact_rows: 0,
+        last_synced_at: null,
+        running: false,
+      })
+    })
+    expect(
+      await screen.findByText(en.TokenUsage.emptyTitle)
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByRole("button", { name: en.TokenUsage.moreActions })
+    ).toBeNull()
+  })
+})

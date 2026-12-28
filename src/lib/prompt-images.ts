@@ -2,6 +2,30 @@ import { uploadAttachment } from "@/lib/api"
 import { buildFileUri } from "@/lib/reference-link"
 import type { PromptCapabilitiesInfo, PromptInputBlock } from "@/lib/types"
 
+export function hasAdaptablePromptImage(blocks: PromptInputBlock[]): boolean {
+  return blocks.some(
+    (block) =>
+      block.type === "image" ||
+      (block.type === "resource" &&
+        block.mime_type?.startsWith("image/") &&
+        !block.text)
+  )
+}
+
+function imageExtensionForMime(mime: string): string {
+  const normalized = mime.split(";")[0]?.trim().toLowerCase() ?? ""
+  if (
+    normalized === "image/x-icon" ||
+    normalized === "image/vnd.microsoft.icon"
+  ) {
+    return "ico"
+  }
+  const subtype = normalized.startsWith("image/")
+    ? normalized.slice("image/".length).split("+")[0]
+    : ""
+  return /^[a-z0-9]+$/.test(subtype) ? subtype : "png"
+}
+
 /** A queued draft can predate the handshake or a change of agent. Keep its
  * display copy intact and only adapt the outgoing image blocks at dispatch. */
 export async function preparePromptImages(
@@ -16,20 +40,20 @@ export async function preparePromptImages(
       !(
         block.type === "resource" &&
         block.mime_type?.startsWith("image/") &&
-        block.blob &&
+        block.blob != null &&
         !block.text
       )
     ) {
       result.push(block)
       continue
     }
-    const data = block.type === "image" ? block.data : block.blob
+    const data = block.type === "image" ? block.data : (block.blob ?? "")
     const mime = block.mime_type
-    if (!data || !mime) {
+    const origin = block.uri?.startsWith("file://") ? block.uri : null
+    if (!mime || (!data && !origin)) {
       result.push(block)
       continue
     }
-    const origin = block.uri?.startsWith("file://") ? block.uri : null
     if (caps.image) {
       result.push(
         block.type === "image"
@@ -52,7 +76,7 @@ export async function preparePromptImages(
       // A file-only agent needs a readable path. A local screenshot has
       // none, so save it only in this case, using the normal upload bucket.
       let uri = origin
-      const extension = /^image\/([a-z0-9]+)/i.exec(mime)?.[1] ?? "png"
+      const extension = imageExtensionForMime(mime)
       let name = `image-${index}.${extension}`
       if (!uri) {
         const binary = atob(data)

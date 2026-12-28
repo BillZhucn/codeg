@@ -78,6 +78,7 @@ export interface UseConnectionReturn {
    *  can fail, later. */
   connectError: ConnectErrorInfo | null
   promptCapabilities: PromptCapabilitiesInfo
+  promptCapabilitiesKnown: boolean
   supportsFork: boolean
   /** See `ConnectionState.supportsRewind`. */
   supportsRewind: boolean
@@ -361,6 +362,7 @@ export function useConnection(contextKey: string): UseConnectionReturn {
   const cachedAgentType =
     connection?.agentType ?? connectPending?.agentType ?? null
   const cached = cachedAgentType ? getCachedSelectors(cachedAgentType) : null
+  const promptCapabilitiesKnown = connection?.promptCapabilitiesKnown ?? false
   const promptCapabilities = connection?.promptCapabilitiesKnown
     ? connection.promptCapabilities
     : (cached?.promptCapabilities ??
@@ -537,6 +539,7 @@ export function useConnection(contextKey: string): UseConnectionReturn {
       status,
       connectError,
       promptCapabilities,
+      promptCapabilitiesKnown,
       supportsFork,
       supportsRewind,
       supportsBranchEdit,
@@ -598,6 +601,7 @@ export function useConnection(contextKey: string): UseConnectionReturn {
       status,
       connectError,
       promptCapabilities,
+      promptCapabilitiesKnown,
       supportsFork,
       supportsRewind,
       supportsBranchEdit,

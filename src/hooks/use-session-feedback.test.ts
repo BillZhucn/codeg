@@ -36,6 +36,12 @@ vi.mock("@/lib/api", () => ({
   submitSessionFeedback: vi.fn(),
   acpGetSessionSnapshot: vi.fn(),
   exchangeSessionFeedbackHandle: vi.fn(),
+  uploadAttachment: vi.fn(async () => ({
+    path: "/uploads/steer.png",
+    name: "steer.png",
+    size: 3,
+    mimeType: "image/png",
+  })),
 }))
 vi.mock("@/lib/app-error", () => ({
   toErrorMessage: (e: unknown) => String(e),
@@ -57,6 +63,7 @@ import {
   acpGetSessionSnapshot,
   exchangeSessionFeedbackHandle,
   submitSessionFeedback,
+  uploadAttachment,
 } from "@/lib/api"
 import { isNoActiveTurnRejection } from "@/lib/turn-busy"
 import { toast } from "sonner"
@@ -65,6 +72,7 @@ const mockSnapshot = vi.mocked(acpGetSessionSnapshot)
 const mockSubmit = vi.mocked(submitSessionFeedback)
 const mockIsNoTurn = vi.mocked(isNoActiveTurnRejection)
 const mockExchange = vi.mocked(exchangeSessionFeedbackHandle)
+const mockUpload = vi.mocked(uploadAttachment)
 
 function note(
   id: string,
@@ -798,6 +806,177 @@ describe("useSessionFeedback", () => {
     ).rejects.toBe(noTurn)
     expect(toast.error).not.toHaveBeenCalled()
     expect(toast.info).not.toHaveBeenCalled()
+  })
+
+  it("steer adapts image attachments to live promptCapabilities and aborts on connection switch", async () => {
+    mockUpload.mockClear()
+    const blocks = [
+      { type: "text" as const, text: "check screenshot" },
+      {
+        type: "image" as const,
+        data: "AQID",
+        mime_type: "image/png",
+        uri: null,
+      },
+    ]
+
+    // embedded_context-only agent: convert image -> embedded resource without upload
+    mockSubmit.mockResolvedValueOnce(
+      note("st-res", "check screenshot", "delivered")
+    )
+    const { result, rerender } = renderHook(
+      (props: UseSessionFeedbackArgs) => useSessionFeedback(props),
+      {
+        initialProps: {
+          ...baseProps,
+          promptCapabilitiesKnown: true,
+          promptCapabilities: {
+            image: false,
+            embedded_context: true,
+            audio: false,
+          },
+          uploadContextKey: "tab-steer",
+        },
+      }
+    )
+    await waitFor(() => expect(result.current.canSubmit).toBe(true))
+
+    await act(async () => {
+      await result.current.steer("check screenshot", blocks)
+    })
+    expect(mockUpload).not.toHaveBeenCalled()
+    expect(mockSubmit).toHaveBeenLastCalledWith("c1", "check screenshot", [
+      blocks[0],
+      {
+        type: "resource",
+        uri: "clipboard://image-1",
+        mime_type: "image/png",
+        blob: "AQID",
+        text: null,
+      },
+    ])
+
+    // file-only agent: upload pathless screenshot and send resource_link
+    rerender({
+      ...baseProps,
+      promptCapabilitiesKnown: true,
+      promptCapabilities: {
+        image: false,
+        embedded_context: false,
+        audio: false,
+      },
+      uploadContextKey: "tab-steer",
+    })
+    mockSubmit.mockResolvedValueOnce(
+      note("st-link", "check screenshot", "delivered")
+    )
+    await act(async () => {
+      await result.current.steer("check screenshot", blocks)
+    })
+    expect(mockUpload).toHaveBeenCalledTimes(1)
+    expect(mockUpload).toHaveBeenCalledWith(expect.any(File), "tab-steer")
+    expect(mockSubmit).toHaveBeenLastCalledWith("c1", "check screenshot", [
+      blocks[0],
+      {
+        type: "resource_link",
+        uri: "file:///uploads/steer.png",
+        name: "image-1.png",
+        mime_type: "image/png",
+      },
+    ])
+
+    // connection switched while upload is in flight: refuse to submit to stale id
+    let resolveUpload:
+      | ((value: {
+          path: string
+          name: string
+          size: number
+          mimeType: string
+        }) => void)
+      | null = null
+    mockUpload.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveUpload = resolve
+        })
+    )
+    const beforeSubmitCount = mockSubmit.mock.calls.length
+    const inflight = result.current.steer("check screenshot", blocks)
+    rerender({
+      ...baseProps,
+      connectionId: "c2",
+      promptCapabilitiesKnown: true,
+      promptCapabilities: {
+        image: false,
+        embedded_context: false,
+        audio: false,
+      },
+      uploadContextKey: "tab-steer",
+    })
+    await expect(
+      act(async () => {
+        resolveUpload?.({
+          path: "/uploads/late.png",
+          name: "late.png",
+          size: 3,
+          mimeType: "image/png",
+        })
+        await inflight
+      })
+    ).rejects.toThrow("The connection is gone; try again")
+    expect(mockSubmit).toHaveBeenCalledTimes(beforeSubmitCount)
+
+    // turn rolled over on the same connection while upload is in flight:
+    // reject with the no-active-turn marker so callers queue instead of
+    // steering the wrong turn
+    rerender({
+      ...baseProps,
+      connectionId: "c1",
+      promptCapabilitiesKnown: true,
+      promptCapabilities: {
+        image: false,
+        embedded_context: false,
+        audio: false,
+      },
+      uploadContextKey: "tab-steer",
+    })
+    await waitFor(() => expect(result.current.canSubmit).toBe(true))
+    let resolveTurnUpload:
+      | ((value: {
+          path: string
+          name: string
+          size: number
+          mimeType: string
+        }) => void)
+      | null = null
+    mockUpload.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveTurnUpload = resolve
+        })
+    )
+    const beforeTurnCount = mockSubmit.mock.calls.length
+    const inflightTurn = result.current.steer("check screenshot", blocks)
+    act(() => {
+      capturedHandler?.({
+        type: "user_message",
+        connection_id: "c1",
+        message_id: "u-next",
+        blocks: [{ type: "text", text: "next turn" }],
+      } as EventEnvelope)
+    })
+    await expect(
+      act(async () => {
+        resolveTurnUpload?.({
+          path: "/uploads/late-turn.png",
+          name: "late-turn.png",
+          size: 3,
+          mimeType: "image/png",
+        })
+        await inflightTurn
+      })
+    ).rejects.toThrow("no active turn")
+    expect(mockSubmit).toHaveBeenCalledTimes(beforeTurnCount)
   })
 
   it("converges after the real startedNewTurn round: delivered result + backend flag off", async () => {

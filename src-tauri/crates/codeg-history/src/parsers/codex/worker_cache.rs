@@ -80,11 +80,22 @@ impl Paths {
     }
 
     fn valid(&self, root: &Path) -> bool {
+        self.valid_at(root, std::time::SystemTime::now())
+    }
+
+    fn valid_at(&self, root: &Path, now: std::time::SystemTime) -> bool {
         let archived = root.with_file_name("archived_sessions");
         self.dirs.iter().any(|(dir, _)| dir == root)
             && archived.try_exists().ok() == Some(self.dirs.iter().any(|(dir, _)| *dir == archived))
             && self.dirs.iter().all(|(dir, t)| {
-                fs::metadata(dir).and_then(|m| m.modified()).is_ok_and(|now| now == *t)
+                fs::metadata(dir)
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|mtime| {
+                        mtime == *t
+                            && now
+                                .duration_since(*t)
+                                .is_ok_and(|age| age >= CODEX_PATH_CACHE_MIN_DIR_AGE)
+                    })
             })
     }
 
@@ -194,7 +205,8 @@ impl Workers {
             return Err(ParseError::InvalidData("worker changed during sync".into()));
         }
         if child.parent.as_deref() != Some(parent)
-            && (self.unverifiable || self.old.owners.get(id).is_some_and(|owner| owner == parent))
+            && (self.old.owners.get(id).is_some_and(|owner| owner == parent)
+                || (self.unverifiable && child.parent.is_none()))
         {
             return Err(ParseError::InvalidData("previously billed worker lost its owner".into()));
         }
@@ -290,12 +302,127 @@ mod tests {
         watch.children.insert("worker".into(), Some(file_stamp(&child).unwrap()));
         let mut paths = Paths::default();
         paths.remember(&scan_rollouts(&root, true), &watch);
-        assert!(paths.valid(&root));
+        // Freshly written directories must not be trusted within the 2s mtime window.
+        assert!(!paths.valid(&root));
+        let settled = std::time::SystemTime::now()
+            + CODEX_PATH_CACHE_MIN_DIR_AGE
+            + std::time::Duration::from_secs(1);
+        assert!(paths.valid_at(&root, settled));
         assert_eq!(paths.changed(&watch), Some(false));
         fs::OpenOptions::new().append(true).open(&child).unwrap().write_all(b"more\n").unwrap();
         assert_eq!(paths.changed(&watch), Some(true));
         fs::create_dir(dir.path().join("archived_sessions")).unwrap();
-        assert!(!paths.valid(&root));
-        assert!(!paths.valid(&dir.path().join("other")));
+        assert!(!paths.valid_at(&root, settled));
+        assert!(!paths.valid_at(&dir.path().join("other"), settled));
+    }
+}
+
+#[cfg(test)]
+mod unverifiable_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn row(ordinal: u32, kind: &str, payload: serde_json::Value) -> String {
+        let timestamp = format!("2026-12-27T12:00:{ordinal:02}Z");
+        format!(
+            "{}\n",
+            json!({"type": kind, "timestamp": timestamp, "ordinal": ordinal, "payload": payload})
+        )
+    }
+
+    fn tokens(ordinal: u32, input: u64) -> String {
+        row(
+            ordinal,
+            "event_msg",
+            json!({"type": "token_count", "info": {"total_token_usage": {
+                "input_tokens": input, "output_tokens": 2, "cached_input_tokens": 0
+            }}}),
+        )
+    }
+
+    #[test]
+    fn unverifiable_watch_recovers_borrowed_and_grandchild_workers_while_rejecting_headerless() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sessions");
+        std::fs::create_dir(&root).unwrap();
+        let path = |sec: u32, id: &str| {
+            root.join(format!("rollout-2026-12-27T12-00-{sec:02}-{id}.jsonl"))
+        };
+        let parent = "parent-1";
+        let child = "child-a";
+        // Sort order puts grandchild after child so BTreeSet pop visits (parent, grandchild) first.
+        let grandchild = "child-z";
+        let borrowed = "borrowed-b";
+        std::fs::write(
+            path(0, parent),
+            [
+                row(0, "session_meta", json!({"id": parent})),
+                row(1, "event_msg", json!({"type": "user_message", "message": "go"})),
+                row(2, "event_msg", json!({"type": "agent_message", "message": "ok"})),
+                tokens(3, 100),
+                row(4, "event_msg", json!({"type": "item_completed", "item": {
+                    "type": "SubAgentActivity", "id": "c1", "agent_thread_id": child, "kind": "started"
+                }})),
+                row(5, "event_msg", json!({"type": "item_completed", "item": {
+                    "type": "SubAgentActivity", "id": "c2", "agent_thread_id": grandchild, "kind": "started"
+                }})),
+                row(6, "event_msg", json!({"type": "item_completed", "item": {
+                    "type": "SubAgentActivity", "id": "c3", "agent_thread_id": borrowed, "kind": "started"
+                }})),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        std::fs::write(
+            path(1, child),
+            [
+                row(0, "session_meta", json!({"id": child, "parent_thread_id": parent})),
+                tokens(1, 20),
+                row(2, "event_msg", json!({"type": "item_completed", "item": {
+                    "type": "SubAgentActivity", "id": "c4", "agent_thread_id": grandchild, "kind": "started"
+                }})),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        std::fs::write(
+            path(2, grandchild),
+            [
+                row(0, "session_meta", json!({"id": grandchild, "parent_thread_id": child})),
+                tokens(1, 30),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        std::fs::write(
+            path(3, borrowed),
+            [
+                row(0, "session_meta", json!({"id": borrowed, "parent_thread_id": "other-parent"})),
+                tokens(1, 500),
+            ]
+            .concat(),
+        )
+        .unwrap();
+
+        let damaged = usage_blocks::watch_only(vec![0]).unwrap();
+        let parser = CodexParser::with_base_dir(root.clone());
+        for full in [false, true] {
+            let (detail, next) = parser
+                .account_with_cache(parent, Some(&damaged), full)
+                .unwrap();
+            let turn_input: u64 = detail
+                .turns
+                .iter()
+                .filter_map(|t| t.usage.as_ref())
+                .map(|u| u.input_tokens)
+                .sum();
+            assert_eq!(turn_input, 150);
+            assert!(next.is_some());
+        }
+
+        // A worker that lost its parent header entirely still fails closed under damaged watch.
+        std::fs::write(path(1, child), [tokens(1, 20)].concat()).unwrap();
+        assert!(parser.account_with_cache(parent, Some(&damaged), false).is_err());
+        assert!(parser.account_with_cache(parent, Some(&damaged), true).is_err());
     }
 }

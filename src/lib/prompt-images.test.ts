@@ -58,4 +58,57 @@ describe("image encoding at dispatch", () => {
       "quota"
     )
   })
+
+  it("adapts server-stripped upload markers and normalizes icon/svg extensions", async () => {
+    vi.mocked(uploadAttachment).mockClear()
+    const stripped = {
+      type: "image" as const,
+      data: "",
+      mime_type: "image/png",
+      uri: "file:///uploads/saved.png",
+    }
+    expect(
+      await preparePromptImages(
+        [stripped],
+        { ...fileOnly, embedded_context: true },
+        "tab"
+      )
+    ).toEqual([
+      {
+        type: "resource",
+        uri: "file:///uploads/saved.png",
+        mime_type: "image/png",
+        blob: "",
+        text: null,
+      },
+    ])
+    expect(await preparePromptImages([stripped], fileOnly, "tab")).toEqual([
+      {
+        type: "resource_link",
+        uri: "file:///uploads/saved.png",
+        name: "saved.png",
+        mime_type: "image/png",
+      },
+    ])
+    expect(uploadAttachment).not.toHaveBeenCalled()
+
+    await preparePromptImages(
+      [
+        { type: "image", data: "AQID", mime_type: "image/x-icon", uri: null },
+        { type: "image", data: "AQID", mime_type: "image/svg+xml", uri: null },
+      ],
+      fileOnly,
+      "tab"
+    )
+    expect(uploadAttachment).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ name: "image-0.ico", type: "image/x-icon" }),
+      "tab"
+    )
+    expect(uploadAttachment).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ name: "image-1.svg", type: "image/svg+xml" }),
+      "tab"
+    )
+  })
 })

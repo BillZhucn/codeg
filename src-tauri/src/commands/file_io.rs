@@ -70,6 +70,24 @@ pub async fn save_pasted_attachment(
     store_attachment_bytes(&file_name, mime_type, session_id.as_deref(), &bytes).await
 }
 
+fn task_image_extension(mime: &str) -> &str {
+    let subtype = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .strip_prefix("image/");
+    match subtype {
+        Some(rest) if rest.eq_ignore_ascii_case("x-icon") || rest.eq_ignore_ascii_case("vnd.microsoft.icon") => "ico",
+        Some(rest) => rest
+            .split('+')
+            .next()
+            .filter(|ext| !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .unwrap_or("png"),
+        None => "png",
+    }
+}
+
 /// Task dispatch can run without a window. Reuse the composer's upload limits
 /// and storage for a pathless image only when the live agent needs a file.
 pub fn save_task_image(
@@ -77,11 +95,7 @@ pub fn save_task_image(
     mime: String,
 ) -> futures::future::BoxFuture<'static, Result<String, String>> {
     Box::pin(async move {
-        let extension = mime
-            .strip_prefix("image/")
-            .and_then(|subtype| subtype.split('+').next())
-            .filter(|ext| !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
-            .unwrap_or("png");
+        let extension = task_image_extension(&mime).to_ascii_lowercase();
         let file_name = format!("image.{extension}");
         let saved = save_pasted_attachment(file_name, Some(mime), None, data)
             .await
@@ -156,5 +170,14 @@ mod tests {
             .await
             .expect_err("must fail");
         assert!(matches!(err.code, crate::app_error::AppErrorCode::NotFound));
+    }
+
+    #[test]
+    fn task_image_extension_maps_icon_and_structured_mimes() {
+        assert_eq!(task_image_extension("image/x-icon"), "ico");
+        assert_eq!(task_image_extension("image/vnd.microsoft.icon"), "ico");
+        assert_eq!(task_image_extension("image/svg+xml"), "svg");
+        assert_eq!(task_image_extension("image/png; charset=binary"), "png");
+        assert_eq!(task_image_extension("image/bad/ext"), "png");
     }
 }

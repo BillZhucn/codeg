@@ -340,23 +340,28 @@ fn scan_rollouts(base_dir: &Path, accounting: bool) -> RolloutSnapshot {
 
     let mut packed = Vec::new();
     if !accounting || base_dir.try_exists().unwrap_or(true) {
-        collect_rollouts(base_dir, &mut snap, &mut packed);
+        collect_rollouts(base_dir, &mut snap, &mut packed, false);
     }
     // A compressor may briefly leave both names. Index the plain copy
     // first and never give its identical packed twin a second vote.
     if accounting && base_dir.file_name().is_some_and(|n| n == "sessions") {
         let archived = base_dir.with_file_name("archived_sessions");
         if archived.try_exists().unwrap_or(true) {
-            collect_rollouts(&archived, &mut snap, &mut packed);
+            collect_rollouts(&archived, &mut snap, &mut packed, true);
         }
     }
     for path in packed {
-        snap.index_rollout(path, true);
+        snap.index_rollout(path, true, true);
     }
     snap
 }
 
-fn collect_rollouts(base_dir: &Path, snap: &mut RolloutSnapshot, packed: &mut Vec<PathBuf>) {
+fn collect_rollouts(
+    base_dir: &Path,
+    snap: &mut RolloutSnapshot,
+    packed: &mut Vec<PathBuf>,
+    archived: bool,
+) {
     #[cfg(test)]
     let dir_error = std::cell::Cell::new(false);
     let walker = WalkDir::new(base_dir).into_iter().filter_entry(|entry| {
@@ -405,7 +410,7 @@ fn collect_rollouts(base_dir: &Path, snap: &mut RolloutSnapshot, packed: &mut Ve
         }
         let path = entry.into_path();
         if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-            snap.index_rollout(path, false);
+            snap.index_rollout(path, false, archived);
         } else if snap.accounting && is_packed(&path) {
             packed.push(path);
         }
@@ -418,7 +423,7 @@ fn collect_rollouts(base_dir: &Path, snap: &mut RolloutSnapshot, packed: &mut Ve
 }
 
 impl RolloutSnapshot {
-    fn index_rollout(&mut self, path: PathBuf, packed: bool) {
+    fn index_rollout(&mut self, path: PathBuf, packed: bool, archived: bool) {
         let is_rollout = path
             .file_name()
             .unwrap_or_default()
@@ -432,8 +437,9 @@ impl RolloutSnapshot {
                 let recency = (name.timestamp.to_string(), name.rollout_id.to_string());
                 let thread = name.thread_id.to_string();
                 match self.current_last_max.get(&thread) {
-                    Some((best, old)) if *best > recency
-                        || (*best == recency && packed && !is_packed(old)) => {}
+                    Some((best, old))
+                        if *best > recency
+                            || (*best == recency && (packed || archived) && !is_packed(old)) => {}
                     _ => {
                         self.current_last_max
                             .insert(thread.clone(), (recency.clone(), path.clone()));

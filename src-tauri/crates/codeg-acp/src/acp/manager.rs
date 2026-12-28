@@ -33,7 +33,9 @@ use crate::acp::types::{
     ForkResultInfo, PermissionAnswerOrigin, PromptCapabilitiesInfo, PromptInputBlock,
 };
 use crate::db::entities::conversation::{self, ConversationKind, ConversationStatus};
-use crate::db::service::{conversation_branch_service, conversation_service};
+use crate::db::service::{
+    conversation_branch_service, conversation_service, token_usage_service,
+};
 use crate::db::AppDatabase;
 use crate::models::agent::AgentType;
 use crate::acp::emit::{emit_with_state, emit_with_state_gated};
@@ -4902,6 +4904,8 @@ impl ConnectionManager {
                         .await
                         .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))?;
 
+                    let ext_changed =
+                        current.external_id.as_deref() != Some(new_external_id.as_str());
                     let mut active: conversation::ActiveModel = current.into();
                     active.external_id = Set(Some(new_external_id));
                     active.updated_at = Set(now);
@@ -4909,6 +4913,11 @@ impl ConnectionManager {
                         active.selector_state = Set(inherited_selection);
                     }
                     active.update(txn).await?;
+                    if ext_changed {
+                        token_usage_service::clear_checkpoint_for_rebind(txn, conversation_id)
+                            .await
+                            .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))?;
+                    }
                     Ok(())
                 })
             })
@@ -5251,7 +5260,8 @@ impl ConnectionManager {
                         sea_orm::DbErr::Custom(format!("Branch {target_branch_id} not found"))
                     })?;
 
-                    if current.external_id.as_deref() != Some(target_ext.as_str()) {
+                    let ext_changed = current.external_id.as_deref() != Some(target_ext.as_str());
+                    if ext_changed {
                         let holder = conversation::Entity::find()
                             .filter(conversation::Column::ExternalId.eq(target_ext.clone()))
                             .filter(conversation::Column::AgentType.eq(current.agent_type.clone()))
@@ -5273,6 +5283,11 @@ impl ConnectionManager {
                     let mut active: conversation::ActiveModel = current.into();
                     active.external_id = Set(Some(target_ext));
                     active.update(txn).await?;
+                    if ext_changed {
+                        token_usage_service::clear_checkpoint_for_rebind(txn, conversation_id)
+                            .await
+                            .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))?;
+                    }
                     Ok(())
                 })
             })
@@ -6220,6 +6235,8 @@ impl ConnectionManager {
                     // here closes the race against `refreshConversations()`
                     // after this fn returns; the lifecycle subscriber's later
                     // SessionStarted{S2} write is an idempotent no-op.
+                    let ext_changed =
+                        current.external_id.as_deref() != Some(forked_session_id.as_str());
                     let mut active: conversation::ActiveModel = current.into();
                     if let Some(ref clean) = clean_title {
                         active.title = Set(Some(format!("[Fork] {clean}")));
@@ -6244,6 +6261,11 @@ impl ConnectionManager {
                         active.selector_state = Set(inherited_selection.clone());
                     }
                     active.update(txn).await?;
+                    if ext_changed {
+                        token_usage_service::clear_checkpoint_for_rebind(txn, conversation_id)
+                            .await
+                            .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))?;
+                    }
 
                     // The lifecycle subscriber may have got here first. Its
                     // `SessionStarted{S2}` handler now runs the guarded

@@ -1240,27 +1240,49 @@ pub async fn token_usage_sync_core_with(
     // A full rebuild is also the recovery path for a suspect checkpoint.
     // When search needs the same read, give it actual messages, not a
     // projection. In either case the one complete parse supplies the facts.
+    // Spawn each bounded parse task so an in-flight DB read inside the buffer
+    // keeps progressing while the loop commits a previous conversation; on a
+    // single-connection or saturated pool, polling only in-place would deadlock
+    // `commit_usage`'s `begin()` until `acquire_timeout`.
     let mut parsed = stream::iter(stale.into_iter().map(|candidate| {
+        let conn = conn.clone();
         let batch = batch.clone();
         let watch = workers.previous.remove(&candidate.id);
         async move {
-            let read = if !project {
-                Ok(UsageRead::Full(watch.and_then(crate::parsers::usage_blocks::watch_only)))
-            } else if candidate.synced_revision.is_some() && (!candidate.revision_changed()
-                || (candidate.agent_type == "codex" && candidate.synced_revision == Some(1)
-                    && candidate.revision() == 2))
-            {
-                usage_service::load_checkpoint(conn, candidate.id)
-                    .await
-                    .map(UsageRead::Projection)
-            } else {
-                Ok(UsageRead::Projection(None))
-            };
-            let detail = match read {
-                Ok(mode) => get_usage_conversation(conn, &candidate, batch, mode).await,
-                Err(error) => Err(AppCommandError::from(error)),
-            };
-            (candidate, detail)
+            let fallback = candidate.clone();
+            let handle = tokio::spawn(async move {
+                let read = if !project {
+                    Ok(UsageRead::Full(
+                        watch.and_then(crate::parsers::usage_blocks::watch_only),
+                    ))
+                } else if candidate.synced_revision.is_some()
+                    && (!candidate.revision_changed()
+                        || (candidate.agent_type == "codex"
+                            && candidate.synced_revision == Some(1)
+                            && candidate.revision() == 2))
+                {
+                    usage_service::load_checkpoint(&conn, candidate.id)
+                        .await
+                        .map(UsageRead::Projection)
+                } else {
+                    Ok(UsageRead::Projection(None))
+                };
+                let detail = match read {
+                    Ok(mode) => get_usage_conversation(&conn, &candidate, batch, mode).await,
+                    Err(error) => Err(AppCommandError::from(error)),
+                };
+                (candidate, detail)
+            });
+            match handle.await {
+                Ok(pair) => pair,
+                Err(error) => (
+                    fallback,
+                    Err(AppCommandError::task_execution_failed(
+                        "Failed to parse conversation usage",
+                    )
+                    .with_detail(error.to_string())),
+                ),
+            }
         }
     }))
     .buffered(PARSE_CONCURRENCY);

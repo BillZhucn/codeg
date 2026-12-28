@@ -584,6 +584,29 @@ pub async fn invalidate_imported_source(
     Ok(())
 }
 
+/// Discard cached usage state and mark the conversation stale when its
+/// `external_id` moves to a different session in place (fork, branch edit or
+/// switch, or rebind). Checkpoints and Codex `watch` blocks are bound to the
+/// previous `external_id` and must not carry over to the new session.
+pub async fn clear_checkpoint_for_rebind(
+    conn: &impl sea_orm::ConnectionTrait,
+    conversation_id: i32,
+) -> Result<(), DbError> {
+    mark_stale_for_reparse(conn, conversation_id).await?;
+    checkpoint_store::drop_all(conn, conversation_id).await?;
+    Ok(())
+}
+
+/// Drop only cached usage state without bumping `token_usage_sync.generation`,
+/// for callers that normalize or roll over `external_id` during an in-flight
+/// usage read (`conversation_ops`).
+pub async fn drop_checkpoint_only(
+    conn: &impl sea_orm::ConnectionTrait,
+    conversation_id: i32,
+) -> Result<(), DbError> {
+    checkpoint_store::drop_all(conn, conversation_id).await
+}
+
 /// Start a rebuild under new fact accounting: every conversation marked for
 /// re-parse (as [`mark_stale_for_reparse`] marks one) and `schema_key` set to
 /// `schema_version`, in one transaction. The rebuild is then the ordinary

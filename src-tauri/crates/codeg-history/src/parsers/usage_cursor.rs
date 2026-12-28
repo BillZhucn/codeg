@@ -61,6 +61,14 @@ pub(super) struct Cursor {
     edges: [u8; 32],
 }
 
+impl Cursor {
+    pub(super) fn matches_path(&self, path: &Path) -> bool {
+        std::fs::metadata(path)
+            .ok()
+            .is_some_and(|meta| meta.is_file() && source_key(path, &meta) == self.source)
+    }
+}
+
 /// Cheap dependency check for child-only changes between usage syncs.
 /// The parser revalidates file edges when it actually resumes.
 pub(super) fn file_stamp(path: &Path) -> io::Result<[u8; 32]> {

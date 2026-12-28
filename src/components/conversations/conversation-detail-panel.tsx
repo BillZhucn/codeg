@@ -4264,6 +4264,9 @@ export const ConversationTabView = memo(function ConversationTabView({
     snapshotFeedbackToolAvailable: conn.snapshotFeedbackToolAvailable,
     snapshotNativeSteeringAvailable: conn.snapshotNativeSteeringAvailable,
     onResendAsPrompt: resendFeedbackAsPrompt,
+    promptCapabilities: conn.promptCapabilities,
+    promptCapabilitiesKnown: conn.promptCapabilitiesKnown,
+    uploadContextKey: tabId,
     extensionsEnabled,
     onResendExchange: handleResendExchange,
   })

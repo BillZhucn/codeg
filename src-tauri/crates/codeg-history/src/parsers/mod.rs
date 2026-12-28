@@ -438,12 +438,21 @@ pub trait AgentParser {
     ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
         let raw = checkpoint.and_then(|data| usage_cursor::unpack(conversation_id, data));
         let (detail, next) = self.get_usage_conversation(conversation_id, raw.as_deref())?;
+        let pack_id = if detail.summary.id.is_empty() {
+            conversation_id
+        } else {
+            detail.summary.id.as_str()
+        };
         // Preserve a verified unchanged frame byte for byte, including
         // frames written with an older compression level.
         let packed = match (checkpoint, raw.as_deref(), next) {
-            (Some(frame), Some(old), Some(data)) if old == data => Some(frame.to_vec()),
+            (Some(frame), Some(old), Some(data))
+                if old == data && pack_id == conversation_id =>
+            {
+                Some(frame.to_vec())
+            }
             (_, _, Some(data)) => usage_cursor::pack(
-                conversation_id,
+                pack_id,
                 &data,
                 detail.summary.agent_type == AgentType::Codex,
             ),

@@ -411,3 +411,98 @@ async fn codex_upgrade_settles_a_missing_source_without_rebuilding_other_agents(
         assert!(!row.is_stale());
     }
 }
+
+/// Re-pointing a synced Codex conversation (e.g. fork or branch switch) must
+/// discard the previous session's worker watch so inherited non-owned workers
+/// do not permanently fail Incremental or Full syncs.
+#[tokio::test]
+async fn rebinding_codex_conversation_clears_stale_watch_for_incremental_and_full_sync() {
+    use serde_json::json;
+    use std::fs;
+
+    let _serial = SYNC_TESTS_SERIAL.lock().await;
+    let db = fresh_in_memory_db().await;
+    let conn = &db.conn;
+    let home = tempfile::tempdir().unwrap();
+    let sessions = home.path().join("sessions");
+    fs::create_dir(&sessions).unwrap();
+
+    let parent_a = "01a0e600-0000-7000-8000-000000000001";
+    let parent_b = "01a0e600-0000-7000-8000-000000000002";
+    let child_a = "01a0e601-0000-7000-8000-000000000003";
+    let path = |second, id| sessions.join(format!("rollout-2026-09-21T10-00-0{second}-{id}.jsonl"));
+    let row = |ordinal: u32, kind: &str, payload: serde_json::Value| {
+        let timestamp = format!("2026-09-21T02:00:{ordinal:02}Z");
+        format!(
+            "{}\n",
+            json!({"type": kind, "timestamp": timestamp, "ordinal": ordinal, "payload": payload})
+        )
+    };
+    let tokens = |ord, input: i64| {
+        row(
+            ord,
+            "event_msg",
+            json!({"type": "token_count", "info": {"total_token_usage": {
+                "input_tokens": input, "output_tokens": input / 10, "cached_input_tokens": 0
+            }}}),
+        )
+    };
+
+    fs::write(
+        path(0, parent_a),
+        [
+            row(0, "session_meta", json!({"id": parent_a})),
+            row(1, "event_msg", json!({"type": "user_message", "message": "delegate"})),
+            row(2, "event_msg", json!({"type": "agent_message", "message": "done"})),
+            tokens(3, 100),
+            row(4, "event_msg", json!({"type": "item_completed", "item": {
+                "type": "SubAgentActivity", "id": "call-1", "agent_thread_id": child_a, "kind": "started"
+            }})),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    fs::write(
+        path(1, child_a),
+        [
+            row(0, "session_meta", json!({"id": child_a, "parent_thread_id": parent_a})),
+            tokens(5, 20),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    fs::write(
+        path(2, parent_b),
+        [
+            row(0, "session_meta", json!({"id": parent_b})),
+            row(1, "event_msg", json!({"type": "user_message", "message": "forked"})),
+            row(2, "event_msg", json!({"type": "agent_message", "message": "continued"})),
+            tokens(3, 50),
+            // Inherited reference to parent_a's worker (parent_thread_id is still parent_a).
+            row(4, "event_msg", json!({"type": "item_completed", "item": {
+                "type": "SubAgentActivity", "id": "call-1", "agent_thread_id": child_a, "kind": "started"
+            }})),
+        ]
+        .concat(),
+    )
+    .unwrap();
+
+    let id = seed_codex_session(&db, home.path(), parent_a).await;
+    let emitter = EventEmitter::Noop;
+    let sync = |mode| token_usage_sync_core(conn, &emitter, mode);
+    let initial = sync(TokenUsageSyncMode::Incremental).await.unwrap();
+    assert_eq!((initial.synced, initial.failed, initial.tokens_written), (1, 0, 132));
+    assert_eq!(usage_service::watched_children(conn).await.unwrap().len(), 1);
+
+    let preserved = conversation_service::bind_external_id(conn, id, parent_b, &[])
+        .await
+        .unwrap();
+    assert!(preserved.is_some());
+    assert!(usage_service::load_checkpoint(conn, id).await.unwrap().is_none());
+
+    let inc = sync(TokenUsageSyncMode::Incremental).await.unwrap();
+    assert_eq!((inc.synced, inc.failed, inc.tokens_written), (2, 0, 187));
+
+    let full = sync(TokenUsageSyncMode::Full).await.unwrap();
+    assert_eq!((full.synced, full.failed, full.tokens_written), (2, 0, 187));
+}

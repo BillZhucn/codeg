@@ -101,6 +101,20 @@ struct ImportWatch {
     data: Vec<u8>,
 }
 
+pub(super) async fn drop_all(
+    conn: &impl ConnectionTrait,
+    id: i32,
+) -> Result<(), DbError> {
+    checkpoint::Entity::delete_by_id(id).exec(conn).await?;
+    conn.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "DELETE FROM token_usage_checkpoint_block WHERE conversation_id = ?",
+        [id.into()],
+    ))
+    .await?;
+    Ok(())
+}
+
 /// An explicit re-import must not resume old replay state. Retain only the
 /// watch bound to the original Codex session so an absent worker is still
 /// detectable. The caller has already marked the source stale in this txn.
@@ -163,7 +177,7 @@ impl Prepared {
             return Ok(());
         }
 
-        let saved = txn.execute_raw(Statement::from_sql_and_values(
+        txn.execute_raw(Statement::from_sql_and_values(
             DbBackend::Sqlite,
             "INSERT INTO token_usage_checkpoint (conversation_id, revision, data)
              VALUES (?, ?, ?) ON CONFLICT(conversation_id) DO UPDATE SET
@@ -174,12 +188,11 @@ impl Prepared {
         .await?;
 
         let mut blocks = self.blocks;
-        if blocks.is_empty() && saved.rows_affected() == 0 {
-            return Ok(());
-        }
 
         // Remove obsolete keys, including every block when returning to an
-        // inline checkpoint. The codec limits the key set to 512 per parent.
+        // inline or empty checkpoint (even if the parent row was already NULL
+        // and unchanged, so orphaned blocks are still cleaned up). The codec
+        // limits the key set to 512 per parent.
         let mut sql =
             "DELETE FROM token_usage_checkpoint_block WHERE conversation_id = ?".to_owned();
         let mut params = vec![Value::from(id)];
@@ -399,5 +412,36 @@ mod tests {
             watched_children(conn).await.unwrap(),
             vec![(live, format!("thread-{live}"), vec![0x27])]
         );
+    }
+
+    #[tokio::test]
+    async fn orphaned_blocks_under_null_parent_are_cleaned_by_empty_save_and_rebind() {
+        let db = fresh_in_memory_db().await;
+        let conn = &db.conn;
+        let folder = seed_folder(&db, "/tmp/tu-orphan-blocks").await;
+        let id = seed_conversation(&db, folder, AgentType::Codex).await;
+        save(conn, id, usage_blocks::watch_only(vec![0x27]).unwrap())
+            .await
+            .unwrap();
+        conn.execute_unprepared("UPDATE token_usage_checkpoint SET data = NULL")
+            .await
+            .unwrap();
+        assert_eq!(keys(conn).await, ["watch"]);
+
+        // Parent row already has (revision=1, data=NULL), so the parent upsert
+        // affects 0 rows; saving an empty checkpoint must still remove the orphan.
+        service::commit_usage(conn, id, Utc::now(), &[], 1, None, None)
+            .await
+            .unwrap();
+        assert!(keys(conn).await.is_empty());
+
+        save(conn, id, usage_blocks::watch_only(vec![0x27]).unwrap())
+            .await
+            .unwrap();
+        service::clear_checkpoint_for_rebind(conn, id)
+            .await
+            .unwrap();
+        assert!(keys(conn).await.is_empty());
+        assert!(load_checkpoint(conn, id).await.unwrap().is_none());
     }
 }

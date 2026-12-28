@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::db::entities::conversation::ConversationKind;
 use crate::db::entities::{conversation, folder};
 use crate::db::error::DbError;
-use crate::db::service::{app_metadata_service, conversation_tag_service};
+use crate::db::service::{app_metadata_service, conversation_tag_service, token_usage_service};
 use crate::models::inbox::UnreadFinishedCounts;
 use crate::models::{AgentType, AssistantRunSnapshot, ConversationSelection, DbConversationSummary};
 
@@ -1133,6 +1133,11 @@ pub async fn bind_external_id(
                     let mut active: conversation::ActiveModel = current.into();
                     active.external_id = Set(Some(external_id));
                     active.update(txn).await?;
+                    if previous.is_some() {
+                        token_usage_service::drop_checkpoint_only(txn, conversation_id)
+                            .await
+                            .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))?;
+                    }
                     return Ok(BindTxOutcome::Bound(None));
                 }
 
@@ -1182,6 +1187,9 @@ pub async fn bind_external_id(
                 active.model = Set(None);
                 active.updated_at = Set(now);
                 active.update(txn).await?;
+                token_usage_service::clear_checkpoint_for_rebind(txn, conversation_id)
+                    .await
+                    .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))?;
 
                 if already_preserved {
                     tracing::info!(target: "codeg_lib::db::service::conversation_service", 
@@ -1486,6 +1494,7 @@ pub async fn renormalize_external_id_alias(
     external_id: String,
 ) -> Result<(), DbError> {
     use sea_orm::sea_query::Expr;
+    let changed = expected_old.is_some_and(|old| old != external_id.as_str());
     let mut query = conversation::Entity::update_many()
         .col_expr(conversation::Column::ExternalId, Expr::value(external_id))
         .filter(conversation::Column::Id.eq(conversation_id))
@@ -1494,7 +1503,10 @@ pub async fn renormalize_external_id_alias(
         Some(old) => query.filter(conversation::Column::ExternalId.eq(old)),
         None => query.filter(conversation::Column::ExternalId.is_null()),
     };
-    query.exec(conn).await?;
+    let result = query.exec(conn).await?;
+    if changed && result.rows_affected > 0 {
+        token_usage_service::drop_checkpoint_only(conn, conversation_id).await?;
+    }
     Ok(())
 }
 

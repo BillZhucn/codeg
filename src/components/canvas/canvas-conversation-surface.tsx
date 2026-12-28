@@ -1414,6 +1414,9 @@ export function CanvasConversationSurface({
     enabled: feedbackEnabled,
     steeredMessageIds: conn.steeredMessageIds,
     onResendAsPrompt: resendFeedbackAsPrompt,
+    promptCapabilities: conn.promptCapabilities,
+    promptCapabilitiesKnown: conn.promptCapabilitiesKnown,
+    uploadContextKey: contextKey,
     extensionsEnabled,
     onResendExchange: handleResendExchange,
   })

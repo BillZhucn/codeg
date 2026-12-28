@@ -135,15 +135,25 @@ impl Fork {
             let foreign = name.thread_id != root.thread_id;
             let mut source = UsageReader::open(path, None)?;
             let mut lines = (&mut source).lines();
-            let window = lines.by_ref().take(FORK_HEADER_SCAN_LINES)
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut window = Vec::with_capacity(FORK_HEADER_SCAN_LINES);
+            for item in lines.by_ref().take(FORK_HEADER_SCAN_LINES) {
+                match item {
+                    Ok(line) => window.push(line),
+                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Ok(None),
+                    Err(e) => return Err(e.into()),
+                }
+            }
             if extract_trim_spec_from_window(&window).is_some() {
                 return Ok(None);
             }
             let next = inherited_history_pointer(&window);
             let mut part = Vec::new();
             for (idx, line) in window.into_iter().map(Ok).chain(lines).enumerate() {
-                let line = line?;
+                let line = match line {
+                    Ok(line) => line,
+                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Ok(None),
+                    Err(e) => return Err(e.into()),
+                };
                 if line.trim().is_empty() {
                     continue;
                 }
@@ -324,5 +334,39 @@ mod tests {
         assert!(parser().get_usage_conversation("child", Some(&updated)).is_err());
         // A first-time import has no prior ownership evidence.
         assert!(parser().get_usage_conversation("child", None).unwrap().1.is_none());
+    }
+
+    #[test]
+    fn invalid_utf8_in_unpacked_ancestor_falls_back_to_native_reader() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rollout-2026-12-10T00-00-05-child.jsonl");
+        let base = root.path().join("rollout-2026-12-10T00-00-00-base.jsonl");
+        let message = |n, kind| row(n, "event_msg", json!({
+            "type": kind, "message": format!("msg {n}")
+        }));
+        save(&base, &[
+            header(0, "base", None),
+            message(1, "user_message"),
+            message(2, "agent_message"),
+            tokens(3, 10),
+        ]);
+        // Append a torn UTF-8 scalar at EOF of the plain ancestor rollout.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&base)
+            .unwrap()
+            .write_all(b"{\"text\":\"\xe4\xb8")
+            .unwrap();
+        save(&path, &[
+            header(4, "child", Some("base")),
+            message(5, "user_message"),
+            message(6, "agent_message"),
+            tokens(7, 30),
+        ]);
+        let parser = CodexParser::with_base_dir(root.path().to_owned());
+        let (detail, checkpoint) = parser.get_usage_conversation("child", None).unwrap();
+        let total = detail.session_stats.unwrap().total_usage.unwrap();
+        assert_eq!(total.input_tokens, 20);
+        assert!(checkpoint.is_none());
     }
 }

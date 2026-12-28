@@ -158,7 +158,10 @@ import {
   PermissionAnswerRefusedError,
   promptSendArgs,
 } from "@/lib/extensions/acp-compat"
-import { preparePromptImages } from "@/lib/prompt-images"
+import {
+  hasAdaptablePromptImage,
+  preparePromptImages,
+} from "@/lib/prompt-images"
 import type { SnapshotPatch } from "@/lib/snapshot-denormalize"
 import {
   appendLiveToolRawOutput,
@@ -10521,12 +10524,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         const send = promptSendArgs(blocks, opts)
         if (
           conn.promptCapabilitiesKnown &&
-          send.blocks.some(
-            (block) =>
-              block.type === "image" ||
-              (block.type === "resource" &&
-                block.mime_type?.startsWith("image/"))
-          )
+          hasAdaptablePromptImage(send.blocks)
         ) {
           send.blocks = await preparePromptImages(
             send.blocks,

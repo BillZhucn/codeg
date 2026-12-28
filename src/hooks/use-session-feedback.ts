@@ -47,10 +47,15 @@ import { toErrorMessage } from "@/lib/app-error"
 import { heldPromptOf, PromptDeniedError } from "@/lib/extensions/acp-compat"
 import { notify } from "@/lib/notify"
 import { onTransportReconnect } from "@/lib/platform"
+import {
+  hasAdaptablePromptImage,
+  preparePromptImages,
+} from "@/lib/prompt-images"
 import { isNoActiveTurnRejection } from "@/lib/turn-busy"
 import type {
   ConnectionStatus,
   FeedbackItem,
+  PromptCapabilitiesInfo,
   PromptInputBlock,
   PromptReroute,
 } from "@/lib/types"
@@ -212,6 +217,13 @@ export interface UseSessionFeedbackArgs {
     resend: PromptReroute,
     blocks?: PromptInputBlock[]
   ) => void
+  /** Live prompt capabilities used to adapt image attachments on mid-turn
+   *  steering the same way `sendPrompt` adapts normal turns. */
+  promptCapabilities?: PromptCapabilitiesInfo
+  promptCapabilitiesKnown?: boolean
+  /** Upload bucket key when a file-only agent requires saving a pathless
+   *  pasted image during steering (defaults to `retainKey ?? connectionId`). */
+  uploadContextKey?: string
   /** The "Experimental: Extensions" switch. While it is off a resend never
    *  asks the backend for a handle. */
   extensionsEnabled?: boolean
@@ -286,6 +298,9 @@ export function useSessionFeedback({
   snapshotFeedbackToolAvailable,
   snapshotNativeSteeringAvailable,
   onResendAsPrompt,
+  promptCapabilities,
+  promptCapabilitiesKnown = false,
+  uploadContextKey,
   extensionsEnabled = false,
   onResendExchange,
 }: UseSessionFeedbackArgs): UseSessionFeedback {
@@ -751,7 +766,29 @@ export function useSessionFeedback({
         throw new Error("nothing to steer")
       }
       const generation = turnGenRef.current
-      const item = await submitSessionFeedback(connectionId, text, blocks)
+      let wireBlocks = blocks
+      if (
+        blocks &&
+        promptCapabilitiesKnown &&
+        promptCapabilities &&
+        hasAdaptablePromptImage(blocks)
+      ) {
+        wireBlocks = await preparePromptImages(
+          blocks,
+          promptCapabilities,
+          uploadContextKey ?? retainKey ?? connectionId
+        )
+        // A screenshot may have needed a file write. Never dispatch it to a
+        // connection that was replaced while the upload was in flight, nor into
+        // a later turn after the one the user steered has already rolled over.
+        if (connectionIdRef.current !== connectionId) {
+          throw new Error("The connection is gone; try again")
+        }
+        if (turnGenRef.current !== generation) {
+          throw new Error("no active turn for feedback")
+        }
+      }
+      const item = await submitSessionFeedback(connectionId, text, wireBlocks)
       // A resolution that landed after a connection switch must not touch the
       // new connection's channel state or note list (reconcileChannel guards
       // itself too; the append needs the same protection).
@@ -774,7 +811,15 @@ export function useSessionFeedback({
       }
       return item
     },
-    [connectionId, reconcileChannel, rememberNote]
+    [
+      connectionId,
+      promptCapabilities,
+      promptCapabilitiesKnown,
+      uploadContextKey,
+      retainKey,
+      reconcileChannel,
+      rememberNote,
+    ]
   )
 
   const openDialog = useCallback(() => setDialogOpen(true), [])
