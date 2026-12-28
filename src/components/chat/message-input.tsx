@@ -2240,7 +2240,7 @@ export function MessageInput({
       if (range) {
         attach.appendFileRangeAttachment(path, range, { atCaret: true })
       } else {
-        attach.appendResourceAttachments([path], { atCaret: true })
+        void attach.appendPaths([path], { atCaret: true })
       }
     }
 
@@ -2587,11 +2587,8 @@ export function MessageInput({
       })
       return
     }
-    // An image whose web/remote upload hasn't settled has no server-side uri
-    // yet — the transport would strip its base64 and the backend would have
-    // nothing to hydrate. Block ALL three branches below (send / enqueue /
-    // queue-edit save; a queued block is sent verbatim later) until uploads
-    // finish. The draft stays intact, so this is a "wait a moment", not a loss.
+    // Wait for reads and uploads before send, enqueue or queue-edit save.
+    // Otherwise the draft could omit an image or lack its server-side URI.
     if (now.hasUploadingImage) {
       toast.error(tAttach("attachUploadInProgress"))
       return

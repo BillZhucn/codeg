@@ -240,7 +240,7 @@ impl TaskEngine {
                 .wait_for_prompt_capabilities(&conn_id, GUIDE_CAPABILITY_WAIT)
                 .await
             {
-                reencode_images(&mut attachments, &caps);
+                prepare_task_images(&mut attachments, &caps, self.save_image).await?;
             }
         }
 

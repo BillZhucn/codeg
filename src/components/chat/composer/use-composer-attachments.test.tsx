@@ -3,10 +3,12 @@ import { act, renderHook, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import type { ClipboardFile } from "@/lib/clipboard-files"
+import { openFileDialog } from "@/lib/platform"
 import { buildFileUri } from "@/lib/reference-link"
 
 import { DRAG_DROP_IMAGE_MAX_BYTES } from "./attachment-files"
 import { buildComposerExtensions } from "./editor-config"
+import { blocksToRestoredDraft } from "./from-prompt-blocks"
 import type { RichComposerHandle } from "./rich-composer"
 import { useComposerAttachments } from "./use-composer-attachments"
 
@@ -63,7 +65,7 @@ afterEach(() => {
   editor.destroy()
 })
 
-function renderAttachments() {
+function renderAttachments(caps = { image: true, embedded_context: true }) {
   const editorRef = {
     current: {
       getEditor: () => editor,
@@ -74,7 +76,7 @@ function renderAttachments() {
   return renderHook(() =>
     useComposerAttachments({
       editorRef,
-      promptCapabilities: { image: true, embedded_context: true },
+      promptCapabilities: caps,
       attachmentTabId: "tab-1",
     })
   )
@@ -104,6 +106,97 @@ function fileBadgeUris(): string[] {
   })
   return uris
 }
+
+describe("image placement", () => {
+  it("keeps a screenshot above the editor across capability changes", async () => {
+    const caps = { image: false, embedded_context: false }
+    const { result, rerender } = renderAttachments(caps)
+    act(() => {
+      result.current.handlePasteFiles(
+        paste([pastedFile("image.png", 3, "image/png")])
+      )
+    })
+    await waitFor(() => expect(result.current.imageAttachments).toHaveLength(1))
+    expect(fileBadgeUris()).toEqual([])
+    expect(result.current.imagePromptBlocks()).toMatchObject([
+      { type: "image", data: "AAAA" },
+    ])
+    caps.embedded_context = true
+    rerender()
+    expect(result.current.imagePromptBlocks()).toMatchObject([
+      { type: "resource", blob: "AAAA" },
+    ])
+    caps.image = true
+    rerender()
+    expect(result.current.imagePromptBlocks()).toMatchObject([
+      { type: "image", data: "AAAA" },
+    ])
+    expect(api.uploadAttachment).not.toHaveBeenCalled()
+  })
+
+  it("splits a mixed native picker selection and keeps the non-image inline", async () => {
+    vi.mocked(openFileDialog).mockResolvedValueOnce([
+      "/work/A.PNG",
+      "/work/notes.md",
+      "/work/b.webp",
+    ])
+    const { result } = renderAttachments({
+      image: false,
+      embedded_context: false,
+    })
+    await act(async () => {
+      await result.current.handlePickFiles()
+    })
+    expect(fileBadgeUris()).toEqual([buildFileUri("/work/notes.md")])
+    expect(result.current.imagePromptBlocks()).toMatchObject([
+      { type: "image", uri: "file:///work/A.PNG", data: "aW1hZ2U=" },
+      { type: "image", uri: "file:///work/b.webp", data: "aW1hZ2U=" },
+    ])
+  })
+
+  it("previews server paths without marking them as uploaded images", async () => {
+    env.remoteId = 7
+    const { result } = renderAttachments()
+    act(() => {
+      result.current.handleServerFilesSelected(["/work/server.png"])
+    })
+    await waitFor(() => expect(result.current.hasUploadingImage).toBe(false))
+    expect(result.current.imageAttachments[0].data).toBe("aW1hZ2U=")
+    expect(result.current.imagePromptBlocks()).toEqual([
+      {
+        type: "resource_link",
+        uri: "file:///work/server.png",
+        name: "server.png",
+        mime_type: "image/png",
+      },
+    ])
+    expect(fileBadgeUris()).toEqual([])
+    expect(api.uploadAttachment).not.toHaveBeenCalled()
+  })
+
+  it("does not reinsert an image removed during a path read", async () => {
+    let finish!: (data: string) => void
+    api.readFileBase64.mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve) => {
+          finish = resolve
+        })
+    )
+    const { result } = renderAttachments()
+    act(() => {
+      void result.current.appendPaths(["/work/slow.png"])
+    })
+    expect(result.current.hasUploadingImage).toBe(true)
+    act(() =>
+      result.current.removeAttachment(result.current.imageAttachments[0].id)
+    )
+    await act(async () => {
+      finish("AAAA")
+    })
+    expect(result.current.hasUploadingImage).toBe(false)
+    expect(result.current.imagePromptBlocks()).toEqual([])
+  })
+})
 
 describe("a desktop paste of files copied in Finder / Explorer", () => {
   it("attaches each file by its real path, as a drop would", async () => {
@@ -166,10 +259,22 @@ describe("a desktop paste of files copied in Finder / Explorer", () => {
         paste([pastedFile("huge.png", 70, "image/png")])
       )
     })
-    await waitFor(() =>
-      expect(fileBadgeUris()).toEqual([buildFileUri("/work/huge.png")])
-    )
-    expect(result.current.imageAttachments).toEqual([])
+    await waitFor(() => expect(result.current.hasUploadingImage).toBe(false))
+    expect(fileBadgeUris()).toEqual([])
+    const blocks = result.current.imagePromptBlocks()
+    expect(blocks).toMatchObject([
+      { type: "resource_link", uri: buildFileUri("/work/huge.png") },
+    ])
+    const restored = blocksToRestoredDraft([
+      { type: "text", text: "[huge.png](file:///work/huge.png)" },
+      ...blocks,
+    ])
+    expect(restored.segments).toEqual([
+      { kind: "text", text: "[huge.png](file:///work/huge.png)" },
+    ])
+    expect(restored.attachments).toMatchObject([
+      { type: "image", name: "huge.png", linkOnly: true },
+    ])
     quiet.mockRestore()
   })
 
@@ -260,8 +365,10 @@ describe("appendClipboardFiles (a paste with no files of its own)", () => {
     await act(async () => {
       expect(await result.current.appendClipboardFiles()).toBe(true)
     })
-    expect(fileBadgeUris()).toEqual([buildFileUri("/work/huge.png")])
-    expect(result.current.imageAttachments).toEqual([])
+    expect(fileBadgeUris()).toEqual([])
+    expect(result.current.imageAttachments).toMatchObject([
+      { name: "huge.png", linkOnly: true, data: "" },
+    ])
     quiet.mockRestore()
   })
 

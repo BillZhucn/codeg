@@ -821,6 +821,7 @@ async fn async_main(
         state.emitter.clone(),
         state.acp_event_bus.clone(),
         state.data_dir.clone(),
+        codeg_lib::commands::file_io::save_task_image,
     ) {
         tokio::spawn(codeg_lib::work_task::run_task_engine(engine));
         // The personal agent (mirrors lib.rs setup): next to the task engine

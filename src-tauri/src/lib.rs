@@ -1724,6 +1724,7 @@ mod tauri_app {
                         .inner()
                         .clone(),
                     effective_data_dir.clone(),
+                    crate::commands::file_io::save_task_image,
                 ) {
                     tauri::async_runtime::spawn(crate::work_task::run_task_engine(engine));
                     // The personal agent dispatches kanban tasks and lives

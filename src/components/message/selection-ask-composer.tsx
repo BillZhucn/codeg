@@ -109,9 +109,7 @@ export interface SelectionAskPick {
   configValues: Record<string, string>
 }
 
-/** What a prompt is assumed to accept before the picked agent has said:
- *  nothing beyond text, so a pasted image lands as a file badge rather than as
- *  an image block the agent may refuse. */
+/** Images stay in the strip while the picked agent's capabilities are unknown. */
 const NO_PROMPT_CAPABILITIES: PromptCapabilitiesInfo = {
   image: false,
   audio: false,

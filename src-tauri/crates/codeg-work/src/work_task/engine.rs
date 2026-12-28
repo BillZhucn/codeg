@@ -317,6 +317,7 @@ static NEXT_HOLD_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 
 pub struct TaskEngine {
     db: AppDatabase,
+    save_image: SaveTaskImage,
     manager: ConnectionManager,
     emitter: EventEmitter,
     bus: Arc<InternalEventBus>,
@@ -437,6 +438,7 @@ pub fn build_task_engine(
     emitter: EventEmitter,
     bus: Arc<InternalEventBus>,
     data_dir: PathBuf,
+    save_image: SaveTaskImage,
 ) -> Option<Arc<TaskEngine>> {
     let engine_lock = match acquire_engine_ownership(&data_dir) {
         Ownership::Exclusive(file) => file,
@@ -459,6 +461,7 @@ pub fn build_task_engine(
     };
     let engine = Arc::new(TaskEngine {
         db,
+        save_image,
         manager,
         emitter,
         bus,
@@ -522,6 +525,7 @@ fn test_engine_full(
 ) -> Arc<TaskEngine> {
     Arc::new(TaskEngine {
         db,
+        save_image: |_, _| Box::pin(async { Err("unexpected task image upload".into()) }),
         manager: ConnectionManager::new(),
         emitter,
         bus: Arc::new(InternalEventBus::new(Default::default())),
@@ -2005,7 +2009,17 @@ impl TaskEngine {
                 .wait_for_prompt_capabilities(&conn_id, IMAGE_CAPABILITY_WAIT)
                 .await
             {
-                Some(caps) => reencode_images(&mut blocks, &caps),
+                Some(caps) => {
+                    if let Err(error) = prepare_task_images(&mut blocks, &caps, self.save_image).await
+                    {
+                        self.forget_connection(&conn_id).await;
+                        let _ = self.manager.disconnect(&conn_id).await;
+                        if !resumed {
+                            self.cancel_conversation(conversation_id).await;
+                        }
+                        return Err(error);
+                    }
+                }
                 None => tracing::warn!(target: "codeg_lib::work_task::engine", 
                     "[work_task] task {task_id}: agent never advertised prompt capabilities; \
                      sending attached images as stored"
@@ -9716,6 +9730,49 @@ fn carries_image(block: &PromptInputBlock) -> bool {
     }
 }
 
+/// The host owns the uploads directory, quota and size checks. Takes base64
+/// data and its MIME type, returning a file URI readable on the agent host.
+pub type SaveTaskImage =
+    fn(String, String) -> futures::future::BoxFuture<'static, Result<String, String>>;
+
+/// Only change the outgoing copy. Tasks and guidance can be replayed with a
+/// different agent later, so the stored image must retain its original bytes.
+async fn prepare_task_images(
+    blocks: &mut [PromptInputBlock],
+    caps: &PromptCapabilitiesInfo,
+    save: SaveTaskImage,
+) -> Result<(), String> {
+    if caps.image || caps.embedded_context {
+        reencode_images(blocks, caps);
+        return Ok(());
+    }
+    for block in blocks {
+        let (data, mime, origin) = match block {
+            PromptInputBlock::Image { data, mime_type, uri } => (data, mime_type, uri.as_deref()),
+            PromptInputBlock::Resource {
+                blob: Some(data),
+                mime_type: Some(mime),
+                text: None,
+                uri,
+            } if mime.starts_with("image/") => (data, mime, Some(uri.as_str())),
+            _ => continue,
+        };
+        let uri = match origin.filter(|s| s.starts_with("file://")) {
+            Some(uri) => uri.to_owned(),
+            None => save(std::mem::take(data), mime.clone()).await?,
+        };
+        let leaf = uri.rsplit('/').next().unwrap_or("image");
+        let name = urlencoding::decode(leaf).map_or_else(|_| leaf.to_owned(), |s| s.into_owned());
+        *block = PromptInputBlock::ResourceLink {
+            uri,
+            name,
+            mime_type: Some(mime.clone()),
+            description: None,
+        };
+    }
+    Ok(())
+}
+
 /// Swap every attached image into the shape the connected agent advertised.
 ///
 /// Two wire encodings carry the same bytes: a native `Image` block, and a
@@ -9729,9 +9786,7 @@ fn carries_image(block: &PromptInputBlock) -> bool {
 /// point that sees the blocks.
 ///
 /// Only image-carrying blocks are touched, and only to move between those two
-/// encodings — never to invent or drop content. An agent that advertises
-/// neither is left alone: there is no third shape to reach for, and rewriting
-/// into one it also rejects would only obscure the error it is about to raise.
+/// encodings. File-only agents are handled separately in `prepare_task_images`.
 fn reencode_images(blocks: &mut [PromptInputBlock], caps: &PromptCapabilitiesInfo) {
     for (index, block) in blocks.iter_mut().enumerate() {
         match block {
@@ -12183,6 +12238,44 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn file_only_task_reuses_paths_and_saves_only_pathless_images() {
+        let caps = PromptCapabilitiesInfo { image: false, audio: false, embedded_context: false };
+        let image = PromptInputBlock::Image {
+            data: "aGk=".into(),
+            mime_type: "image/png".into(),
+            uri: None,
+        };
+        let mut blocks = vec![
+            image.clone(),
+            PromptInputBlock::Resource {
+                uri: "file:///a%20b.jpg".into(),
+                mime_type: Some("image/jpeg".into()),
+                text: None,
+                blob: Some("YWJj".into()),
+            },
+            PromptInputBlock::Text { text: "see".into() },
+        ];
+        prepare_task_images(&mut blocks, &caps, |data, mime| {
+            assert_eq!(data, "aGk=");
+            assert_eq!(mime, "image/png");
+            Box::pin(async { Ok("file:///uploads/image.png".into()) })
+        })
+        .await
+        .unwrap();
+        assert!(matches!(&blocks[0], PromptInputBlock::ResourceLink { uri, .. }
+            if uri == "file:///uploads/image.png"));
+        assert!(matches!(&blocks[1], PromptInputBlock::ResourceLink { name, uri, .. }
+            if name == "a b.jpg" && uri == "file:///a%20b.jpg"));
+        assert!(matches!(&blocks[2], PromptInputBlock::Text { text } if text == "see"));
+        let error = prepare_task_images(&mut [image], &caps, |_, _| {
+            Box::pin(async { Err("quota".into()) })
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error, "quota");
+    }
+
     /// A task's image blocks are stored, so the encoding the composer chose can
     /// be stale by the time the run happens (a slow probe then, a different
     /// agent now). Dispatch re-encodes for whoever actually answered.
@@ -12236,8 +12329,8 @@ mod tests {
             blocks[0]
         );
 
-        // An agent that takes both, or neither, gets exactly what was stored:
-        // there is no better shape to reach for in either case.
+        // The byte-to-byte converter does nothing when both bits agree.
+        // The file-only path is tested separately through prepare_task_images.
         for c in [caps(true, true), caps(false, false)] {
             let mut blocks = vec![image(), embedded()];
             reencode_images(&mut blocks, &c);

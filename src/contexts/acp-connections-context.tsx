@@ -158,6 +158,7 @@ import {
   PermissionAnswerRefusedError,
   promptSendArgs,
 } from "@/lib/extensions/acp-compat"
+import { preparePromptImages } from "@/lib/prompt-images"
 import type { SnapshotPatch } from "@/lib/snapshot-denormalize"
 import {
   appendLiveToolRawOutput,
@@ -10518,6 +10519,29 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         // `acpPrompt`'s contract (rejections included), plus the held prompt
         // a rerouted send carries (`heldPromptOf`) and a handle to send.
         const send = promptSendArgs(blocks, opts)
+        if (
+          conn.promptCapabilitiesKnown &&
+          send.blocks.some(
+            (block) =>
+              block.type === "image" ||
+              (block.type === "resource" &&
+                block.mime_type?.startsWith("image/"))
+          )
+        ) {
+          send.blocks = await preparePromptImages(
+            send.blocks,
+            conn.promptCapabilities,
+            contextKey
+          )
+          // A screenshot may have needed a file write. Never dispatch it to
+          // a connection that was replaced while the write was in flight.
+          if (
+            storeRef.current.connections.get(contextKey)?.connectionId !==
+            conn.connectionId
+          ) {
+            throw new Error("The connection is gone; try again")
+          }
+        }
         opts?.onDispatch?.()
         admittedOrThrow(
           await acpPromptOutcome(conn.connectionId, send.blocks, send.options)

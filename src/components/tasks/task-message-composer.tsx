@@ -53,14 +53,8 @@ import {
 /**
  * What a task agent is assumed to accept before its probe has answered.
  *
- * Optimistic on purpose, and safe to be: unlike a chat send, a task's blocks are
- * STORED and dispatched later, so the engine re-encodes every image for whatever
- * the launched session actually advertises (`reencode_images` in
- * `work_task/engine.rs`) — which also covers a task whose agent changed after
- * the brief was written. That leaves this deciding one thing only: whether a
- * pasted image is presented as a thumbnail or degraded to an inline file badge.
- * Assuming no images would cost the feature outright during the probe window,
- * and permanently for an agent codeg cannot probe at all.
+ * Keep image bytes in the stored draft. The task engine chooses the actual
+ * encoding (including file links) at dispatch, even if the agent changed.
  */
 const ASSUMED_PROMPT_CAPABILITIES: PromptCapabilitiesInfo = {
   image: true,

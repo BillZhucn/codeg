@@ -53,6 +53,9 @@ export function ComposerImageThumbnails({
   // exact keys keeps the two menus identical in every locale.
   const tImage = useTranslations("Folder.chat.messageList")
   const [previewId, setPreviewId] = useState<string | null>(null)
+  const [unavailable, setUnavailable] = useState<ReadonlySet<string>>(
+    () => new Set()
+  )
   const { canCopy, copy, download } = useImageActions()
   const preview = previewId
     ? (attachments.find((a) => a.id === previewId) ?? null)
@@ -61,33 +64,8 @@ export function ComposerImageThumbnails({
 
   return (
     <>
-      {attachments.map((attachment) => (
-        <ImageActions
-          key={attachment.id}
-          image={toDisplay(attachment)}
-          className="relative shrink-0 overflow-hidden rounded-md border border-border/70 bg-muted/30"
-        >
-          <button
-            type="button"
-            onClick={() => setPreviewId(attachment.id)}
-            className="block cursor-pointer transition-opacity hover:opacity-80"
-          >
-            <Image
-              src={`data:${attachment.mimeType};base64,${attachment.data}`}
-              alt={attachment.name}
-              width={56}
-              height={56}
-              unoptimized
-              className="h-14 w-14 object-cover"
-            />
-          </button>
-          {attachment.uploading ? (
-            // Web/remote upload still in flight — sends are gated on this
-            // settling (see the host's send handler).
-            <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-background/50">
-              <Loader2 className="h-4 w-4 animate-spin text-foreground/80" />
-            </div>
-          ) : null}
+      {attachments.map((attachment) => {
+        const remove = (
           <button
             type="button"
             onClick={() => onRemove(attachment.id)}
@@ -97,8 +75,57 @@ export function ComposerImageThumbnails({
           >
             <X className="h-3 w-3" />
           </button>
-        </ImageActions>
-      ))}
+        )
+        if (!attachment.data || unavailable.has(attachment.id)) {
+          return (
+            <div
+              key={attachment.id}
+              className="relative flex h-14 max-w-48 shrink-0 items-center gap-1 rounded-md border border-border/70 bg-muted/30 pl-2 pr-7"
+            >
+              {attachment.uploading && (
+                <Loader2 className="size-4 shrink-0 animate-spin" />
+              )}
+              <span className="truncate text-xs" title={attachment.name}>
+                {attachment.name}
+              </span>
+              {remove}
+            </div>
+          )
+        }
+        return (
+          <ImageActions
+            key={attachment.id}
+            image={toDisplay(attachment)}
+            className="relative shrink-0 overflow-hidden rounded-md border border-border/70 bg-muted/30"
+          >
+            <button
+              type="button"
+              onClick={() => setPreviewId(attachment.id)}
+              className="block cursor-pointer transition-opacity hover:opacity-80"
+            >
+              <Image
+                src={`data:${attachment.mimeType};base64,${attachment.data}`}
+                alt={attachment.name}
+                onError={() =>
+                  setUnavailable((ids) => new Set(ids).add(attachment.id))
+                }
+                width={56}
+                height={56}
+                unoptimized
+                className="h-14 w-14 object-cover"
+              />
+            </button>
+            {attachment.uploading ? (
+              // Web/remote upload still in flight — sends are gated on this
+              // settling (see the host's send handler).
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-background/50">
+                <Loader2 className="h-4 w-4 animate-spin text-foreground/80" />
+              </div>
+            ) : null}
+            {remove}
+          </ImageActions>
+        )
+      })}
       <ImagePreviewDialog
         src={preview ? `data:${preview.mimeType};base64,${preview.data}` : ""}
         alt={preview?.name ?? ""}

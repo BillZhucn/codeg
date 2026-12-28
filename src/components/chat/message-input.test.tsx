@@ -144,6 +144,7 @@ vi.mock("@/hooks/use-open-file-target", () => ({
 vi.mock("@/lib/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/api")>()),
   quickMessagesList: vi.fn(async () => []),
+  readFileBase64: vi.fn(async () => "aW1hZ2U="),
   // jsdom runs in web mode, where a dropped image is uploaded: keep that
   // upload pending instead of letting a real fetch fail and drop the image.
   uploadAttachment: vi.fn(() => new Promise(() => {})),
@@ -1962,6 +1963,21 @@ describe("MessageInput file-tree drag-and-drop", () => {
     kind: "file" as const,
   }
   const LINK = "[app.ts](file:///repo/src/app.ts)"
+
+  it("shows a tree image as a removable thumbnail outside the text", async () => {
+    const { editor, host } = await mountWithHost()
+    const dt = treeDrag({
+      ...PAYLOAD,
+      name: "shot.png",
+      relPath: "shot.png",
+      absPath: "/repo/shot.png",
+    })
+    fireEvent.drop(host, { dataTransfer: dt })
+    expect(await screen.findByAltText("shot.png")).toBeInTheDocument()
+    expect(editor.isEmpty).toBe(true)
+    fireEvent.click(screen.getByRole("button", { name: /remove.*shot\.png/i }))
+    expect(screen.queryByAltText("shot.png")).toBeNull()
+  })
 
   it("inserts a single reference (no literal path) when dropped on the chrome", async () => {
     const { editor, host } = await mountWithHost()

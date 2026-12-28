@@ -57,6 +57,23 @@ export function blocksToRestoredDraft(
         break
       }
       case "resource_link": {
+        // @ references live in the text. Only restore an out-of-band image
+        // link here, without reading an arbitrary path from a saved draft.
+        if (
+          block.mime_type?.startsWith("image/") &&
+          block.uri.startsWith("file://")
+        ) {
+          attachments.push({
+            id: makeId(),
+            type: "image",
+            uri: block.uri,
+            name: block.name,
+            mimeType: block.mime_type,
+            data: "",
+            linkOnly: true,
+          })
+          break
+        }
         const attrs = parseReferenceUri(block.uri, block.name)
         if (attrs) {
           segments.push({ kind: "reference", attrs })

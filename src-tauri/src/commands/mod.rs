@@ -63,7 +63,6 @@ pub use codeg_harness::commands::experts;
 /// experimental switch is off).
 pub mod extensions;
 pub mod feedback;
-#[cfg(feature = "tauri-runtime")]
 pub mod file_io;
 pub mod folder_commands;
 pub mod folder_links;

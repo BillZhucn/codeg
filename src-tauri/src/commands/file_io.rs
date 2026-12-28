@@ -50,7 +50,6 @@ pub async fn save_text_file(path: String, contents: String) -> Result<(), AppCom
 /// The bytes cross the IPC as base64. A payload that could not decode to
 /// within `UPLOAD_MAX_BYTES`, the cap every upload has, is refused before it
 /// is decoded.
-#[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
 pub async fn save_pasted_attachment(
     file_name: String,
@@ -69,6 +68,28 @@ pub async fn save_pasted_attachment(
         .decode(data_base64.as_bytes())
         .map_err(|e| AppCommandError::invalid_input(format!("invalid base64 payload: {e}")))?;
     store_attachment_bytes(&file_name, mime_type, session_id.as_deref(), &bytes).await
+}
+
+/// Task dispatch can run without a window. Reuse the composer's upload limits
+/// and storage for a pathless image only when the live agent needs a file.
+pub fn save_task_image(
+    data: String,
+    mime: String,
+) -> futures::future::BoxFuture<'static, Result<String, String>> {
+    Box::pin(async move {
+        let extension = mime
+            .strip_prefix("image/")
+            .and_then(|subtype| subtype.split('+').next())
+            .filter(|ext| !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .unwrap_or("png");
+        let file_name = format!("image.{extension}");
+        let saved = save_pasted_attachment(file_name, Some(mime), None, data)
+            .await
+            .map_err(|e| e.to_string())?;
+        url::Url::from_file_path(saved.path)
+            .map(|url| url.to_string())
+            .map_err(|_| "Invalid task image upload path".to_string())
+    })
 }
 
 #[cfg(all(test, feature = "tauri-runtime"))]

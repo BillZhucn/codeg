@@ -2868,6 +2868,56 @@ describe("AcpConnectionsProvider reconnect (status-icon button)", () => {
     }
   })
 
+  it("encodes queued image bytes using the live connection's capabilities", async () => {
+    const draft = [
+      {
+        type: "image" as const,
+        data: "AQID",
+        uri: null,
+        mime_type: "image/png",
+      },
+    ]
+    h.acpFindConnectionForConversation.mockResolvedValue(null)
+    await mountProvider()
+    await act(async () => {
+      await h.actions!.connect(
+        TAB,
+        "custom:queued-image" as never,
+        "/tmp/caps",
+        "sess-caps",
+        901
+      )
+    })
+    act(() => {
+      emitAcpEvent(latestAttachHandlers(), {
+        seq: 1,
+        connection_id: "spawned-conn",
+        type: "prompt_capabilities",
+        prompt_capabilities: {
+          image: false,
+          audio: false,
+          embedded_context: true,
+        },
+      })
+    })
+    vi.mocked(acpPromptOutcome).mockClear()
+    await act(async () => {
+      await h.actions!.sendPrompt(TAB, draft)
+    })
+    expect(acpPromptOutcome).toHaveBeenCalledWith(
+      "spawned-conn",
+      [
+        expect.objectContaining({
+          type: "resource",
+          blob: "AQID",
+          mime_type: "image/png",
+        }),
+      ],
+      expect.anything()
+    )
+    expect(draft[0].type).toBe("image")
+  })
+
   it("caches promptCapabilities per agent from live events and snapshots", async () => {
     const agent = "custom:prompt-caps-cache-test" as never
     h.acpFindConnectionForConversation.mockResolvedValue(null)

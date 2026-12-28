@@ -38,6 +38,15 @@ const MIME_BY_EXT: Record<string, string> = {
   gif: "image/gif",
   webp: "image/webp",
   svg: "image/svg+xml",
+  avif: "image/avif",
+  bmp: "image/bmp",
+  ico: "image/x-icon",
+  jfif: "image/jpeg",
+  apng: "image/apng",
+  tif: "image/tiff",
+  tiff: "image/tiff",
+  heic: "image/heic",
+  heif: "image/heif",
 }
 
 /** Ceiling on the bytes a dropped local image may inline for its thumbnail. */

@@ -41,6 +41,9 @@ export interface ImageInputAttachment {
   uri: string | null
   name: string
   mimeType: string
+  /** Preview only: the real attachment is a workspace link (e.g. a server
+   * file outside the uploads directory, or a file over the preview limit). */
+  linkOnly?: boolean
   /** Transient: true while the web/remote upload for this image is still in
    *  flight (`uri` not yet assigned). Sends are blocked while any image is
    *  uploading; never serialized into prompt blocks. */
@@ -73,7 +76,17 @@ export function imageAttachmentToPromptBlock(
   attachment: ImageInputAttachment,
   caps: Pick<PromptCapabilitiesInfo, "image" | "embedded_context">
 ): PromptInputBlock {
-  if (caps.image) {
+  if (attachment.linkOnly && attachment.uri) {
+    return {
+      type: "resource_link",
+      uri: attachment.uri,
+      name: attachment.name,
+      mime_type: attachment.mimeType,
+    }
+  }
+  // Both flags also start out false on a cold connection. Preserve the
+  // original bytes for queued drafts until the live agent is known.
+  if (caps.image || !caps.embedded_context) {
     return {
       type: "image",
       data: attachment.data,
@@ -81,9 +94,6 @@ export function imageAttachmentToPromptBlock(
       uri: attachment.uri,
     }
   }
-  // Reachable only when the image was routed to the thumbnail strip, which
-  // requires `image || embedded_context`; so this branch means the agent takes
-  // embedded context. Fall through to it as the best-effort encoding regardless.
   return {
     type: "resource",
     uri: attachment.uri ?? synthClipboardImageUri(attachment),

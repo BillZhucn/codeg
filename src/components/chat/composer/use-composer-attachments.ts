@@ -110,7 +110,7 @@ export interface ComposerAttachmentsOptions {
   containerRef?: RefObject<HTMLElement | null>
   /** While true, drops/pastes/picks are ignored (the editor stays editable). */
   disabled?: boolean
-  /** Decides whether images may be attached at all, and how they are encoded. */
+  /** Affects the outgoing encoding, never the placement of images. */
   promptCapabilities: Pick<PromptCapabilitiesInfo, "image" | "embedded_context">
   /** Groups uploads with the session/tab that owns them (quota + cleanup). */
   attachmentTabId?: string | null
@@ -129,8 +129,8 @@ export interface ComposerAttachments {
    *  conversation composer re-editing a queued message). */
   setAttachments: Dispatch<SetStateAction<InputAttachment[]>>
   imageAttachments: ImageInputAttachment[]
-  /** True while a web/remote image upload is still in flight — sends must wait,
-   *  the block would otherwise carry neither bytes nor a uri to hydrate from. */
+  /** Wait for reads and uploads before sending, including a paste whose
+   * files have yet to reach the attachment list. */
   hasUploadingImage: boolean
   /** An OS/browser drag is hovering the composer. */
   isDragActive: boolean
@@ -146,8 +146,6 @@ export interface ComposerAttachments {
   /** Local desktop: OS paths are readable by the agent, so the native picker is
    *  offered. False in web mode and for a desktop bound to a remote workspace. */
   showNativePaperclip: boolean
-  /** Whether images route to the thumbnail strip (in any wire encoding). */
-  canAttachImages: boolean
   embeddedPayloadsRef: RefObject<Map<string, PromptInputBlock>>
 
   insertFileReferences: (
@@ -161,10 +159,7 @@ export interface ComposerAttachments {
     }>,
     opts?: { atCaret?: boolean; focus?: boolean }
   ) => void
-  appendResourceAttachments: (
-    paths: string[],
-    opts?: { atCaret?: boolean }
-  ) => void
+  appendPaths: (paths: string[], opts?: { atCaret?: boolean }) => Promise<void>
   appendFileRangeAttachment: (
     path: string,
     range: { start: number; end: number },
@@ -244,13 +239,6 @@ export function useComposerAttachments({
     () => desktopMode && getActiveRemoteConnectionId() === null,
     [desktopMode]
   )
-
-  // Route pasted / dropped / picked images to the thumbnail strip whenever the
-  // agent can receive them in ANY form — either as a native ACP image block
-  // (`image`) or as an embedded resource blob (`embedded_context`, what an
-  // agent that advertises `image: false` but `embeddedContext: true` takes).
-  const canAttachImages =
-    promptCapabilities.image || promptCapabilities.embedded_context
 
   const [attachments, setAttachments] = useState<InputAttachment[]>([])
   const embeddedPayloadsRef = useRef<Map<string, PromptInputBlock>>(new Map())
@@ -611,7 +599,7 @@ export function useComposerAttachments({
       }
       const accepted = files.filter((file) => {
         if (uploadImages && file.size > UPLOAD_MAX_BYTES) return false
-        if (uploadImages && file.size === 0) {
+        if (file.size === 0) {
           // Matches `uploadAttachment`'s EmptyAttachmentError semantics:
           // dropped silently, no toast, no broken thumbnail.
           console.warn(
@@ -713,79 +701,81 @@ export function useComposerAttachments({
     [attachmentTabId, logLabel, showNativePaperclip, tAttach]
   )
 
-  const appendImagePathAttachments = useCallback(
-    async (paths: string[]) => {
-      if (paths.length === 0 || !canAttachImages) return
-      const settled = await Promise.allSettled(
-        paths.map(async (path, index) => {
-          const data = await readFileBase64(path, DRAG_DROP_IMAGE_MAX_BYTES)
-          return {
-            id: `image:${Date.now()}:${index}:${randomUUID()}`,
-            type: "image" as const,
-            data,
-            uri: buildFileUri(path),
-            name: fileNameFromPath(path),
-            mimeType: mimeTypeFromPath(path) ?? "image/png",
-          }
-        })
-      )
-
-      const parsed: ImageInputAttachment[] = []
-      const unread: string[] = []
-      settled.forEach((result, index) => {
-        if (result.status === "fulfilled") {
-          parsed.push(result.value)
-          return
-        }
-        console.error(
-          `[${logLabel}] drop image path failed (${paths[index]}):`,
-          result.reason
-        )
-        unread.push(paths[index])
-      })
-      if (parsed.length > 0) setAttachments((prev) => [...prev, ...parsed])
-      // An image whose thumbnail cannot be read (over the inline cap, say)
-      // still goes by its path, like any other file, rather than vanishing.
-      if (unread.length > 0) appendResourceAttachments(unread)
-    },
-    [appendResourceAttachments, canAttachImages, logLabel]
-  )
-
-  const appendPathsFromDrop = useCallback(
-    async (paths: string[]) => {
-      if (paths.length === 0) return
-      const normalized = paths.filter(
-        (path): path is string => typeof path === "string" && path.length > 0
-      )
-      if (normalized.length === 0) return
-
-      const imagePaths: string[] = []
+  // Paths on the workspace host. @ mentions bypass this classifier entirely.
+  const appendPaths = useCallback(
+    async (paths: string[], opts?: { atCaret?: boolean }) => {
+      const images: Array<{ path: string; attachment: ImageInputAttachment }> =
+        []
       const resourcePaths: string[] = []
-      for (const path of normalized) {
+      for (const path of paths) {
+        if (!path) continue
         const mimeType = mimeTypeFromPath(path) ?? ""
-        if (canAttachImages && mimeType.startsWith("image/")) {
-          imagePaths.push(path)
+        if (mimeType.startsWith("image/")) {
+          images.push({
+            path,
+            attachment: {
+              id: `image:${randomUUID()}`,
+              type: "image",
+              data: "",
+              uri: buildFileUri(path),
+              name: fileNameFromPath(path),
+              mimeType,
+              uploading: true,
+              linkOnly: !showNativePaperclip,
+            },
+          })
         } else {
           resourcePaths.push(path)
         }
       }
-
-      if (imagePaths.length > 0) {
-        await appendImagePathAttachments(imagePaths)
-      }
       if (resourcePaths.length > 0) {
-        appendResourceAttachments(resourcePaths)
+        appendResourceAttachments(resourcePaths, opts)
+      }
+      if (!images.length) return
+      const settle = beginIntake()
+      try {
+        setAttachments((prev) => [
+          ...prev,
+          ...images.map(({ attachment }) => attachment),
+        ])
+        // A workspace file on a server is not an upload. Only uploaded URIs
+        // can be hydrated by the remote transport, so keep the original link.
+        await Promise.all(
+          images.map(async ({ path, attachment }) => {
+            let data = ""
+            try {
+              data = await readFileBase64(path, DRAG_DROP_IMAGE_MAX_BYTES)
+            } catch (error) {
+              console.error(`[${logLabel}] image preview failed:`, error)
+            }
+            // Don't resurrect a removed attachment when its read finishes.
+            setAttachments((prev) =>
+              prev.map((a) =>
+                a.id === attachment.id
+                  ? {
+                      ...attachment,
+                      data,
+                      uploading: false,
+                      linkOnly: attachment.linkOnly || !data,
+                    }
+                  : a
+              )
+            )
+          })
+        )
+      } finally {
+        settle()
       }
     },
-    [appendImagePathAttachments, appendResourceAttachments, canAttachImages]
+    [appendResourceAttachments, beginIntake, logLabel, showNativePaperclip]
   )
 
-  const appendPathsFromDropRef = useRef(appendPathsFromDrop)
+  const appendPathsFromDropRef = useRef(appendPaths)
   useEffect(() => {
-    appendPathsFromDropRef.current = appendPathsFromDrop
-  }, [appendPathsFromDrop])
+    appendPathsFromDropRef.current = appendPaths
+  }, [appendPaths])
 
-  // Remote-workspace counterpart of `appendPathsFromDrop`. Reads each
+  // Remote-workspace counterpart of a local OS drop. Reads each
   // local path through Rust, ships the bytes via the upload proxy, then
   // appends the resulting server-side paths as ResourceLinks. Failures
   // (oversize, ENOENT, network) are reported in a single aggregated toast
@@ -825,16 +815,19 @@ export function useComposerAttachments({
               // instead of a ResourceLink it may never open. The local path
               // is only readable on THIS desktop — the thumbnail preview
               // reads it via local IPC; the remote agent reads the upload.
-              const mimeType = r.mimeType ?? mimeTypeFromPath(name) ?? ""
-              if (canAttachImages && mimeType.startsWith("image/")) {
+              const mimeType = r.mimeType?.startsWith("image/")
+                ? r.mimeType
+                : (mimeTypeFromPath(name) ?? "")
+              if (mimeType.startsWith("image/")) {
                 const previewData = await readLocalFileBase64(
                   path,
                   UPLOAD_MAX_BYTES
-                )
+                ).catch(() => "")
                 imageAttachmentsToAdd.push({
                   id: `image:${Date.now()}:${idx}:${randomUUID()}`,
                   type: "image",
                   data: previewData,
+                  linkOnly: !previewData,
                   uri: buildFileUri(r.path),
                   name,
                   mimeType,
@@ -918,13 +911,7 @@ export function useComposerAttachments({
         appendResourceAttachments(succeeded)
       }
     },
-    [
-      appendResourceAttachments,
-      attachmentTabId,
-      canAttachImages,
-      logLabel,
-      tAttach,
-    ]
+    [appendResourceAttachments, attachmentTabId, logLabel, tAttach]
   )
 
   const uploadPathsToRemoteRef = useRef(uploadPathsToRemote)
@@ -938,8 +925,10 @@ export function useComposerAttachments({
       const imageFiles: File[] = []
       const resourceFiles: File[] = []
       for (const file of files) {
-        const mimeType = file.type || mimeTypeFromPath(file.name) || ""
-        if (canAttachImages && mimeType.startsWith("image/")) {
+        if (
+          file.type.startsWith("image/") ||
+          mimeTypeFromPath(file.name)?.startsWith("image/")
+        ) {
           imageFiles.push(file)
         } else {
           resourceFiles.push(file)
@@ -953,7 +942,7 @@ export function useComposerAttachments({
         await appendFilesAsResources(resourceFiles)
       }
     },
-    [appendFilesAsResources, appendImageAttachments, canAttachImages]
+    [appendFilesAsResources, appendImageAttachments]
   )
   const appendFilesFromInput = useCallback(
     async (files: File[]) => {
@@ -994,7 +983,7 @@ export function useComposerAttachments({
             files,
             await readClipboardFilesOrNone()
           )
-          if (paired.paths.length > 0) await appendPathsFromDrop(paired.paths)
+          if (paired.paths.length > 0) await appendPaths(paired.paths)
           rest = paired.rest
         }
         if (rest.length > 0) await appendFilesFromInputNow(rest)
@@ -1004,7 +993,7 @@ export function useComposerAttachments({
     },
     [
       appendFilesFromInputNow,
-      appendPathsFromDrop,
+      appendPaths,
       beginIntake,
       readClipboardFilesOrNone,
       showNativePaperclip,
@@ -1022,17 +1011,12 @@ export function useComposerAttachments({
     try {
       const entries = await readClipboardFilesOrNone()
       if (entries.length === 0) return false
-      await appendPathsFromDrop(entries.map((entry) => entry.path))
+      await appendPaths(entries.map((entry) => entry.path))
       return true
     } finally {
       settle()
     }
-  }, [
-    appendPathsFromDrop,
-    beginIntake,
-    readClipboardFilesOrNone,
-    showNativePaperclip,
-  ])
+  }, [appendPaths, beginIntake, readClipboardFilesOrNone, showNativePaperclip])
 
   // Routed from RichComposer's `onPasteFiles`. Returns true when the paste was
   // consumed as an attachment (so the editor doesn't also insert it as text).
@@ -1078,16 +1062,21 @@ export function useComposerAttachments({
     [appendFilesFromInput, appendPastedFiles, beginIntake, disabled, logLabel]
   )
 
-  // Insert an inline file reference for a file-tree entry dropped onto the
-  // composer, placing the caret at the drop point first so the badge lands where
-  // the user released (native-textarea feel). Shared by the editor-level drop
-  // (`onDropFiles`) and the container-chrome drop (`handleContainerDrop`).
+  // Images go above the editor. Other tree entries land at the drop point.
   const insertTreeDropAtPoint = useCallback(
-    (absPath: string, clientX: number, clientY: number) => {
+    (
+      entry: { absPath: string; kind: "file" | "dir" },
+      clientX: number,
+      clientY: number
+    ) => {
       editorRef.current?.placeSelectionAtCoords(clientX, clientY)
-      appendResourceAttachments([absPath], { atCaret: true })
+      if (entry.kind === "dir") {
+        appendResourceAttachments([entry.absPath], { atCaret: true })
+      } else {
+        void appendPaths([entry.absPath], { atCaret: true })
+      }
     },
-    [appendResourceAttachments, editorRef]
+    [appendPaths, appendResourceAttachments, editorRef]
   )
 
   // Routed from RichComposer's `onDropFiles` (ProseMirror's `handleDrop`).
@@ -1122,7 +1111,7 @@ export function useComposerAttachments({
       // drop doesn't reliably emit `dragleave`. Clear it here so the overlay
       // can't get stuck covering the composer.
       setDragActiveIfChanged(false)
-      insertTreeDropAtPoint(treePayload.absPath, event.clientX, event.clientY)
+      insertTreeDropAtPoint(treePayload, event.clientX, event.clientY)
       return true
     },
     [disabled, insertTreeDropAtPoint, setDragActiveIfChanged]
@@ -1167,11 +1156,8 @@ export function useComposerAttachments({
       lastDomDropAtRef.current = Date.now()
       setDragActiveIfChanged(false)
       if (disabled) return
-      // A file-tree entry dropped on the composer chrome (the editor's own drop
-      // surface is handled first by `handleEditorDrop`) becomes an inline file
-      // reference at the drop point.
       if (treePayload) {
-        insertTreeDropAtPoint(treePayload.absPath, event.clientX, event.clientY)
+        insertTreeDropAtPoint(treePayload, event.clientX, event.clientY)
         return
       }
       const files = Array.from(event.dataTransfer.files ?? [])
@@ -1336,13 +1322,13 @@ export function useComposerAttachments({
       })
       if (!selected) return
       const picked = Array.isArray(selected) ? selected : [selected]
-      appendResourceAttachments(picked.filter((item): item is string => !!item))
+      await appendPaths(picked.filter((item): item is string => !!item))
     } catch (error) {
       console.error(`[${logLabel}] pick files failed:`, error)
     } finally {
       settle()
     }
-  }, [appendResourceAttachments, beginIntake, defaultPath, disabled, logLabel])
+  }, [appendPaths, beginIntake, defaultPath, disabled, logLabel])
 
   const handleUploadLocalFiles = useCallback(async () => {
     if (disabled) return
@@ -1368,9 +1354,9 @@ export function useComposerAttachments({
   const handleServerFilesSelected = useCallback(
     (paths: string[]) => {
       if (paths.length === 0) return
-      appendResourceAttachments(paths)
+      void appendPaths(paths)
     },
-    [appendResourceAttachments]
+    [appendPaths]
   )
 
   // Replay a sent/stored `PromptInputBlock[]` into the editor: prose + file
@@ -1535,16 +1521,15 @@ export function useComposerAttachments({
     attachments,
     setAttachments,
     imageAttachments,
-    hasUploadingImage,
+    hasUploadingImage: hasUploadingImage || intake.pending,
     isDragActive,
     intakePending: intake.pending,
     intakeRevision: intake.revision,
     beginIntake,
     showNativePaperclip,
-    canAttachImages,
     embeddedPayloadsRef,
     insertFileReferences,
-    appendResourceAttachments,
+    appendPaths,
     appendFileRangeAttachment,
     appendFilesFromInput,
     appendClipboardFiles,
