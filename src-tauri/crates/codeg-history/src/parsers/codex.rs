@@ -41,6 +41,7 @@ impl CodexText {
 }
 
 mod archive;
+mod fork_usage;
 mod usage;
 use archive::{is_packed, rollout_reader};
 pub use archive::UsageBatch;
@@ -6903,7 +6904,7 @@ impl CodexParser {
                 let Some(value) = records.next_value()? else {
                     break;
                 };
-                (value, false)
+                value
             } else {
                 let Some((line, inherited)) = lines.next() else {
                     break;

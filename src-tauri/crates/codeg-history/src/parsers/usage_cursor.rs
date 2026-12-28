@@ -14,17 +14,27 @@ use sha2::{Digest, Sha256};
 use super::detail_cache;
 
 const EDGE: u64 = 4096;
-const MAX_RAW: usize = 8 * 1024 * 1024;
-const MAX_STORED: usize = 512 * 1024;
+// Long transcripts can have many small accounting events. Bound the
+// transient representation and the actual disk footprint independently.
+const MAX_RAW: usize = 16 * 1024 * 1024;
+const MAX_STORED: usize = 1024 * 1024;
 
 /// Bound both sides of compression. Bind a disposable cache to the external
 /// session too, so a rebind or a damaged frame is simply a cold read.
-pub(super) fn pack(id: &str, raw: &[u8]) -> Option<Vec<u8>> {
-    if raw.is_empty() || raw.len() > MAX_RAW {
+pub(super) fn pack(id: &str, raw: &[u8], codex: bool) -> Option<Vec<u8>> {
+    let (max_raw, max_stored) = if codex {
+        (MAX_RAW, MAX_STORED)
+    } else {
+        (8 * 1024 * 1024, 512 * 1024)
+    };
+    if raw.is_empty() || raw.len() > max_raw {
         return None;
     }
-    let compressed = zstd::bulk::compress(raw, 1).ok()?;
-    if compressed.len() + 32 > MAX_STORED {
+    // Level 1 both encodes faster and produced smaller frames on our
+    // ordinary event replays. Spend extra CPU only on unusually dense logs.
+    let level = if codex && raw.len() > 4 * 1024 * 1024 { 6 } else { 1 };
+    let compressed = zstd::bulk::compress(raw, level).ok()?;
+    if compressed.len() + 32 > max_stored {
         return None;
     }
     let mut bytes = Sha256::new().chain_update(id).chain_update(&compressed).finalize().to_vec();
@@ -155,12 +165,18 @@ impl UsageReader {
         })
     }
 
-    /// Avoid rewriting an entire multi-page checkpoint for every small
-    /// append. At most two read buffers (and at most 25% of the old file)
-    /// will have to be replayed again. Facts always cover the current EOF.
-    pub(super) fn recent_prefix(&self) -> bool {
-        self.start >= READ_BUFFER as u64
-            && self.len - self.start <= (self.start / 4).min(2 * READ_BUFFER as u64)
+    /// Keep the old blob for small appends, replaying only the suffix.
+    /// Scale the budget with the cost of replacing the projection. Never
+    /// retain a suffix larger than half the prefix or 8 MiB. A new cursor
+    /// inside an unfinished script would force a cold read on extension,
+    /// so prefer to retain the earlier complete prefix within those bounds.
+    pub(super) fn recent_prefix(&self, state_bytes: usize, partial: bool) -> bool {
+        let limit = if partial {
+            8 * 1024 * 1024
+        } else {
+            state_bytes.saturating_mul(4).clamp(1024 * 1024, 8 * 1024 * 1024)
+        };
+        self.start >= 128 * 1024 && self.len - self.start <= (self.start / 2).min(limit as u64)
     }
 
     pub(super) fn is_packed(&self) -> bool {
@@ -245,6 +261,22 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_coalescing_scales_with_state_but_stays_bounded() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"one\n").unwrap();
+        let mut reader = UsageReader::open(file.path(), None).unwrap();
+        let mib = 1024 * 1024;
+        reader.start = 32 * mib;
+        reader.len = reader.start + 3 * mib;
+        assert!(!reader.recent_prefix(100, false));
+        assert!(reader.recent_prefix(mib as usize, false));
+        assert!(reader.recent_prefix(100, true));
+        reader.len = reader.start + 8 * mib + 1;
+        assert!(!reader.recent_prefix(usize::MAX, true));
+        assert!(!reader.recent_prefix(usize::MAX, false));
+    }
+
+    #[test]
     fn append_only_reads_suffix_and_incomplete_lines_are_not_checkpointed() {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         let mut prefix = vec![b'a'; 64 * 1024];
@@ -283,7 +315,7 @@ mod tests {
 
     #[test]
     fn damaged_or_misbound_state_falls_back_to_cold_read() {
-        let mut frame = pack("id", b"state").unwrap();
+        let mut frame = pack("id", b"state", true).unwrap();
         assert_eq!(unpack("id", &frame).unwrap(), b"state");
         assert!(unpack("other", &frame).is_none());
         frame[32] ^= 1;

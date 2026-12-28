@@ -603,7 +603,17 @@ impl AgentParser for RouteSanitized {
     ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
         let raw = checkpoint.and_then(|data| usage_cursor::unpack(conversation_id, data));
         let (detail, next) = self.0.get_usage_conversation(conversation_id, raw.as_deref())?;
-        let packed = next.and_then(|data| usage_cursor::pack(conversation_id, &data));
+        // Preserve a verified unchanged frame byte for byte, including
+        // frames written with an older compression level.
+        let packed = match (checkpoint, raw.as_deref(), next) {
+            (Some(frame), Some(old), Some(data)) if old == data => Some(frame.to_vec()),
+            (_, _, Some(data)) => usage_cursor::pack(
+                conversation_id,
+                &data,
+                detail.summary.agent_type == AgentType::Codex,
+            ),
+            _ => None,
+        };
         Ok((sanitize_detail(detail), packed))
     }
 }

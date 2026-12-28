@@ -10,12 +10,14 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 const VERSION: u8 = 2;
-const MAX_EVENTS_BYTES: usize = 8 * 1024 * 1024;
+const MAX_EVENTS_BYTES: usize = 12 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct Checkpoint {
     version: u8,
     cursor: Cursor,
+    #[serde(default)]
+    fork: fork_usage::Fork,
     events: Vec<String>,
     tools: Tools,
     shell: Shell,
@@ -23,6 +25,8 @@ struct Checkpoint {
 
 pub(super) struct Records {
     source: UsageReader,
+    fork: fork_usage::Fork,
+    index: usize,
     // The prefix comes either from a verified checkpoint or, on a cold
     // read, from looking ahead for a fork/subagent header.
     prefix: std::vec::IntoIter<String>,
@@ -35,7 +39,16 @@ pub(super) struct Records {
 }
 
 impl Records {
+    #[cfg(test)]
     fn open(path: &Path, checkpoint: Option<&[u8]>) -> Result<Option<Self>, ParseError> {
+        Self::open_in(path, checkpoint, &scan_rollouts(path.parent().unwrap(), true))
+    }
+
+    fn open_in(
+        path: &Path,
+        checkpoint: Option<&[u8]>,
+        snapshot: &RolloutSnapshot,
+    ) -> Result<Option<Self>, ParseError> {
         // Compressed archives are immutable snapshots. Their byte
         // offsets cannot address decompressed JSONL records.
         let checkpointable = !is_packed(path);
@@ -44,16 +57,18 @@ impl Records {
             .and_then(|v| serde_json::from_slice::<Checkpoint>(v).ok())
             .filter(|c| c.version == VERSION);
         let mut source = UsageReader::open(path, previous.as_ref().map(|c| &c.cursor))?;
-        let (prefix, tools, shell) = match previous.filter(|_| source.resumed()) {
+        let (prefix, tools, shell, fork) = match previous.filter(|_| source.resumed()) {
             Some(saved) => {
                 // An answer to an open script can require its exact source.
                 // Rebuild once on extension and allow the next checkpoint
                 // to resume normally once this script has completed.
-                if saved.shell.partial && !source.fill_buf()?.is_empty() {
+                if !saved.fork.valid(snapshot)?
+                    || (saved.shell.partial && !source.fill_buf()?.is_empty())
+                {
                     drop(source);
-                    return Self::open(path, None);
+                    return Self::open_in(path, None, snapshot);
                 }
-                (saved.events, saved.tools, saved.shell)
+                (saved.events, saved.tools, saved.shell, saved.fork)
             }
             None => {
                 let mut header = Vec::new();
@@ -66,18 +81,24 @@ impl Records {
                         Err(e) => return Err(e.into()),
                     }
                 }
-                // Reference splices and replayed child prefixes are resolved
-                // by the original lineage-aware reader only.
-                if inherited_history_pointer(&header).is_some()
-                    || extract_trim_spec_from_window(&header).is_some()
-                {
+                if extract_trim_spec_from_window(&header).is_some() {
                     return Ok(None);
                 }
-                (header, Tools::default(), Shell::default())
+                let (fork, header) = if inherited_history_pointer(&header).is_some() {
+                    let Some(pair) = fork_usage::Fork::open(path, header, snapshot)? else {
+                        return Ok(None);
+                    };
+                    pair
+                } else {
+                    (fork_usage::Fork::default(), header)
+                };
+                (header, Tools::default(), Shell::default(), fork)
             }
         };
         Ok(Some(Self {
             source,
+            fork,
+            index: 0,
             prefix: prefix.into_iter(),
             events: Vec::new(),
             bytes: 0,
@@ -94,8 +115,18 @@ impl Records {
         Err(ParseError::InvalidData("unsupported accounting projection".into()))
     }
 
-    pub(super) fn next_value(&mut self) -> Result<Option<Value>, ParseError> {
+    pub(super) fn next_value(&mut self) -> Result<Option<(Value, bool)>, ParseError> {
+        let Some(value) = self.read_value()? else {
+            return Ok(None);
+        };
+        let inherited = self.fork.inherited(self.index);
+        self.index += 1;
+        Ok(Some((value, inherited)))
+    }
+
+    fn read_value(&mut self) -> Result<Option<Value>, ParseError> {
         loop {
+            let from_source = self.prefix.as_slice().is_empty();
             let line = if let Some(line) = self.prefix.next() {
                 if self.source.resumed() {
                     let value = serde_json::from_str(&line)?;
@@ -135,6 +166,21 @@ impl Records {
                 self.tools = Tools::default();
                 continue;
             };
+            // A cursor can predate the very first header (the file was
+            // still being created). A later lineage marker needs the
+            // original look-ahead and a fresh accounting of the base.
+            if from_source && self.source.resumed() && value["type"] == "session_meta" {
+                let header = &value["payload"];
+                if !header["history_base"].is_null()
+                    || !header["forked_from_id"].is_null()
+                    || !header["subagent_history_start_ordinal"].is_null()
+                {
+                    return self.retry_without_checkpoint();
+                }
+            }
+            if from_source && self.fork.is_fork() && !self.fork.accept(&value) {
+                continue;
+            }
             if self.checkpointable {
                 if let Some(event) = project(&value, &mut self.tools) {
                     let row = event.to_string();
@@ -181,7 +227,10 @@ impl Records {
     }
 
     fn finish(self, previous: Option<&[u8]>) -> Result<Option<Vec<u8>>, ParseError> {
-        let recent = self.source.recent_prefix();
+        let recent = self.source.recent_prefix(
+            previous.map_or(0, <[u8]>::len),
+            self.shell.partial,
+        );
         let Some(cursor) = self.source.finish()? else {
             return Ok(None);
         };
@@ -200,6 +249,7 @@ impl Records {
         let state = Checkpoint {
             version: VERSION,
             cursor,
+            fork: self.fork,
             events: self.events,
             tools: self.tools,
             shell: self.shell,
@@ -306,7 +356,7 @@ impl CodexParser {
             .ok_or_else(|| ParseError::ConversationNotFound(id.to_owned()))?;
         let active = snapshot.complete.then_some(snapshot.as_ref());
         let candidate = if active.is_some() {
-            Records::open(path, checkpoint)?
+            Records::open_in(path, checkpoint, &snapshot)?
         } else {
             None
         };
@@ -405,6 +455,7 @@ struct Tools {
 #[derive(Clone, Copy, Serialize, Deserialize)]
 enum Tool {
     Plain,
+    DirectMcp,
     Script,
     Shell,
     Reserved,
@@ -495,6 +546,11 @@ impl Tools {
                 "list_agents" => (Tool::List, "wait_agent"),
                 "close_agent" => (Tool::Close, name),
                 _ if is_code_mode_call(name) => (Tool::Script, name),
+                _ if name.starts_with("mcp__")
+                    || p["namespace"].as_str().is_some_and(|ns| ns.starts_with("mcp__")) =>
+                {
+                    (Tool::DirectMcp, "tool")
+                }
                 _ => (Tool::Plain, "tool"),
             };
             if self.calls.insert(id.clone(), kind).is_some() {
@@ -503,13 +559,37 @@ impl Tools {
             return Some(json!({"type":"function_call", "name": label, "call_id": id}));
         }
         let mut output = json!({"type":"function_call_output", "call_id": id});
+        // A browser snapshot is a standalone Tool message, not the
+        // answer to a pending call. Keep its position for turn grouping
+        // and duration. Reserve the anonymous id against later reuse.
+        if p["type"] == "function_call_output"
+            && p["namespace"] == "agent"
+            && p["name"] == "browser_tabs"
+            && p.get("call_id").is_none()
+            && p.get("tool_call_id").is_none()
+        {
+            if !p["output"].is_string() || self.calls.insert(id, Tool::Reserved).is_some() {
+                return None;
+            }
+            return Some(output);
+        }
         match *self.calls.get(&id)? {
             Tool::Reserved => return None,
             Tool::Shell => {
                 self.pending_polls.remove(&id);
             }
             Tool::Script => {
-                self.pending_scripts.remove(&id);
+                // The native pending script is consumed by its first
+                // result. A duplicate must not create another live cell.
+                if !self.pending_scripts.remove(&id) {
+                    // A terminal update can arrive under the original id
+                    // after its running notification. The native reader
+                    // already consumed the pending script. Keep this result
+                    // as a distinct record without registering another cell.
+                    return (!first_output_line(p.get("output"))
+                        .starts_with("Script running with cell ID"))
+                        .then_some(output);
+                }
                 // Only the leading line controls whether a later wait
                 // collects this call. Don't clone multi-MiB script output.
                 let header = first_output_line(p.get("output"));
@@ -518,12 +598,26 @@ impl Tools {
                 }
                 let parsed = split_code_mode_output(Some(&json!(header)));
                 if parsed.status == ScriptStatus::Running {
-                    let cells = extract_shell_session_ids(parsed.note.as_deref()?);
-                    let [cell] = cells.as_slice() else { return None };
-                    if !self.running.insert(cell.clone()) {
-                        return None;
+                    let note = parsed.note.as_deref()?;
+                    let cells = extract_shell_session_ids(note);
+                    // The full parser sees a running script but extracts
+                    // no decimal cell from g<group>:<index>. Preserve the
+                    // status only. Neither number may absorb a later wait.
+                    if let Some(grouped) = note.strip_prefix("Script running with cell ID g") {
+                        let (group, index) = grouped.split_once(':')?;
+                        if !cells.is_empty() || [group, index].iter().any(|s| {
+                            s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit())
+                        }) {
+                            return None;
+                        }
+                        output["output"] = json!("Script running with cell ID");
+                    } else {
+                        let [cell] = cells.as_slice() else { return None };
+                        if !self.running.insert(cell.clone()) {
+                            return None;
+                        }
+                        output["output"] = json!(format!("Script running with cell ID {cell}"));
                     }
-                    output["output"] = json!(format!("Script running with cell ID {cell}"));
                 }
             }
             Tool::Spawn => {
@@ -547,7 +641,7 @@ impl Tools {
                     output["output"] = json!({"status":{"agent":"completed"}});
                 }
             }
-            Tool::Plain | Tool::Close | Tool::Question(_) => {}
+            Tool::Plain | Tool::DirectMcp | Tool::Close | Tool::Question(_) => {}
         }
         Some(output)
     }
@@ -660,6 +754,11 @@ fn event_payload(p: &Value, tools: &mut Tools) -> Option<Value> {
                 // A direct MCP call and its completion can have the same
                 // id. No script is available for this item to rewrite.
                 "McpToolCall" if tools.pending_scripts.is_empty() && tools.running.is_empty() => {}
+                // A separately parked cell is not the owner of this
+                // direct call's completion. Never rebind the call id.
+                "McpToolCall" if tools.pending_scripts.is_empty()
+                    && item["id"].as_str().and_then(call_key)
+                        .is_some_and(|id| matches!(tools.calls.get(&id), Some(Tool::DirectMcp))) => {}
                 "McpToolCall" | "ContextCompaction" => {
                     // A script may replace its entire pair of cards with
                     // these ids. This preserves the turn layout provided
@@ -779,13 +878,11 @@ fn project(v: &Value, tools: &mut Tools) -> Option<Value> {
         return None;
     }
     let payload = match kind {
-        // This path never resolves a fork or trims an inherited prefix.
-        "session_meta" if !p["history_base"].is_null() || !p["forked_from_id"].is_null()
-            || !p["subagent_history_start_ordinal"].is_null() => return None,
+        "session_meta" => return fork_usage::project_header(v),
         // All three metadata records advance the ordinal. token_usage_record
         // is transparent to compaction adjacency, world_state and inter-agent
         // metadata break it. Preserve their kinds even without a timestamp.
-        "session_meta" | "token_usage_record" | "world_state"
+        "token_usage_record" | "world_state"
         | "inter_agent_communication_metadata" => Value::Null,
         "turn_context" if turn_collaboration_mode(v) == Some("plan") => return None,
         "turn_context" => json!({"model":p["model"].as_str()}),
@@ -836,6 +933,19 @@ mod tests {
     }
 
     #[test]
+    fn a_late_history_pointer_invalidates_a_short_initial_checkpoint() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rollout-2026-11-20T10-30-00-thread.jsonl");
+        let parser = CodexParser::with_base_dir(root.path().to_owned());
+        fs::write(&path, row(0, "world_state", json!({}))).unwrap();
+        let first = assert_same_usage(&parser, None).unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let header = json!({"id":"thread", "history_base":{"thread_id":"missing","end_ordinal_exclusive":2}});
+        file.write_all(row(1, "session_meta", header).as_bytes()).unwrap();
+        assert!(assert_same_usage(&parser, Some(&first)).is_none());
+    }
+
+    #[test]
     fn small_appends_reuse_the_prefix_without_delaying_new_facts() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("rollout-2026-11-20T10-30-00-thread.jsonl");
@@ -853,6 +963,11 @@ mod tests {
         let small = assert_same_usage(&parser, Some(&original)).unwrap();
         assert_eq!(small, original);
         file.write_all(tokens(5, 120).as_bytes()).unwrap();
+        assert_eq!(assert_same_usage(&parser, Some(&small)).unwrap(), original);
+        // A burst beyond the former 25% threshold still fits our
+        // bounded tail. Its usage must be visible before the next write.
+        file.write_all(tools(100 * 1024).as_bytes()).unwrap();
+        file.write_all(tokens(6, 140).as_bytes()).unwrap();
         assert_eq!(assert_same_usage(&parser, Some(&small)).unwrap(), original);
         file.write_all(tools(600 * 1024).as_bytes()).unwrap();
         let advanced = assert_same_usage(&parser, Some(&original)).unwrap();
@@ -1018,6 +1133,126 @@ mod tests {
         let next = assert_same_usage(&parser, Some(&saved)).unwrap();
         assert!(!String::from_utf8_lossy(&next).contains("do-not-save"));
         assert_eq!(assert_same_usage(&parser, Some(&next)).unwrap(), next);
+    }
+
+    #[test]
+    fn grouped_cells_leave_waits_independent_across_replay() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rollout-2026-11-20T10-30-00-thread.jsonl");
+        let parser = CodexParser::with_base_dir(root.path().to_owned());
+        let start = [
+            row(0, "session_meta", json!({"id":"thread"})),
+            row(1, "event_msg", json!({"type":"task_started"})),
+            row(2, "response_item", json!({"type":"custom_tool_call", "name":"exec",
+                "call_id":"script", "input":r#"text(await tools.exec_command({cmd:"first"}));
+                text(await tools.exec_command({cmd:"second"}));"#})),
+            row(3, "response_item", json!({"type":"custom_tool_call_output", "call_id":"script",
+                "output":[{"type":"input_text","text":"Script running with cell ID g37:56\nWall time: 1\nOutput:\n"},
+                    {"type":"input_text","text":"do-not-save-first"},
+                    {"type":"input_text","text":"do-not-save-second"}]})),
+            tokens(4, 13),
+        ].concat();
+        fs::write(&path, start).unwrap();
+        let first = assert_same_usage(&parser, None).unwrap();
+        let state: Checkpoint = serde_json::from_slice(&first).unwrap();
+        assert!(state.tools.running.is_empty());
+        assert!(state.shell.aliases.is_empty());
+        assert!(!state.shell.partial);
+        assert!(!String::from_utf8_lossy(&first).contains("g37:56"));
+
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        for (n, cell) in ["g37:56", "56", "37"].iter().enumerate() {
+            let at = 5 + 3 * n as u32;
+            let id = format!("wait-{n}");
+            let wait = [
+                row(at, "response_item", json!({"type":"function_call", "name":"wait",
+                    "call_id":id,"arguments":{"cell_id":cell}})),
+                row(at + 1, "response_item", json!({"type":"function_call_output",
+                    "call_id":id,"output":"Script completed\nOutput:\ndo-not-save-tail"})),
+                tokens(at + 2, 13 + at),
+            ].concat();
+            file.write_all(wait.as_bytes()).unwrap();
+        }
+        assert!(Records::open(&path, Some(&first)).unwrap().unwrap().source.resumed());
+        let next = assert_same_usage(&parser, Some(&first)).unwrap();
+        let encoded = String::from_utf8_lossy(&next);
+        assert!(!encoded.contains("do-not-save") && !encoded.contains("g37:56"));
+        assert_eq!(assert_same_usage(&parser, Some(&next)).unwrap(), next);
+    }
+
+    #[test]
+    fn late_result_and_direct_mcp_with_a_parked_cell_match_a_full_read() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rollout-2026-11-20T10-30-00-thread.jsonl");
+        let parser = CodexParser::with_base_dir(root.path().to_owned());
+        let initial = [
+            row(0, "session_meta", json!({"id":"thread"})),
+            row(1, "event_msg", json!({"type":"task_started"})),
+            row(2, "response_item", json!({"type":"custom_tool_call","name":"exec",
+                "call_id":"script","input":"text(1)"})),
+            row(3, "response_item", json!({"type":"custom_tool_call_output",
+                "call_id":"script","output":"Script running with cell ID 27"})),
+            row(4, "response_item", json!({"type":"custom_tool_call_output",
+                "call_id":"script","output":"do-not-save-terminal"})),
+            row(5, "response_item", json!({"type":"function_call","name":"mcp__example__read","call_id":"one"})),
+            row(6, "event_msg", json!({"type":"item_completed","item":{
+                "type":"McpToolCall","id":"one","server":"example","tool":"read"
+            }})),
+            row(7, "response_item", json!({"type":"function_call_output","call_id":"one","output":"done"})),
+            tokens(8, 52),
+        ].concat();
+        fs::write(&path, initial).unwrap();
+        let saved = assert_same_usage(&parser, None).unwrap();
+        assert!(!String::from_utf8_lossy(&saved).contains("do-not-save"));
+        assert_same_usage(&parser, Some(&saved)).unwrap();
+    }
+
+    #[test]
+    fn browser_snapshots_are_standalone_and_never_rebind_an_id() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rollout-2026-11-20T10-30-00-thread.jsonl");
+        let parser = CodexParser::with_base_dir(root.path().to_owned());
+        let snapshot = json!({
+            "type":"function_call_output","namespace":"agent","name":"browser_tabs",
+            "id":"do-not-save-record","output":"do-not-save-url",
+            "internal_chat_message_metadata_passthrough":{"note":"do-not-save-metadata"}
+        });
+        let start = [
+            row(0, "session_meta", json!({"id":"thread"})),
+            row(1, "event_msg", json!({"type":"task_started"})),
+            row(2, "event_msg", json!({"type":"agent_message","message":"start"})),
+            tokens(3, 10),
+        ].concat();
+        fs::write(&path, start).unwrap();
+        let first = assert_same_usage(&parser, None).unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(row(4, "response_item", snapshot.clone()).as_bytes()).unwrap();
+        let saved = assert_same_usage(&parser, Some(&first)).unwrap();
+        assert!(!String::from_utf8_lossy(&saved).contains("do-not-save"));
+        assert_eq!(assert_same_usage(&parser, Some(&saved)).unwrap(), saved);
+        file.write_all(row(5, "response_item", snapshot.clone()).as_bytes()).unwrap();
+        assert!(assert_same_usage(&parser, Some(&saved)).is_none());
+
+        let mut tools = Tools::default();
+        let call = json!({"type":"custom_tool_call","name":"exec","input":"text(1)",
+            "call_id":"do-not-save-record"});
+        tools.project(&call, true).unwrap();
+        assert!(tools.project(&snapshot, false).is_none());
+        let mut tools = Tools::default();
+        tools.project(&snapshot, false).unwrap();
+        assert!(tools.project(&call, true).is_none());
+
+        let mut tools = Tools::default();
+        let result = json!({"type":"custom_tool_call_output","call_id":"do-not-save-record",
+            "output":"Script running with cell ID g37:56"});
+        tools.project(&call, true).unwrap();
+        tools.project(&result, false).unwrap();
+        assert!(tools.project(&result, false).is_none());
+        let terminal = json!({"type":"custom_tool_call_output","call_id":"do-not-save-record",
+            "output":"do-not-save-terminal"});
+        let projected = tools.project(&terminal, false).unwrap();
+        assert!(!projected.to_string().contains("do-not-save"));
+        assert!(tools.running.is_empty());
     }
 
     #[test]
