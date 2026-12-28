@@ -624,6 +624,8 @@ describe("MessageInput (RichComposer integration)", () => {
       pointerListeners.forEach((listener) => listener())
     }
     beforeEach(() => {
+      // jsdom reports false until the first real element is focused.
+      vi.spyOn(document, "hasFocus").mockReturnValue(true)
       const desktop = window.matchMedia
       vi.spyOn(window, "matchMedia").mockImplementation((query) =>
         query === "(pointer: coarse)"
@@ -642,18 +644,20 @@ describe("MessageInput (RichComposer integration)", () => {
     })
     afterEach(() => {
       vi.mocked(window.matchMedia).mockRestore()
+      vi.mocked(document.hasFocus).mockRestore()
       pointerListeners.clear()
       pointerCoarse = false
       clearMessageInputDraftV2(draftKey)
     })
 
-    const composer = (isActive: boolean) => (
+    const composer = (isActive: boolean, isPrompting = false) => (
       <NextIntlClientProvider locale="en" messages={enMessages}>
         <MessageInput
           onSend={vi.fn()}
           promptCapabilities={CAPS}
           draftStorageKey={draftKey}
           isActive={isActive}
+          isPrompting={isPrompting}
         />
       </NextIntlClientProvider>
     )
@@ -705,6 +709,99 @@ describe("MessageInput (RichComposer integration)", () => {
       }
     )
 
+    it.each(["before", "after"])(
+      "keeps a mid-draft caret when composition starts %s a reply ends",
+      async (when) => {
+        const { rerender } = await mountReady(false, false)
+        rerender(composer(true, true))
+        const editor = composerHandle.current!.getEditor()!
+        const dom = editor.view.dom
+        act(() => {
+          editor.commands.setTextSelection(3)
+          editor.view.focus()
+        })
+        if (when === "before") fireEvent.compositionStart(dom)
+        rerender(composer(true))
+        if (when === "after") fireEvent.compositionStart(dom)
+        await nextFrame()
+        expect(editor.view.composing).toBe(true)
+        expect(editor.state.selection.from).toBe(3)
+        expect(document.activeElement).toBe(dom)
+        fireEvent.compositionEnd(dom)
+      }
+    )
+
+    it("preserves the selection the user made before activation's frame", async () => {
+      const { rerender } = await mountReady(false, false)
+      rerender(composer(true))
+      const editor = composerHandle.current!.getEditor()!
+      act(() => {
+        editor.commands.setTextSelection({ from: 2, to: 4 })
+        editor.view.focus()
+      })
+      await nextFrame()
+      expect(editor.state.selection).toMatchObject({ from: 2, to: 4 })
+    })
+
+    it.each(["composition", "process-key"])(
+      "cancels a pending frame on %s even if no longer composing by the frame",
+      async (kind) => {
+        const { rerender } = await mountReady(false, false)
+        const dom = composerHandle.current!.getEditor()!.view.dom
+        rerender(composer(true))
+        if (kind === "composition") {
+          fireEvent.compositionStart(dom)
+          fireEvent.compositionEnd(dom)
+        } else {
+          fireEvent.keyDown(dom, { key: "Process", keyCode: 229 })
+        }
+        await nextFrame()
+        expect(document.activeElement).toBe(document.body)
+      }
+    )
+
+    it.each(["before", "after"])(
+      "leaves focus in an input chosen %s activation",
+      async (when) => {
+        const { container, rerender } = await mountReady(false, false)
+        const input = container.appendChild(document.createElement("input"))
+        if (when === "before") input.focus()
+        rerender(composer(true))
+        if (when === "after") input.focus()
+        await nextFrame()
+        expect(document.activeElement).toBe(input)
+      }
+    )
+
+    it("allows activation to take over from a now-hidden tab", async () => {
+      const { container, rerender } = await mountReady(false, false)
+      const tab = container.appendChild(document.createElement("div"))
+      tab.appendChild(document.createElement("textarea")).focus()
+      tab.className = "conversation-tab-hidden"
+      rerender(composer(true))
+      await nextFrame()
+      const editor = composerHandle.current!.getEditor()!
+      expect(document.activeElement).toBe(editor.view.dom)
+      expect(editor.state.selection.from).toBe(6)
+    })
+
+    it("does not focus through a dialog or after the window loses focus", async () => {
+      const { container, rerender } = await mountReady(false, false)
+      const dialog = container.appendChild(document.createElement("div"))
+      dialog.setAttribute("role", "dialog")
+      const close = dialog.appendChild(document.createElement("button"))
+      close.focus()
+      rerender(composer(true))
+      await nextFrame()
+      expect(document.activeElement).toBe(close)
+      dialog.remove()
+      rerender(composer(false))
+      rerender(composer(true))
+      vi.mocked(document.hasFocus).mockReturnValue(false)
+      await nextFrame()
+      expect(document.activeElement).toBe(document.body)
+    })
+
     // Passing through a tab, activating it and moving on before a frame is
     // drawn, must not leave the caret in a composer that is no longer active.
     // In a tiled group that composer is still on screen.
@@ -714,6 +811,15 @@ describe("MessageInput (RichComposer integration)", () => {
       rerender(composer(false))
       await nextFrame() // the auto-focus effect's own frame
       await nextFrame() // Tiptap's deferred DOM focus
+      expect(document.activeElement).toBe(document.body)
+    })
+
+    it("cancels an explicit focus queued on a tab that becomes inactive", async () => {
+      const { rerender } = await mountReady(false, false)
+      rerender(composer(true))
+      composerHandle.current!.focusProgrammatic("end")
+      rerender(composer(false))
+      await nextFrame()
       expect(document.activeElement).toBe(document.body)
     })
 

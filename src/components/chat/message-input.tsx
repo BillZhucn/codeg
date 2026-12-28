@@ -1156,7 +1156,7 @@ export function MessageInput({
     if (!isActive || !effectiveComposerReady || isPrompting) return
     if (isPrimaryPointerCoarse()) return
     const handle = editorRef.current
-    handle?.focusProgrammatic("end")
+    handle?.focusProgrammatic("auto")
     // Dropped if the tab goes inactive or a turn starts before the frame runs.
     // A tiled group keeps that composer on screen, where it would take the caret.
     return () => {
@@ -2101,9 +2101,15 @@ export function MessageInput({
     []
   )
 
-  const handleComposerKeyDownCapture = useCallback(() => {
-    lastPointerWasDirectRef.current = false
-  }, [])
+  const handleComposerKeyDownCapture = useCallback(
+    (event: React.KeyboardEvent) => {
+      lastPointerWasDirectRef.current = false
+      // An IME process key can arrive before (or without) compositionstart.
+      if (isImeCompositionKey(event))
+        editorRef.current?.cancelProgrammaticFocus("auto")
+    },
+    []
+  )
 
   // A right click over the text picks up the token under the pointer first — an
   // address, a link, a path, a word — and selects it, so Cut/Copy and the
@@ -3075,9 +3081,10 @@ export function MessageInput({
         !locked ? (attachmentTabId ?? undefined) : undefined
       }
       onPointerDownCapture={triggerUserInteraction}
-      onCompositionStartCapture={
-        firstSend ? () => setFirstSend(null) : undefined
-      }
+      onCompositionStartCapture={() => {
+        editorRef.current?.cancelProgrammaticFocus("auto")
+        if (firstSend) setFirstSend(null)
+      }}
       onPaste={triggerUserInteraction}
       onKeyDown={handleContainerKeyDown}
       {...attach.containerDragProps}

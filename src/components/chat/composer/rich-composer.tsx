@@ -76,10 +76,10 @@ export interface RichComposerHandle {
   clear: () => void
   /** Focus the editor at the end of the document. */
   focus: () => void
-  /** Schedule a cancellable programmatic focus frame tagged as `"programmatic"`. */
-  focusProgrammatic: (position?: "end" | "preserve") => void
-  /** Cancel any queued `focusProgrammatic` animation frame. */
-  cancelProgrammaticFocus: () => void
+  /** "auto" focuses the end only if the user hasn't taken focus elsewhere. */
+  focusProgrammatic: (position?: "end" | "preserve" | "auto") => void
+  /** "auto" cancels only automatic focus, leaving explicit requests intact. */
+  cancelProgrammaticFocus: (only?: "auto") => void
   /** Synchronously focus the editor inside the `"programmatic"` bracket. */
   focusNowProgrammatic: (position?: "end" | "preserve") => void
   /** Move the caret to the viewport coordinates without focusing the editor. */
@@ -282,6 +282,33 @@ export interface RichComposerProps {
   promptSuggestion?: string | null
 }
 
+// Check both before scheduling and before touching the selection. A reply can
+// finish while the user is composing, even in another input or native webview.
+function canAutoFocus(editor: Editor, previous: Element | null): boolean {
+  if (editor.isDestroyed || !editor.isEditable || editor.view.composing)
+    return false
+  const { dom } = editor.view
+  const doc = dom.ownerDocument
+  const active = doc.activeElement
+  if (!doc.hasFocus() || doc.hidden || !dom.isConnected || dom.contains(active))
+    return false
+  if (dom.closest('[inert], [aria-hidden="true"], .conversation-tab-hidden'))
+    return false
+  // A tab switch can leave focus on the just-hidden composer until layout.
+  if (
+    !active ||
+    active === doc.body ||
+    active.closest(".conversation-tab-hidden")
+  )
+    return true
+  return (
+    active === previous &&
+    !active.closest(
+      'input, textarea, select, iframe, [contenteditable]:not([contenteditable="false"]), [role="textbox"], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]'
+    )
+  )
+}
+
 /**
  * Plain-text message composer: a Tiptap editor with IME-safe Enter-to-submit,
  * inline reference badges (the five built-in reference kinds), and an optional
@@ -351,8 +378,7 @@ export const RichComposer = forwardRef<RichComposerHandle, RichComposerProps>(
     const onUserNativePasteRef = useRef(onUserNativePaste)
     const executingProgrammaticFocusRef = useRef(false)
     const executingProgrammaticPasteRef = useRef(false)
-    const programmaticFocusRafRef = useRef<number | null>(null)
-    const programmaticFocusGenRef = useRef(0)
+    const pendingFocus = useRef<{ id: number; automatic: boolean } | null>(null)
     const promptSuggestionRef = useRef(promptSuggestion)
     // The live editor, captured for command access inside editorProps handlers
     // (which are created before `editor` is assigned in this closure).
@@ -379,15 +405,13 @@ export const RichComposer = forwardRef<RichComposerHandle, RichComposerProps>(
       onUserNativePasteRef.current = onUserNativePaste
       promptSuggestionRef.current = promptSuggestion
     })
-    useEffect(() => {
-      return () => {
-        programmaticFocusGenRef.current += 1
-        if (programmaticFocusRafRef.current !== null) {
-          cancelAnimationFrame(programmaticFocusRafRef.current)
-          programmaticFocusRafRef.current = null
-        }
-      }
+    const cancelProgrammaticFocus = useCallback((only?: "auto") => {
+      const pending = pendingFocus.current
+      if (!pending || (only === "auto" && !pending.automatic)) return
+      pendingFocus.current = null
+      cancelAnimationFrame(pending.id)
     }, [])
+    useEffect(() => () => cancelProgrammaticFocus(), [cancelProgrammaticFocus])
 
     // ── Unified `@` mention panel state bridge ──
     // The suggestion plugin lives in ProseMirror; its lifecycle is bridged to
@@ -693,14 +717,6 @@ export const RichComposer = forwardRef<RichComposerHandle, RichComposerProps>(
       view.dispatch(view.state.tr)
     }, [editor, placeholder])
 
-    const cancelProgrammaticFocus = useCallback(() => {
-      programmaticFocusGenRef.current += 1
-      if (programmaticFocusRafRef.current !== null) {
-        cancelAnimationFrame(programmaticFocusRafRef.current)
-        programmaticFocusRafRef.current = null
-      }
-    }, [])
-
     const focusNowProgrammatic = useCallback(
       (position: "end" | "preserve" = "end") => {
         if (!editor || editor.isDestroyed) return
@@ -724,16 +740,28 @@ export const RichComposer = forwardRef<RichComposerHandle, RichComposerProps>(
     )
 
     const focusProgrammatic = useCallback(
-      (position: "end" | "preserve" = "end") => {
+      (position: "end" | "preserve" | "auto" = "end") => {
+        if (!editor || editor.isDestroyed) return
+        const automatic = position === "auto"
+        const previous = automatic
+          ? editor.view.dom.ownerDocument.activeElement
+          : null
+        if (
+          automatic &&
+          (pendingFocus.current || !canAutoFocus(editor, previous))
+        )
+          return
         cancelProgrammaticFocus()
-        const gen = programmaticFocusGenRef.current
-        programmaticFocusRafRef.current = requestAnimationFrame(() => {
-          if (gen !== programmaticFocusGenRef.current) return
-          programmaticFocusRafRef.current = null
-          focusNowProgrammatic(position)
+        const pending = { id: 0, automatic }
+        pendingFocus.current = pending
+        pending.id = requestAnimationFrame(() => {
+          if (pendingFocus.current !== pending) return
+          pendingFocus.current = null
+          if (automatic && !canAutoFocus(editor, previous)) return
+          focusNowProgrammatic(position === "auto" ? "end" : position)
         })
       },
-      [cancelProgrammaticFocus, focusNowProgrammatic]
+      [cancelProgrammaticFocus, editor, focusNowProgrammatic]
     )
 
     const pasteTextProgrammatic = useCallback(
