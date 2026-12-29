@@ -3521,6 +3521,7 @@ impl AgentParser for CodexParser {
         &self,
         id: &str,
         previous: Option<&[u8]>,
+        _billing_times: &mut std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>,
     ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
         self.account_with_cache(id, previous, true)
     }

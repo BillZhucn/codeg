@@ -480,6 +480,7 @@ pub trait AgentParser {
         &self,
         id: &str,
         _previous: Option<&[u8]>,
+        _billing_times: &mut HashMap<String, DateTime<Utc>>,
     ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
         self.get_conversation(id).map(|detail| (detail, None))
     }
@@ -743,8 +744,9 @@ impl AgentParser for RouteSanitized {
         &self,
         id: &str,
         previous: Option<&[u8]>,
+        billing_times: &mut HashMap<String, DateTime<Utc>>,
     ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
-        let (detail, packed) = self.0.get_usage_full(id, previous)?;
+        let (detail, packed) = self.0.get_usage_full(id, previous, billing_times)?;
         Ok((sanitize_detail(detail), packed))
     }
 }
@@ -1094,6 +1096,16 @@ pub fn add_usage_to_turn_current_at(
     at: Option<DateTime<Utc>>,
     extra: &TurnUsage,
 ) -> bool {
+    add_usage_to_reply(turns, at, extra).is_some()
+}
+
+/// Return the same reply selected for billing so callers can record its
+/// first charge without moving the boundaries used to assign later charges.
+fn add_usage_to_reply(
+    turns: &mut [MessageTurn],
+    at: Option<DateTime<Utc>>,
+    extra: &TurnUsage,
+) -> Option<usize> {
     let replies = || {
         turns
             .iter()
@@ -1113,14 +1125,13 @@ pub fn add_usage_to_turn_current_at(
             .map(|(i, _)| i),
         None => replies().next_back().map(|(i, _)| i),
     };
-    let Some(turn) = target.and_then(|i| turns.get_mut(i)) else {
-        return false;
-    };
+    let index = target?;
+    let turn = &mut turns[index];
     turn.usage = Some(match turn.usage.take() {
         Some(own) => sum_usage(&own, extra),
         None => extra.clone(),
     });
-    true
+    Some(index)
 }
 
 fn sum_usage(a: &TurnUsage, b: &TurnUsage) -> TurnUsage {

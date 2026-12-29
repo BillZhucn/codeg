@@ -4804,10 +4804,11 @@ impl AgentParser for AntigravityParser {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DetailMode {
+enum DetailMode<'a> {
     Chat,
-    StrictUsage,
+    // Full reads also feed search. Return overrides separately so the
+    // index receives the same timestamps as an independent chat read.
+    StrictUsage(&'a mut HashMap<String, DateTime<Utc>>),
     Projection,
 }
 
@@ -4822,9 +4823,19 @@ impl AgentParser for StrictUsageParser {
     }
 
     fn get_conversation(&self, id: &str) -> Result<ConversationDetail, ParseError> {
-        self.0
-            .read_detail(id, DetailMode::StrictUsage, None, &ConversationDetail::clone)
+        self.get_usage_full(id, None, &mut HashMap::new())
             .map(|(detail, _)| detail)
+    }
+
+    fn get_usage_full(
+        &self,
+        id: &str,
+        _previous: Option<&[u8]>,
+        billing_times: &mut HashMap<String, DateTime<Utc>>,
+    ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
+        self.0.read_detail(
+            id, DetailMode::StrictUsage(billing_times), None, &ConversationDetail::clone,
+        )
     }
 
     fn get_usage_conversation(
@@ -4844,12 +4855,12 @@ impl AntigravityParser {
     fn read_detail(
         &self,
         conversation_id: &str,
-        mode: DetailMode,
+        mode: DetailMode<'_>,
         checkpoint: Option<&[u8]>,
         copy: &dyn Fn(&ConversationDetail) -> ConversationDetail,
     ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
-        let usage_only = mode == DetailMode::Projection;
-        let strict = mode != DetailMode::Chat;
+        let usage_only = matches!(mode, DetailMode::Projection);
+        let strict = !matches!(mode, DetailMode::Chat);
         #[cfg(unix)]
         let _ = (checkpoint, copy);
         let db_path = crate::parsers::is_safe_subagent_id(conversation_id)
@@ -4908,11 +4919,15 @@ impl AntigravityParser {
                 if meta.primary_fp == *fp_live && validate_agy_detail_cache_meta(self, meta) {
                     if usage_only {
                         previous.check(&meta.subagents)?;
-                        let detail = usage_from_cached_detail(&entry.detail);
+                        let mut detail = usage_from_cached_detail(&entry.detail);
+                        apply_billing_times(&mut detail.turns, &meta.billing_times);
                         let saved = usage_snapshot::save(&db_path, &detail, meta);
                         return Ok((detail, saved));
                     }
                     let mut detail = copy(&entry.detail);
+                    if let DetailMode::StrictUsage(times) = mode {
+                        collect_billing_times(&detail.turns, &meta.billing_times, times);
+                    }
                     let base_has_cwd = meta.base_has_cwd;
                     let base_title = meta.base_title.clone();
                     let cwd_summary_db = self.summary_db_path();
@@ -5021,8 +5036,10 @@ impl AntigravityParser {
         let parent = trajectory_meta
             .as_ref()
             .and_then(|meta| meta.parent_for(conversation_id));
-        let mut parsed =
-            project_detail_steps(&read.steps, Some(&read.idx), parent.as_deref(), usage_only);
+        let mut charges = ChargeTimes::default();
+        let mut parsed = project_detail_steps(
+            &read.steps, Some(&read.idx), parent.as_deref(), usage_only, &mut charges,
+        );
         parsed.watermark = read.watermark;
         parsed.parent_conversation_id = parent;
 
@@ -5086,8 +5103,18 @@ impl AntigravityParser {
         backfill_turn_durations(&mut turns, &[]);
 
         let mut unplaced = TurnUsage::default();
-        for (at, usage) in &parsed.spend_elsewhere {
-            if !crate::parsers::add_usage_to_turn_current_at(&mut turns, *at, usage) {
+        for (slot, (at, usage)) in parsed.spend_elsewhere.iter().enumerate() {
+            if let Some(index) = super::add_usage_to_reply(&mut turns, *at, usage) {
+                let billed = charges.hidden.get(&slot).copied().or(*at);
+                if let Some(at) = billed.filter(|_| {
+                    usage.input_tokens != 0 || usage.output_tokens != 0
+                        || usage.cache_creation_input_tokens != 0 || usage.cache_read_input_tokens != 0
+                }) {
+                    charges.replies.entry(turns[index].id.clone())
+                        .and_modify(|first| *first = (*first).min(at))
+                        .or_insert(at);
+                }
+            } else {
                 unplaced = TurnUsage {
                     input_tokens: unplaced.input_tokens.saturating_add(usage.input_tokens),
                     output_tokens: unplaced.output_tokens.saturating_add(usage.output_tokens),
@@ -5107,6 +5134,15 @@ impl AntigravityParser {
             max_tokens,
         );
 
+        // Relocation may have removed empty replies. Resolve positions only
+        // now, after duration and child attribution have used the original clock.
+        let billing_times: Vec<_> = turns.iter().enumerate().filter_map(|(i, turn)| {
+            let at = charges.replies.get(&turn.id)?;
+            (*at != turn.timestamp).then_some((i, *at))
+        }).collect();
+        if usage_only {
+            apply_billing_times(&mut turns, &billing_times);
+        }
         let base_summary = self.summary_from(conversation_id, &parsed);
         let mut detail = ConversationDetail {
             summary: base_summary,
@@ -5144,6 +5180,7 @@ impl AntigravityParser {
                             subagents: subagent_deps,
                             base_has_cwd,
                             base_title: base_title.clone(),
+                            billing_times: if usage_only { Vec::new() } else { billing_times.clone() },
                         };
                         if usage_only {
                             let saved = usage_snapshot::save(&db_path, &detail, &meta);
@@ -5169,13 +5206,16 @@ impl AntigravityParser {
                                 detail: super::take_for_cache(&mut detail, copy),
                                 metadata: meta,
                             },
-                            est,
+                            est + std::mem::size_of_val(billing_times.as_slice()),
                         );
                     }
                 }
             }
         }
 
+        if let DetailMode::StrictUsage(times) = mode {
+            collect_billing_times(&detail.turns, &billing_times, times);
+        }
         if usage_only {
             return Ok((detail, None));
         }
@@ -5278,8 +5318,23 @@ fn read_detail_models(
     try_read_gen_models(conn, invalid)
 }
 
+fn collect_billing_times(
+    turns: &[MessageTurn],
+    overrides: &[(usize, DateTime<Utc>)],
+    times: &mut HashMap<String, DateTime<Utc>>,
+) {
+    times.extend(overrides.iter().map(|&(i, at)| (turns[i].id.clone(), at)));
+}
+
+fn apply_billing_times(turns: &mut [MessageTurn], times: &[(usize, DateTime<Utc>)]) {
+    for &(index, at) in times {
+        turns[index].timestamp = at;
+    }
+}
+
 #[cfg(not(unix))]
 struct AgyDetailCacheMeta {
+    billing_times: Vec<(usize, DateTime<Utc>)>,
     primary_fp: super::sqlite_ro::SqliteHeaderFingerprint,
     meta_deps: Vec<(
         PathBuf,
@@ -6414,6 +6469,8 @@ pub struct PendingAssistant {
     pub model: Option<String>,
     pub first_ts: Option<DateTime<Utc>>,
     pub last_ts: Option<DateTime<Utc>>,
+    /// First timed, non-zero charge in this reply. Never used as a chat boundary.
+    pub first_charge: Option<DateTime<Utc>>,
     /// The `idx` of the last step that put something in this turn (a reply,
     /// a tool call or its result, a compaction). The finished turn's
     /// `agent_message_id` is `step-<idx>`, the id `agy acp` (1.5.28+) stamps
@@ -6421,6 +6478,27 @@ pub struct PendingAssistant {
     /// (`_meta.jetbrains.air.fork.messageId`): it forks after the turn that
     /// holds that step, so naming the bubble's last step keeps all of it.
     pub last_step_idx: Option<i64>,
+}
+
+/// Kept only during projection. Hidden spend is appended before descendant
+/// charges, so its slot survives attachment without changing reply selection.
+#[derive(Default)]
+struct ChargeTimes {
+    replies: HashMap<String, DateTime<Utc>>,
+    hidden: HashMap<usize, DateTime<Utc>>,
+}
+
+impl ChargeTimes {
+    fn capture_unshown(&mut self, pending: &PendingAssistant, parsed: &mut SessionParse) -> bool {
+        let Some(spend) = pending.unshown_spend() else {
+            return false;
+        };
+        if let Some(at) = pending.first_charge {
+            self.hidden.insert(parsed.spend_elsewhere.len(), at);
+        }
+        parsed.spend_elsewhere.push(spend);
+        true
+    }
 }
 
 impl PendingAssistant {
@@ -6433,6 +6511,18 @@ impl PendingAssistant {
     pub fn unshown_spend(&self) -> Option<(Option<DateTime<Utc>>, TurnUsage)> {
         (self.is_empty() && self.has_usage)
             .then(|| (self.last_ts.or(self.first_ts), self.usage.clone()))
+    }
+
+    fn finish_with_charge(
+        &mut self,
+        id: String,
+        fallback: DateTime<Utc>,
+        charges: &mut ChargeTimes,
+    ) -> MessageTurn {
+        if let Some(at) = self.first_charge.take() {
+            charges.replies.insert(id.clone(), at);
+        }
+        self.finish(id, fallback)
     }
 
     pub fn finish(&mut self, id: String, fallback_ts: DateTime<Utc>) -> MessageTurn {
@@ -6700,7 +6790,7 @@ pub fn project_steps_in(
     step_idx: Option<&[i64]>,
     parent: Option<&str>,
 ) -> SessionParse {
-    project_detail_steps(steps, step_idx, parent, false)
+    project_detail_steps(steps, step_idx, parent, false, &mut ChargeTimes::default())
 }
 
 /// Keep one set of billing, timing, fork and empty-turn rules. For usage,
@@ -6711,6 +6801,7 @@ fn project_detail_steps(
     step_idx: Option<&[i64]>,
     parent: Option<&str>,
     usage_only: bool,
+    charges: &mut ChargeTimes,
 ) -> SessionParse {
     let step_idx = step_idx.filter(|idx| idx.len() == steps.len());
     let display_text = |s: &str| {
@@ -6853,10 +6944,10 @@ fn project_detail_steps(
                 let id = background_id
                     .take()
                     .unwrap_or_else(|| format!("agy-{turn_index}"));
-                parsed.turns.push(pending.finish(id, fallback));
+                parsed.turns.push(pending.finish_with_charge(id, fallback, charges));
                 turn_index += 1;
             }
-            parsed.spend_elsewhere.extend(pending.unshown_spend());
+            charges.capture_unshown(&pending, &mut parsed);
             pending = PendingAssistant::default();
             background_id = wake.map(|msg| format!("agy-bg-{}", msg.id));
             yielded = false;
@@ -6934,10 +7025,17 @@ fn project_detail_steps(
                         parsed.seen_response_ids.insert(rid);
                     }
                 }
+                if ts.is_none() {
+                    if let Some(done) = step.metadata.as_ref()
+                        .and_then(|m| m.completed_at.as_ref())
+                        .and_then(Timestamp::to_utc)
+                    {
+                        charges.hidden.insert(parsed.spend_elsewhere.len(), done);
+                    }
+                }
                 parsed.spend_elsewhere.push((ts, usage_from_proto(usage)));
             }
-            if let Some(unshown) = pending.unshown_spend() {
-                parsed.spend_elsewhere.push(unshown);
+            if charges.capture_unshown(&pending, &mut parsed) {
                 pending = PendingAssistant::default();
             }
             if !pending.is_empty() {
@@ -6945,7 +7043,7 @@ fn project_detail_steps(
                 let id = background_id
                     .take()
                     .unwrap_or_else(|| format!("agy-{turn_index}"));
-                parsed.turns.push(pending.finish(id, fallback));
+                parsed.turns.push(pending.finish_with_charge(id, fallback, charges));
                 turn_index += 1;
                 pending = PendingAssistant::default();
             }
@@ -6970,6 +7068,18 @@ fn project_detail_steps(
                 });
             }
             continue;
+        }
+
+        // Retries, wake notifications and tooling can precede metered work.
+        // Even a discarded attempt can have real usage, including cache-only.
+        if pending.first_charge.is_none() {
+            if let Some(meta) = step.metadata.as_ref() {
+                if meta.model_usage.as_ref().is_some_and(is_nonzero_usage) {
+                    pending.first_charge = ts.or_else(|| {
+                        meta.completed_at.as_ref().and_then(Timestamp::to_utc)
+                    });
+                }
+            }
         }
 
         // Discarded failed planner attempts (e.g. repeated malformed thoughts on
@@ -7232,12 +7342,13 @@ fn project_detail_steps(
         });
     }
 
-    parsed.spend_elsewhere.extend(pending.unshown_spend());
+    charges.capture_unshown(&pending, &mut parsed);
     if !pending.is_empty() {
         let fallback = parsed.last_ts.unwrap_or_else(Utc::now);
-        let turn = pending.finish(
+        let turn = pending.finish_with_charge(
             background_id.unwrap_or_else(|| format!("agy-{turn_index}")),
             fallback,
+            charges,
         );
         parsed.turns.push(turn);
     }
@@ -12087,6 +12198,133 @@ mod tests {
         assert!(image_cursor.is_none());
         assert_eq!(fast.turns[1].duration_ms, Some(5000));
         assert_same_usage(fast, parser.get_conversation(CHILD).unwrap());
+    }
+
+    fn waiting_step(at: i64) -> Step {
+        Step {
+            status: STEP_STATUS_DONE,
+            metadata: Some(StepMetadata {
+                created_at: ts(at),
+                ..Default::default()
+            }),
+            error_message: Some(ErrorMessageStep {
+                effect: ERROR_EFFECT_RETRY_TRANSIENT,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn usage_dates_charges_after_midnight_without_shortening_waits_or_moving_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let midnight = 1_735_689_600;
+        let steps = [
+            user_step(midnight - 10, "go"),
+            waiting_step(midnight - 5),
+            billed_planner(midnight + 5, "first", (0, 0, 3, 0), "cached", vec![]),
+            billed_planner(midnight + 8, "last", (4, 2, 0, 0), "answer", vec![]),
+            waiting_step(midnight + 11),
+        ];
+        write_steps(dir.path(), PARENT, &steps);
+        let parser = AntigravityParser::with_base_dir(dir.path().to_owned());
+        let (cold, saved) = parser.get_usage_conversation(PARENT, None).unwrap();
+        let check = |detail: &ConversationDetail, at| {
+            let reply = &detail.turns[1];
+            assert_eq!(reply.timestamp.timestamp(), at);
+            assert_eq!(reply.completed_at.unwrap().timestamp(), midnight + 11);
+            assert_eq!(reply.duration_ms, Some(21_000));
+            assert_eq!(total_input_output(detail), (4, 2));
+            assert_eq!(reply.usage.as_ref().unwrap().cache_read_input_tokens, 3);
+        };
+        check(&cold, midnight + 5);
+        #[cfg(not(unix))]
+        evict_usage(&parser, PARENT);
+        let (restored, _) = parser.get_usage_conversation(PARENT, saved.as_deref()).unwrap();
+        check(&restored, midnight + 5);
+        #[cfg(not(unix))]
+        evict_usage(&parser, PARENT);
+        check(&parser.get_conversation(PARENT).unwrap(), midnight - 5);
+        let (warm, _) = parser.get_usage_conversation(PARENT, None).unwrap();
+        check(&warm, midnight + 5);
+        let strict = AntigravityParser::with_base_dir(dir.path().to_owned()).with_strict_usage();
+        let check_full = || {
+            let mut times = HashMap::new();
+            let (full, _) = strict.get_usage_full(PARENT, None, &mut times).unwrap();
+            check(&full, midnight - 5);
+            assert_eq!(times[&full.turns[1].id].timestamp(), midnight + 5);
+        };
+        check_full();
+        #[cfg(not(unix))]
+        evict_usage(&parser, PARENT);
+        check_full();
+        check(&parser.get_conversation(PARENT).unwrap(), midnight - 5);
+    }
+
+    #[test]
+    fn hidden_charge_uses_the_attempt_time_even_when_a_retry_follows() {
+        let dir = tempfile::tempdir().unwrap();
+        let hidden = billed_planner(3_599, "", (5, 0, 0, 0), "hidden", vec![])
+            .tap_status(STEP_STATUS_ERROR);
+        write_steps(dir.path(), PARENT, &[
+            user_step(3_580, "first"),
+            hidden,
+            waiting_step(3_602),
+            user_step(3_610, "next"),
+            billed_planner(3_620, "yes", (7, 3, 0, 0), "shown", vec![]),
+        ]);
+        let parser = AntigravityParser::with_base_dir(dir.path().to_owned());
+        let (detail, _) = parser.get_usage_conversation(PARENT, None).unwrap();
+        assert_eq!(total_input_output(&detail), (12, 3));
+        let reply = detail.turns.last().unwrap();
+        assert_eq!(reply.timestamp.timestamp(), 3_599);
+        assert_eq!(reply.duration_ms, Some(10_000));
+    }
+
+    #[test]
+    fn child_charges_keep_their_original_reply_when_the_first_parent_bill_is_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let call = invoke_launch_call("inv");
+        write_steps(dir.path(), PARENT, &[
+            user_step(3_590, "start"),
+            billed_planner(3_591, "first", (2, 1, 0, 0), "one", vec![]),
+            user_step(3_595, "next"),
+            waiting_step(3_596),
+            invoke_launch_step(3_597, STEP_STATUS_DONE, &call, CHILD, "created"),
+            billed_planner(3_610, "second", (4, 2, 0, 0), "two", vec![]),
+        ]);
+        write_steps(dir.path(), CHILD, &[
+            billed_planner(3_602, "child", (7, 3, 0, 0), "child", vec![]),
+        ]);
+        write_parent_reference(dir.path(), CHILD, PARENT);
+        let parser = AntigravityParser::with_base_dir(dir.path().to_owned());
+        let (detail, _) = parser.get_usage_conversation(PARENT, None).unwrap();
+        assert_eq!(detail.turns[1].usage.as_ref().unwrap().input_tokens, 2);
+        let turn = &detail.turns[3];
+        assert_eq!(turn.usage.as_ref().unwrap().input_tokens, 11);
+        assert_eq!(turn.timestamp.timestamp(), 3_602);
+        assert_eq!(turn.duration_ms, Some(15_000));
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn pre_charge_snapshot_is_reparsed_only_when_requested() {
+        let dir = tempfile::tempdir().unwrap();
+        write_steps(dir.path(), PARENT, &[
+            user_step(1, "go"),
+            waiting_step(2),
+            billed_planner(8, "ok", (3, 4, 0, 0), "r", vec![]),
+        ]);
+        let parser = AntigravityParser::with_base_dir(dir.path().to_owned());
+        let (_, saved) = parser.get_usage_conversation(PARENT, None).unwrap();
+        let mut old: serde_json::Value = serde_json::from_slice(&saved.unwrap()).unwrap();
+        old["version"] = 2.into();
+        old["turns"][1]["timestamp"] = "1970-01-01T00:00:02Z".into();
+        evict_usage(&parser, PARENT);
+        let old = serde_json::to_vec(&old).unwrap();
+        let (detail, next) = parser.get_usage_conversation(PARENT, Some(&old)).unwrap();
+        assert_eq!(detail.turns[1].timestamp.timestamp(), 8);
+        assert_ne!(next.as_deref(), Some(old.as_slice()));
     }
 
     #[test]

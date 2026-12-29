@@ -555,6 +555,12 @@ pub(super) enum UsageRead {
     Projection(Option<Vec<u8>>),
 }
 
+#[derive(Default)]
+pub(super) struct UsageOutput {
+    pub checkpoint: Option<Vec<u8>>,
+    pub billing_times: HashMap<String, chrono::DateTime<chrono::Utc>>,
+}
+
 /// Only statistics reads share a rollout inventory, including full rebuilds.
 #[codeg_macros::boxed_async]
 pub(super) async fn get_usage_conversation(
@@ -562,7 +568,7 @@ pub(super) async fn get_usage_conversation(
     candidate: &crate::db::service::token_usage_service::SyncCandidate,
     batch: UsageBatch,
     read: UsageRead,
-) -> Result<(DbConversationDetail, Option<Vec<u8>>), AppCommandError> {
+) -> Result<(DbConversationDetail, UsageOutput), AppCommandError> {
     // Only the accounting projection can skip sidebar metadata. Both
     // lookups use the same live-row filter and conversation summary mapper.
     let summary = if matches!(read, UsageRead::Projection(_))
@@ -583,7 +589,7 @@ async fn read_conversation(
     conn: &sea_orm::DatabaseConnection,
     summary: DbConversationSummary,
     purpose: ReadPurpose,
-) -> Result<(DbConversationDetail, Option<String>, Option<Vec<u8>>), AppCommandError> {
+) -> Result<(DbConversationDetail, Option<String>, UsageOutput), AppCommandError> {
     let usage_only = matches!(purpose, ReadPurpose::Usage(_, UsageRead::Projection(_)));
     let searching = matches!(purpose, ReadPurpose::Search(_));
     let conversation_id = summary.id;
@@ -596,7 +602,7 @@ async fn read_conversation(
         parsed_model,
         transcript_watermark,
         synthetic_timestamp_turn_ids,
-        next_checkpoint,
+        usage_output,
     ) =
         if let Some(ref ext_id) = summary.external_id {
         let at = summary.agent_type;
@@ -638,6 +644,7 @@ async fn read_conversation(
                     None,
                 ),
             };
+            let mut billing_times = HashMap::new();
             let result = match read {
                 None => match copy {
                     Some(copy) => parser.get_conversation_with_copy(&eid, &*copy),
@@ -646,7 +653,9 @@ async fn read_conversation(
                 .map(|d| (d, None)),
                 // Search indexing and manual rebuilds need original messages
                 // and the dependency watch that keeps their facts current.
-                Some(UsageRead::Full(old)) => parser.get_usage_full(&eid, old.as_deref()),
+                Some(UsageRead::Full(old)) => {
+                    parser.get_usage_full(&eid, old.as_deref(), &mut billing_times)
+                }
                 Some(UsageRead::Projection(checkpoint)) => {
                     parser.get_usage_conversation(&eid, checkpoint.as_deref())
                 }
@@ -665,7 +674,7 @@ async fn read_conversation(
                         d.summary.model,
                         d.transcript_watermark,
                         d.synthetic_timestamp_turn_ids,
-                        next,
+                        UsageOutput { checkpoint: next, billing_times },
                     ))
                 }
                 Err(crate::parsers::ParseError::ConversationNotFound(_)) => {
@@ -708,7 +717,7 @@ async fn read_conversation(
                                         d.summary.model,
                                         d.transcript_watermark,
                                         d.synthetic_timestamp_turn_ids,
-                                        None,
+                                        UsageOutput::default(),
                                     ));
                                 }
                             }
@@ -717,7 +726,7 @@ async fn read_conversation(
                     if searching {
                         return Err(AppCommandError::not_found("Transcript unavailable"));
                     }
-                    Ok((vec![], None, None, None, None, None, Vec::new(), None))
+                    Ok((vec![], None, None, None, None, None, Vec::new(), UsageOutput::default()))
                 }
                 Err(e) => Err(parse_error_to_app_error(e)),
             }
@@ -730,7 +739,7 @@ async fn read_conversation(
             .with_detail(e.to_string())
         })??
     } else {
-        (vec![], None, None, None, None, None, Vec::new(), None)
+        (vec![], None, None, None, None, None, Vec::new(), UsageOutput::default())
     };
 
     // If we resolved a different external_id (e.g. ACP UUID → parser branch ID,
@@ -840,7 +849,7 @@ async fn read_conversation(
             uncovered_prefix_max_ts: None,
         },
         parsed_title,
-        next_checkpoint,
+        usage_output,
     ))
 }
 

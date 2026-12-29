@@ -1332,10 +1332,19 @@ pub async fn token_usage_sync_core_with(
                     }
                 }
             }
-            Ok((detail, checkpoint)) => {
+            Ok((mut detail, output)) => {
                 if let Some(also) = also {
                     also.parsed(candidate.id, candidate.updated_at, &detail)
                         .await;
+                }
+                // Search indexes the original transcript clock. Only the
+                // accounting row belongs to the first metered step.
+                if !output.billing_times.is_empty() {
+                    for turn in &mut detail.turns {
+                        if let Some(at) = output.billing_times.get(&turn.id) {
+                            turn.timestamp = *at;
+                        }
+                    }
                 }
                 let facts = facts_from_detail(&detail, candidate.updated_at);
                 match usage_service::commit_usage(
@@ -1344,7 +1353,7 @@ pub async fn token_usage_sync_core_with(
                     candidate.updated_at,
                     &facts,
                     candidate.revision(),
-                    checkpoint,
+                    output.checkpoint,
                     candidate.generation,
                 )
                 .await

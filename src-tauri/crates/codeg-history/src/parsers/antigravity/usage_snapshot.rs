@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 // v1 did not distinguish borrowed launches from verified ownership.
-const VERSION: u8 = 2;
+// v2 has ownership evidence but predates first-charge timestamps. Reuse
+// that evidence, never those dates, when this session is next synced.
+const VERSION: u8 = 3;
 const MAX_BYTES: usize = 1024 * 1024;
 const MAX_TURNS: usize = 4096;
 const MAX_CHILDREN: usize = 256;
@@ -198,7 +200,7 @@ impl Previous {
         let Ok(snapshot) = serde_json::from_slice::<Snapshot>(bytes) else {
             return Ok(None);
         };
-        if snapshot.version != VERSION
+        if !matches!(snapshot.version, 2 | VERSION)
             || snapshot.turns.len() > MAX_TURNS
             || snapshot.children.len() > MAX_CHILDREN
             || snapshot.children.iter().any(|(child, _, _)| !valid_id(child))
@@ -209,12 +211,12 @@ impl Previous {
         if !parent_matches && super::is_placeholder_db(db_path) {
             return Err(unavailable());
         }
-        let mut matches = parent_matches;
+        let mut matches = parent_matches && snapshot.version == VERSION;
         for (child, stamp, owned) in &snapshot.children {
             if *owned && stamp.is_some() {
                 self.owned.insert(child.clone());
             }
-            if !parent_matches {
+            if !parent_matches || snapshot.version != VERSION {
                 // The fresh graph will re-resolve whichever edges survived.
                 continue;
             }
