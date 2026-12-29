@@ -5445,7 +5445,7 @@ export async function tokenUsageStatus(): Promise<TokenUsageSyncStatus> {
 /** `full` drops every stored fact and re-parses every transcript — the escape
  *  hatch for a session file the agent's own CLI grew behind codeg's back. */
 export async function tokenUsageSync(
-  mode: "incremental" | "full" = "incremental"
+  mode: "incremental" | "background" | "full" = "incremental"
 ): Promise<TokenUsageSyncResult> {
   return getTransport().call("token_usage_sync", { mode })
 }

@@ -1730,7 +1730,7 @@ impl super::host::EngineHost {
         match crate::commands::token_usage::token_usage_sync_core_with(
             &self.db.conn,
             &self.emitter,
-            crate::commands::token_usage::TokenUsageSyncMode::Incremental,
+            crate::commands::token_usage::TokenUsageSyncMode::Background,
             index
                 .as_ref()
                 .map(|i| i as &dyn crate::commands::token_usage::ParsedConversation),
@@ -1745,17 +1745,12 @@ impl super::host::EngineHost {
         }
     }
 
-    /// Every [`USAGE_SYNC_EVERY`] while no assistant is in a turn, catch the
-    /// usage figures up (plan 8.1): the page syncs only when opened, and
-    /// `usage_summary` should not read last week's numbers.
+    /// The host owns the data directory even before an assistant is set up.
+    /// Only search indexing requires an assistant. Sleep after each pass so a
+    /// long rebuild or system suspend cannot trigger catch-up scans in a burst.
     pub(super) async fn usage_sync_loop(self: Arc<Self>) {
         tokio::time::sleep(USAGE_SYNC_FIRST).await;
-        let mut every = tokio::time::interval(USAGE_SYNC_EVERY);
         loop {
-            every.tick().await;
-            if !self.assistants_set_up().await {
-                continue;
-            }
             let mut busy = false;
             for e in self.engines().await {
                 if e.busy().await {
@@ -1766,6 +1761,7 @@ impl super::host::EngineHost {
             if !busy {
                 self.sync_usage().await;
             }
+            tokio::time::sleep(USAGE_SYNC_EVERY).await;
         }
     }
 }

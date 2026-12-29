@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event"
 import { NextIntlClientProvider } from "next-intl"
 import { act } from "react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { toast } from "sonner"
 import en from "@/i18n/messages/en.json"
 import type { OpenCodeCatalogProvider, TokenUsageReport } from "@/lib/types"
 import { TokenUsagePage } from "./token-usage-page"
@@ -18,6 +19,9 @@ const h = vi.hoisted(() => ({
   agents: [] as { agent_type: string; name: string; enabled: boolean }[],
 }))
 
+vi.mock("sonner", () => ({
+  toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn() },
+}))
 vi.mock("@/lib/api", () => ({
   tokenUsageReport: h.report,
   tokenUsageFacets: h.facets,
@@ -336,11 +340,26 @@ describe("Token Usage time range", () => {
     expect(h.sync).toHaveBeenCalledTimes(1)
   })
 
+  it("silently catches up after import without retrying failed rows", async () => {
+    render(page())
+    await waitFor(() => expect(h.report).toHaveBeenCalledTimes(1))
+    h.staleConversations = 1
+    h.sync.mockResolvedValueOnce({ ...syncResult, failed: 1 })
+    await act(async () => {
+      h.handlers.get("conversations://bulk-changed")!({})
+    })
+    await waitFor(() => expect(h.report).toHaveBeenCalledTimes(3))
+    expect(h.sync).toHaveBeenCalledExactlyOnceWith("background")
+    expect(toast.warning).not.toHaveBeenCalled()
+    expect(toast.success).not.toHaveBeenCalled()
+  })
+
   it("reloads available facts once when a sync command fails", async () => {
     h.staleConversations = 1
     h.sync.mockRejectedValueOnce(new Error("sync failed"))
     render(page())
     await waitFor(() => expect(h.report).toHaveBeenCalledTimes(2))
+    expect(toast.error).not.toHaveBeenCalled()
     expect(h.sync).toHaveBeenCalledTimes(1)
     expect(h.facets).toHaveBeenCalledTimes(2)
     expect(h.status).toHaveBeenCalledTimes(2)

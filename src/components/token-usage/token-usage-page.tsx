@@ -568,6 +568,8 @@ function TokenUsageView() {
     }
   }, [finishSync])
 
+  const autoSyncedRef = useRef(false)
+
   // An import is the main way new sessions appear while this page is open, and
   // it drops the usage stamp of everything it touched. Refetch so the stale
   // count updates in place instead of waiting for a remount.
@@ -575,7 +577,9 @@ function TokenUsageView() {
     let unsub: (() => void) | undefined
     let cancelled = false
     void subscribe(CONVERSATIONS_BULK_CHANGED_EVENT, () => {
-      if (!cancelled) refresh()
+      if (cancelled) return
+      autoSyncedRef.current = false
+      refresh()
     }).then((u) => {
       if (cancelled) u()
       else unsub = u
@@ -586,9 +590,8 @@ function TokenUsageView() {
     }
   }, [refresh])
 
-  const autoSyncedRef = useRef(false)
   const runSync = useCallback(
-    async (mode: "incremental" | "full", opts?: { silent?: boolean }) => {
+    async (mode: "incremental" | "full") => {
       // The toolbar can be ready before the first status reply. A manual
       // sync already takes care of any work that reply might report.
       autoSyncedRef.current = true
@@ -597,13 +600,9 @@ function TokenUsageView() {
       try {
         const result = await tokenUsageSync(mode)
         finishSync(result)
-        if (!opts?.silent)
-          toast.success(t("syncDone", { synced: result.synced }))
+        toast.success(t("syncDone", { synced: result.synced }))
         if (result.failed > 0) toast.warning(t("syncFailed"))
       } catch (e) {
-        // A silent pass still surfaces failures — the user needs to know the
-        // numbers on screen are incomplete, even if they never asked for the
-        // refresh.
         toast.error(toErrorMessage(e))
         setProgress(null)
         refresh()
@@ -614,20 +613,15 @@ function TokenUsageView() {
     [finishSync, refresh, t]
   )
 
-  // Catch the facts up once per page mount when they are behind the
-  // conversation list — the common case right after importing local sessions,
-  // where making the user find a button before seeing any numbers would be a
-  // needless step. Silent: it reports failures but not routine success.
-  //
-  // The ref latches before the call, so the `status` refresh that a sync
-  // triggers cannot start a second one.
+  // Catch up on entry and after a batch import, even on a client without
+  // the periodic host. A failed pass waits for another trigger, never its
+  // own status refresh. Only explicit commands drive the toolbar and toasts.
   useEffect(() => {
-    if (autoSyncedRef.current || !status) return
+    if (autoSyncedRef.current || !status || status.running || syncing) return
     autoSyncedRef.current = true
-    if (status.running || status.stale_conversations === 0) return
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- one-shot backend sync; runSync flips the syncing flag before awaiting
-    void runSync("incremental", { silent: true })
-  }, [status, runSync])
+    if (status.stale_conversations === 0) return
+    void tokenUsageSync("background").then(finishSync, refresh)
+  }, [status, syncing, finishSync, refresh])
 
   // `alias [ name ]`, not the alias alone: an aliased folder was otherwise
   // unidentifiable here — two projects aliased "Work" read as the same row, and

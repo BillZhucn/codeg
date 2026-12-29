@@ -266,6 +266,8 @@ pub enum TokenUsageSyncMode {
     /// Re-parse conversations with a changed source or accounting revision.
     #[default]
     Incremental,
+    /// Same accounting as incremental, with only a completion notification.
+    Background,
     /// Re-parse every conversation from source. The escape hatch for a
     /// transcript that grew without codeg noticing.
     Full,
@@ -1206,7 +1208,7 @@ pub async fn token_usage_sync_core_with(
     // The lazy batch builds at most one inventory per root for this pass.
     // Without watchers or stale Codex sources there is no filesystem walk.
     let batch = UsageBatch::default();
-    let project = mode == TokenUsageSyncMode::Incremental && also.is_none();
+    let project = mode != TokenUsageSyncMode::Full && also.is_none();
     let current = candidates.iter()
         .filter(|c| c.agent_type == "codex" && !should_reparse(c, mode))
         .map(|c| c.id)
@@ -1221,6 +1223,10 @@ pub async fn token_usage_sync_core_with(
 
     let total = stale.len() as u32;
     if total == 0 {
+        // A periodic no-op must not make every open dashboard reload.
+        if mode == TokenUsageSyncMode::Background && result.pruned_conversations == 0 {
+            return Ok(result);
+        }
         emit_event(
             emitter,
             TOKEN_USAGE_SYNC_PROGRESS_EVENT,
@@ -1373,7 +1379,10 @@ pub async fn token_usage_sync_core_with(
         }
 
         let now = Utc::now();
-        if done == total || (now - last_emit).num_milliseconds() >= PROGRESS_INTERVAL_MS {
+        if done == total
+            || (mode != TokenUsageSyncMode::Background
+                && (now - last_emit).num_milliseconds() >= PROGRESS_INTERVAL_MS)
+        {
             last_emit = now;
             emit_event(
                 emitter,
@@ -1381,7 +1390,11 @@ pub async fn token_usage_sync_core_with(
                 TokenUsageSyncProgress {
                     done,
                     total,
-                    current_title: candidate.title.clone(),
+                    current_title: if mode == TokenUsageSyncMode::Background {
+                        None
+                    } else {
+                        candidate.title.clone()
+                    },
                     result: (done == total).then(|| result.clone()),
                 },
             );
@@ -1698,6 +1711,7 @@ mod tests {
         };
         assert!(!current.is_stale());
         assert!(!should_reparse(&current, TokenUsageSyncMode::Incremental));
+        assert!(!should_reparse(&current, TokenUsageSyncMode::Background));
         assert!(should_reparse(&current, TokenUsageSyncMode::Full));
     }
 
