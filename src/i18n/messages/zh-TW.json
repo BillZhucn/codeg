@@ -15013,6 +15013,8 @@
       "disclaimer": "公開公告不等同於個人 5h/7d 視窗；僅發起公開唯讀請求，不傳送任何帳號憑證。",
       "cardTitle": "公開重設排程",
       "beforeWeeklyBadge": "早於本週重設",
+      "expectedWindow": "預計生效 {range}",
+      "now": "現在",
       "statusBarScheduled": "公開重設 {time}",
       "statusBarSoon": "即將公開重設",
       "statusBarPending": "公開重設排程"

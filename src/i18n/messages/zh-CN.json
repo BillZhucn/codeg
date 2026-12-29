@@ -15013,6 +15013,8 @@
       "disclaimer": "公开公告不等同于个人 5h/7d 窗口；仅发起公开只读请求，不发送任何账号凭证。",
       "cardTitle": "公开重置排期",
       "beforeWeeklyBadge": "早于本周重置",
+      "expectedWindow": "预计生效 {range}",
+      "now": "现在",
       "statusBarScheduled": "公开重置 {time}",
       "statusBarSoon": "即将公开重置",
       "statusBarPending": "公开重置排期"

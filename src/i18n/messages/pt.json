@@ -15013,6 +15013,8 @@
       "disclaimer": "Anúncios públicos são distintos das suas janelas 5h/7d. Apenas requisições de leitura sem enviar credenciais.",
       "cardTitle": "Reset público agendado",
       "beforeWeeklyBadge": "Antes do reset semanal",
+      "expectedWindow": "Previsão de horário {range}",
+      "now": "agora",
       "statusBarScheduled": "Reset público {time}",
       "statusBarSoon": "Reset público em breve",
       "statusBarPending": "Reset público"

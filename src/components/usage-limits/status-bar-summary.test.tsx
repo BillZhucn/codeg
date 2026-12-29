@@ -17,7 +17,7 @@ import {
   useCodexResetStore,
 } from "@/stores/public-reset-store"
 import { useUsageLimitsStore } from "@/stores/usage-limits-store"
-import { resetNoticeOf } from "./public-reset-tracker"
+import { isPendingScheduledReset, resetNoticeOf } from "./public-reset-tracker"
 import { UsageLimitsStatusSummary } from "./status-bar-summary"
 
 const h = vi.hoisted(() => ({
@@ -787,6 +787,9 @@ describe("UsageLimitsStatusSummary", () => {
           reset_type: "global",
           announced_at: new Date(now - 30 * 60_000).toISOString(),
           effective_at: scheduledAt,
+          schedule_start_at: scheduledAt,
+          schedule_end_at: scheduledAt,
+          schedule_precision: "datetime",
           completed_at: null,
           text: "Second reset landing by 4pm PST.",
           translated_text: null,
@@ -849,6 +852,75 @@ describe("UsageLimitsStatusSummary", () => {
     await waitFor(() =>
       expect(h.codexReset).toHaveBeenCalledWith({ lang: "en", manual: true })
     )
+  })
+
+  it("keeps an active date window until its exclusive end, even if effective_at has passed", async () => {
+    const now = Date.now()
+    const start = new Date(now - 12 * 60 * 60_000).toISOString()
+    const end = now + 12 * 60 * 60_000
+    const scheduled = {
+      id: "date-window",
+      kind: "reset_scheduled",
+      reset_type: "global",
+      announced_at: null,
+      effective_at: start,
+      schedule_start_at: start,
+      schedule_end_at: new Date(end).toISOString(),
+      schedule_precision: "date",
+      completed_at: null,
+      text: "Another reset tomorrow.",
+      translated_text: null,
+      author_name: null,
+      author_handle: null,
+      source_url: null,
+      detail_url: null,
+      schedule_state: "pending",
+      schedule_constraint: null,
+      schedule_timezone: null,
+    }
+    expect(isPendingScheduledReset(scheduled, end - 1)).toBe(true)
+    expect(isPendingScheduledReset(scheduled, end)).toBe(false)
+    const weekly = {
+      ...win("weekly", 40),
+      kind: "weekly" as const,
+      resets_at: new Date(now + 60 * 60_000).toISOString(),
+    }
+    const snapshot = {
+      ...snapshotWith(true),
+      reports: [report("codex:1", "codex", [weekly])],
+    }
+    h.snapshot.mockResolvedValue(snapshot)
+    h.refresh.mockResolvedValue(snapshot)
+    h.codexReset.mockResolvedValue({
+      state: {
+        kind: "available",
+        latest_global: null,
+        latest_banked: null,
+        next_scheduled: scheduled,
+      },
+      fetched_at: null,
+      next_read_at: null,
+      retry_at: null,
+    } satisfies PublicResetStatus)
+    renderSummary()
+    const badge = await screen.findByTestId("status-bar-codex-scheduled-reset")
+    expect(badge).toHaveTextContent("Public reset now–12h")
+    const local = new Intl.DateTimeFormat("en", {
+      year: "numeric",
+      month: "numeric",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    })
+    const range = `Expected ${local.format(Date.parse(start))} – ${local.format(end - 60_000)}`
+    expect(badge.title).toContain(range)
+    expect(badge.title).not.toContain("Before weekly reset")
+    await userEvent.click(screen.getByTestId("usage-limits-status-summary"))
+    const callout = screen.getByTestId(
+      "status-bar-codex-scheduled-reset-callout"
+    )
+    expect(callout.textContent).toContain(range)
+    expect(callout).toHaveTextContent("now – in 12 h 0 min")
   })
 
   it("prioritizes AGY schedules, compares only the Gemini clock and keeps Codex separate", async () => {

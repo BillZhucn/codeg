@@ -15013,6 +15013,8 @@
       "disclaimer": "Public announcements are distinct from your personal 5h/7d windows. Uses read-only requests without sending credentials.",
       "cardTitle": "Public reset scheduled",
       "beforeWeeklyBadge": "Before weekly reset",
+      "expectedWindow": "Expected {range}",
+      "now": "now",
       "statusBarScheduled": "Public reset {time}",
       "statusBarSoon": "Public reset soon",
       "statusBarPending": "Public reset"

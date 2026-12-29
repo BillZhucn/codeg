@@ -15013,6 +15013,8 @@
       "disclaimer": "公開お知らせは個人の 5h/7d 枠とは異なります。認証情報を送らない読み取り専用リクエストです。",
       "cardTitle": "公開リセット予定",
       "beforeWeeklyBadge": "週次リセットより前",
+      "expectedWindow": "実施予定 {range}",
+      "now": "現在",
       "statusBarScheduled": "公開リセット {time}",
       "statusBarSoon": "まもなく公開リセット",
       "statusBarPending": "公開リセット予定"

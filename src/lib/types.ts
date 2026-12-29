@@ -6119,7 +6119,9 @@ export interface PublicResetRecord {
   source_url: string | null
   detail_url: string | null
   schedule_state: string | null
+  schedule_start_at?: string | null
   schedule_end_at?: string | null
+  schedule_precision?: string | null
   schedule_constraint: string | null
   schedule_timezone: string | null
 }

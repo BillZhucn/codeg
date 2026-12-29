@@ -15013,6 +15013,8 @@
       "disclaimer": "Öffentliche Ankündigungen sind von persönlichen 5h/7d-Fenstern getrennt. Nur schreibgeschützte Anfragen ohne Zugangsdaten.",
       "cardTitle": "Öffentlicher Reset geplant",
       "beforeWeeklyBadge": "Vor Wochen-Reset",
+      "expectedWindow": "Voraussichtlich {range}",
+      "now": "jetzt",
       "statusBarScheduled": "Öffentl. Reset {time}",
       "statusBarSoon": "Öffentl. Reset bald",
       "statusBarPending": "Öffentl. Reset"

@@ -15013,6 +15013,8 @@
       "disclaimer": "Los anuncios públicos son distintos a tus ventanas 5h/7d. Solo peticiones de lectura sin enviar credenciales.",
       "cardTitle": "Reinicio público programado",
       "beforeWeeklyBadge": "Antes del reinicio semanal",
+      "expectedWindow": "Previsto entre {range}",
+      "now": "ahora",
       "statusBarScheduled": "Reinicio público {time}",
       "statusBarSoon": "Reinicio público pronto",
       "statusBarPending": "Reinicio público"

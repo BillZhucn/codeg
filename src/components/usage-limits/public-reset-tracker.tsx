@@ -146,6 +146,16 @@ export function publicResetDataOf(
   return null
 }
 
+function scheduleRange(record: PublicResetRecord) {
+  const start = Date.parse(record.schedule_start_at ?? "")
+  const end = Date.parse(record.schedule_end_at ?? "")
+  if (!(end > start)) return null
+  // A date-only window ends at the next midnight in the source time zone.
+  // Show its last minute, but use the actual boundary for the countdown.
+  const displayEnd = record.schedule_precision === "date" ? end - 60_000 : end
+  return displayEnd > start ? { start, end, displayEnd } : null
+}
+
 export function isPendingScheduledReset(
   record: PublicResetRecord | null | undefined,
   now: number
@@ -181,6 +191,7 @@ function isResetBeforeWeekly(
 ): boolean {
   if (!record?.effective_at) return false
   const resetMs = Date.parse(record.schedule_end_at ?? record.effective_at)
+  const range = scheduleRange(record)
   if (Number.isNaN(resetMs)) return false
   // AGY has separate weekly clocks. Never compare a Gemini announcement
   // against the Claude/GPT pool, or guess a clock for an unknown scope.
@@ -193,7 +204,9 @@ function isResetBeforeWeekly(
     windows.find((w) => w.kind === "weekly" && w.resets_at)
   if (!weekly?.resets_at) return false
   const weeklyMs = Date.parse(weekly.resets_at)
-  return !Number.isNaN(weeklyMs) && resetMs < weeklyMs
+  return range && record.schedule_precision === "date"
+    ? resetMs <= weeklyMs
+    : resetMs < weeklyMs
 }
 
 export function publicResetWaitMs(
@@ -212,6 +225,94 @@ function formatRecordClock(iso: string | null, now: number, locale: string) {
   const ms = Date.parse(iso)
   if (Number.isNaN(ms)) return null
   return resetClock(ms, now, locale)
+}
+
+type Translate = ReturnType<typeof useTranslations<"UsageLimits">>
+
+function compactSpan(hours: number, minutes: number) {
+  if (!hours) return `${minutes}m`
+  return minutes ? `${hours}h${minutes}m` : `${hours}h`
+}
+
+function relativeEndpoint(at: number, now: number, t: Translate) {
+  if (at <= now) {
+    const text = t("codexReset.now")
+    return { text, short: text }
+  }
+  const total = Math.ceil((at - now) / 60_000)
+  const hours = Math.floor(total / 60)
+  const minutes = total % 60
+  const text = hours
+    ? t("relHours", { hours, minutes })
+    : t("relMinutes", { minutes })
+  return { text, short: compactSpan(hours, minutes) }
+}
+
+function formatSchedule(
+  record: PublicResetRecord,
+  now: number,
+  locale: string,
+  t: Translate
+) {
+  const range = scheduleRange(record)
+  if (range) {
+    const local = new Intl.DateTimeFormat(locale, {
+      year: "numeric",
+      month: "numeric",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    })
+    const start = relativeEndpoint(range.start, now, t)
+    const end = relativeEndpoint(range.end, now, t)
+    return {
+      primary: t("codexReset.expectedWindow", {
+        range: `${local.format(range.start)} – ${local.format(range.displayEnd)}`,
+      }),
+      clock: `${start.text} – ${end.text}`,
+      label: t("codexReset.statusBarScheduled", {
+        time: `${start.short}–${end.short}`,
+      }),
+    }
+  }
+
+  const scheduled = scheduledTime(record, now)
+  const phrase = scheduled ? resetPhrase(scheduled, now, locale) : null
+  let label: string
+  if (!phrase) {
+    label = t("codexReset.statusBarPending")
+  } else if (phrase.kind === "at") {
+    label = t("codexReset.statusBarScheduled", { time: phrase.text })
+  } else if (phrase.hours === 0 && phrase.minutes === 0) {
+    label = t("codexReset.statusBarSoon")
+  } else {
+    label = t("codexReset.statusBarScheduled", {
+      time: compactSpan(phrase.hours, phrase.minutes),
+    })
+  }
+  return {
+    primary: formatResetText(phrase, t),
+    clock:
+      phrase?.kind === "in"
+        ? formatRecordClock(record.effective_at, now, locale)
+        : null,
+    label,
+  }
+}
+
+function formatRecordTime(
+  record: PublicResetRecord,
+  mode: ResetNotice["mode"],
+  now: number,
+  locale: string,
+  t: Translate
+) {
+  if (mode === "scheduled") return formatSchedule(record, now, locale, t)
+  const completed = completedTime(record)
+  return {
+    primary: completed ? timeAgo(completed, now, locale) : null,
+    clock: formatRecordClock(completed, now, locale),
+  }
 }
 
 export interface PublicResetStatusBarBadgeInfo {
@@ -240,36 +341,15 @@ export function usePublicResetStatusBarBadge() {
         .join("\n")
       return { label, title, mode }
     }
-    const scheduled = scheduledTime(record, now)
-    const phrase = scheduled ? resetPhrase(scheduled, now, locale) : null
-    let label: string
-    const countdown = formatResetText(phrase, t)
-    const clock =
-      phrase?.kind === "in"
-        ? formatRecordClock(record.effective_at, now, locale)
-        : null
-    if (!phrase) {
-      label = t("codexReset.statusBarPending")
-    } else if (phrase.kind === "at") {
-      label = t("codexReset.statusBarScheduled", { time: phrase.text })
-    } else if (phrase.hours === 0 && phrase.minutes === 0) {
-      label = t("codexReset.statusBarSoon")
-    } else {
-      const compactSpan =
-        phrase.hours > 0
-          ? phrase.minutes > 0
-            ? `${phrase.hours}h${phrase.minutes}m`
-            : `${phrase.hours}h`
-          : `${phrase.minutes}m`
-      label = t("codexReset.statusBarScheduled", { time: compactSpan })
-    }
+    const { primary, clock, label } = formatSchedule(record, now, locale, t)
 
     const beforeWeekly = isResetBeforeWeekly(site, record, windows)
     const headerParts = [
       scope,
       t("codexReset.cardTitle"),
       beforeWeekly ? t("codexReset.beforeWeeklyBadge") : null,
-      countdown ? (clock ? `${countdown} · ${clock}` : countdown) : null,
+      primary,
+      clock,
     ].filter(Boolean)
     const title = quote
       ? `${headerParts.join(" · ")}\n${quote}`
@@ -321,17 +401,7 @@ export function PublicResetCallout({
   const scheduled = mode === "scheduled"
   const scope = site === "antigravity" ? modelLabel(record, t) : null
   const beforeWeekly = scheduled && isResetBeforeWeekly(site, record, windows)
-  const time = scheduled && scheduledTime(record, now)
-  const phrase = time ? resetPhrase(time, now, locale) : null
-  const completed = scheduled ? null : completedTime(record)
-  const countdown = completed
-    ? timeAgo(completed, now, locale)
-    : formatResetText(phrase, t)
-  const clock = formatRecordClock(
-    completed ?? (phrase?.kind === "in" ? record.effective_at : null),
-    now,
-    locale
-  )
+  const { primary, clock } = formatRecordTime(record, mode, now, locale, t)
   const quote = record.translated_text?.trim() || record.text.trim()
 
   return (
@@ -371,8 +441,8 @@ export function PublicResetCallout({
           <ExternalLink className="size-2.5" aria-hidden="true" />
         </BrowserLink>
       </div>
-      {countdown ? (
-        <ResetTime primary={countdown} clock={clock} scheduled={scheduled} />
+      {primary ? (
+        <ResetTime primary={primary} clock={clock} scheduled={scheduled} />
       ) : null}
       {quote ? (
         <p className="line-clamp-2 text-[0.6875rem] leading-relaxed text-muted-foreground">
@@ -574,22 +644,7 @@ function ResetRecordTile({
     )
   }
 
-  const timeIso =
-    mode === "scheduled" ? scheduledTime(record, now) : completedTime(record)
-
-  let primaryTime: string | null = null
-  let secondaryTime: string | null = null
-  if (timeIso) {
-    if (mode === "scheduled") {
-      const phrase = resetPhrase(timeIso, now, locale)
-      primaryTime = formatResetText(phrase, t)
-      if (phrase?.kind === "in")
-        secondaryTime = formatRecordClock(timeIso, now, locale)
-    } else {
-      primaryTime = timeAgo(timeIso, now, locale)
-      secondaryTime = formatRecordClock(timeIso, now, locale)
-    }
-  }
+  const { primary, clock } = formatRecordTime(record, mode, now, locale, t)
 
   const quote = record.translated_text?.trim() || record.text.trim()
   const author = record.author_handle
@@ -623,10 +678,10 @@ function ResetRecordTile({
           </span>
         ) : null}
       </div>
-      {primaryTime ? (
+      {primary ? (
         <ResetTime
-          primary={primaryTime}
-          clock={secondaryTime}
+          primary={primary}
+          clock={clock}
           scheduled={mode === "scheduled"}
         />
       ) : null}

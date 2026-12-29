@@ -390,6 +390,10 @@ describe("UsageLimitsPanel", () => {
           reset_type: "global",
           announced_at: fetchedAt,
           effective_at: pendingAt,
+          schedule_start_at: new Date(
+            Date.now() + 7 * 60 * 60_000
+          ).toISOString(),
+          schedule_end_at: pendingAt,
           completed_at: null,
           text: "Reset landing soon.",
           translated_text: null,
@@ -452,9 +456,14 @@ describe("UsageLimitsPanel", () => {
       "codex-card-scheduled-reset"
     )
     expect(within(callout).getByText("Before weekly reset")).toBeInTheDocument()
+    expect(callout).toHaveTextContent("in 7 h 0 min – in 8 h 0 min")
     expect(within(callout).getByText("Reset landing soon.")).toBeInTheDocument()
 
     const tracker = await screen.findByTestId("codex-reset-tracker")
+    expect(tracker).toHaveTextContent("in 7 h 0 min – in 8 h 0 min")
+    expect(within(tracker).getByText(/^Expected /).textContent).toEqual(
+      within(callout).getByText(/^Expected /).textContent
+    )
     expect(within(tracker).getByText("Reset landed.")).toBeInTheDocument()
     expect(
       within(tracker).getByText("Banked reset is online.")

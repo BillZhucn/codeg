@@ -15013,6 +15013,8 @@
       "disclaimer": "공개 공지는 개인 5h/7d 한도와 별개입니다. 자격 증명 없이 읽기 전용 요청만 보냅니다.",
       "cardTitle": "공개 초기화 예정",
       "beforeWeeklyBadge": "주간 초기화 이전",
+      "expectedWindow": "예상 시간 {range}",
+      "now": "지금",
       "statusBarScheduled": "공개 초기화 {time}",
       "statusBarSoon": "곧 공개 초기화",
       "statusBarPending": "공개 초기화 예정"

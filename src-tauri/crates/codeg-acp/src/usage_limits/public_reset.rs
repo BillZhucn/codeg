@@ -68,7 +68,9 @@ pub struct PublicResetRecord {
     pub source_url: Option<String>,
     pub detail_url: Option<String>,
     pub schedule_state: Option<String>,
+    pub schedule_start_at: Option<DateTime<Utc>>,
     pub schedule_end_at: Option<DateTime<Utc>>,
+    pub schedule_precision: Option<String>,
     pub schedule_constraint: Option<String>,
     pub schedule_timezone: Option<String>,
 }
@@ -201,9 +203,12 @@ fn parse_record(site: ResetSite, value: Option<&Value>) -> Option<PublicResetRec
         .map(str::trim)
         .unwrap_or("")
         .to_string();
+    let window = obj.get("scheduleWindow");
+    let schedule_start_at = parse_rfc3339(window.and_then(|w| w.get("startAt")));
+    let schedule_end_at = parse_rfc3339(window.and_then(|w| w.get("endAt")));
     let effective_at = parse_rfc3339(obj.get("effectiveAt"))
-        .or_else(|| parse_rfc3339(obj.get("scheduleWindow").and_then(|w| w.get("endAt"))))
-        .or_else(|| parse_rfc3339(obj.get("scheduleWindow").and_then(|w| w.get("startAt"))));
+        .or(schedule_end_at)
+        .or(schedule_start_at);
     let author = obj.get("author");
     let source = obj.get("source");
     Some(PublicResetRecord {
@@ -221,7 +226,10 @@ fn parse_record(site: ResetSite, value: Option<&Value>) -> Option<PublicResetRec
         source_url: validate_source_url(non_empty_str(source.and_then(|s| s.get("url")))),
         detail_url: validate_detail_url(site, non_empty_str(obj.get("detailUrl"))),
         schedule_state: non_empty_str(obj.get("scheduleState")),
-        schedule_end_at: parse_rfc3339(obj.get("scheduleWindow").and_then(|w| w.get("endAt"))),
+        schedule_start_at,
+        schedule_end_at,
+        schedule_precision: non_empty_str(obj.get("schedulePrecision"))
+            .or_else(|| non_empty_str(window.and_then(|w| w.get("precision")))),
         schedule_constraint: non_empty_str(obj.get("scheduleConstraint")),
         schedule_timezone: non_empty_str(obj.get("scheduleTimezone")),
     })
@@ -569,8 +577,32 @@ mod tests {
         assert_eq!(next.schedule_constraint.as_deref(), Some("deadline"));
         assert_eq!(next.schedule_timezone.as_deref(), Some("PST"));
         assert_eq!(
+            next.schedule_start_at.map(|d| d.to_rfc3339()),
+            Some("2026-12-19T23:00:00+00:00".to_string())
+        );
+        assert_eq!(
             next.effective_at.map(|d| d.to_rfc3339()),
             Some("2026-12-20T00:00:00+00:00".to_string())
+        );
+    }
+
+    #[test]
+    fn preserves_date_window_when_effective_at_is_the_start() {
+        let parsed = parse_status_response(
+            ResetSite::Codex,
+            r#"{"ok":true,"data":{"nextScheduled":{
+                "id":"schedule","kind":"reset_scheduled","schedulePrecision":"date",
+                "effectiveAt":"2026-12-29T08:00:00Z",
+                "scheduleWindow":{"startAt":"2026-12-29T08:00:00Z","endAt":"2026-12-30T08:00:00Z"}
+            }}}"#,
+        )
+        .unwrap();
+        let next = parsed.next_scheduled.unwrap();
+        assert_eq!(next.schedule_precision.as_deref(), Some("date"));
+        assert_eq!(next.schedule_start_at, next.effective_at);
+        assert_eq!(
+            next.schedule_end_at.unwrap().to_rfc3339(),
+            "2026-12-30T08:00:00+00:00"
         );
     }
 
