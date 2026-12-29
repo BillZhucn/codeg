@@ -369,6 +369,29 @@ beforeEach(() => {
 })
 
 describe("ForgeIssueDetailSheet", () => {
+  it.each([false, true])(
+    "expands and restores without losing the draft (PR: %s)",
+    async (is_pr) => {
+      const user = userEvent.setup()
+      mount(row({ is_pr }))
+      const editor = screen.getByPlaceholderText("Leave a comment…")
+      await user.type(editor, "keep this")
+      const panel = editor.closest<HTMLElement>("[data-slot='drawer-popup']")!
+      const width = panel.style.getPropertyValue("--side-panel-width")
+      expect(width).not.toBe("")
+      await user.click(screen.getByRole("button", { name: "Expand panel" }))
+      expect(panel).toHaveClass("sm:max-w-none")
+      expect(panel.querySelector("[data-slot=drawer-resize-handle]")).toBeNull()
+      await user.click(
+        screen.getByRole("button", { name: "Restore panel width" })
+      )
+      expect(panel.style.getPropertyValue("--side-panel-width")).toBe(width)
+      expect(screen.getByPlaceholderText("Leave a comment…")).toBe(editor)
+      expect(editor).toHaveValue("keep this")
+      expect(forgeListComments).toHaveBeenCalledTimes(1)
+    }
+  )
+
   /** `null` is the closed state — the page clears the row to close. */
   it("renders nothing without an item", () => {
     mount(null)
@@ -2778,11 +2801,10 @@ describe("ForgeIssueDetailSheet conversation rail", () => {
     mount(row({ is_pr: true }))
 
     const button = await screen.findByRole("button", { name: "Merge" })
-    // The box's own card, and the gutter column that has to be its previous
-    // sibling for the two to share the rail with the comments above.
-    const card = button.closest("div.rounded-xl")
-    expect(card).not.toBeNull()
-    const column = card?.previousElementSibling
+    // The controls and the merge glyph still share the thread's two columns.
+    const controls = button.closest("div.flex-1")
+    expect(controls).not.toBeNull()
+    const column = controls?.previousElementSibling
     expect(column?.firstElementChild).toHaveClass("rounded-full")
   })
 })

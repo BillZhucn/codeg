@@ -8453,6 +8453,7 @@
     "apiListEstimateHint": "来自 models.dev 的公开 API 基础标价，含缓存读写，不含长上下文和推理加价。订阅套餐的计费方式不同。"
   },
   "Forge": {
+    "resizePanel": "拖动调整面板宽度 · 双击恢复自动宽度",
     "title": "仓库面板",
     "pickFolder": "选择项目文件夹",
     "noRemote": "该文件夹没有可识别的代码托管远端（origin）",

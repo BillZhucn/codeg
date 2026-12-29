@@ -461,11 +461,14 @@ function CommentThread({
     timeline.length === 0
 
   return (
-    <section className="flex flex-col gap-3 border-t border-border px-5 py-4">
+    <section className="flex min-w-0 flex-col gap-4 border-t border-border px-5 py-4 @5xl/discussion:border-s @5xl/discussion:border-t-0">
       <div className="flex items-center gap-2">
-        <h3 className="text-[0.6875rem] font-medium uppercase tracking-wide text-muted-foreground">
-          {t("comments")}
-        </h3>
+        <h3 className="text-sm font-semibold">{t("comments")}</h3>
+        {empty ? (
+          <span className="text-xs text-muted-foreground">
+            {t("commentsEmpty")}
+          </span>
+        ) : null}
         {/* Back to page 1 wholesale, not "fetch what is new": the thread is
             offset-paginated, so there is no cursor to resume from — and an
             edited or deleted comment is a change no append could show. */}
@@ -490,12 +493,6 @@ function CommentThread({
           viewportEl={viewportEl}
           onNearEnd={loadNextOnScroll}
         />
-      ) : null}
-
-      {empty ? (
-        <p className="py-2 text-center text-xs text-muted-foreground">
-          {t("commentsEmpty")}
-        </p>
       ) : null}
 
       {/* The page that FAILED, whichever kind of load asked for it. */}
@@ -825,7 +822,8 @@ function CommentComposer({
           disabled={posting}
           placeholder={t("commentPlaceholder")}
           aria-label={t("commentPlaceholder")}
-          className="min-h-20 rounded-xl text-[0.8125rem]"
+          rows={1}
+          className="max-h-[40dvh] min-h-20 rounded-lg py-2 text-[0.8125rem] placeholder-shown:not-focus:min-h-10"
         />
         {failure != null ? (
           <p className="text-xs text-destructive">
@@ -1011,13 +1009,8 @@ function CommentCard({ comment }: { comment: ForgeComment }) {
   return (
     <article className={RAIL}>
       <RailAvatar name={author} src={comment.author_avatar} />
-      <div
-        className={cn(
-          RAIL_BODY,
-          "overflow-hidden rounded-xl border border-border"
-        )}
-      >
-        <header className="flex items-center gap-1.5 border-b border-border bg-muted/40 px-3 py-1.5 text-[0.6875rem]">
+      <div className={RAIL_BODY}>
+        <header className="flex min-h-6 items-center gap-1.5 text-xs">
           <span className="min-w-0 truncate font-medium">
             {author ?? t("commentUnknownAuthor")}
           </span>
@@ -1052,11 +1045,11 @@ function CommentCard({ comment }: { comment: ForgeComment }) {
           ) : null}
         </header>
         {body ? (
-          <div className="break-words px-3 py-2 text-[0.8125rem] leading-relaxed">
+          <div className="break-words pt-1 text-[0.8125rem] leading-relaxed">
             <ForgeMarkdown className={BODY_MARKDOWN}>{body}</ForgeMarkdown>
           </div>
         ) : (
-          <p className="px-3 py-2 text-xs italic text-muted-foreground">
+          <p className="pt-1 text-xs italic text-muted-foreground">
             {t("commentEmptyBody")}
           </p>
         )}
@@ -1368,13 +1361,8 @@ function ReviewCard({
   return (
     <article className={RAIL}>
       <RailAvatar name={review.author} src={review.author_avatar} />
-      <div
-        className={cn(
-          RAIL_BODY,
-          "overflow-hidden rounded-xl border border-border"
-        )}
-      >
-        <header className="flex flex-wrap items-center gap-1.5 border-b border-border bg-muted/40 px-3 py-1.5 text-[0.6875rem]">
+      <div className={RAIL_BODY}>
+        <header className="flex min-h-6 flex-wrap items-center gap-1.5 text-xs">
           <span className="min-w-0 truncate font-medium">
             {review.author ?? t("commentUnknownAuthor")}
           </span>
@@ -1407,15 +1395,15 @@ function ReviewCard({
           ) : null}
         </header>
         {body ? (
-          <div className="break-words px-3 py-2 text-[0.8125rem] leading-relaxed">
+          <div className="break-words pt-1 text-[0.8125rem] leading-relaxed">
             <ForgeMarkdown className={BODY_MARKDOWN}>{body}</ForgeMarkdown>
           </div>
         ) : null}
         {threads.length > 0 ? (
           <div
             className={cn(
-              "flex flex-col gap-2 px-3 py-2.5",
-              body && "border-t border-border/60"
+              "flex flex-col gap-2 pt-2",
+              body && "mt-2 border-t border-border/60"
             )}
           >
             {threads.map((thread) => (
@@ -3015,7 +3003,7 @@ function MergeSignal({
   hintTitle?: string
 }) {
   return (
-    <div className="flex items-start gap-2.5 px-3 py-2.5">
+    <div className="flex items-start gap-2">
       <Icon aria-hidden className={cn("mt-px size-4 shrink-0", className)} />
       <div className="min-w-0">
         <p className="text-[0.8125rem] font-medium leading-5">{title}</p>
@@ -3104,14 +3092,9 @@ function MergeBox({
     // rail's own vocabulary rather than a fourth verdict: what the box thinks
     // of the change is in its two signal rows, and a coloured circle out here
     // would be a coarser opinion competing with them.
-    <div className={RAIL}>
+    <div className={cn(RAIL, "border-y border-border py-3")}>
       <RailGlyph Icon={GitMerge} />
-      <div
-        className={cn(
-          RAIL_BODY,
-          "overflow-hidden rounded-xl border border-border"
-        )}
-      >
+      <div className={cn(RAIL_BODY, "flex flex-col gap-2.5")}>
         {(detail?.workflow_approval?.runs.length ?? 0) > 0 ? (
           // First: until these are approved, the checks below are not the
           // whole story — the held workflows have not produced theirs yet.
@@ -3167,7 +3150,7 @@ function MergeBox({
           />
         )}
 
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-border bg-muted/30 px-3 py-2.5">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
           {/* One control split in two, not two buttons: the halves share an
             outline so the chevron reads as belonging to the verb beside it. */}
           <div className="flex items-stretch">
@@ -3294,69 +3277,80 @@ function Conversation({
   const t = useTranslations("Forge")
   const body = description?.trim()
   return (
-    <>
-      {/* The description is the first thing said about the item, so it sits in
+    // Use the actual panel width, including manual drags. A single scrollport
+    // keeps the comment virtualizer and the draft alive across layout changes.
+    <div
+      className={cn(
+        "mx-auto w-full",
+        body && folderId != null
+          ? "max-w-[96rem] @container/discussion"
+          : "max-w-[54rem]"
+      )}
+    >
+      <div className="grid grid-cols-1 @5xl/discussion:grid-cols-2">
+        {/* The description is the first thing said about the item, so it sits in
           the same column as everything said after it — the author in the
           gutter, the text where a comment's text is. The avatar is NAMED here
           and not on a comment: a comment's own header says who wrote it, and
           nothing else in this pane says who opened the item. */}
-      <div className={cn(RAIL, "px-5 py-4")}>
-        <RailAvatar
-          name={row.author}
-          src={row.author_avatar}
-          label={row.author ?? undefined}
-        />
-        <div className={RAIL_BODY}>
-          {/* Nothing at all while the description is still being read: "no
+        <div className={cn(RAIL, "min-w-0 self-start px-5 py-4")}>
+          <RailAvatar
+            name={row.author}
+            src={row.author_avatar}
+            label={row.author ?? undefined}
+          />
+          <div className={RAIL_BODY}>
+            {/* Nothing at all while the description is still being read: "no
               description" is a CLAIM, and making it before the answer arrives
               would flash that sentence over every issue that has one. */}
-          {descriptionPending ? null : body ? (
-            // The forge's own Markdown, through the same renderer the chat
-            // uses — headings, task lists, tables, fenced code and images all
-            // come out as the author wrote them, and link clicks go through
-            // the app's link-safety routing rather than the webview.
-            <div className="break-words text-[0.8125rem] leading-relaxed">
-              <ForgeMarkdown className={BODY_MARKDOWN}>{body}</ForgeMarkdown>
-            </div>
-          ) : (
-            // Left where the text would be, as a comment's own empty body is —
-            // centred across the panel it would no longer belong to the avatar
-            // beside it.
-            <p className="text-xs italic text-muted-foreground">
-              {t("detailNoBody")}
-            </p>
-          )}
+            {descriptionPending ? null : body ? (
+              // The forge's own Markdown, through the same renderer the chat
+              // uses — headings, task lists, tables, fenced code and images all
+              // come out as the author wrote them, and link clicks go through
+              // the app's link-safety routing rather than the webview.
+              <div className="break-words text-sm leading-relaxed">
+                <ForgeMarkdown className={BODY_MARKDOWN}>{body}</ForgeMarkdown>
+              </div>
+            ) : (
+              // Left where the text would be, as a comment's own empty body is —
+              // centred across the panel it would no longer belong to the avatar
+              // beside it.
+              <p className="text-xs italic text-muted-foreground">
+                {t("detailNoBody")}
+              </p>
+            )}
+          </div>
         </div>
-      </div>
 
-      {/* Keyed by the ITEM, not by the row object: the page re-reads the row
+        {/* Keyed by the ITEM, not by the row object: the page re-reads the row
           from the list on every render, so identity changes whenever anything
           behind the panel refreshes — and a thread that remounted on each of
           those would re-fetch, lose its loaded pages and scroll the reader back
           to the top. The panel is non-modal, though, so clicking a different
           row swaps the item underneath without ever closing; the key is what
           resets it when that happens. */}
-      {folderId != null ? (
-        <CommentThread
-          key={`${row.is_pr ? "pr" : "issue"}-${row.number}`}
-          folderId={folderId}
-          kind={row.is_pr ? "pr" : "issue"}
-          number={row.number}
-          identity={identity}
-          reviews={reviews}
-          onJumpToFile={onJumpToFile}
-          // The ITEM, not a row: this fires when the POST resolves, and by
-          // then a close or a list load may have produced a newer copy that a
-          // snapshot taken at submit time would overwrite.
-          onPosted={() =>
-            onCommentPosted({ isPr: row.is_pr, number: row.number })
-          }
-          beforeComposer={beforeComposer}
-          viewportRef={viewportRef}
-          viewportEl={viewportEl}
-        />
-      ) : null}
-    </>
+        {folderId != null ? (
+          <CommentThread
+            key={`${row.is_pr ? "pr" : "issue"}-${row.number}`}
+            folderId={folderId}
+            kind={row.is_pr ? "pr" : "issue"}
+            number={row.number}
+            identity={identity}
+            reviews={reviews}
+            onJumpToFile={onJumpToFile}
+            // The ITEM, not a row: this fires when the POST resolves, and by
+            // then a close or a list load may have produced a newer copy that a
+            // snapshot taken at submit time would overwrite.
+            onPosted={() =>
+              onCommentPosted({ isPr: row.is_pr, number: row.number })
+            }
+            beforeComposer={beforeComposer}
+            viewportRef={viewportRef}
+            viewportEl={viewportEl}
+          />
+        ) : null}
+      </div>
+    </div>
   )
 }
 
@@ -3774,26 +3768,28 @@ export function ForgeIssueDetailSheet({
 
   return (
     <Drawer open onOpenChange={onOpenChange} swipeDirection="right">
-      <DrawerContent className={SIDE_PANEL_CONTENT_CLASS}>
+      <DrawerContent
+        className={SIDE_PANEL_CONTENT_CLASS}
+        resizeLabel={t("resizePanel")}
+        expandLabels={{
+          expand: tRoot("Folder.askConversations.expandDrawer"),
+          restore: tRoot("Folder.askConversations.restoreDrawer"),
+        }}
+      >
         <DrawerHeader
           className={cn(
-            "shrink-0 gap-0 px-5 pt-4",
+            "max-h-[32dvh] shrink-0 gap-0 overflow-y-auto px-5 pt-4 [scrollbar-color:var(--border)_transparent] [scrollbar-width:thin]",
             change != null ? "pb-2.5" : "border-b border-border pb-4"
           )}
         >
-          {/* `pr-8` clears the close button in the corner. */}
-          <div className="flex items-start gap-3 pr-8">
-            {/* The list's own state glyph, given the framed tile the task
-                sheet's agent icon has — at panel scale a bare 14px mark beside
-                a two-line title reads as a stray bullet. */}
-            <span className="mt-0.5 inline-flex size-9 shrink-0 items-center justify-center rounded-xl border border-border bg-muted/40">
-              {/* Decoration here, unlike on the row: the state is spelled out
-                  in the meta line below, and labelling both would read the
-                  word twice to a screen reader. */}
-              <Icon className={cn("size-[1.125rem]", glyphClass)} aria-hidden />
-            </span>
+          {/* Clear the close and expand controls. Align with the avatar rail. */}
+          <div className="flex items-start gap-2.5 pr-8 sm:group-data-[swipe-axis=x]/drawer-popup:pr-16">
+            <Icon
+              className={cn("size-6 shrink-0 p-0.5", glyphClass)}
+              aria-hidden
+            />
             <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-              <DrawerTitle className="min-w-0 break-words text-[0.9375rem] font-semibold leading-5">
+              <DrawerTitle className="min-w-0 break-words text-base font-semibold leading-6">
                 {row.title}
               </DrawerTitle>
               {/* The row's own meta line, with the state spelled out: the list

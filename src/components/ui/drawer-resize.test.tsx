@@ -10,7 +10,6 @@ import {
 } from "@/components/ui/drawer"
 import {
   __resetSidePanelWidthStoreForTests,
-  DEFAULT_SIDE_PANEL_WIDTH,
   SIDE_PANEL_WIDTH_STORAGE_KEY,
 } from "@/lib/side-panel-width"
 import { cn } from "@/lib/utils"
@@ -54,10 +53,10 @@ describe("Drawer side panel resize", () => {
     )
     expect(popups).toHaveLength(2)
     expect(popups[0]?.style.getPropertyValue("--side-panel-width")).toBe(
-      `${DEFAULT_SIDE_PANEL_WIDTH}px`
+      "778px"
     )
     expect(popups[1]?.style.getPropertyValue("--side-panel-width")).toBe(
-      `${DEFAULT_SIDE_PANEL_WIDTH}px`
+      "778px"
     )
 
     const handles = Array.from(
@@ -95,10 +94,10 @@ describe("Drawer side panel resize", () => {
 
     // Live update across both stacked panels, not persisted until pointerup.
     expect(popups[0]?.style.getPropertyValue("--side-panel-width")).toBe(
-      "696px"
+      "898px"
     )
     expect(popups[1]?.style.getPropertyValue("--side-panel-width")).toBe(
-      "696px"
+      "898px"
     )
     expect(window.localStorage.getItem(SIDE_PANEL_WIDTH_STORAGE_KEY)).toBeNull()
 
@@ -110,19 +109,52 @@ describe("Drawer side panel resize", () => {
       document.querySelector("[data-slot='drawer-resize-overlay']")
     ).toBeNull()
     expect(window.localStorage.getItem(SIDE_PANEL_WIDTH_STORAGE_KEY)).toBe(
-      "696"
+      "898"
     )
 
-    // Double-click resets back to default 576px.
+    // Double-click restores automatic sizing for the entire stack.
     act(() => {
       fireEvent.doubleClick(handles[1]!)
     })
     expect(popups[0]?.style.getPropertyValue("--side-panel-width")).toBe(
-      `${DEFAULT_SIDE_PANEL_WIDTH}px`
+      "778px"
     )
     expect(popups[1]?.style.getPropertyValue("--side-panel-width")).toBe(
-      `${DEFAULT_SIDE_PANEL_WIDTH}px`
+      "778px"
     )
+    expect(window.localStorage.getItem(SIDE_PANEL_WIDTH_STORAGE_KEY)).toBeNull()
+  })
+
+  it("tracks the viewport, preserves manual widths and resumes auto sizing", () => {
+    const resize = (width: number) => {
+      Object.defineProperty(window, "innerWidth", { value: width })
+      fireEvent(window, new Event("resize"))
+    }
+    window.localStorage.setItem(SIDE_PANEL_WIDTH_STORAGE_KEY, "1100")
+    resize(800)
+    render(
+      <Drawer open swipeDirection="right">
+        <DrawerContent className={SIDE_PANEL_CONTENT_CLASS}>
+          <DrawerTitle>Panel</DrawerTitle>
+          <DrawerDescription>Body</DrawerDescription>
+        </DrawerContent>
+      </Drawer>
+    )
+    const handle = document.querySelector<HTMLElement>(
+      "[data-slot='drawer-resize-handle']"
+    )!
+    expect(handle).toHaveAttribute("aria-valuenow", "768")
+    resize(1600)
+    expect(handle).toHaveAttribute("aria-valuenow", "1100")
+    expect(window.localStorage.getItem(SIDE_PANEL_WIDTH_STORAGE_KEY)).toBe(
+      "1100"
+    )
+    fireEvent.doubleClick(handle)
+    expect(handle).toHaveAttribute("aria-valuenow", "864")
+    resize(2560)
+    expect(handle).toHaveAttribute("aria-valuenow", "960")
+    resize(960)
+    expect(handle).toHaveAttribute("aria-valuenow", "576")
     expect(window.localStorage.getItem(SIDE_PANEL_WIDTH_STORAGE_KEY)).toBeNull()
   })
 
@@ -139,34 +171,22 @@ describe("Drawer side panel resize", () => {
     const handle = document.querySelector<HTMLElement>(
       "[data-slot='drawer-resize-handle']"
     )!
-    expect(handle).toHaveAttribute(
-      "aria-valuenow",
-      String(DEFAULT_SIDE_PANEL_WIDTH)
-    )
+    expect(handle).toHaveAttribute("aria-valuenow", "778")
 
     act(() => {
       fireEvent.keyDown(handle, { key: "ArrowLeft" })
     })
-    expect(handle).toHaveAttribute(
-      "aria-valuenow",
-      String(DEFAULT_SIDE_PANEL_WIDTH + 24)
-    )
+    expect(handle).toHaveAttribute("aria-valuenow", "802")
 
     act(() => {
       fireEvent.keyDown(handle, { key: "ArrowRight", shiftKey: true })
     })
-    expect(handle).toHaveAttribute(
-      "aria-valuenow",
-      String(DEFAULT_SIDE_PANEL_WIDTH + 24 - 64)
-    )
+    expect(handle).toHaveAttribute("aria-valuenow", "738")
 
     act(() => {
       fireEvent.keyDown(handle, { key: "Home" })
     })
-    expect(handle).toHaveAttribute(
-      "aria-valuenow",
-      String(DEFAULT_SIDE_PANEL_WIDTH)
-    )
+    expect(handle).toHaveAttribute("aria-valuenow", "778")
   })
 
   it("preserves handle targeting across pointerdown/pointerup for double-click reset", () => {
@@ -203,9 +223,9 @@ describe("Drawer side panel resize", () => {
       )
       fireEvent(window, new MouseEvent("pointerup", { bubbles: true }))
     })
-    expect(popup.style.getPropertyValue("--side-panel-width")).toBe("676px")
+    expect(popup.style.getPropertyValue("--side-panel-width")).toBe("878px")
     expect(window.localStorage.getItem(SIDE_PANEL_WIDTH_STORAGE_KEY)).toBe(
-      "676"
+      "878"
     )
 
     // Realistic double-click gesture (with sub-threshold 1px jitter): overlay
@@ -244,9 +264,7 @@ describe("Drawer side panel resize", () => {
     expect(
       document.querySelector("[data-slot='drawer-resize-overlay']")
     ).toBeNull()
-    expect(popup.style.getPropertyValue("--side-panel-width")).toBe(
-      `${DEFAULT_SIDE_PANEL_WIDTH}px`
-    )
+    expect(popup.style.getPropertyValue("--side-panel-width")).toBe("778px")
     expect(window.localStorage.getItem(SIDE_PANEL_WIDTH_STORAGE_KEY)).toBeNull()
   })
 

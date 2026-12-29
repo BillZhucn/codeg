@@ -1,7 +1,12 @@
 import { act, render } from "@testing-library/react"
 import { describe, expect, it } from "vitest"
 
-import { Drawer, DrawerContent, DrawerTitle } from "@/components/ui/drawer"
+import {
+  Drawer,
+  DrawerContent,
+  DrawerTitle,
+  SIDE_PANEL_CONTENT_CLASS,
+} from "@/components/ui/drawer"
 import { MobileUiProvider } from "@/contexts/mobile-ui-context"
 
 async function settle() {
@@ -26,6 +31,28 @@ function sheet(swipeDirection: "down" | "right") {
 }
 
 describe("drawer on the phone", () => {
+  it("does not carry desktop resizing or expansion into a phone detail sheet", async () => {
+    render(
+      <MobileUiProvider>
+        <Drawer open swipeDirection="right">
+          <DrawerContent
+            className={SIDE_PANEL_CONTENT_CLASS}
+            expandLabels={{ expand: "Expand", restore: "Restore" }}
+          >
+            <DrawerTitle>Panel</DrawerTitle>
+          </DrawerContent>
+        </Drawer>
+      </MobileUiProvider>
+    )
+    await settle()
+    const el = popup()!
+    expect(el).toHaveAttribute("data-swipe-axis", "y")
+    expect(el).toHaveClass("w-auto", "sm:max-w-2xl", "rounded-t-2xl")
+    expect(el.className).not.toContain("--side-panel-width")
+    expect(el.querySelector("[data-slot=drawer-resize-handle]")).toBeNull()
+    expect(el.querySelector("[aria-label=Expand]")).toBeNull()
+  })
+
   it("shows a side drawer as a tall modal sheet dragged by its grabber", async () => {
     render(<MobileUiProvider>{sheet("right")}</MobileUiProvider>)
     await settle()

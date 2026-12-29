@@ -1,12 +1,17 @@
 import { useSyncExternalStore } from "react"
 
 export const SIDE_PANEL_WIDTH_STORAGE_KEY = "codeg.sidePanel.width"
+// Minimum automatic reading width. Manual resizing can go narrower.
 export const DEFAULT_SIDE_PANEL_WIDTH = 576
+const MAX_AUTO_WIDTH = 960
 export const MIN_SIDE_PANEL_WIDTH = 420
 export const MAX_SIDE_PANEL_WIDTH = 1280
 export const SIDE_PANEL_VIEWPORT_MARGIN = 32
 
-let cachedWidth: number | null = null
+// Keep the preference separate from what fits right now. Shrinking the
+// window must not lose the user's width, even on the first read from storage.
+// undefined = not read yet, null = follow the window.
+let preferredWidth: number | null | undefined
 const listeners = new Set<() => void>()
 
 export function clampSidePanelWidth(
@@ -33,25 +38,16 @@ export function clampSidePanelWidth(
   return Math.min(viewportCap, Math.max(MIN_SIDE_PANEL_WIDTH, normalized))
 }
 
-function readStoredWidth(): number {
-  if (typeof window === "undefined") return DEFAULT_SIDE_PANEL_WIDTH
+function readStoredWidth(): number | null {
+  if (typeof window === "undefined") return null
   try {
     const raw = window.localStorage.getItem(SIDE_PANEL_WIDTH_STORAGE_KEY)
-    if (!raw) return DEFAULT_SIDE_PANEL_WIDTH
+    if (!raw) return null
     const parsed = Number(raw)
-    return Number.isFinite(parsed)
-      ? clampSidePanelWidth(parsed)
-      : DEFAULT_SIDE_PANEL_WIDTH
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null
   } catch {
-    return DEFAULT_SIDE_PANEL_WIDTH
+    return null
   }
-}
-
-function ensureLoaded(): number {
-  if (cachedWidth === null) {
-    cachedWidth = readStoredWidth()
-  }
-  return cachedWidth
 }
 
 function emitChange(): void {
@@ -61,31 +57,46 @@ function emitChange(): void {
 }
 
 function subscribe(listener: () => void): () => void {
+  if (listeners.size === 0) window.addEventListener("resize", emitChange)
   listeners.add(listener)
   return () => {
     listeners.delete(listener)
+    if (listeners.size === 0) window.removeEventListener("resize", emitChange)
   }
 }
+
+const inactive = () => () => {}
 
 function getServerSnapshot(): number {
   return DEFAULT_SIDE_PANEL_WIDTH
 }
 
 export function getSidePanelWidth(): number {
-  return ensureLoaded()
+  if (typeof window === "undefined") return DEFAULT_SIDE_PANEL_WIDTH
+  if (preferredWidth === undefined) preferredWidth = readStoredWidth()
+  // Leave part of the list visible while giving prose and diffs more room.
+  const auto = Math.min(
+    MAX_AUTO_WIDTH,
+    Math.max(DEFAULT_SIDE_PANEL_WIDTH, window.innerWidth * 0.54)
+  )
+  return clampSidePanelWidth(preferredWidth ?? auto)
 }
 
-export function useSidePanelWidth(): number {
-  return useSyncExternalStore(subscribe, getSidePanelWidth, getServerSnapshot)
+export function useSidePanelWidth(active: boolean): number {
+  return useSyncExternalStore(
+    active ? subscribe : inactive,
+    getSidePanelWidth,
+    getServerSnapshot
+  )
 }
 
 export function setSidePanelWidth(
   width: number,
   options?: { persist?: boolean }
 ): number {
-  const prev = ensureLoaded()
+  const prev = getSidePanelWidth()
   const next = clampSidePanelWidth(width)
-  cachedWidth = next
+  preferredWidth = next
   if (options?.persist && typeof window !== "undefined") {
     try {
       window.localStorage.setItem(SIDE_PANEL_WIDTH_STORAGE_KEY, String(next))
@@ -100,9 +111,9 @@ export function setSidePanelWidth(
 }
 
 export function resetSidePanelWidth(): number {
-  const prev = ensureLoaded()
-  const next = DEFAULT_SIDE_PANEL_WIDTH
-  cachedWidth = next
+  const prev = getSidePanelWidth()
+  preferredWidth = null
+  const next = getSidePanelWidth()
   if (typeof window !== "undefined") {
     try {
       window.localStorage.removeItem(SIDE_PANEL_WIDTH_STORAGE_KEY)
@@ -118,6 +129,7 @@ export function resetSidePanelWidth(): number {
 
 /** Test-only: clear cached width and listeners between Vitest runs. */
 export function __resetSidePanelWidthStoreForTests(): void {
-  cachedWidth = null
+  preferredWidth = undefined
+  window.removeEventListener("resize", emitChange)
   listeners.clear()
 }

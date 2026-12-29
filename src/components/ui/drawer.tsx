@@ -9,7 +9,7 @@ import { OverlayPortalContainerProvider } from "@/components/ui/overlay-portal-c
 import { attachRef } from "@/lib/attach-ref"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
-import { XIcon } from "lucide-react"
+import { Maximize2, Minimize2, XIcon } from "lucide-react"
 import { acquireNativeSurfaceOcclusion } from "@/lib/browser/native-surface-occlusion"
 import {
   getSidePanelWidth,
@@ -120,10 +120,11 @@ function useDrawerLease() {
  * `w-` and not just `max-w-`: the popup sizes itself from
  * `--drawer-content-width`, which the base classes set per swipe axis, so a
  * bare `max-w-` would have nothing to cap. tailwind-merge drops the base
- * `w-(--drawer-content-width,auto)` in favour of this one.
+ * `w-(--drawer-content-width,auto)` in favour of this one. Dock to the
+ * workspace below its h-10 window controls, leaving phone sheets alone.
  */
 const SIDE_PANEL_CONTENT_CLASS =
-  "flex w-[calc(100%-1rem)] flex-col gap-0 p-0 sm:max-w-[var(--side-panel-width,36rem)]"
+  "flex w-full flex-col gap-0 p-0 sm:max-w-[var(--side-panel-width,36rem)] data-[swipe-axis=x]:top-10 data-[swipe-axis=x]:rounded-none data-[swipe-axis=x]:shadow-lg data-[swipe-axis=x]:[--drawer-inset:0px]"
 
 function useDrawer() {
   const context = React.useContext(DrawerContext)
@@ -403,7 +404,8 @@ const PHONE_SHEET_CLASS =
   "data-[swipe-axis=y]:right-[var(--safe-right,0px)] data-[swipe-axis=y]:left-[var(--safe-left,0px)] mx-auto w-auto max-w-2xl rounded-t-2xl rounded-b-none pb-[var(--safe-bottom,0px)] ring-0 data-[swipe-axis=y]:[--drawer-content-max-height:calc(100dvh-var(--safe-top,0px)-0.5rem)] [--drawer-inset:0px]"
 
 /** A tall sheet (one standing in for a side drawer) fills that height. */
-const TALL_SHEET_CLASS = "h-[calc(100dvh-var(--safe-top,0px)-0.5rem)]"
+const TALL_SHEET_CLASS =
+  "h-[calc(100dvh-var(--safe-top,0px)-0.5rem)] sm:max-w-2xl"
 
 function DrawerContent({
   className,
@@ -411,8 +413,9 @@ function DrawerContent({
   closeButtonClassName,
   showCloseButton = true,
   nativeSurfaceHost = false,
+  expandLabels,
   resizable,
-  resizeLabel = "Resize panel (double-click to reset)",
+  resizeLabel,
   style,
   ref,
   ...props
@@ -423,6 +426,8 @@ function DrawerContent({
    *  browser viewer): it must not take the lease that would hide it, and the
    *  drawers it is stacked on give theirs up while it is open. */
   nativeSurfaceHost?: boolean
+  /** Opt in when the header has room for a second button beside Close. */
+  expandLabels?: { expand: string; restore: string }
   /** Allow dragging the left edge to resize the shared right-side drawer stack.
    *  Defaults to true for right-swipe drawers using `SIDE_PANEL_CONTENT_CLASS`
    *  unless the caller fixes a custom `style.width`. */
@@ -444,11 +449,14 @@ function DrawerContent({
     typeof className === "string" && className.includes("--side-panel-width")
   const hasFixedWidth =
     typeof style === "object" && style != null && style.width != null
-  const isResizable =
+  const [expanded, setExpanded] = React.useState(false)
+  const canResize =
     !phoneSheet &&
     (resizable ??
       (swipeDirection === "right" && hasSidePanelClass && !hasFixedWidth))
-  const sidePanelWidth = useSidePanelWidth()
+  const canExpand = canResize && expandLabels != null
+  const fullWidth = canExpand && expanded
+  const isResizable = canResize && !fullWidth
   const [resizing, setResizing] = React.useState(false)
   const [dragging, setDragging] = React.useState(false)
   const popupRef = React.useRef<HTMLDivElement | null>(null)
@@ -459,6 +467,7 @@ function DrawerContent({
   // subtree reaches us — see `overlay-host-hidden.tsx`.
   const hostHidden = useOverlayHostHidden()
   const [popup, setPopup] = React.useState<HTMLDivElement | null>(null)
+  const sidePanelWidth = useSidePanelWidth(isResizable && popup != null)
   // Own cleanup, not a bare `ref(node)` passthrough: React 19 runs a callback
   // ref's returned cleanup INSTEAD of re-invoking it with `null`, so handing the
   // caller's cleanup straight back would drop our own `setPopup(null)` and leave
@@ -678,6 +687,7 @@ function DrawerContent({
             // (e.g. `relative`) cannot break edge anchoring (`right-0`,
             // `inset-y-0`) or viewport-bounded scroll height.
             "fixed",
+            fullWidth && "sm:max-w-none",
             resizing && "transition-none",
             phoneSheet && PHONE_SHEET_CLASS,
             tallSheet && TALL_SHEET_CLASS
@@ -688,7 +698,8 @@ function DrawerContent({
             <div
               role="separator"
               aria-orientation="vertical"
-              aria-label={resizeLabel}
+              aria-label={resizeLabel ?? "Resize panel (double-click to reset)"}
+              title={resizeLabel}
               aria-valuemin={MIN_SIDE_PANEL_WIDTH}
               aria-valuemax={MAX_SIDE_PANEL_WIDTH}
               aria-valuenow={sidePanelWidth}
@@ -705,8 +716,8 @@ function DrawerContent({
             >
               <span
                 className={cn(
-                  "h-10 w-0.5 rounded-full bg-border/80 opacity-0 transition-opacity group-hover/resize:opacity-100 group-focus-visible/resize:opacity-100",
-                  resizing && "bg-primary opacity-100"
+                  "h-12 w-1 rounded-full bg-muted-foreground/30 transition-colors group-hover/resize:bg-muted-foreground group-focus-visible/resize:bg-primary",
+                  resizing && "bg-primary"
                 )}
               />
             </div>
@@ -735,6 +746,25 @@ function DrawerContent({
             <OverlayPortalContainerProvider container={popup}>
               {children}
             </OverlayPortalContainerProvider>
+            {canExpand && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                className="absolute top-4 right-12 hidden sm:inline-flex"
+                aria-label={
+                  fullWidth ? expandLabels.restore : expandLabels.expand
+                }
+                title={fullWidth ? expandLabels.restore : expandLabels.expand}
+                onClick={() => setExpanded((value) => !value)}
+              >
+                {fullWidth ? (
+                  <Minimize2 aria-hidden />
+                ) : (
+                  <Maximize2 aria-hidden />
+                )}
+              </Button>
+            )}
             {showCloseButton && (
               <DrawerPrimitive.Close
                 data-slot="drawer-close"

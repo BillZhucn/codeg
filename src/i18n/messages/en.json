@@ -8453,6 +8453,7 @@
     "apiListEstimateHint": "Base API list rates from models.dev, including cache reads and writes but not long-context or reasoning surcharges. Subscription plans bill differently."
   },
   "Forge": {
+    "resizePanel": "Drag to resize panel · Double-click for automatic width",
     "title": "Repository panel",
     "pickFolder": "Pick a project folder",
     "noRemote": "This folder has no recognizable forge remote (origin)",
