@@ -29,6 +29,88 @@ struct Index {
     primary: [u8; 32],
     rows: usize,
     tail: Option<agy_tail::Anchor>,
+    // Absent on previous checkpoints. None must never mean an empty table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requests: Option<Vec<Request>>,
+}
+
+// Only the few request rows that contribute a model alias. Keep the source
+// idx so a rewritten tail can reveal an older value for the very same key.
+// Request bodies, response ids and messages never enter this index.
+#[derive(Serialize, Deserialize)]
+struct Request(i64, String, i32, String);
+
+fn read_models(
+    conn: &Connection,
+    steps: &[Step],
+    prior: Option<Index>,
+    tail: Option<&agy_tail::Anchor>,
+    invalid: &mut bool,
+) -> super::QueryResult<(GenModels, Option<Vec<Request>>)> {
+    if !steps.iter().any(super::needs_gen_model) {
+        return Ok((GenModels::default(), None));
+    }
+    // Response-specific overrides apply only to discarded attempts. In
+    // that case retain the complete lookup rather than persisting every id.
+    let Some(now) = tail.filter(|a| a.tracks_models() && !steps.iter().any(Step::is_discarded_planner_attempt)) else {
+        let mut models = read_detail_models(conn, steps, true, invalid)?;
+        models.by_response_id = models.by_response_id.into_iter().map(|(key, value)| {
+            (format!("{:x}", Sha256::digest(key.as_bytes())), value)
+        }).collect();
+        return Ok((models, None));
+    };
+    let mut models = GenModels::default();
+    let mut saved = Some(Vec::new());
+    let mut through = None;
+    if let Some(old) = prior {
+        if let (Some(then), Some(mut entries)) = (old.tail, old.requests) {
+            if let Some(bound) = agy_tail::models_through(&then, now) {
+                entries.retain(|r| r.0 <= bound);
+                for Request(_, execution, model, name) in &entries {
+                    models.record_request(execution, *model, name);
+                }
+                saved = Some(entries);
+                if bound == i64::MAX {
+                    return Ok((models, saved));
+                }
+                through = Some(bound);
+            }
+        }
+    }
+    let mut stmt = conn.prepare(if through.is_some() {
+        "SELECT idx, data FROM gen_metadata WHERE idx > ?1 ORDER BY idx"
+    } else {
+        "SELECT idx, data FROM gen_metadata ORDER BY idx"
+    })?;
+    let mut rows = match through {
+        Some(bound) => stmt.query([bound])?,
+        None => stmt.query([])?,
+    };
+    while let Some(row) = rows.next()? {
+        let data: Vec<u8> = row.get(1)?;
+        let Ok(gen) = super::GenMetadata::decode(data.as_slice()) else {
+            *invalid = true;
+            break;
+        };
+        let Some(request) = gen.request else { continue };
+        let name = request.model_name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        models.record_request(&gen.execution_id, request.model, name);
+        if let Some(entries) = &mut saved {
+            if entries.len() < 64
+                && (gen.execution_id.is_empty() || usage_snapshot::valid_id(&gen.execution_id))
+                && usage_snapshot::valid_model(Some(name))
+            {
+                entries.push(Request(row.get(0)?, gen.execution_id, request.model, name.to_owned()));
+            } else {
+                // A large mapping still works; just don't rewrite it on every append.
+                saved = None;
+            }
+        }
+    }
+    Ok((models, saved))
 }
 
 #[derive(Default)]
@@ -309,13 +391,10 @@ impl Main {
         self.rest(conn, id, &mut read, invalid)?;
         // Later generations can backfill an earlier response. Resolve names
         // across the complete projection whenever the primary DB changed.
-        let mut models = read_detail_models(conn, &read.steps, true, invalid)?;
-        models.by_response_id = models.by_response_id.into_iter().map(|(key, value)| {
-            (format!("{:x}", Sha256::digest(key.as_bytes())), value)
-        }).collect();
+        let (models, requests) = read_models(conn, &read.steps, prior, tail.as_ref(), invalid)?;
         backfill_step_models(&mut read.steps, &models);
         if let Some(primary) = primary.filter(|_| !self.next.is_empty() && read.steps.len() <= MAX_ROWS) {
-            let info = Index { primary, rows: read.steps.len(), tail };
+            let info = Index { primary, rows: read.steps.len(), tail, requests };
             if let Ok(header) = serde_json::to_vec(&info) {
                 self.store(id, HEADER, &header);
             }

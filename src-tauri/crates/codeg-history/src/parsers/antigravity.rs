@@ -5424,17 +5424,18 @@ fn read_detail_models(
     usage_only: bool,
     invalid: &mut bool,
 ) -> Result<GenModels, rusqlite::Error> {
-    let needs_model = |step: &Step| {
-        step.metadata.as_ref().is_some_and(|m| {
-            m.generator_model != 0
-                && m.model_info.as_ref().and_then(display_model_name).is_none()
-                && !step.is_discarded_planner_attempt()
-        })
-    };
-    if usage_only && !steps.iter().any(needs_model) {
+    if usage_only && !steps.iter().any(needs_gen_model) {
         return Ok(GenModels::default());
     }
     try_read_gen_models(conn, invalid)
+}
+
+fn needs_gen_model(step: &Step) -> bool {
+    step.metadata.as_ref().is_some_and(|m| {
+        m.generator_model != 0
+            && m.model_info.as_ref().and_then(display_model_name).is_none()
+            && !step.is_discarded_planner_attempt()
+    })
 }
 
 fn collect_billing_times(
@@ -5917,21 +5918,24 @@ fn try_read_gen_models(conn: &Connection, invalid: &mut bool) -> Result<GenModel
         if name.is_empty() {
             continue;
         }
-        if request.model != 0 {
-            models.by_enum.insert(request.model, name.to_string());
-        }
-        if !gen.execution_id.is_empty() {
-            if request.model != 0 {
-                models
-                    .by_call
-                    .insert((gen.execution_id.clone(), request.model), name.to_string());
-            }
-            models
-                .by_execution
-                .insert(gen.execution_id, name.to_string());
-        }
+        models.record_request(&gen.execution_id, request.model, name);
     }
     Ok(models)
+}
+
+impl GenModels {
+    // Full reads and ordered replay must resolve late model switches identically.
+    fn record_request(&mut self, execution: &str, model: i32, name: &str) {
+        if model != 0 {
+            self.by_enum.insert(model, name.to_owned());
+        }
+        if !execution.is_empty() {
+            if model != 0 {
+                self.by_call.insert((execution.to_owned(), model), name.to_owned());
+            }
+            self.by_execution.insert(execution.to_owned(), name.to_owned());
+        }
+    }
 }
 
 /// Read every `gen_metadata` row that names its model. A missing table (the
@@ -12679,6 +12683,76 @@ mod tests {
         Connection::open(path("two")).unwrap()
             .execute("DELETE FROM trajectory_metadata_blob", []).unwrap();
         assert!(strict.get_stored_usage(PARENT, Some(&next)).is_err());
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn stored_model_mapping_handles_late_switch_removal_and_interior_correction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{PARENT}.db"));
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch(
+            "PRAGMA page_size=1024;
+             PRAGMA journal_mode=WAL;
+             PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_payload BLOB);
+             CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB);",
+        ).unwrap();
+        let bill = |at| {
+            let mut step = billed_planner(at, &"x".repeat(140), (9, 3, 0, 0), "rid", vec![]);
+            let meta = step.metadata.as_mut().unwrap();
+            meta.generator_model = 12;
+            meta.execution_id = "join".into();
+            meta.model_info = None;
+            step
+        };
+        let model = |name: &str| GenMetadata {
+            execution_id: "join".into(),
+            request: Some(GenRequest { model: 12, model_name: name.into() }),
+            ..Default::default()
+        }.encode_to_vec();
+        let filler = GenMetadata {
+            execution_id: "no request".repeat(16),
+            ..Default::default()
+        }.encode_to_vec();
+        writer.execute_batch("BEGIN").unwrap();
+        for i in 0..160 {
+            let step = if i % 2 == 0 { user_step(i + 1, "go") } else { bill(i + 1) };
+            writer.execute("INSERT INTO steps VALUES (?1, ?2)",
+                rusqlite::params![i, step.encode_to_vec()]).unwrap();
+            let row = if i == 0 { model("early") } else { filler.clone() };
+            writer.execute("INSERT INTO gen_metadata VALUES (?1, ?2)",
+                rusqlite::params![i, row]).unwrap();
+        }
+        writer.execute_batch("COMMIT; PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        let parser = AntigravityParser::with_base_dir(dir.path().into()).with_strict_usage();
+        let reference = AntigravityParser::with_base_dir(dir.path().into());
+        let check = |previous: Option<&[u8]>, expected: &str| {
+            let (actual, checkpoint) = parser.get_stored_usage(PARENT, previous).unwrap();
+            assert_eq!(actual.turns[1].model.as_deref(), Some(expected));
+            evict_usage(&reference, PARENT);
+            let cold = reference.get_usage_conversation(PARENT, None).unwrap().0;
+            assert_same_usage(actual, cold);
+            checkpoint.unwrap()
+        };
+        let first = check(None, "early");
+        let parts = crate::parsers::usage_blocks::split(&first).unwrap().1;
+        let header = parts.iter().find(|(k, _)| k == "agy:main1").unwrap();
+        let bytes = crate::parsers::usage_blocks::unpack_block(PARENT, &header.0, &header.1).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("no request"));
+        let stored: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(stored["requests"].as_array().unwrap().len(), 1);
+
+        writer.execute("INSERT INTO steps VALUES (160, ?1)", [bill(161).encode_to_vec()]).unwrap();
+        let appended = check(Some(&first), "early");
+        writer.execute("INSERT INTO gen_metadata VALUES (160, ?1)", [model("later")]).unwrap();
+        let switched = check(Some(&appended), "later");
+        writer.execute("DELETE FROM gen_metadata WHERE idx=160", []).unwrap();
+        let reverted = check(Some(&switched), "early");
+        writer.execute("UPDATE gen_metadata SET data=?1 WHERE idx=0", [model("fixed")]).unwrap();
+        let corrected = check(Some(&reverted), "fixed");
+        writer.execute("UPDATE gen_metadata SET data=x'80' WHERE idx=0", []).unwrap();
+        assert!(parser.get_stored_usage(PARENT, Some(&corrected)).is_err());
     }
 
     #[cfg(not(unix))]

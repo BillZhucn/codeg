@@ -48,6 +48,12 @@ impl Watch {
 
     fn changed(&self, parser: &AntigravityParser) -> bool {
         self.0.iter().any(|(child, previous, _)| {
+            // decode() accepted only simple IDs. A readable, non-empty
+            // primary always wins over a legacy or fallback copy.
+            let primary = parser.base_dir.join(format!("{child}.db"));
+            if let Some(now) = crate::parsers::sqlite_ro::probe_usage_digest(&primary) {
+                return Some(now) != *previous;
+            }
             let Some(path) = parser.resolve_db(child) else {
                 return previous.is_some();
             };
@@ -69,7 +75,9 @@ pub fn changed_usage_children(
 ) -> HashSet<i32> {
     let parser = AntigravityParser::for_env(env);
     rows.iter().filter_map(|(key, id, data)| {
-        if !crate::parsers::is_safe_subagent_id(id) || parser.resolve_db(id).is_none() {
+        if !crate::parsers::is_safe_subagent_id(id)
+            || (!parser.base_dir.join(format!("{id}.db")).is_file() && parser.resolve_db(id).is_none())
+        {
             return None;
         }
         Watch::decode(id, data).is_none_or(|w| w.changed(&parser)).then_some(*key)

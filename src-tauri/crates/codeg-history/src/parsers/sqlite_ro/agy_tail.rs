@@ -21,6 +21,20 @@ type Divider = (u32, i64);
 struct Probe {
     frames: Vec<Frame>,
     cells: Vec<Divider>,
+    model_cells: Vec<Divider>,
+}
+
+// The model table uses the same database generation and committed WAL log
+// as steps, but its own root and rowid boundaries. Only persist a digest
+// of the sealed dividers, never the page contents or a model request.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ModelPrefix {
+    schema: [u8; 32],
+    sealed: usize,
+    prefix: [u8; 32],
+    // Old root and right edge. If none of these have changed and the other
+    // old pages are accounted for, we can reuse the entire model mapping.
+    tail: Vec<u32>,
 }
 
 // Never persist the pages or their contents. An anchor describes only
@@ -34,8 +48,16 @@ pub(in crate::parsers) struct Anchor {
     sealed: usize,
     prefix: [u8; 32],
     mutable: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    models: Option<ModelPrefix>,
     #[serde(skip)]
     probe: Probe,
+}
+
+impl Anchor {
+    pub(in crate::parsers) fn tracks_models(&self) -> bool {
+        self.models.is_some()
+    }
 }
 
 fn be(bytes: &[u8]) -> Option<u32> {
@@ -130,6 +152,11 @@ fn allocation_pages(path: &Path, size: u32, log: &[Frame]) -> Option<Vec<u32>> {
 // leaf payloads entirely. Atypical rowids (negative / nine bytes) fall back.
 fn dividers(path: &Path, root: u32, size: u32, log: &[Frame]) -> Option<(Vec<Divider>, u32)> {
     let bytes = page(path, root, size, log, size as usize)?;
+    if bytes[0] == 13 {
+        // A one-leaf model table can still be proven wholly unchanged.
+        // It has no left subtrees to skip when the root itself changes.
+        return Some((Vec::new(), root));
+    }
     if bytes[0] != 5 {
         return None;
     }
@@ -163,6 +190,21 @@ fn rowid(bytes: &[u8]) -> Option<i64> {
     None
 }
 
+// Rowid dividers must be idx dividers. Exclude composite keys,
+// INTEGER PRIMARY KEY DESC, WITHOUT ROWID and computed payload columns.
+fn table(conn: &Connection, name: &str, data: &str) -> Option<(u32, String)> {
+    conn.query_row(
+        "SELECT rootpage, sql FROM main.sqlite_schema
+         WHERE name=?1 AND type='table' AND rootpage>1
+           AND EXISTS (SELECT 1 FROM pragma_table_xinfo(?1)
+                       WHERE name='idx' AND upper(type)='INTEGER' AND pk=1)
+           AND EXISTS (SELECT 1 FROM pragma_table_xinfo(?1)
+                       WHERE name=?2 AND hidden=0)
+           AND NOT EXISTS (SELECT 1 FROM pragma_index_list(?1) WHERE origin='pk')",
+        [name, data], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).ok()
+}
+
 /// Capture after SQLite has pinned its snapshot. The caller must verify the
 /// same strict fingerprint again after reading and before accepting a result.
 pub(in crate::parsers) fn capture(
@@ -176,18 +218,7 @@ pub(in crate::parsers) fn capture(
     if !(512..=65536).contains(&size) || !size.is_power_of_two() || pages < 6 {
         return None;
     }
-    // The rowid divider must be an idx divider. Exclude composite keys,
-    // INTEGER PRIMARY KEY DESC and WITHOUT ROWID, as well as computed payloads.
-    let (steps, ddl): (u32, String) = conn.query_row(
-        "SELECT rootpage, sql FROM main.sqlite_schema
-         WHERE name = 'steps' AND type = 'table' AND rootpage > 1
-           AND EXISTS (SELECT 1 FROM pragma_table_xinfo('steps')
-                       WHERE name='idx' AND upper(type)='INTEGER' AND pk=1)
-           AND EXISTS (SELECT 1 FROM pragma_table_xinfo('steps')
-                       WHERE name='step_payload' AND hidden=0)
-           AND NOT EXISTS (SELECT 1 FROM pragma_index_list('steps') WHERE origin='pk')",
-        [], |row| Ok((row.get(0)?, row.get(1)?)),
-    ).ok()?;
+    let (steps, ddl) = table(conn, "steps", "step_payload")?;
     let mut main = fp.clone();
     main.wal = Default::default();
     let base = Sha256::new()
@@ -207,15 +238,37 @@ pub(in crate::parsers) fn capture(
         "SELECT rootpage, name FROM main.sqlite_schema WHERE rootpage>1 LIMIT 65",
     ).ok()?;
     let mut rows = stmt.query([]).ok()?;
+    let mut models = None;
+    let mut model_cells = Vec::new();
     while let Some(row) = rows.next().ok()? {
         let root = row.get::<_, u32>(0).ok()?;
         mutable.push(root);
-        if row.get::<_, String>(1).ok()? == "gen_metadata" {
-            // The parser independently refreshes the model mapping.
-            if let Some((dividers, last)) = dividers(path, root, size, &frames) {
-                mutable.push(last);
-                mutable.extend(dividers.iter().rev().take(2).map(|&(p, _)| p));
+        if row.get::<_, String>(1).ok()? != "gen_metadata" {
+            continue;
+        }
+        let Some((dividers, last)) = dividers(path, root, size, &frames) else {
+            continue;
+        };
+        let start = mutable.len() - 1;
+        if last != root {
+            mutable.push(last);
+            mutable.extend(dividers.iter().rev().take(2).map(|&(p, _)| p));
+        }
+        // Preserve the existing steps allowance independently of whether
+        // this schema supports resuming gen_metadata in idx order.
+        if let Some((page, sql)) = table(conn, "gen_metadata", "data") {
+            if page != root {
+                continue;
             }
+            let sealed = dividers.len().saturating_sub(2);
+            models = Some(ModelPrefix {
+                schema: Sha256::new().chain_update(root.to_be_bytes()).chain_update(sql)
+                    .finalize().into(),
+                sealed,
+                prefix: prefix(&dividers[..sealed]),
+                tail: mutable[start..].to_vec(),
+            });
+            model_cells = dividers;
         }
     }
     if mutable.len() > 64 {
@@ -227,6 +280,9 @@ pub(in crate::parsers) fn capture(
     {
         return None;
     }
+    let models = models.filter(|model| {
+        model_cells[..model.sealed].iter().all(|&(p, _)| p <= pages && !mutable.contains(&p))
+    });
     Some(Anchor {
         base,
         pages,
@@ -235,26 +291,22 @@ pub(in crate::parsers) fn capture(
         sealed,
         prefix: prefix(&cells[..sealed]),
         mutable,
-        probe: Probe { frames, cells },
+        models,
+        probe: Probe { frames, cells, model_cells },
     })
 }
 
-/// Return an inclusive idx bound. Only the right-edge pointers may change:
-/// every earlier subtree still has its original root and key range, and
-/// every old page reachable from those roots (including overflow pages)
-/// is outside the allow-list. On any doubt the caller verifies row contents.
-pub(in crate::parsers) fn through(previous: &Anchor, current: &Anchor) -> Option<i64> {
+// The same pinned in-memory frame list proves both tables. Any write to
+// an unclassified old page (including an overflow page) invalidates both.
+fn changes<'a>(previous: &Anchor, current: &'a Anchor) -> Option<&'a [Frame]> {
     let frames = &current.probe.frames;
     if previous.base != current.base || previous.committed >= frames.len()
         || previous.log != log_digest(&frames[..previous.committed])
     {
         return None;
     }
-    let unchanged = current.probe.cells.get(..previous.sealed)?;
-    if prefix(unchanged) != previous.prefix {
-        return None;
-    }
-    for frame in &frames[previous.committed..] {
+    let suffix = &frames[previous.committed..];
+    for frame in suffix {
         let page = frame_page(frame);
         let commit_pages = be(&frame[4..])?;
         if (commit_pages != 0 && commit_pages < previous.pages)
@@ -263,7 +315,37 @@ pub(in crate::parsers) fn through(previous: &Anchor, current: &Anchor) -> Option
             return None;
         }
     }
+    Some(suffix)
+}
+
+fn bound(cells: &[Divider], sealed: usize, expected: [u8; 32]) -> Option<i64> {
+    let unchanged = cells.get(..sealed)?;
+    if prefix(unchanged) != expected {
+        return None;
+    }
     Some(unchanged.last()?.1)
+}
+
+/// Return the inclusive idx of the last proven steps subtree. Its old
+/// pointer, key range and every underlying page must still be unchanged.
+pub(in crate::parsers) fn through(previous: &Anchor, current: &Anchor) -> Option<i64> {
+    changes(previous, current)?;
+    bound(&current.probe.cells, previous.sealed, previous.prefix)
+}
+
+/// A MAX bound proves the entire table unchanged. Otherwise reload every
+/// model row above this idx, including rewrites in the former right edge.
+/// The caller still resolves *all* steps against the updated model mapping.
+pub(in crate::parsers) fn models_through(previous: &Anchor, current: &Anchor) -> Option<i64> {
+    let old = previous.models.as_ref()?;
+    if old.schema != current.models.as_ref()?.schema {
+        return None;
+    }
+    let suffix = changes(previous, current)?;
+    if !suffix.iter().any(|f| old.tail.contains(&frame_page(f))) {
+        return Some(i64::MAX);
+    }
+    bound(&current.probe.model_cells, old.sealed, old.prefix)
 }
 
 #[cfg(test)]
@@ -320,6 +402,88 @@ mod tests {
              INSERT INTO steps VALUES (122, zeroblob(185));",
         ).unwrap();
         assert_eq!(through(&appended, &anchor(&path)), None);
+    }
+
+    #[test]
+    fn model_and_step_tails_share_the_commit_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("generation.db");
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch(
+            "PRAGMA page_size=1024;
+             PRAGMA journal_mode=WAL;
+             PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_payload BLOB NOT NULL);
+             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);
+             WITH RECURSIVE ids(i) AS (
+                SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i<120
+             ) INSERT INTO steps SELECT i, zeroblob(185) FROM ids;
+             INSERT INTO gen_metadata SELECT idx, step_payload FROM steps;
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        ).unwrap();
+        let initial = anchor(&path);
+        assert!(initial.tracks_models());
+        let mut legacy = serde_json::to_value(&initial).unwrap();
+        assert!(legacy.as_object_mut().unwrap().remove("models").is_some());
+        let legacy: Anchor = serde_json::from_value(legacy).unwrap();
+        let initial: Anchor = serde_json::from_slice(&serde_json::to_vec(&initial).unwrap()).unwrap();
+
+        writer.execute("INSERT INTO steps VALUES (121, zeroblob(185))", []).unwrap();
+        let only_step = anchor(&path);
+        assert!(through(&legacy, &only_step).is_some());
+        assert_eq!(models_through(&legacy, &only_step), None);
+        assert_eq!(models_through(&initial, &only_step), Some(i64::MAX));
+
+        writer.execute_batch(
+            "BEGIN;
+             INSERT INTO steps VALUES (122, zeroblob(185));
+             UPDATE gen_metadata SET data=randomblob(185) WHERE idx=120;
+             INSERT INTO gen_metadata VALUES (121, zeroblob(185));
+             COMMIT;",
+        ).unwrap();
+        let both = anchor(&path);
+        assert!(through(&only_step, &both).is_some());
+        assert!(models_through(&only_step, &both).is_some_and(|i| (1..120).contains(&i)));
+
+        // An old model can be corrected in place, even with identical
+        // lengths, a growing table and an otherwise append-only transcript.
+        writer.execute_batch(
+            "BEGIN;
+             UPDATE gen_metadata SET data=randomblob(185) WHERE idx=2;
+             INSERT INTO gen_metadata VALUES (122, zeroblob(185));
+             COMMIT;",
+        ).unwrap();
+        let corrected = anchor(&path);
+        assert_eq!(models_through(&both, &corrected), None);
+        writer.execute_batch(
+            "PRAGMA wal_checkpoint(TRUNCATE);
+             INSERT INTO steps VALUES (123, zeroblob(185));",
+        ).unwrap();
+        assert_eq!(models_through(&corrected, &anchor(&path)), None);
+    }
+
+    #[test]
+    fn a_non_rowid_model_key_disables_only_model_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch(
+            "PRAGMA page_size=1024;
+             PRAGMA journal_mode=WAL;
+             PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_payload BLOB NOT NULL);
+             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY DESC, data BLOB NOT NULL);
+             WITH RECURSIVE ids(i) AS (
+                SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i<120
+             ) INSERT INTO steps SELECT i, zeroblob(185) FROM ids;
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        ).unwrap();
+        let initial = anchor(&path);
+        assert!(!initial.tracks_models());
+        writer.execute("UPDATE steps SET step_payload=randomblob(185) WHERE idx=120", []).unwrap();
+        let revised = anchor(&path);
+        assert!(through(&initial, &revised).is_some());
+        assert_eq!(models_through(&initial, &revised), None);
     }
 
     #[test]

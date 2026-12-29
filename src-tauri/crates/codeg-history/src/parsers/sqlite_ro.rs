@@ -238,6 +238,12 @@ impl SqliteHeaderFingerprint {
         {
             return None;
         }
+        self.digest(path)
+    }
+
+    fn digest(&self, path: &Path) -> Option<[u8; 32]> {
+        let created = self.db_created?;
+        let modified = self.db_mtime?;
         let (counter, valid_for) = self.db_change_tokens?;
         let nanos = |t: SystemTime| t.duration_since(SystemTime::UNIX_EPOCH).ok().map(|d| d.as_nanos());
         let mut digest = Sha256::new();
@@ -498,23 +504,44 @@ pub(super) fn strict_header_fingerprint(
         let Some(header) = read_bytes_at_fp::<DB_HEADER_BYTES>(db_path, 0) else {
             return DependencyState::Unverifiable;
         };
-        let (Ok(change_counter), Ok(version_valid_for)) = (
-            header[DB_CHANGE_COUNTER_OFFSET..DB_CHANGE_COUNTER_OFFSET + 4].try_into(),
-            header[DB_VERSION_VALID_FOR_OFFSET..DB_VERSION_VALID_FOR_OFFSET + 4].try_into(),
-        ) else {
-            return DependencyState::Unverifiable;
-        };
-        let Some(wal) = fingerprint_wal_fp(db_path) else {
-            return DependencyState::Unverifiable;
-        };
-        DependencyState::Verified(SqliteHeaderFingerprint {
-            db_created: db_meta.created().ok(),
-            db_mtime: db_meta.modified().ok(),
-            db_size,
-            db_change_tokens: Some((change_counter, version_valid_for)),
-            wal,
-        })
+        match verified_header(db_path, &db_meta, &header) {
+            Some(fp) => DependencyState::Verified(fp),
+            None => DependencyState::Unverifiable,
+        }
     }
+}
+
+#[cfg(not(unix))]
+fn verified_header(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    header: &[u8; DB_HEADER_BYTES],
+) -> Option<SqliteHeaderFingerprint> {
+    let counter = header[DB_CHANGE_COUNTER_OFFSET..DB_CHANGE_COUNTER_OFFSET + 4].try_into().ok()?;
+    let valid = header[DB_VERSION_VALID_FOR_OFFSET..DB_VERSION_VALID_FOR_OFFSET + 4].try_into().ok()?;
+    Some(SqliteHeaderFingerprint {
+        db_created: meta.created().ok(),
+        db_mtime: meta.modified().ok(),
+        db_size: meta.len(),
+        db_change_tokens: Some((counter, valid)),
+        wal: fingerprint_wal_fp(path)?,
+    })
+}
+
+/// An idle probe never authorizes replay. In the common case one handle
+/// supplies file identity, length, timestamps and both SQLite counters.
+/// Check companions just as strictly as the parser. On any uncertainty
+/// the caller resolves placeholders, legacy roots and failure states.
+#[cfg(not(unix))]
+pub(super) fn probe_usage_digest(path: &Path) -> Option<[u8; 32]> {
+    let mut file = open_fp(path)?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() < DB_HEADER_BYTES as u64 || has_hot_journal_fp(path) {
+        return None;
+    }
+    let mut header = [0; DB_HEADER_BYTES];
+    file.read_exact(&mut header).ok()?;
+    verified_header(path, &meta, &header)?.digest(path)
 }
 
 #[cfg(not(unix))]
@@ -529,7 +556,7 @@ fn has_hot_journal_fp(db_path: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn read_bytes_at_fp<const N: usize>(path: &Path, offset: u64) -> Option<[u8; N]> {
+fn open_fp(path: &Path) -> Option<File> {
     #[cfg(test)]
     {
         let (res, _hook) = super::detail_cache::test_hooks::before_open(
@@ -538,7 +565,12 @@ fn read_bytes_at_fp<const N: usize>(path: &Path, offset: u64) -> Option<[u8; N]>
         );
         res.ok()?;
     }
-    let mut file = File::open(path).ok()?;
+    File::open(path).ok()
+}
+
+#[cfg(not(unix))]
+fn read_bytes_at_fp<const N: usize>(path: &Path, offset: u64) -> Option<[u8; N]> {
+    let mut file = open_fp(path)?;
     file.seek(SeekFrom::Start(offset)).ok()?;
     let mut buf = [0u8; N];
     file.read_exact(&mut buf).ok()?;
@@ -816,6 +848,40 @@ mod tests {
         assert!(different_file.usage_digest(&path).is_none());
     }
 
+    #[cfg(not(unix))]
+    #[test]
+    fn idle_probe_agrees_with_strict_identity_and_rejects_hot_companions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker.db");
+        let probe = || {
+            let strict = strict_header_fingerprint(&path);
+            let fast = probe_usage_digest(&path);
+            assert_eq!(fast, strict.verified().and_then(|fp| fp.usage_digest(&path)));
+            fast
+        };
+        assert!(probe().is_none());
+        std::fs::write(&path, []).unwrap();
+        assert!(probe().is_none());
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE t(v INTEGER); INSERT INTO t VALUES(0);").unwrap();
+        let pin = || {
+            let file = File::options().write(true).open(&path).unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)).unwrap();
+        };
+        pin();
+        let before = probe().unwrap();
+        db.execute_batch("UPDATE t SET v=1").unwrap();
+        pin();
+        assert_ne!(probe().unwrap(), before);
+        db.execute_batch("PRAGMA journal_mode=WAL; UPDATE t SET v=2;").unwrap();
+        let wal = probe().unwrap();
+        db.execute_batch("UPDATE t SET v=3;").unwrap();
+        assert_ne!(probe().unwrap(), wal);
+        drop(db);
+        std::fs::write(journal_path(&path), [1; 8]).unwrap();
+        assert!(probe().is_none());
+    }
+
     #[test]
     fn header_fingerprint_detects_in_place_update() {
         let dir = tempfile::tempdir().unwrap();
@@ -975,10 +1041,14 @@ mod tests {
         // -shm still advertises txn #2's WalIndexHdr.
         write_shm_hdr(&old_hdr);
         let fp_pre_publish = header_fingerprint(&db).expect("pre-publish fp");
+        #[cfg(not(unix))]
+        let probe_before = probe_usage_digest(&db).unwrap();
 
         // Publish txn #3 in -shm without modifying .db or -wal.
         write_shm_hdr(&new_hdr);
         let fp_post_publish = header_fingerprint(&db).expect("post-publish fp");
+        #[cfg(not(unix))]
+        assert_ne!(probe_before, probe_usage_digest(&db).unwrap());
         assert_ne!(
             fp_pre_publish, fp_post_publish,
             "publishing WAL commit in -shm WalIndexHdr must invalidate fingerprint"
@@ -988,6 +1058,8 @@ mod tests {
         let mut torn_hdr = new_hdr;
         torn_hdr[SHM_INDEX_HDR_BYTES] ^= 0xff;
         write_shm_hdr(&torn_hdr);
+        #[cfg(not(unix))]
+        assert!(probe_usage_digest(&db).is_none());
         assert!(
             header_fingerprint(&db).is_none(),
             "inconsistent WalIndexHdr pair must bypass cache"
