@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::{DateTime, Utc};
 use regex::Regex;
@@ -53,8 +53,26 @@ pub use archive::write_packed_usage_fixture;
 
 pub struct CodexParser {
     usage_batch: Option<UsageBatch>,
+    search_batch: Option<SearchBatch>,
     base_dir: PathBuf,
     text: CodexText,
+}
+
+/// Only shared for the lifetime of one search page. Unlike UsageBatch this
+/// never discovers archived sessions. A different CODEX_HOME gets its own walk.
+#[derive(Clone, Default)]
+pub struct SearchBatch {
+    roots: Arc<Mutex<HashMap<PathBuf, Arc<RolloutSnapshot>>>>,
+}
+
+impl SearchBatch {
+    fn snapshot(&self, root: &Path) -> Arc<RolloutSnapshot> {
+        let mut roots = self.roots.lock().unwrap_or_else(|e| e.into_inner());
+        roots
+            .entry(root.to_owned())
+            .or_insert_with(|| Arc::new(scan_rollout_snapshot(root)))
+            .clone()
+    }
 }
 
 /// How far into a rollout to look for the `session_meta` carrying its history
@@ -1507,11 +1525,17 @@ impl CodexParser {
             base_dir: resolve_codex_home_dir_for_env(env).join("sessions"),
             text: CodexText::Display,
             usage_batch: None,
+            search_batch: None,
         }
     }
 
     pub fn with_text(mut self, text: CodexText) -> Self {
         self.text = text;
+        self
+    }
+
+    pub(super) fn with_search_batch(mut self, batch: SearchBatch) -> Self {
+        self.search_batch = Some(batch);
         self
     }
 
@@ -1523,6 +1547,7 @@ impl CodexParser {
             base_dir,
             text: CodexText::Display,
             usage_batch: None,
+            search_batch: None,
         }
     }
 
@@ -3573,9 +3598,10 @@ impl AgentParser for CodexParser {
                         ) && validate_codex_lineage_meta_fast(&entry.metadata)
                         {
                             let mut detail = entry.detail.clone();
-                            if let Some(title) = self.load_thread_name_index().get(conversation_id)
-                            {
-                                detail.summary.title = Some(title.clone());
+                            if self.search_batch.is_none() {
+                                if let Some(title) = self.load_thread_name_index().get(conversation_id) {
+                                    detail.summary.title = Some(title.clone());
+                                }
                             }
                             return Ok(detail);
                         }
@@ -3590,7 +3616,15 @@ impl AgentParser for CodexParser {
         // only falls back to filename substring match when `current_last_max`
         // has no entry for `conversation_id`. On `complete == false`, discard
         // the snapshot (`None`) for all subsequent ancestor / attribution lookups.
-        let walk_snapshot = scan_rollout_snapshot(&self.base_dir);
+        let shared;
+        let local;
+        let walk_snapshot = if let Some(batch) = &self.search_batch {
+            shared = batch.snapshot(&self.base_dir);
+            shared.as_ref()
+        } else {
+            local = scan_rollout_snapshot(&self.base_dir);
+            &local
+        };
         let path = walk_snapshot.path_for_thread(conversation_id).map(Path::to_owned);
         let Some(path) = path else {
             return Err(ParseError::ConversationNotFound(
@@ -3622,7 +3656,7 @@ impl AgentParser for CodexParser {
             }
         }
 
-        let active_snapshot = walk_snapshot.complete.then_some(&walk_snapshot);
+        let active_snapshot = walk_snapshot.complete.then_some(walk_snapshot);
         #[cfg(unix)]
         let (mut detail, deferred_phase_b) =
             self.parse_conversation_detail_with_snapshot(&path, conversation_id, active_snapshot)?;
@@ -3630,8 +3664,10 @@ impl AgentParser for CodexParser {
         let mut detail =
             self.parse_conversation_detail_with_snapshot(&path, conversation_id, active_snapshot)?;
 
-        if let Some(title) = self.load_thread_name_index().get(conversation_id) {
-            detail.summary.title = Some(title.clone());
+        if self.search_batch.is_none() {
+            if let Some(title) = self.load_thread_name_index().get(conversation_id) {
+                detail.summary.title = Some(title.clone());
+            }
         }
 
         #[cfg(unix)]
@@ -13195,7 +13231,7 @@ mod tests {
 
     use super::{
         CompactEventKind, evaluate_compact_chain, read_compact_attribution_file,
-        scan_rollout_snapshot,
+        scan_rollout_snapshot, SearchBatch,
     };
     #[cfg(not(unix))]
     use super::parse_codex_subagent_stats_tracked_win;
@@ -24390,6 +24426,24 @@ MEMORY.md:1-2|note=[ctx]
         let listed_drop = parser.list_conversations().expect("list drop revert");
         assert_eq!(listed_drop.len(), 1);
         assert_eq!(listed_drop[0].id, parent_id);
+    }
+
+    #[test]
+    fn search_inventory_is_scoped_to_a_page_and_session_root() {
+        let home = tempfile::tempdir().unwrap();
+        let sessions = home.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(sessions.join("one.jsonl"), "one").unwrap();
+        std::fs::write(home.path().join("archive.jsonl"), "archived").unwrap();
+        let batch = SearchBatch::default();
+        let first = batch.snapshot(&sessions);
+        assert!(first.path_for_thread("archive").is_none());
+        assert!(first.path_for_thread("one").is_some());
+        let same_page = batch.clone().snapshot(&sessions);
+        let next_page = SearchBatch::default().snapshot(&sessions);
+        assert!(std::sync::Arc::ptr_eq(&first, &same_page));
+        assert!(!std::sync::Arc::ptr_eq(&first, &batch.snapshot(home.path())));
+        assert!(!std::sync::Arc::ptr_eq(&first, &next_page));
     }
 
     #[test]

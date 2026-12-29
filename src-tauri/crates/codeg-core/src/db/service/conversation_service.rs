@@ -2646,6 +2646,32 @@ pub async fn list_by_ids(
     Ok(rows.into_iter().map(conv_to_summary).collect())
 }
 
+/// Recheck visibility on every page, including for ids supplied directly over
+/// HTTP. Search does not need the sidebar's child counts, tags or approvals.
+#[codeg_macros::boxed_async]
+pub async fn search_candidates(
+    conn: &DatabaseConnection,
+    ids: &[i32],
+) -> Result<Vec<DbConversationSummary>, DbError> {
+    let rows = conversation::Entity::find()
+        .filter(conversation::Column::Id.is_in(ids.iter().copied()))
+        .filter(conversation::Column::DeletedAt.is_null())
+        .filter(conversation::Column::Kind.ne(ConversationKind::Loop))
+        .filter(conversation::Column::Kind.ne(ConversationKind::Personal))
+        .filter(
+            conversation::Column::FolderId.in_subquery(
+                sea_orm::sea_query::Query::select()
+                    .column(folder::Column::Id)
+                    .from(folder::Entity)
+                    .and_where(folder::Column::DeletedAt.is_null())
+                    .to_owned(),
+            ),
+        )
+        .all(conn)
+        .await?;
+    Ok(rows.into_iter().map(conv_to_summary).collect())
+}
+
 /// The conversations the inbox lists as finished and unseen: top-level
 /// project or chat conversations (no sub-session, assistant, loop, ask or
 /// check) whose latest turn ended — waiting for review or cancelled — at or

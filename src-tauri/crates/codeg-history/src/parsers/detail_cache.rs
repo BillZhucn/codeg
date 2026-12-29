@@ -213,7 +213,7 @@ pub(crate) struct DetailCacheEntry<M = ()> {
 ///
 /// Entries whose `size_bytes > max_entry_bytes` are silently refused so one
 /// huge conversation never evicts the entire working set.
-pub(crate) struct ByteBoundedLru<K, V> {
+pub struct ByteBoundedLru<K, V> {
     max_entries: usize,
     max_bytes: usize,
     max_entry_bytes: usize,
@@ -224,7 +224,7 @@ pub(crate) struct ByteBoundedLru<K, V> {
 }
 
 impl<K: Clone + Eq + Hash, V> ByteBoundedLru<K, V> {
-    pub(crate) fn new(max_entries: usize, max_bytes: usize, max_entry_bytes: usize) -> Self {
+    pub fn new(max_entries: usize, max_bytes: usize, max_entry_bytes: usize) -> Self {
         Self {
             max_entries,
             max_bytes,
@@ -275,7 +275,7 @@ impl<K: Clone + Eq + Hash, V> ByteBoundedLru<K, V> {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn get_cloned<Q>(&mut self, key: &Q) -> Option<V>
+    pub fn get_cloned<Q>(&mut self, key: &Q) -> Option<V>
     where
         K: std::borrow::Borrow<Q>,
         Q: Hash + Eq + ?Sized,
@@ -284,7 +284,7 @@ impl<K: Clone + Eq + Hash, V> ByteBoundedLru<K, V> {
         self.get(key).cloned()
     }
 
-    pub(crate) fn insert(&mut self, key: K, value: V, size_bytes: usize) -> bool {
+    pub fn insert(&mut self, key: K, value: V, size_bytes: usize) -> bool {
         if self.max_entries == 0 || size_bytes > self.max_entry_bytes || size_bytes > self.max_bytes
         {
             return false;

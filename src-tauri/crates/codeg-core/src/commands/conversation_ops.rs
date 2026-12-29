@@ -13,7 +13,7 @@ use crate::db::service::{
     agent_setting_service, conversation_service, folder_service, tool_approval_service,
 };
 use crate::models::*;
-use crate::parsers::codex::{CodexText, UsageBatch};
+use crate::parsers::codex::{CodexText, SearchBatch, UsageBatch};
 use crate::parsers::{path_eq_for_matching, ParseError};
 use crate::web::event_bridge::{
     emit_event, ConversationChange, EventEmitter, CONVERSATION_CHANGED_EVENT,
@@ -515,7 +515,20 @@ pub async fn get_folder_conversation_with_text(
 
 enum ReadPurpose {
     Display(CodexText),
+    Search(SearchBatch),
     Usage(UsageBatch, UsageRead),
+}
+
+/// Read the same transcript as a tab, without changing aliases or fetching
+/// decoration data for each search candidate. Preserve absolute turn indices.
+#[codeg_macros::boxed_async]
+pub async fn search_conversation_turns(
+    conn: &sea_orm::DatabaseConnection,
+    summary: DbConversationSummary,
+    batch: SearchBatch,
+) -> Result<Vec<MessageTurn>, AppCommandError> {
+    let (detail, _, _) = read_conversation(conn, summary, ReadPurpose::Search(batch)).await?;
+    Ok(detail.turns)
 }
 
 pub(super) enum UsageRead {
@@ -555,6 +568,7 @@ async fn read_conversation(
     purpose: ReadPurpose,
 ) -> Result<(DbConversationDetail, Option<String>, Option<Vec<u8>>), AppCommandError> {
     let usage_only = matches!(purpose, ReadPurpose::Usage(_, UsageRead::Projection(_)));
+    let searching = matches!(purpose, ReadPurpose::Search(_));
     let conversation_id = summary.id;
 
     let (
@@ -593,6 +607,10 @@ async fn read_conversation(
             let (parser, read) = match purpose {
                 ReadPurpose::Display(text) => (
                     crate::parsers::build_agent_parser_with_text(at, &agent_env, text),
+                    None,
+                ),
+                ReadPurpose::Search(batch) => (
+                    crate::parsers::build_search_parser(at, &agent_env, batch),
                     None,
                 ),
                 ReadPurpose::Usage(batch, read) => (
@@ -672,6 +690,9 @@ async fn read_conversation(
                             }
                         }
                     }
+                    if searching {
+                        return Err(AppCommandError::not_found("Transcript unavailable"));
+                    }
                     Ok((vec![], None, None, None, None, None, Vec::new(), None))
                 }
                 Err(e) => Err(parse_error_to_app_error(e)),
@@ -700,7 +721,7 @@ async fn read_conversation(
     // SAME conversation; passing the outgoing id as `continues` advances
     // in place instead of splitting a sidebar clone.
     let mut summary = summary;
-    if let Some(new_ext_id) = resolved_ext_id {
+    if let Some(new_ext_id) = resolved_ext_id.filter(|_| !searching) {
         if matches!(summary.agent_type, AgentType::ClaudeCode) {
             let continues: Vec<String> = summary.external_id.iter().cloned().collect();
             // Refused when another row already holds the successor — the
@@ -757,7 +778,7 @@ async fn read_conversation(
         summary.model = Some(parsed);
     }
 
-    if !usage_only {
+    if !usage_only && !searching {
         // Historical recovery for the read-only sub-agent viewer: JSONL parsers
         // don't carry `meta["codeg.delegation"]`, so a reloaded conversation
         // can't drive the parent UI's child-conversation lookup. Join on

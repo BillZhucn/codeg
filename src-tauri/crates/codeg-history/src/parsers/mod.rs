@@ -16,6 +16,7 @@ mod codex_memory_citations;
 pub mod cursor;
 pub mod deepseek;
 pub(crate) mod detail_cache;
+pub use detail_cache::ByteBoundedLru;
 pub mod gemini;
 pub mod grok;
 pub mod hermes;
@@ -519,6 +520,21 @@ pub fn file_lines_contain(path: &Path, needle: &str) -> Option<bool> {
 /// directory while the agent writes elsewhere (#948).
 pub fn build_agent_parser(agent_type: AgentType, env: &AgentEnv) -> Box<dyn AgentParser> {
     build_agent_parser_with_text(agent_type, env, codex::CodexText::Display)
+}
+
+/// Same visible transcript and routing sanitization as opening a tab. Share
+/// Codex's directory walk across the requested page only.
+pub fn build_search_parser(
+    agent_type: AgentType,
+    env: &AgentEnv,
+    batch: codex::SearchBatch,
+) -> Box<dyn AgentParser> {
+    if agent_type == AgentType::Codex {
+        let parser = codex::CodexParser::for_env(env).with_search_batch(batch);
+        Box::new(RouteSanitized(Box::new(parser)))
+    } else {
+        build_agent_parser(agent_type, env)
+    }
 }
 
 /// Only a usage sync may discover archived rollouts. Never put these paths

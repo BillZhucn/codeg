@@ -15,6 +15,8 @@
 //! assistant turn's final answer (`personal_agent::history::last_answer`), so
 //! hits stay consistent before and after background indexing.
 
+pub mod batch;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};

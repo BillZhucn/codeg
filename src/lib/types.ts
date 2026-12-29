@@ -704,6 +704,36 @@ export interface ConversationContentSearchResult {
   truncated: boolean
 }
 
+export type ConversationSearchScope = "all" | "messages" | "user" | "assistant"
+
+export interface ConversationSearchPage {
+  query: string
+  conversation_ids: number[]
+  scope: ConversationSearchScope
+  cache_only?: boolean
+  offset?: number
+}
+
+export interface SearchTurnMatch {
+  turn_id: string
+  turn_index: number
+  role: "user" | "assistant"
+  excerpt: string
+  quality: 0 | 1 | 2
+}
+
+export interface ConversationSearchHit {
+  conversation_id: number
+  match_count: number
+  matches: SearchTurnMatch[]
+}
+
+export interface ConversationSearchResults {
+  hits: ConversationSearchHit[]
+  pending: number[]
+  unavailable: number
+}
+
 /** Payload for the global `conversation://changed` side-channel that keeps
  *  every client's sidebar list/status in sync across desktop + browsers.
  *  Mirrors the Rust `ConversationChange` enum (serde `tag = "kind"`). */

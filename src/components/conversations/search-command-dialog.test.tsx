@@ -3,6 +3,10 @@ import userEvent from "@testing-library/user-event"
 import { NextIntlClientProvider } from "next-intl"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
+import {
+  useSearchJumpStore,
+  requestSearchJump,
+} from "@/stores/search-jump-store"
 import { SearchCommandDialog } from "./search-command-dialog"
 import enMessages from "@/i18n/messages/en.json"
 
@@ -22,12 +26,7 @@ const apiMocks = vi.hoisted(() => ({
   listAllConversations: vi.fn<(...args: unknown[]) => Promise<unknown[]>>(
     async () => []
   ),
-  searchConversationContents: vi.fn<
-    (...args: unknown[]) => Promise<{ hits: unknown[]; truncated: boolean }>
-  >(async () => ({
-    hits: [],
-    truncated: false,
-  })),
+  searchConversationPage: vi.fn(),
   openTab: vi.fn(),
 }))
 
@@ -35,7 +34,7 @@ vi.mock("@/components/agent-icon", () => ({ AgentIcon: () => null }))
 
 vi.mock("@/lib/api", () => ({
   listAllConversations: apiMocks.listAllConversations,
-  searchConversationContents: apiMocks.searchConversationContents,
+  searchConversationPage: apiMocks.searchConversationPage,
 }))
 
 vi.mock("@/contexts/tab-context", () => ({
@@ -86,15 +85,40 @@ function renderDialog() {
   return render(dialog(true))
 }
 
-describe("SearchCommandDialog focus", () => {
+const labels = enMessages.Folder.search
+const emptyPage = { hits: [], unavailable: 0, pending: [] }
+const result = (id: number, text = "needle", index = 5) => ({
+  conversation_id: id,
+  match_count: 1,
+  matches: [
+    {
+      turn_index: index,
+      turn_id: "turn-" + index,
+      role: "assistant",
+      quality: 2,
+      excerpt: "found \u0002" + text + "\u0003 here",
+    },
+  ],
+})
+function row(id: number, title: string, folder_id = 1) {
+  return {
+    id,
+    title,
+    folder_id,
+    status: "completed",
+    agent_type: "codex",
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  }
+}
+
+describe("SearchCommandDialog", () => {
   beforeEach(() => {
     workspace.activeFolderId = null
     workspace.conversations = []
     fileTree.reset.mockReset()
     apiMocks.listAllConversations.mockReset().mockResolvedValue([])
-    apiMocks.searchConversationContents
-      .mockReset()
-      .mockResolvedValue({ hits: [], truncated: false })
+    apiMocks.searchConversationPage.mockReset().mockResolvedValue(emptyPage)
     apiMocks.openTab.mockReset()
   })
 
@@ -132,6 +156,7 @@ describe("SearchCommandDialog focus", () => {
       { folder_id: 1, agent_type: "claude_code" },
       { folder_id: 1, agent_type: "codex" },
     ]
+    apiMocks.listAllConversations.mockResolvedValue(workspace.conversations)
     const user = userEvent.setup()
     renderDialog()
 
@@ -180,167 +205,193 @@ describe("SearchCommandDialog focus", () => {
     expect(fileTree.reset).toHaveBeenCalledExactlyOnceWith(true)
   })
 
-  it("searches child conversations and chat content title-first without cmdk filtering out content hits", async () => {
+  it("keeps title hits searchable, merges previews and opens an individual child turn", async () => {
     workspace.activeFolderId = 1
-    workspace.conversations = [
-      { id: 10, folder_id: 1, agent_type: "claude_code", title: "Parent Chat" },
-    ]
     apiMocks.listAllConversations.mockResolvedValue([
-      {
-        id: 11,
-        folder_id: 1,
-        agent_type: "codex",
-        status: "completed",
-        title: "Needle sub-session",
-        parent_id: 10,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      },
+      row(10, "Parent Chat"),
+      { ...row(11, "Needle sub-session"), parent_id: 10 },
+      row(22, "Different heading"),
     ])
-    apiMocks.searchConversationContents.mockResolvedValue({
-      hits: [
-        {
-          conversation: {
-            id: 22,
-            folder_id: 1,
-            agent_type: "claude_code",
-            status: "completed",
-            title: "Completely different heading",
-            parent_id: 10,
-            created_at: new Date().toISOString(),
-            updated_at: new Date().toISOString(),
+    apiMocks.searchConversationPage
+      .mockResolvedValueOnce({
+        ...emptyPage,
+        hits: [{ ...result(11), match_count: 2 }, result(22)],
+      })
+      .mockResolvedValueOnce({
+        ...emptyPage,
+        hits: [
+          {
+            ...result(11),
+            match_count: 2,
+            matches: [...result(11).matches, ...result(11, "older", 1).matches],
           },
-          excerpt: "discussed \u0002needle\u0003 inside message",
-          role: "assistant",
-          match_count: 3,
-          parent_title: "Parent Chat",
-        },
-      ],
-      truncated: false,
-    })
-
+        ],
+      })
     const user = userEvent.setup()
     renderDialog()
     await user.keyboard("needle")
-
-    expect(await screen.findByText("Needle sub-session")).toBeInTheDocument()
-    expect(
-      await screen.findByText("Completely different heading")
-    ).toBeInTheDocument()
-    expect(apiMocks.listAllConversations).toHaveBeenCalledWith(
-      expect.objectContaining({
-        folder_ids: [1],
-        search: "needle",
-        include_children: true,
-      })
-    )
-    expect(apiMocks.searchConversationContents).toHaveBeenCalledWith(
-      expect.objectContaining({
-        query: "needle",
-        folder_ids: [1],
-        include_children: true,
-        exclude_conversation_ids: [11],
-      })
-    )
-    expect(
-      screen.getByText(enMessages.Folder.search.titleMatchesHeading)
-    ).toBeInTheDocument()
-    expect(
-      screen.getByText(enMessages.Folder.search.contentMatchesHeading)
-    ).toBeInTheDocument()
-    expect(screen.getAllByText("↳ Parent Chat")).toHaveLength(2)
-    expect(screen.getByText("3 matches")).toBeInTheDocument()
-    const mark = document.querySelector("mark")
-    expect(mark?.textContent).toBe("needle")
-
-    await user.click(screen.getByText("Completely different heading"))
-    expect(apiMocks.openTab).toHaveBeenCalledWith(1, 22, "claude_code", true)
-  })
-
-  it("shows the content truncation warning even when no content hits were found", async () => {
-    workspace.activeFolderId = 1
-    apiMocks.listAllConversations.mockResolvedValue([])
-    apiMocks.searchConversationContents.mockResolvedValue({
-      hits: [],
-      truncated: true,
+    expect(await screen.findByText("Different heading")).toBeInTheDocument()
+    expect(screen.getAllByText("Needle sub-session")).toHaveLength(1)
+    expect(screen.getByText("↳ Parent Chat")).toBeInTheDocument()
+    expect(apiMocks.listAllConversations).toHaveBeenCalledWith({
+      include_children: true,
     })
-
-    const user = userEvent.setup()
-    renderDialog()
-    await user.keyboard("older")
-
-    expect(
-      await screen.findByText(enMessages.Folder.search.contentTruncatedHint)
-    ).toBeInTheDocument()
+    expect(apiMocks.searchConversationPage).toHaveBeenCalledWith({
+      query: "needle",
+      conversation_ids: [11, 10, 22],
+      cache_only: true,
+      scope: "all",
+    })
+    expect(screen.getByText(labels.titleMatchesHeading)).toBeInTheDocument()
+    expect(screen.getByText(labels.contentMatchesHeading)).toBeInTheDocument()
+    expect(document.querySelector("mark")?.textContent).toBe("needle")
+    await user.click(screen.getByRole("button", { name: /2 matches/ }))
+    expect(apiMocks.openTab).not.toHaveBeenCalled()
+    await user.click(await screen.findByText("older"))
+    expect(apiMocks.openTab).toHaveBeenCalledWith(1, 11, "codex", true)
+    expect(useSearchJumpStore.getState().target).toMatchObject({
+      conversationId: 11,
+      turnId: "turn-1",
+      turnIndex: 1,
+      role: "assistant",
+    })
+    requestSearchJump(11, undefined, "")
   })
 
-  it("hides stale results immediately when the query changes during debounce and ignores late responses", async () => {
+  it("ranks literal titles with reordered terms and searches other projects on demand", async () => {
     workspace.activeFolderId = 1
-    let resolveLateContent:
-      | ((value: { hits: unknown[]; truncated: boolean }) => void)
-      | undefined
-    apiMocks.searchConversationContents.mockImplementation(
-      () =>
-        new Promise((resolve) => {
-          resolveLateContent = resolve
-        })
-    )
-    apiMocks.listAllConversations.mockResolvedValueOnce([
-      {
-        id: 31,
-        folder_id: 1,
-        agent_type: "codex",
-        status: "completed",
-        title: "Auth session",
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      },
+    apiMocks.listAllConversations.mockResolvedValue([
+      row(1, "进度 50% 的 CST_1"),
+      row(2, "CST_1 50%"),
+      row(3, "CSTa1 50%"),
+      row(4, "CST_1 50% project", 2),
     ])
-
-    let resolveBilling: ((value: unknown[]) => void) | undefined
-    apiMocks.listAllConversations.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          resolveBilling = resolve
-        })
-    )
-
     const user = userEvent.setup()
     renderDialog()
-    const input = screen.getByPlaceholderText(
-      enMessages.Folder.search.placeholder
+    await user.selectOptions(screen.getByLabelText(labels.searchIn), "titles")
+    await user.keyboard("CST_1 50%")
+    const options = await screen.findAllByRole("option", { name: /CST_1/ })
+    expect(options).toHaveLength(2)
+    expect(options[0]).toHaveTextContent("CST_1 50%")
+    expect(screen.queryByText("CSTa1 50%")).toBeNull()
+    await user.selectOptions(screen.getByLabelText(labels.projects), "all")
+    await user.click(await screen.findByText("CST_1 50% project"))
+    expect(apiMocks.openTab).toHaveBeenCalledWith(2, 4, "codex", true)
+    expect(apiMocks.searchConversationPage).not.toHaveBeenCalled()
+  })
+
+  it("filters by speaker and update time before reading messages, and retries errors", async () => {
+    apiMocks.listAllConversations.mockResolvedValue([
+      row(1, "needle"),
+      { ...row(2, "older"), updated_at: "2020-01-01T00:00:00Z" },
+    ])
+    apiMocks.searchConversationPage
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce({ ...emptyPage, pending: [1] })
+      .mockResolvedValueOnce({ ...emptyPage, hits: [result(1)] })
+    const user = userEvent.setup()
+    renderDialog()
+    await user.selectOptions(
+      screen.getByLabelText(labels.searchIn),
+      "assistant"
     )
+    await user.selectOptions(screen.getByLabelText(labels.updated), "7")
+    await user.keyboard("needle")
+    expect(screen.queryByText("needle")).toBeNull()
+    await user.click(await screen.findByText(labels.retry))
+    expect(
+      await screen.findByText("needle", { selector: "mark" })
+    ).toBeInTheDocument()
+    expect(apiMocks.searchConversationPage).toHaveBeenLastCalledWith({
+      query: "needle",
+      conversation_ids: [1],
+      scope: "assistant",
+      cache_only: false,
+    })
+  })
+
+  it("lets the keyboard pause and resume without opening the selected result", async () => {
+    apiMocks.listAllConversations.mockResolvedValue([row(1, "Needle")])
+    let finishProbe!: () => void
+    apiMocks.searchConversationPage.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishProbe = () => resolve({ ...emptyPage, pending: [1] })
+        })
+    )
+    const user = userEvent.setup()
+    renderDialog()
+    await user.keyboard("needle")
+    await vi.waitFor(() => expect(finishProbe).toBeDefined())
+    const pause = await screen.findByRole("button", { name: labels.pause })
+    act(() => pause.focus())
+    await user.keyboard("{Enter}")
+    expect(apiMocks.openTab).not.toHaveBeenCalled()
+    await act(async () => finishProbe())
+    const resume = await screen.findByRole("button", { name: labels.continue })
+    act(() => resume.focus())
+    await user.keyboard("{Enter}")
+    await vi.waitFor(() =>
+      expect(apiMocks.searchConversationPage).toHaveBeenCalledTimes(2)
+    )
+    expect(apiMocks.openTab).not.toHaveBeenCalled()
+  })
+
+  it("can resume past 120 cold transcripts with no duplicate reads or false empty state", async () => {
+    apiMocks.listAllConversations.mockResolvedValue(
+      Array.from({ length: 125 }, (_, i) => row(i + 1, "Chat " + i))
+    )
+    const reads: number[] = []
+    apiMocks.searchConversationPage.mockImplementation(
+      async ({ cache_only, conversation_ids }) => {
+        if (cache_only) return { ...emptyPage, pending: conversation_ids }
+        reads.push(...conversation_ids)
+        return {
+          ...emptyPage,
+          hits: conversation_ids.includes(125) ? [result(125)] : [],
+        }
+      }
+    )
+    const user = userEvent.setup()
+    renderDialog()
+    await user.keyboard("needle")
+    const more = await screen.findByText(labels.continue)
+    expect(screen.getByText(labels.partial)).toBeInTheDocument()
+    expect(reads.length).toBeLessThanOrEqual(120)
+    await user.click(more)
+    expect(await screen.findByText("Chat 124")).toBeInTheDocument()
+    expect(reads).toEqual(Array.from({ length: 125 }, (_, i) => i + 1))
+  })
+
+  it("invalidates old results immediately and never starts a late disk page after the query changes", async () => {
+    apiMocks.listAllConversations.mockResolvedValue([
+      row(1, "Auth session"),
+      row(2, "Billing session"),
+    ])
+    let resolveLate: ((page: unknown) => void) | undefined
+    apiMocks.searchConversationPage.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveLate = resolve
+        })
+    )
+    const user = userEvent.setup()
+    renderDialog()
+    const input = screen.getByPlaceholderText(labels.placeholder)
     await user.keyboard("auth")
     expect(await screen.findByText("Auth session")).toBeInTheDocument()
-
+    await vi.waitFor(() => expect(resolveLate).toBeDefined())
     await user.clear(input)
     await user.type(input, "billing")
-
-    // Old rows disappear immediately — before the 300ms debounce or new request finishes.
     expect(screen.queryByText("Auth session")).toBeNull()
-    expect(
-      screen.getByText(enMessages.Folder.search.searching)
-    ).toBeInTheDocument()
-
-    // A late content response from the previous query must not overwrite state.
-    resolveLateContent?.({ hits: [], truncated: false })
-
-    // Wait for the debounced billing call and resolve it.
-    await vi.waitFor(() => {
-      expect(resolveBilling).toBeDefined()
-    })
-    resolveBilling?.([
-      {
-        id: 32,
-        folder_id: 1,
-        agent_type: "claude_code",
-        status: "completed",
-        title: "Billing session",
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      },
-    ])
+    await act(async () =>
+      resolveLate?.({ ...emptyPage, hits: [result(1)], pending: [2] })
+    )
     expect(await screen.findByText("Billing session")).toBeInTheDocument()
     expect(screen.queryByText("Auth session")).toBeNull()
+    expect(apiMocks.searchConversationPage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ query: "auth", cache_only: false })
+    )
+    expect(apiMocks.listAllConversations).toHaveBeenCalledTimes(1)
   })
 })

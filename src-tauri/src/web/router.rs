@@ -179,6 +179,10 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             post(handlers::conversations::search_conversation_contents),
         )
         .route(
+            "/search_conversation_page",
+            post(handlers::conversations::search_conversation_page),
+        )
+        .route(
             "/get_delegation_settings",
             post(handlers::delegation::get_delegation_settings),
         )

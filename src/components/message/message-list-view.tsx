@@ -173,6 +173,7 @@ import {
   type SessionSubAgentItem,
 } from "@/lib/session-subagents"
 import { useMessageNavJump } from "@/components/message/use-message-nav-jump"
+import { useSearchJump } from "@/components/message/use-search-jump"
 import { useConversationOutline } from "@/hooks/use-conversation-outline"
 import {
   publishTranscriptInsights,
@@ -2441,6 +2442,19 @@ export const MessageListView = memo(function MessageListView({
     mergedRunCache,
   ])
   const { threadItems, nonStreamingAdapted, lastAssistantRunning } = threadState
+  // Shared by the sidebar navigator, search results and quote links.
+  const scrollApiRef = useRef<MessageScrollContextValue | null>(null)
+  const searchTarget = useSearchJump({
+    conversationId,
+    dbId: dbConversationId ?? conversationId,
+    ready: Boolean(
+      isActive && runtimeLive && detail && !detailLoading && !snapOnReveal
+    ),
+    offset: detail?.turns_offset ?? 0,
+    items: threadItems,
+    scrollApiRef,
+    loadOlderTurnsThrough,
+  })
   // What the virtualized thread draws: the thread, then — while extensions
   // are on, for a saved conversation with something in it — the extensions'
   // timeline items (an empty thread shows them under its empty state,
@@ -2581,7 +2595,14 @@ export const MessageListView = memo(function MessageListView({
                   : false
               : false
           return (
-            <div style={pt > 0 ? { paddingTop: pt } : undefined}>
+            <div
+              style={pt > 0 ? { paddingTop: pt } : undefined}
+              className={
+                searchTarget === item.key
+                  ? "rounded-lg bg-amber-500/10 ring-1 ring-inset ring-amber-500/40"
+                  : undefined
+              }
+            >
               {phaseLabel ? (
                 <div className="flex items-center gap-2 px-1 pb-3 pt-1">
                   <span aria-hidden="true" className="h-px flex-1 bg-border" />
@@ -2650,6 +2671,7 @@ export const MessageListView = memo(function MessageListView({
       }
     },
     [
+      searchTarget,
       userTurnHeader,
       userTurnFooter,
       fold.armed,
@@ -2755,9 +2777,6 @@ export const MessageListView = memo(function MessageListView({
   )
 
   // --- Message navigator ------------------------------------------------------
-  // Lifted scroll handle so the navigator — in the Session Details side panel,
-  // outside the MessageScrollProvider subtree — can drive scrollToIndex.
-  const scrollApiRef = useRef<MessageScrollContextValue | null>(null)
   // The per-message rows are computed only while the side panel shows them:
   // grouping them parses every turn's diffs.
   const navDemanded = useTranscriptNavDemanded(

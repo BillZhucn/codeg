@@ -5,6 +5,7 @@ use serde::Deserialize;
 
 use crate::app_error::AppCommandError;
 use crate::app_state::AppState;
+use crate::commands::conversation_search::batch::{search_conversation_page_core, SearchPage, SearchResults};
 use crate::commands::conversations as conv_commands;
 use crate::models::*;
 
@@ -55,6 +56,18 @@ pub async fn list_child_conversations(
         conv_commands::list_child_conversations_core(&state.db.conn, params.parent_conversation_id)
             .await?,
     ))
+}
+
+#[derive(Deserialize)]
+pub struct SearchPageParams {
+    request: SearchPage,
+}
+
+pub async fn search_conversation_page(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<SearchPageParams>,
+) -> Result<Json<SearchResults>, AppCommandError> {
+    Ok(Json(search_conversation_page_core(&state.db.conn, params.request).await?))
 }
 
 #[derive(Deserialize)]

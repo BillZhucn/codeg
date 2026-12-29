@@ -1,34 +1,32 @@
 "use client"
 
 import { useState, useEffect, useRef, useCallback, useMemo } from "react"
-import { formatDistanceToNow } from "date-fns"
-import { enUS, zhCN, zhTW } from "date-fns/locale"
-import { File, Folder, Loader2 } from "lucide-react"
-import { useLocale, useTranslations } from "next-intl"
+import { File, Folder } from "lucide-react"
+import { useTranslations } from "next-intl"
 import { useAuxPanelContext } from "@/contexts/aux-panel-context"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useTabActions } from "@/contexts/tab-context"
 import { useWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { useWorkspaceActions } from "@/contexts/workspace-context"
-import { listAllConversations, searchConversationContents } from "@/lib/api"
-import {
-  excerptParts,
-  shouldSearchConversationContent,
-  stripExcerptMarkers,
-} from "@/lib/search-excerpt"
+import { listAllConversations } from "@/lib/api"
 import type {
   AgentType,
-  ConversationContentSearchHit,
-  ConversationStatus,
   DbConversationSummary,
+  SearchTurnMatch,
 } from "@/lib/types"
+import { requestSearchJump } from "@/stores/search-jump-store"
+import { ConversationSearchResults } from "./conversation-search-results"
+import {
+  handleControlKey,
+  titleRank,
+  type SearchScope,
+} from "./use-conversation-search"
 import { useFileTree, type FlatFileEntry } from "@/hooks/use-file-tree"
 import { rankFileMatches } from "@/lib/file-search-match"
 import { compareAgentType } from "@/lib/types"
 import { getAgentLabel } from "@/lib/custom-agents"
 import { AgentIcon } from "@/components/agent-icon"
-import { ConversationStatusDot } from "@/components/conversations/conversation-status-dot"
 import {
   CommandDialog,
   CommandInput,
@@ -52,19 +50,8 @@ export function SearchCommandDialog({
   onOpenChange,
 }: SearchCommandDialogProps) {
   const t = useTranslations("Folder.search")
-  const locale = useLocale()
-  const dateFnsLocale =
-    locale === "zh-CN" ? zhCN : locale === "zh-TW" ? zhTW : enUS
   const { activeFolder: folder, activeFolderId } = useActiveFolder()
   const allConversations = useAppWorkspaceStore((s) => s.conversations)
-  const folderId = activeFolderId ?? 0
-  const conversations = useMemo(
-    () =>
-      activeFolderId == null
-        ? []
-        : allConversations.filter((c) => c.folder_id === activeFolderId),
-    [allConversations, activeFolderId]
-  )
   const { openTab } = useTabActions()
   const { openConversations } = useWorkbenchRoute()
   const { openFilePreview } = useWorkspaceActions()
@@ -81,29 +68,69 @@ export function SearchCommandDialog({
   }, [])
   const [query, setQuery] = useState("")
   const [agentFilter, setAgentFilter] = useState<AgentType | null>(null)
-  const [titleResults, setTitleResults] = useState<DbConversationSummary[]>([])
-  const [contentHits, setContentHits] = useState<
-    ConversationContentSearchHit[]
-  >([])
-  const [contentTruncated, setContentTruncated] = useState(false)
-  const [resultsKey, setResultsKey] = useState<string | null>(null)
-  const [searchingTitle, setSearchingTitle] = useState(false)
-  const [searchingContent, setSearchingContent] = useState(false)
-  const debounceRef = useRef<ReturnType<typeof setTimeout>>(undefined)
-  const searchSeqRef = useRef(0)
+  const [all, setAll] = useState(false)
+  const [scope, setScope] = useState<SearchScope>("all")
+  const [days, setDays] = useState(0)
+  const [snapshot, setSnapshot] = useState<DbConversationSummary[] | null>(null)
+  const [failed, setFailed] = useState(false)
+  const [attempt, setAttempt] = useState(0)
+  const [openedAt, setOpenedAt] = useState(() => Date.now())
+  const folderId = all ? null : activeFolderId
+  const trimmed = query.trim()
+  const key = JSON.stringify([folderId, agentFilter, days, scope, trimmed])
 
-  const trimmedQuery = query.trim()
-  const hasActiveFilter = Boolean(trimmedQuery || agentFilter)
-  const currentKey = `${folderId}\0${agentFilter ?? ""}\0${trimmedQuery}`
-  const resultsCurrent = hasActiveFilter && resultsKey === currentKey
-  const visibleTitleResults = useMemo(
-    () => (resultsCurrent ? titleResults : []),
-    [resultsCurrent, titleResults]
-  )
-  const visibleContentHits = resultsCurrent ? contentHits : []
-  const visibleContentTruncated = resultsCurrent && contentTruncated
-  const isSearching =
-    hasActiveFilter && (!resultsCurrent || searchingTitle || searchingContent)
+  // One summary snapshot per opening, including children. Refreshing for every
+  // keystroke would also re-read the native thread-name index.
+  useEffect(() => {
+    if (!open) return
+    let ignore = false
+    listAllConversations({ include_children: true })
+      .then((rows) => {
+        if (!ignore) {
+          setOpenedAt(Date.now())
+          setSnapshot(rows)
+        }
+      })
+      .catch(() => {
+        if (!ignore) setFailed(true)
+      })
+    return () => {
+      ignore = true
+    }
+  }, [open, attempt])
+
+  const source = snapshot ?? allConversations
+  const conversations = useMemo(() => {
+    return folderId == null
+      ? source
+      : source.filter((row) => row.folder_id === folderId)
+  }, [source, folderId])
+
+  const parentTitles = useMemo(() => {
+    const map = new Map<number, string>()
+    for (const row of [...allConversations, ...(snapshot ?? [])]) {
+      if (row.title) map.set(row.id, formatConversationTitle(row.title))
+    }
+    return map
+  }, [allConversations, snapshot])
+
+  const { rows, titles } = useMemo(() => {
+    const ranks = new Map<number, number>()
+    const cutoff = openedAt - days * 86400000
+    const filtered = conversations.filter((row) => {
+      if (agentFilter && row.agent_type !== agentFilter) return false
+      if (days && Date.parse(row.updated_at) < cutoff) return false
+      const rank =
+        !trimmed || scope === "all" || scope === "titles"
+          ? titleRank(row.title, trimmed)
+          : 0
+      if (rank) ranks.set(row.id, rank)
+      return scope !== "titles" || rank > 0
+    })
+    // The snapshot is newest first. Keep recency as the tie-breaker.
+    filtered.sort((a, b) => (ranks.get(b.id) ?? 0) - (ranks.get(a.id) ?? 0))
+    return { rows: filtered, titles: new Set(ranks.keys()) }
+  }, [conversations, agentFilter, days, openedAt, trimmed, scope])
 
   const folderPath = folder?.path ?? ""
 
@@ -130,139 +157,29 @@ export function SearchCommandDialog({
     [allFiles, query]
   )
 
-  const parentTitleMap = useMemo(() => {
-    const map = new Map<number, string>()
-    for (const conv of allConversations) {
-      const title = formatConversationTitle(conv.title).trim()
-      if (title) map.set(conv.id, title)
-    }
-    for (const conv of visibleTitleResults) {
-      const title = formatConversationTitle(conv.title).trim()
-      if (title) map.set(conv.id, title)
-    }
-    return map
-  }, [allConversations, visibleTitleResults])
-
-  const doSearch = useCallback(
-    async (q: string, agent: AgentType | null) => {
-      const seq = ++searchSeqRef.current
-      const trimmed = q.trim()
-      const key = `${folderId}\0${agent ?? ""}\0${trimmed}`
-      if (!trimmed && !agent) {
-        setResultsKey(null)
-        setTitleResults([])
-        setContentHits([])
-        setContentTruncated(false)
-        setSearchingTitle(false)
-        setSearchingContent(false)
-        return
-      }
-      setSearchingTitle(true)
-      setSearchingContent(false)
-      setContentHits([])
-      setContentTruncated(false)
-      let matchedTitles: DbConversationSummary[] = []
-      try {
-        matchedTitles = await listAllConversations({
-          folder_ids: folderId > 0 ? [folderId] : null,
-          search: trimmed || null,
-          agent_type: agent,
-          include_children: true,
-        })
-        if (searchSeqRef.current !== seq) return
-        setTitleResults(matchedTitles)
-        setResultsKey(key)
-      } catch {
-        if (searchSeqRef.current !== seq) return
-        setTitleResults([])
-        setResultsKey(key)
-      } finally {
-        if (searchSeqRef.current === seq) {
-          setSearchingTitle(false)
-        }
-      }
-
-      if (searchSeqRef.current !== seq) return
-      if (!shouldSearchConversationContent(trimmed)) {
-        setContentHits([])
-        setContentTruncated(false)
-        setSearchingContent(false)
-        return
-      }
-
-      setSearchingContent(true)
-      try {
-        const contentResult = await searchConversationContents({
-          query: trimmed,
-          folder_ids: folderId > 0 ? [folderId] : null,
-          agent_type: agent,
-          include_children: true,
-          exclude_conversation_ids: matchedTitles.map((c) => c.id),
-          limit: 30,
-        })
-        if (searchSeqRef.current !== seq) return
-        setContentHits(contentResult.hits)
-        setContentTruncated(contentResult.truncated)
-      } catch {
-        if (searchSeqRef.current !== seq) return
-        setContentHits([])
-        setContentTruncated(false)
-      } finally {
-        if (searchSeqRef.current === seq) {
-          setSearchingContent(false)
-        }
-      }
-    },
-    [folderId]
-  )
-
-  // Debounced search on query change (conversations tab only).
-  // Invalidate any in-flight request immediately so older responses cannot
-  // publish during the debounce window after the query or filter changes.
-  useEffect(() => {
-    searchSeqRef.current += 1
-    if (debounceRef.current) clearTimeout(debounceRef.current)
-    if (!open || activeTab !== "conversations") return
-    debounceRef.current = setTimeout(() => {
-      doSearch(query, agentFilter)
-    }, 300)
-    return () => {
-      if (debounceRef.current) clearTimeout(debounceRef.current)
-    }
-  }, [open, query, agentFilter, doSearch, activeTab])
-
-  // Reset state when dialog closes. Kept in an effect because it also resets
-  // the shared file-tree hook (`resetFileTree`), which is not this component's
-  // own state and so cannot be adjusted during render.
   useEffect(() => {
     if (!open) {
-      searchSeqRef.current += 1
-      // eslint-disable-next-line react-hooks/set-state-in-effect -- reset on close alongside the file-tree hook reset
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- clear the query and both snapshots on close
       setQuery("")
       setAgentFilter(null)
-      setResultsKey(null)
-      setTitleResults([])
-      setContentHits([])
-      setContentTruncated(false)
-      setSearchingTitle(false)
-      setSearchingContent(false)
+      setScope("all")
+      setDays(0)
+      setAll(false)
+      setFailed(false)
+      setSnapshot(null)
       setActiveTab("conversations")
-      // Like the full re-list this replaced, each opening searches files as
-      // they are now, not a native snapshot left over from before it opened.
       resetFileTree(true)
     }
   }, [open, resetFileTree])
 
   const handleSelectConversation = useCallback(
-    (conv: DbConversationSummary) => {
-      // Leave any workbench route (e.g. Automations) so the picked conversation
-      // isn't stranded behind the route overlay — covers re-selecting the
-      // already-active tab, which doesn't change activeTabId.
+    (conv: DbConversationSummary, match?: SearchTurnMatch) => {
+      requestSearchJump(conv.id, match, t("jumpFailed"))
       openConversations()
       openTab(conv.folder_id, conv.id, conv.agent_type, true)
       onOpenChange(false)
     },
-    [openTab, onOpenChange, openConversations]
+    [openTab, onOpenChange, openConversations, t]
   )
 
   const handleSelectFile = useCallback(
@@ -288,7 +205,7 @@ export function SearchCommandDialog({
   return (
     <CommandDialog
       title={
-        folder
+        folder && (activeTab === "files" || !all)
           ? t("dialogTitleWithFolder", { name: folder.name })
           : t("dialogTitle")
       }
@@ -305,19 +222,10 @@ export function SearchCommandDialog({
         inputRef.current?.focus()
       }}
     >
-      {/* Folder context header */}
-      {folder && (
-        <div className="flex items-center gap-2 border-b px-4 py-2.5">
-          <Folder className="w-4 h-4 shrink-0 text-muted-foreground" />
-          <span className="text-sm font-medium truncate">
-            {t("dialogTitleWithFolder", { name: folder.name })}
-          </span>
-        </div>
-      )}
-
       {/* Tabs */}
-      <div className="flex items-center gap-0 border-b px-3">
+      <div className="flex items-center gap-0 border-b ps-3 pe-11">
         <button
+          onKeyDown={handleControlKey}
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => switchTab("conversations")}
           className={cn(
@@ -333,6 +241,7 @@ export function SearchCommandDialog({
           )}
         </button>
         <button
+          onKeyDown={handleControlKey}
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => switchTab("files")}
           className={cn(
@@ -347,6 +256,16 @@ export function SearchCommandDialog({
             <span className="absolute bottom-0 left-3 right-3 h-0.5 bg-foreground rounded-4xl" />
           )}
         </button>
+        {folder && (
+          <span
+            className="ms-auto min-w-0 truncate text-xs text-muted-foreground"
+            title={folder.path}
+          >
+            {activeTab === "conversations" && all
+              ? t("allProjects")
+              : folder.name}
+          </span>
+        )}
       </div>
 
       <CommandInput
@@ -356,233 +275,168 @@ export function SearchCommandDialog({
         onValueChange={setQuery}
       />
 
+      {activeTab === "conversations" && (
+        <div className="flex flex-wrap items-center gap-2 border-b px-3 py-2 text-xs [&_select]:max-w-full [&_select]:rounded-md [&_select]:border [&_select]:bg-background [&_select]:px-1.5 [&_select]:py-1">
+          {activeFolderId != null && (
+            <select
+              onKeyDown={handleControlKey}
+              aria-label={t("projects")}
+              value={all ? "all" : "current"}
+              onChange={(e) => {
+                setAll(e.target.value === "all")
+                setAgentFilter(null)
+                inputRef.current?.focus()
+              }}
+            >
+              <option value="current">{t("currentProject")}</option>
+              <option value="all">{t("allProjects")}</option>
+            </select>
+          )}
+          <select
+            onKeyDown={handleControlKey}
+            aria-label={t("searchIn")}
+            value={scope}
+            onChange={(e) => {
+              setScope(e.target.value as SearchScope)
+              inputRef.current?.focus()
+            }}
+          >
+            <option value="all">{t("everywhere")}</option>
+            <option value="titles">{t("titles")}</option>
+            <option value="messages">{t("messages")}</option>
+            <option value="user">{t("mine")}</option>
+            <option value="assistant">{t("replies")}</option>
+          </select>
+          <select
+            onKeyDown={handleControlKey}
+            aria-label={t("updated")}
+            value={days}
+            onChange={(e) => {
+              setDays(Number(e.target.value))
+              inputRef.current?.focus()
+            }}
+          >
+            <option value="0">{t("anyTime")}</option>
+            {[1, 7, 30, 90].map((n) => (
+              <option key={n} value={n}>
+                {t("days", { days: n })}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
       {/* Agent filter (conversations tab only). Wraps: one chip per agent type
           present in the folder, each carrying a full name, so a workspace with
           a dozen enabled agents runs past the dialog — which is
           `overflow-hidden`, so the tail chips were clipped away and simply
           could not be clicked. Wrapping keeps every filter reachable and lets
           the block grow by a row instead of hiding options. */}
-      {activeTab === "conversations" && availableAgents.length > 1 && (
-        <div className="flex flex-wrap items-center gap-1 px-3 py-2 border-b">
-          <button
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => setAgentFilter(null)}
-            className={cn(
-              "h-6 shrink-0 text-xs px-2 rounded-md transition-colors",
-              agentFilter === null
-                ? "bg-secondary text-secondary-foreground"
-                : "text-muted-foreground hover:text-foreground"
-            )}
-          >
-            {t("allAgents")}
-          </button>
-          {availableAgents.map((at) => (
+      {activeTab === "conversations" &&
+        (availableAgents.length > 1 || agentFilter) && (
+          <div className="flex max-h-20 flex-wrap items-center gap-1 overflow-y-auto px-3 py-2 border-b">
             <button
-              key={at}
+              onKeyDown={handleControlKey}
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => setAgentFilter(at)}
+              onClick={() => setAgentFilter(null)}
               className={cn(
-                "flex shrink-0 items-center gap-1.5 h-6 text-xs px-2 rounded-md transition-colors",
-                agentFilter === at
+                "h-6 shrink-0 text-xs px-2 rounded-md transition-colors",
+                agentFilter === null
                   ? "bg-secondary text-secondary-foreground"
                   : "text-muted-foreground hover:text-foreground"
               )}
             >
-              <AgentIcon agentType={at} className="w-3.5 h-3.5" />
-              {getAgentLabel(at)}
+              {t("allAgents")}
             </button>
-          ))}
-        </div>
-      )}
-
-      <CommandList className="min-h-96">
-        {/* Conversations tab */}
-        {activeTab === "conversations" && (
-          <>
-            <CommandEmpty>
-              {isSearching
-                ? t("searching")
-                : !hasActiveFilter
-                  ? t("typeToSearch")
-                  : t("noResults")}
-            </CommandEmpty>
-            {visibleTitleResults.length > 0 && (
-              <CommandGroup
-                heading={
-                  visibleContentHits.length > 0 ||
-                  (resultsCurrent && searchingContent)
-                    ? t("titleMatchesHeading")
-                    : undefined
-                }
+            {availableAgents.map((at) => (
+              <button
+                onKeyDown={handleControlKey}
+                key={at}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => setAgentFilter(at)}
+                className={cn(
+                  "flex shrink-0 items-center gap-1.5 h-6 text-xs px-2 rounded-md transition-colors",
+                  agentFilter === at
+                    ? "bg-secondary text-secondary-foreground"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
               >
-                {visibleTitleResults.map((conv) => {
-                  const parentLabel =
-                    conv.parent_id != null
-                      ? (parentTitleMap.get(conv.parent_id) ??
-                        `#${conv.parent_id}`)
-                      : null
-                  return (
-                    <CommandItem
-                      key={`title-${conv.id}`}
-                      value={`title-${conv.id}-${formatConversationTitle(conv.title)}`}
-                      onSelect={() => handleSelectConversation(conv)}
-                    >
-                      <ConversationStatusDot
-                        status={conv.status as ConversationStatus}
-                      />
-                      <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                        <span className="truncate">
-                          {formatConversationTitle(conv.title) ||
-                            t("untitledConversation")}
-                        </span>
-                        {parentLabel && (
-                          <span className="shrink-0 truncate max-w-44 text-xs text-muted-foreground">
-                            {`↳ ${parentLabel}`}
-                          </span>
-                        )}
-                      </span>
-                      <span className="text-xs text-muted-foreground shrink-0">
-                        {getAgentLabel(conv.agent_type)}
-                      </span>
-                      <span className="text-xs text-muted-foreground shrink-0">
-                        {formatDistanceToNow(new Date(conv.created_at), {
-                          addSuffix: true,
-                          locale: dateFnsLocale,
-                        })}
-                      </span>
-                    </CommandItem>
-                  )
-                })}
-              </CommandGroup>
-            )}
-            {visibleContentHits.length > 0 && (
-              <CommandGroup heading={t("contentMatchesHeading")}>
-                {visibleContentHits.map((hit) => {
-                  const conv = hit.conversation
-                  const parentLabel =
-                    conv.parent_id != null
-                      ? hit.parent_title
-                        ? formatConversationTitle(hit.parent_title).trim()
-                        : (parentTitleMap.get(conv.parent_id) ??
-                          `#${conv.parent_id}`)
-                      : null
-                  const timestamp = conv.updated_at || conv.created_at
-                  return (
-                    <CommandItem
-                      key={`content-${conv.id}`}
-                      value={`content-${conv.id}-${formatConversationTitle(conv.title)}`}
-                      onSelect={() => handleSelectConversation(conv)}
-                      className="flex-col items-stretch gap-1"
-                    >
-                      <div className="flex w-full min-w-0 items-center gap-2">
-                        <ConversationStatusDot
-                          status={conv.status as ConversationStatus}
-                        />
-                        <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                          <span className="truncate">
-                            {formatConversationTitle(conv.title) ||
-                              t("untitledConversation")}
-                          </span>
-                          {parentLabel && (
-                            <span className="shrink-0 truncate max-w-44 text-xs text-muted-foreground">
-                              {`↳ ${parentLabel}`}
-                            </span>
-                          )}
-                        </span>
-                        <span className="text-xs text-muted-foreground shrink-0">
-                          {getAgentLabel(conv.agent_type)}
-                        </span>
-                        <span className="text-xs text-muted-foreground shrink-0">
-                          {formatDistanceToNow(new Date(timestamp), {
-                            addSuffix: true,
-                            locale: dateFnsLocale,
-                          })}
-                        </span>
-                      </div>
-                      <div
-                        className="flex min-w-0 items-center gap-1.5 ps-4 text-xs text-muted-foreground"
-                        title={stripExcerptMarkers(hit.excerpt)}
-                      >
-                        <span className="shrink-0 rounded-sm bg-muted px-1 py-0.5 text-[0.625rem] leading-none text-muted-foreground">
-                          {hit.role === "user"
-                            ? t("roleUser")
-                            : t("roleAssistant")}
-                        </span>
-                        <span className="min-w-0 flex-1 truncate">
-                          {excerptParts(hit.excerpt).map((part, idx) =>
-                            part.mark ? (
-                              <mark
-                                key={idx}
-                                className="rounded-xs bg-amber-500/20 px-0.5 text-foreground"
-                              >
-                                {part.text}
-                              </mark>
-                            ) : (
-                              <span key={idx}>{part.text}</span>
-                            )
-                          )}
-                        </span>
-                        {hit.match_count > 1 && (
-                          <span className="shrink-0 tabular-nums text-[0.6875rem] text-muted-foreground">
-                            {t("matchCount", { count: hit.match_count })}
-                          </span>
-                        )}
-                      </div>
-                    </CommandItem>
-                  )
-                })}
-              </CommandGroup>
-            )}
-            {resultsCurrent &&
-              searchingContent &&
-              visibleTitleResults.length > 0 && (
-                <div className="flex items-center gap-1.5 px-3 py-2 text-xs text-muted-foreground">
-                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
-                  <span>{t("searchingContent")}</span>
-                </div>
-              )}
-            {visibleContentTruncated && (
-              <div className="px-3 py-1.5 text-xs italic text-muted-foreground">
-                {t("contentTruncatedHint")}
-              </div>
-            )}
-          </>
+                <AgentIcon agentType={at} className="w-3.5 h-3.5" />
+                {getAgentLabel(at)}
+              </button>
+            ))}
+          </div>
         )}
 
-        {/* Files tab */}
-        {activeTab === "files" && (
-          <>
-            <CommandEmpty>
-              {filesLoading
-                ? t("searching")
-                : !query.trim()
-                  ? t("typeToSearchFiles")
+      {activeTab === "conversations" &&
+        open &&
+        (failed ? (
+          <button
+            onKeyDown={handleControlKey}
+            className="p-6 text-sm"
+            onClick={() => {
+              setFailed(false)
+              setAttempt((n) => n + 1)
+            }}
+          >
+            {t("failed")} · {t("retry")}
+          </button>
+        ) : !snapshot ||
+          !rows.length ||
+          Array.from(trimmed).length > 200 ||
+          (!trimmed && !agentFilter && !days) ? (
+          <div className="h-[min(24rem,45dvh)] py-8 text-center text-sm text-muted-foreground">
+            {Array.from(trimmed).length > 200
+              ? t("tooLong")
+              : !trimmed && !agentFilter && !days
+                ? t("typeToSearch")
+                : !snapshot
+                  ? t("searching")
                   : t("noResults")}
-            </CommandEmpty>
-            {filteredFiles.length > 0 && (
-              <CommandGroup>
-                {filteredFiles.map((entry) => (
-                  <CommandItem
-                    key={entry.relativePath}
-                    value={entry.relativePath}
-                    onSelect={() => handleSelectFile(entry)}
-                  >
-                    {entry.kind === "dir" ? (
-                      <Folder className="w-4 h-4 shrink-0 text-blue-500" />
-                    ) : (
-                      <File className="w-4 h-4 shrink-0 text-muted-foreground" />
-                    )}
-                    <span className="flex-1 truncate">{entry.name}</span>
-                    <span className="text-xs text-muted-foreground shrink-0 truncate max-w-48">
-                      {entry.relativePath}
-                    </span>
-                  </CommandItem>
-                ))}
-              </CommandGroup>
-            )}
-          </>
-        )}
-      </CommandList>
+          </div>
+        ) : (
+          <ConversationSearchResults
+            key={key}
+            rows={rows}
+            titles={titles}
+            parentTitles={parentTitles}
+            query={trimmed}
+            scope={scope}
+            allProjects={folderId == null}
+            select={handleSelectConversation}
+          />
+        ))}
+      {activeTab === "files" && (
+        <CommandList className="h-[min(24rem,45dvh)] max-h-none">
+          <CommandEmpty>
+            {filesLoading
+              ? t("searching")
+              : !query.trim()
+                ? t("typeToSearchFiles")
+                : t("noResults")}
+          </CommandEmpty>
+          {filteredFiles.length > 0 && (
+            <CommandGroup>
+              {filteredFiles.map((entry) => (
+                <CommandItem
+                  key={entry.relativePath}
+                  value={entry.relativePath}
+                  onSelect={() => handleSelectFile(entry)}
+                >
+                  {entry.kind === "dir" ? (
+                    <Folder className="w-4 h-4 shrink-0 text-blue-500" />
+                  ) : (
+                    <File className="w-4 h-4 shrink-0 text-muted-foreground" />
+                  )}
+                  <span className="flex-1 truncate">{entry.name}</span>
+                  <span className="text-xs text-muted-foreground shrink-0 truncate max-w-48">
+                    {entry.relativePath}
+                  </span>
+                </CommandItem>
+              ))}
+            </CommandGroup>
+          )}
+        </CommandList>
+      )}
     </CommandDialog>
   )
 }

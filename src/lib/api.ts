@@ -62,6 +62,8 @@ import type {
   BranchVersionOption,
   ConversationBranchState,
   ConversationContentSearchResult,
+  ConversationSearchPage,
+  ConversationSearchResults,
   ConversationTarget,
   DispatchInfo,
   DispatchMode,
@@ -2683,6 +2685,12 @@ export async function listChildConversations(
   return getTransport().call("list_child_conversations", {
     parentConversationId,
   })
+}
+
+export async function searchConversationPage(
+  request: ConversationSearchPage
+): Promise<ConversationSearchResults> {
+  return getTransport().call("search_conversation_page", { request })
 }
 
 export async function searchConversationContents(params: {
