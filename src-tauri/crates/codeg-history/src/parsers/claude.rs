@@ -1886,6 +1886,13 @@ impl AgentParser for ClaudeParser {
         conversation_id: &str,
         copy: &dyn Fn(&ConversationDetail) -> ConversationDetail,
     ) -> Result<ConversationDetail, ParseError> {
+        // Resolve /clear again after a wait, even if the old file still exists.
+        #[cfg(not(unix))]
+        let _flight = detail_cache::flight::begin(
+            &self.base_dir,
+            conversation_id,
+            detail_cache::flight::Source::Claude,
+        );
         // Find the conversation file by searching all directories
         if !self.base_dir.exists() {
             return Err(ParseError::ConversationNotFound(

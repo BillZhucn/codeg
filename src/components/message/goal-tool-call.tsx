@@ -1,6 +1,7 @@
 "use client"
 
 import { memo, useMemo, useState, type ReactNode } from "react"
+import { activityNotes } from "@/lib/activity/build-activity"
 import type {
   AdaptedContentPart,
   AdaptedGoalRunPart,
@@ -216,6 +217,7 @@ function GoalCard({
   items = [],
   forceRunning,
   renderBody,
+  renderNote,
 }: {
   startPart: GoalToolPart
   endPart: GoalToolPart | null
@@ -224,6 +226,7 @@ function GoalCard({
   /** Draws the run's steps — the activity timeline's nested timeline —
    *  handed the fold the row at their foot folds the card with. */
   renderBody?: (fold: (control: HTMLElement) => void) => ReactNode
+  renderNote?: (part: AdaptedContentPart, key: string) => ReactNode
 }) {
   const t = useTranslations("Folder.chat.contentParts.goal")
   const inferredRunning =
@@ -249,6 +252,11 @@ function GoalCard({
   // so any of those defaults yields to a deliberate toggle.
   const [userOpen, setUserOpen] = useState<boolean | null>(null)
   const bodyOpen = userOpen ?? (isError || (isRunning && items.length > 0))
+  const notes = useMemo(
+    () =>
+      renderNote && userOpen === null && !bodyOpen ? activityNotes(items) : [],
+    [bodyOpen, items, renderNote, userOpen]
+  )
   // Folded from the foot of its steps, the card's header comes back into view
   // and takes the focus. Found from the control pressed, the card's own
   // trigger: the fold only ever runs on a press.
@@ -333,6 +341,12 @@ function GoalCard({
         )}
       </CollapsibleTrigger>
 
+      {notes.length > 0 && renderNote && (
+        <div className="space-y-3">
+          {notes.map((part, i) => renderNote(part, `goal-note-${i}`))}
+        </div>
+      )}
+
       <CollapsibleContent
         className={cn(
           "w-full outline-none",
@@ -352,7 +366,7 @@ function GoalCard({
               </div>
             )}
 
-            {renderBody?.(foldFromFoot)}
+            {!notes.length && renderBody?.(foldFromFoot)}
 
             <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
               {statusLabel && (
@@ -447,9 +461,11 @@ export const GoalToolCallPart = memo(function GoalToolCallPart({
 export const GoalRunPart = memo(function GoalRunPart({
   part,
   renderBody,
+  renderNote,
 }: {
   part: AdaptedGoalRunPart
   renderBody?: (fold: (control: HTMLElement) => void) => ReactNode
+  renderNote?: (part: AdaptedContentPart, key: string) => ReactNode
 }) {
   return (
     <GoalCard
@@ -458,6 +474,7 @@ export const GoalRunPart = memo(function GoalRunPart({
       items={part.items}
       forceRunning={part.isRunning}
       renderBody={renderBody}
+      renderNote={renderNote}
     />
   )
 })

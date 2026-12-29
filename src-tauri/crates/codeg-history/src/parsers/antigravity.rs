@@ -4791,6 +4791,15 @@ impl AgentParser for AntigravityParser {
         conversation_id: &str,
         copy: &dyn Fn(&ConversationDetail) -> ConversationDetail,
     ) -> Result<ConversationDetail, ParseError> {
+        #[cfg(not(unix))]
+        let _flight = super::detail_cache::flight::begin(
+            &self.base_dir,
+            conversation_id,
+            super::detail_cache::flight::Source::Antigravity {
+                legacy: self.legacy_dir.clone(),
+                fallback: self.fallback.clone(),
+            },
+        );
         self.read_detail(conversation_id, DetailMode::Chat, None, copy)
             .map(|(detail, _)| detail)
     }

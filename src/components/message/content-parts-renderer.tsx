@@ -9,7 +9,10 @@ import {
 } from "react"
 import { useTranslations } from "next-intl"
 
-import type { AdaptedContentPart } from "@/lib/adapters/ai-elements-adapter"
+import {
+  isTurnAnswerPart,
+  type AdaptedContentPart,
+} from "@/lib/adapters/ai-elements-adapter"
 import type { MessageRole } from "@/lib/types"
 import { buildActivity } from "@/lib/activity/build-activity"
 import type { ActivityModel } from "@/lib/activity/types"
@@ -402,25 +405,29 @@ const AssistantActivity = memo(function AssistantActivity({
   isStreaming: boolean
 }) {
   const render = useAssistantRenderPart(isStreaming)
+  // A folded turn hands us its public notes and closing answer separately.
+  // Neither needs an empty timeline with its own subscriptions or model.
   const model = useMemo(
-    () => buildActivity(parts, { isStreaming }),
+    () =>
+      parts.every(isTurnAnswerPart)
+        ? null
+        : buildActivity(parts, { isStreaming }),
     [parts, isStreaming]
   )
+  const answer = model?.answer ?? parts
   return (
     <div className="space-y-4">
-      <ActivityTimeline
-        model={model}
-        isStreaming={isStreaming}
-        renderPart={render}
-      />
-      {model.answer.map((part, i) =>
+      {model && (
+        <ActivityTimeline
+          model={model}
+          isStreaming={isStreaming}
+          renderPart={render}
+        />
+      )}
+      {answer.map((part, i) =>
         // The answer's last part, while the reply is written, is the prose
         // being written.
-        render(
-          part,
-          `answer-${i}`,
-          isStreaming && i === model.answer.length - 1
-        )
+        render(part, `answer-${i}`, isStreaming && i === answer.length - 1)
       )}
     </div>
   )

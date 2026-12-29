@@ -13,7 +13,12 @@ import {
   Collapsible,
   CollapsibleContent,
 } from "@/components/ui/instant-collapsible"
-import { buildActivity, hasVisibleAnswer } from "@/lib/activity/build-activity"
+import {
+  activityNotes,
+  buildActivity,
+  foldedActivity,
+  hasVisibleAnswer,
+} from "@/lib/activity/build-activity"
 import { disclosureKeysFor } from "@/lib/activity/group"
 import { ActivityParts, ContentPartsRenderer } from "./content-parts-renderer"
 import { ActivityHeader } from "./activity/activity-header"
@@ -29,9 +34,9 @@ export interface SplitAssistantTurnParts {
 }
 
 /**
- * Split a completed assistant reply at its last progress item. Text before or
- * between tool/reasoning work is intermediate commentary; trailing response
- * content is the final answer and must remain visible. A text-only response is
+ * Keep the original position of text interleaved with work. When the steps
+ * fold automatically those notes still show above the trailing response;
+ * on expansion they return to their place in the rail. A text-only response is
  * left untouched because there is no reliable signal that any of it is
  * progress rather than the answer.
  *
@@ -170,6 +175,17 @@ export const CompletedTurnContent = memo(function CompletedTurnContent({
   // What is drawn: a reply that cannot fold shows its steps whatever `open`
   // says.
   const bodyOpen = foldable ? open : true
+  // An explicit collapse wins. Only the automatic fold of older rounds
+  // projects their public notes. Never move a live stream off its rail.
+  const automaticFold =
+    completed &&
+    !bodyOpen &&
+    !currentRound &&
+    manualFold.get(parts)?.epoch !== foldEpoch
+  const notes = useMemo(
+    () => (automaticFold ? activityNotes(split.progress) : []),
+    [automaticFold, split.progress]
+  )
 
   // The unfold animation belongs to a real closed→open TOGGLE, never to a mount
   // that starts open. This component remounts while staying open: the
@@ -218,15 +234,22 @@ export const CompletedTurnContent = memo(function CompletedTurnContent({
   // the failure link asks it to draw the one it is after.
   const revealRef = useRef<((stepKey: string) => boolean) | null>(null)
   const activity = useMemo(
-    () => buildActivity(parts, { isStreaming, keepAnswer: proseOnRail }),
-    [parts, isStreaming, proseOnRail]
+    () =>
+      !bodyOpen && completed
+        ? foldedActivity(parts)
+        : buildActivity(parts, { isStreaming, keepAnswer: proseOnRail }),
+    [parts, isStreaming, proseOnRail, bodyOpen, completed]
   )
+  const hasSteps =
+    activity.items !== null ? activity.items.length > 0 : activity.hasSteps
   // The header's red "N failed": open the turn at the first failure nothing
   // redid — the row, and the group it is folded into.
   const failureKey = activity.summary.firstUnrecoveredKey
   const jumpToFailure = useCallback(() => {
     if (!failureKey) return
-    openDisclosures(disclosureKeysFor(activity.items, failureKey))
+    const items =
+      activity.items ?? buildActivity(parts, { isStreaming: false }).items
+    openDisclosures(disclosureKeysFor(items, failureKey))
     if (!bodyOpen) handleOpenChange(true)
     requestAnimationFrame(() => {
       // Drawn by now, if the steps were folded; the row itself may still
@@ -245,7 +268,7 @@ export const CompletedTurnContent = memo(function CompletedTurnContent({
         row?.scrollIntoView({ block: "center", behavior: "smooth" })
       })
     })
-  }, [activity, failureKey, bodyOpen, handleOpenChange])
+  }, [activity, parts, failureKey, bodyOpen, handleOpenChange])
 
   // An open fold's steps end on a foot. While its agent is at work — not
   // while it waits on the user to answer a permission request — that is the
@@ -259,8 +282,7 @@ export const CompletedTurnContent = memo(function CompletedTurnContent({
   // end it instead.
   const { awaitingUser } = useActivityLive()
   const working = isStreaming && !awaitingUser
-  const footShown =
-    bodyOpen && (working || (foldable && activity.items.length > 0))
+  const footShown = bodyOpen && (working || (foldable && hasSteps))
   const tActivity = useTranslations("Folder.chat.activity")
   const headerRef = useRef<HTMLDivElement | null>(null)
   const foldBack = useFoldBack()
@@ -295,7 +317,7 @@ export const CompletedTurnContent = memo(function CompletedTurnContent({
       ref={headerRef}
       summary={activity.summary}
       completed={completed}
-      hasSteps={activity.items.length > 0}
+      hasSteps={hasSteps}
       elapsed={elapsed}
       onJumpToFailure={failureKey ? jumpToFailure : undefined}
       toggle={
@@ -344,7 +366,8 @@ export const CompletedTurnContent = memo(function CompletedTurnContent({
     working,
     footShown,
     answerShown,
-    activity.items.length,
+    activity.items?.length ?? 0,
+    notes.length,
     activity.summary.steps,
   ].join("|")
   return (
@@ -382,16 +405,23 @@ export const CompletedTurnContent = memo(function CompletedTurnContent({
             )}
           >
             <div>
-              <ActivityParts
-                model={activity}
-                isStreaming={isStreaming}
-                foot={foldable || working ? foot : undefined}
-                headed
-                revealRef={revealRef}
-              />
+              {/* A closing body survives the slide. Do not render the notes
+                  twice while they move out from under the fold. */}
+              {activity.items !== null && !notes.length && (
+                <ActivityParts
+                  model={activity}
+                  isStreaming={isStreaming}
+                  foot={foldable || working ? foot : undefined}
+                  headed
+                  revealRef={revealRef}
+                />
+              )}
             </div>
           </CollapsibleContent>
         </Collapsible>
+        {notes.length > 0 && (
+          <ContentPartsRenderer parts={notes} role="assistant" />
+        )}
         {answerShown ? (
           // Keyed as the prose it was on the rail (`prose:<its index in the
           // reply>`), so the closing words glide off the rail into place when

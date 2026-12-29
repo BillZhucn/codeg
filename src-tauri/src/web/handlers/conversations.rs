@@ -245,12 +245,14 @@ pub struct GetFolderConversationParams {
     pub tail_turns: Option<usize>,
     #[serde(default)]
     pub from_index: Option<usize>,
+    #[serde(default)]
+    pub compact_tools: Option<bool>,
 }
 
 pub async fn get_folder_conversation(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<GetFolderConversationParams>,
-) -> Result<Json<DbConversationDetail>, AppCommandError> {
+) -> Result<Json<conv_commands::WindowResponse<DbConversationDetail>>, AppCommandError> {
     let db = &state.db;
     let window = conv_commands::resolve_turn_window_req(params.tail_turns, params.from_index)?;
     let result = conv_commands::get_folder_conversation_with_live_core(
@@ -262,7 +264,10 @@ pub async fn get_folder_conversation(
         window,
     )
     .await?;
-    Ok(Json(result))
+    Ok(Json(conv_commands::WindowResponse::detail(
+        result,
+        params.compact_tools,
+    )))
 }
 
 #[derive(Deserialize)]
@@ -271,12 +276,14 @@ pub struct GetFolderConversationTurnsParams {
     pub conversation_id: i32,
     pub before_index: usize,
     pub limit: usize,
+    #[serde(default)]
+    pub compact_tools: Option<bool>,
 }
 
 pub async fn get_folder_conversation_turns(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<GetFolderConversationTurnsParams>,
-) -> Result<Json<ConversationTurnsPage>, AppCommandError> {
+) -> Result<Json<conv_commands::WindowResponse<ConversationTurnsPage>>, AppCommandError> {
     let result = conv_commands::get_folder_conversation_turns_core(
         &state.db.conn,
         params.conversation_id,
@@ -284,7 +291,10 @@ pub async fn get_folder_conversation_turns(
         params.limit,
     )
     .await?;
-    Ok(Json(result))
+    Ok(Json(conv_commands::WindowResponse::page(
+        result,
+        params.compact_tools,
+    )))
 }
 
 #[derive(Deserialize)]

@@ -110,19 +110,26 @@ function withCheck(held: MessageCheck[], next: MessageCheck): MessageCheck[] {
 export function MessageChecksProvider({
   conversationId,
   openInDrawer = false,
+  enabled = true,
   children,
 }: {
   conversationId: number
+  /** Defer reads while the transcript is only measuring its viewport. */
+  enabled?: boolean
   /** A check's conversation opens in the ask drawer beside the transcript
    *  (the conversation page has one), not in a tab. */
   openInDrawer?: boolean
   children: ReactNode
 }) {
-  const roster = useRoster()
+  const roster = useRoster(enabled)
   const offered =
     conversationId > 0 && (roster?.some((e) => e.kind === "primary") ?? false)
   return offered ? (
-    <ChecksOf conversationId={conversationId} openInDrawer={openInDrawer}>
+    <ChecksOf
+      conversationId={conversationId}
+      openInDrawer={openInDrawer}
+      enabled={enabled}
+    >
       {children}
     </ChecksOf>
   ) : (
@@ -133,10 +140,12 @@ export function MessageChecksProvider({
 function ChecksOf({
   conversationId,
   openInDrawer,
+  enabled,
   children,
 }: {
   conversationId: number
   openInDrawer: boolean
+  enabled: boolean
   children: ReactNode
 }) {
   const t = useTranslations("MessageCheck")
@@ -147,8 +156,8 @@ function ChecksOf({
   })
   // Another conversation's checks are not this one's.
   const checks = useMemo(
-    () => (held.of === conversationId ? held.checks : []),
-    [held, conversationId]
+    () => (enabled && held.of === conversationId ? held.checks : []),
+    [enabled, held, conversationId]
   )
   const [openId, setOpenId] = useState<number | null>(null)
   const [asking, setAsking] = useState(false)
@@ -175,6 +184,7 @@ function ChecksOf({
   }, [conversationId])
 
   useEffect(() => {
+    if (!enabled) return
     let live = true
     const offs: Array<() => void> = []
     reload()
@@ -201,7 +211,7 @@ function ChecksOf({
       live = false
       for (const off of offs.splice(0)) off()
     }
-  }, [conversationId, reload])
+  }, [conversationId, enabled, reload])
 
   const hostHidden = useOverlayHostHidden()
   const documentVisible = useDocumentVisible()

@@ -1,6 +1,26 @@
 import { describe, expect, it } from "vitest"
 
-import { parseSearchOutput } from "./search-output"
+import { countSearchOutput, parseSearchOutput } from "./search-output"
+
+describe("activity search counts", () => {
+  it.each([
+    "a.ts:1:one:two\r\n--\r\nb.ts:3:x\r\na.ts:9:again",
+    "file.ts\nfile.ts\nsrc/a.ts\nsrc/c.ts\nnote here",
+    "C:\\project\\a.ts:123:  ",
+    "a.ts:1:one\nb.ts:2:x\nwarning",
+    "12:34:56 a non-match\n1.2.3",
+  ])("matches viewer counts and fallback for %j", (text) => {
+    const parsed = parseSearchOutput(text, { maxRows: 1 })
+    const counts = countSearchOutput(text)
+    if (!parsed) expect(counts).toBeNull()
+    else
+      expect(counts).toMatchObject({
+        mode: parsed.mode,
+        matchCount: parsed.matchCount,
+        fileCount: parsed.fileCount,
+      })
+  })
+})
 
 describe("parseSearchOutput — matches mode", () => {
   it("groups `path:line:content` lines per file", () => {

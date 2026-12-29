@@ -3050,6 +3050,28 @@ export function dropPlanTextDuplicatedByReviewCard(
   )
 }
 
+function readAgentTranscript(this: AdaptedToolCallPart) {
+  const timeline = this.agentStats?.timeline
+  return timeline?.length ? timeline : undefined
+}
+
+// Keep live commentary authoritative. A settled card needs the nested
+// transcript only when its contents are inspected, not to show its counts.
+function withTranscript(
+  part: AdaptedToolCallPart,
+  live?: AgentTranscriptEntry[] | null
+) {
+  if (live?.length) part.agentTranscript = live
+  else if (part.agentStats && "timeline" in part.agentStats) {
+    Object.defineProperty(part, "agentTranscript", {
+      enumerable: true,
+      configurable: true,
+      get: readAgentTranscript,
+    })
+  }
+  return part
+}
+
 export function adaptMessageTurn(
   turn: MessageTurn,
   text: AdapterMessageText,
@@ -3172,35 +3194,32 @@ export function adaptMessageTurn(
           continue
         }
         const isNoMatch = isGrepNoMatchResult(block, matchedResult)
-        adaptedContent.push({
-          type: "tool-call",
-          toolCallId,
-          toolName: block.tool_name,
-          input: block.input_preview,
-          state: isToolStillRunning
-            ? "input-available"
-            : matchedResult.is_error && !isNoMatch
-              ? "output-error"
-              : "output-available",
-          output: isNoMatch
-            ? (matchedResult.output_preview ?? "")
-            : matchedResult.output_preview,
-          errorText:
-            matchedResult.is_error && !isNoMatch
-              ? matchedResult.output_preview || undefined
-              : undefined,
-          agentStats: matchedResult.agent_stats ?? undefined,
-          exitCode: matchedResult.exit_code ?? undefined,
-          meta: block.meta ?? null,
-          // The settled card keeps its interleaved view from whichever source
-          // survives: the live transcript while localTurns still holds it, the
-          // parsed child transcript once history reloads from disk.
-          agentTranscript: matchedResult.agent_transcript?.length
-            ? matchedResult.agent_transcript
-            : matchedResult.agent_stats?.timeline?.length
-              ? matchedResult.agent_stats.timeline
-              : undefined,
-        })
+        adaptedContent.push(
+          withTranscript(
+            {
+              type: "tool-call",
+              toolCallId,
+              toolName: block.tool_name,
+              input: block.input_preview,
+              state: isToolStillRunning
+                ? "input-available"
+                : matchedResult.is_error && !isNoMatch
+                  ? "output-error"
+                  : "output-available",
+              output: isNoMatch
+                ? (matchedResult.output_preview ?? "")
+                : matchedResult.output_preview,
+              errorText:
+                matchedResult.is_error && !isNoMatch
+                  ? matchedResult.output_preview || undefined
+                  : undefined,
+              agentStats: matchedResult.agent_stats ?? undefined,
+              exitCode: matchedResult.exit_code ?? undefined,
+              meta: block.meta ?? null,
+            },
+            matchedResult.agent_transcript
+          )
+        )
       } else {
         // Position-based matching: if this tool_use has no ID, check next block
         const nextBlock = turn.blocks[index + 1]
@@ -3224,32 +3243,31 @@ export function adaptMessageTurn(
             continue
           }
           const isNoMatch = isGrepNoMatchResult(block, positionalResult)
-          adaptedContent.push({
-            type: "tool-call",
-            toolCallId,
-            toolName: block.tool_name,
-            input: block.input_preview,
-            state:
-              positionalResult.is_error && !isNoMatch
-                ? "output-error"
-                : "output-available",
-            output: isNoMatch
-              ? (positionalResult.output_preview ?? "")
-              : positionalResult.output_preview,
-            errorText:
-              positionalResult.is_error && !isNoMatch
-                ? positionalResult.output_preview || undefined
-                : undefined,
-            agentStats: positionalResult.agent_stats ?? undefined,
-            exitCode: positionalResult.exit_code ?? undefined,
-            meta: block.meta ?? null,
-            // Same dual source as the id-matched branch above.
-            agentTranscript: positionalResult.agent_transcript?.length
-              ? positionalResult.agent_transcript
-              : positionalResult.agent_stats?.timeline?.length
-                ? positionalResult.agent_stats.timeline
-                : undefined,
-          })
+          adaptedContent.push(
+            withTranscript(
+              {
+                type: "tool-call",
+                toolCallId,
+                toolName: block.tool_name,
+                input: block.input_preview,
+                state:
+                  positionalResult.is_error && !isNoMatch
+                    ? "output-error"
+                    : "output-available",
+                output: isNoMatch
+                  ? (positionalResult.output_preview ?? "")
+                  : positionalResult.output_preview,
+                errorText:
+                  positionalResult.is_error && !isNoMatch
+                    ? positionalResult.output_preview || undefined
+                    : undefined,
+                agentStats: positionalResult.agent_stats ?? undefined,
+                exitCode: positionalResult.exit_code ?? undefined,
+                meta: block.meta ?? null,
+              },
+              positionalResult.agent_transcript
+            )
+          )
         } else {
           // For live streaming, unmatched tools are still running.
           // For DB historical data, default to "completed" since the

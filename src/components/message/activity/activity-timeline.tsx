@@ -521,6 +521,7 @@ function StepView({
         >
           <GoalRunPart
             part={step.part}
+            renderNote={renderPart}
             renderBody={(fold) =>
               renderNested(step.model, step.part.isRunning, {
                 working: step.part.isRunning,

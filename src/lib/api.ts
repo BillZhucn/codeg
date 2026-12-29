@@ -13,6 +13,7 @@ import {
   unauthorizedSource,
 } from "./transport/web-auth"
 import type { CallOptions } from "./transport/types"
+import { hydrateToolWindow, type ToolWindow } from "./compact-tool-history"
 import { extractAppCommandError, toErrorMessage } from "./app-error"
 import { notifyWebUnauthorized } from "./transport/web-connection-store"
 import { isRelayEmbedded } from "./relay/embedded"
@@ -3931,11 +3932,17 @@ export async function getFolderConversation(
   conversationId: number,
   window?: { tailTurns?: number; fromIndex?: number }
 ): Promise<DbConversationDetail> {
-  return getTransport().call("get_folder_conversation", {
-    conversationId,
-    ...(window?.tailTurns != null ? { tailTurns: window.tailTurns } : {}),
-    ...(window?.fromIndex != null ? { fromIndex: window.fromIndex } : {}),
-  })
+  const windowed = window?.tailTurns != null || window?.fromIndex != null
+  const result = await getTransport().call<ToolWindow<DbConversationDetail>>(
+    "get_folder_conversation",
+    {
+      conversationId,
+      ...(windowed ? { compactTools: true } : {}),
+      ...(window?.tailTurns != null ? { tailTurns: window.tailTurns } : {}),
+      ...(window?.fromIndex != null ? { fromIndex: window.fromIndex } : {}),
+    }
+  )
+  return windowed ? hydrateToolWindow(result) : result
 }
 
 /** Fetch one page of older history ending just before `beforeIndex`. */
@@ -3944,11 +3951,16 @@ export async function getFolderConversationTurns(
   beforeIndex: number,
   limit: number
 ): Promise<ConversationTurnsPage> {
-  return getTransport().call("get_folder_conversation_turns", {
-    conversationId,
-    beforeIndex,
-    limit,
-  })
+  const result = await getTransport().call<ToolWindow<ConversationTurnsPage>>(
+    "get_folder_conversation_turns",
+    {
+      conversationId,
+      beforeIndex,
+      limit,
+      compactTools: true,
+    }
+  )
+  return hydrateToolWindow(result)
 }
 
 /** Fetch the message navigator's outline of the history before `beforeIndex`. */

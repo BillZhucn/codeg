@@ -39,7 +39,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use codeg_mcp::companion::{
-    dispatch_line, drain_and_cancel_all, CompanionContext, CompanionFeatures, InflightCalls,
+    dispatch_stdio_line, drain_and_cancel_all, CompanionContext, CompanionFeatures,
     JsonRpcResponse, LineAction, SpawnResult,
 };
 use codeg_mcp::parent_watcher::{wait_for_parent_exit, DEFAULT_POLL_INTERVAL};
@@ -169,12 +169,12 @@ async fn write_response(
     stdout: &Arc<Mutex<Stdout>>,
     resp: &JsonRpcResponse,
 ) -> std::io::Result<()> {
-    let serialized = serde_json::to_string(resp).map_err(|e| {
+    let mut serialized = serde_json::to_string(resp).map_err(|e| {
         std::io::Error::new(std::io::ErrorKind::InvalidData, format!("encode: {e}"))
     })?;
+    serialized.push('\n');
     let mut guard = stdout.lock().await;
     guard.write_all(serialized.as_bytes()).await?;
-    guard.write_all(b"\n").await?;
     guard.flush().await?;
     Ok(())
 }
@@ -202,10 +202,13 @@ async fn main() -> ExitCode {
         assistant_support: Default::default(),
         result_schema: Default::default(),
     };
+    // The parsed lists live in the session. Release the original CSV strings
+    // now instead of retaining both copies until stdin closes.
+    drop((args.features, args.custom_agents, args.disabled_agents));
 
     let stdin = tokio::io::stdin();
     let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
-    let inflight = Arc::new(InflightCalls::new());
+    let mut inflight = None;
     let mut lines = BufReader::new(stdin).lines();
 
     // Optional parent-PID watchdog. Composed as a separate future so the
@@ -233,7 +236,9 @@ async fn main() -> ExitCode {
                 // ultimate backstop, but firing the explicit cancels here
                 // closes the window between MCP shutdown and parent ACP
                 // disconnect detection on the codeg side.
-                drain_and_cancel_all(&ctx, &inflight, "parent process exited").await;
+                if let Some(calls) = &inflight {
+                    drain_and_cancel_all(&ctx, calls, "parent process exited").await;
+                }
                 let _ = writeln!(
                     std::io::stderr(),
                     "codeg-mcp: parent process exited, shutting down"
@@ -254,20 +259,24 @@ async fn main() -> ExitCode {
                         // the watchdog branch: drain pending delegations
                         // before returning so the broker can resolve them
                         // immediately.
-                        drain_and_cancel_all(&ctx, &inflight, "companion stdio closed").await;
+                        if let Some(calls) = &inflight {
+                            drain_and_cancel_all(&ctx, calls, "companion stdio closed").await;
+                        }
                         break;
                     }
                     Err(e) => {
                         let _ = writeln!(std::io::stderr(), "codeg-mcp: read stdin: {e}");
-                        drain_and_cancel_all(&ctx, &inflight, "companion stdin error").await;
+                        if let Some(calls) = &inflight {
+                            drain_and_cancel_all(&ctx, calls, "companion stdin error").await;
+                        }
                         return ExitCode::from(1);
                     }
                 };
-                let line = line.trim().to_string();
+                let line = line.trim();
                 if line.is_empty() {
                     continue;
                 }
-                let action = dispatch_line(&ctx, inflight.clone(), &line).await;
+                let action = dispatch_stdio_line(&ctx, &mut inflight, line).await;
                 match action {
                     LineAction::Respond(resp) => {
                         if let Err(e) = write_response(&stdout, &resp).await {

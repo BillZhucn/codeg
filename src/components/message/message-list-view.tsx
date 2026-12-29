@@ -3182,18 +3182,31 @@ export const MessageListView = memo(function MessageListView({
   )
 
   const hasRenderableContent = threadItems.length > 0 || Boolean(liveMessage)
+  const waitingForContent = detailLoading && !hasRenderableContent
+  // Let virtua measure the scrollport while the first page is in flight.
+  // Background tabs and unsaved drafts have no viewport to prepare.
+  const preparing =
+    waitingForContent &&
+    surfaceVisible &&
+    (conversationId > 0 || dbConversationId != null)
+  const loadingIndicator = waitingForContent ? (
+    <div
+      role="status"
+      className="flex items-center gap-2 text-sm text-muted-foreground"
+    >
+      <span aria-hidden="true" className="inline-flex animate-spin">
+        <Loader2 className="h-4 w-4" />
+      </span>
+      <span>{t("loading")}</span>
+    </div>
+  ) : null
 
-  if (detailLoading && !hasRenderableContent) {
+  if (waitingForContent && !preparing) {
     return (
       <SessionViewerHost conversationId={conversationId}>
         <div className="flex h-full min-h-0 flex-col">
           <div className="flex min-h-0 flex-1 items-center justify-center">
-            <div className="flex items-center gap-2 text-sm text-muted-foreground">
-              <span aria-hidden="true" className="inline-flex animate-spin">
-                <Loader2 className="h-4 w-4" />
-              </span>
-              <span>{t("loading")}</span>
-            </div>
+            {loadingIndicator}
           </div>
           {activityRow}
         </div>
@@ -3211,7 +3224,7 @@ export const MessageListView = memo(function MessageListView({
   const fallbackLoadError =
     detailError && !hasRenderableContent ? detailError : null
   const renderedLoadError = blockingLoadError ?? fallbackLoadError
-  if (renderedLoadError) {
+  if (renderedLoadError && !preparing) {
     const showActions = Boolean(onReload || onNewSession)
     const reloading = detailLoading
     return (
@@ -3289,6 +3302,7 @@ export const MessageListView = memo(function MessageListView({
         {/* A query container: the rows' `chat-row-w` sizes the column
             against this, the transcript's full width. */}
         <MessageThread
+          key={conversationId}
           className="@container flex-1 min-h-0"
           isVisible={isVisible}
           resize={
@@ -3299,31 +3313,42 @@ export const MessageListView = memo(function MessageListView({
                 : undefined
           }
         >
-          <AutoScrollOnSend signal={sendSignal} />
+          {!preparing && <AutoScrollOnSend signal={sendSignal} />}
           <VirtualizedMessageThread
+            preparing={preparing}
             items={renderedThreadItems}
             getItemKey={getThreadItemKey}
             renderItem={renderThreadItem}
             emptyState={renderedEmptyState}
             scrollApiRef={scrollApiRef}
-            hasOlder={hasOlderTurns}
+            hasOlder={!preparing && hasOlderTurns}
             isLoadingOlder={loadingOlderTurns}
             onLoadOlder={handleLoadOlder}
             loadOlderLabel={t("loadEarlier")}
             loadingOlderLabel={t("loadingEarlier")}
             prependEpoch={session?.olderTurnsPrependEpoch ?? 0}
             prependScopeKey={conversationId}
-            onViewportTopChange={navDemanded ? setViewportTop : undefined}
+            onViewportTopChange={
+              !preparing && navDemanded ? setViewportTop : undefined
+            }
             keepLastMounted={extensionTimelineRendered}
             isVisible={isVisible}
             scrollRestoreKey={scrollRestoreKey}
           />
           {/* Stacked, not overlapping: both pin to the thread's bottom centre,
           so the scroll button steps up while the pill is showing. */}
-          <MessageThreadScrollButton
-            className={pendingOutOfTurnContent ? "bottom-16" : undefined}
-          />
-          {pendingOutOfTurnContent && (
+          {preparing ? (
+            // Keep the loading indicator outside the measured content. The
+            // first real rows must still trigger the initial instant scroll.
+            <div className="absolute inset-0 flex items-center justify-center">
+              {loadingIndicator}
+            </div>
+          ) : (
+            <MessageThreadScrollButton
+              className={pendingOutOfTurnContent ? "bottom-16" : undefined}
+            />
+          )}
+          {!preparing && pendingOutOfTurnContent && (
             <Button
               className="absolute bottom-4 left-[50%] translate-x-[-50%] gap-1.5 rounded-4xl bg-background/90 shadow-sm hover:bg-muted/90"
               disabled={detailLoading}
@@ -3354,7 +3379,7 @@ export const MessageListView = memo(function MessageListView({
         edge), rounded on the end side — that expand toward the inline-end on
         hover. Logical `start-0` + `items-start` keep the anchor and the bullet
         on the same side, so the whole stack mirrors cleanly in RTL. */}
-        {!insightsInSidebar && (
+        {!preparing && !insightsInSidebar && (
           <div className="pointer-events-none absolute start-0 top-4 z-20 flex max-w-[min(22rem,calc(100%-2rem))] flex-col items-start gap-2">
             <AgentPlanOverlay
               key={agentPlanOverlayKey}
@@ -3371,7 +3396,8 @@ export const MessageListView = memo(function MessageListView({
             />
           </div>
         )}
-        {quoteAnnotations &&
+        {!preparing &&
+        quoteAnnotations &&
         quoteAnnotations.length > 0 &&
         onActiveQuoteChange &&
         onSaveQuoteComment &&
@@ -3391,14 +3417,16 @@ export const MessageListView = memo(function MessageListView({
             onActiveAnchorVisibleChange={onActiveQuoteAnchorVisibleChange}
           />
         ) : null}
-        <CheckableSelectionBubble
-          containerRef={selectionBoxRef}
-          isVisible={isVisible}
-          onQuote={onQuoteSelection}
-          renderAskComposer={renderAskComposer}
-          onSaveAsNote={onSaveNoteSelection}
-          resolveCheck={resolveCheck}
-        />
+        {!preparing && (
+          <CheckableSelectionBubble
+            containerRef={selectionBoxRef}
+            isVisible={isVisible}
+            onQuote={onQuoteSelection}
+            renderAskComposer={renderAskComposer}
+            onSaveAsNote={onSaveNoteSelection}
+            resolveCheck={resolveCheck}
+          />
+        )}
       </div>
     </SessionViewerHost>
   )
@@ -3410,6 +3438,7 @@ export const MessageListView = memo(function MessageListView({
           <MessageChecksProvider
             conversationId={conversationId}
             openInDrawer={checksOpenInDrawer}
+            enabled={!preparing}
           >
             <RunningBackgroundAgentsProvider value={runningBackgroundAgents}>
               <TurnAgentProvider value={turnAgent}>

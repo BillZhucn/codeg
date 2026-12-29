@@ -8,7 +8,7 @@ import {
   isCodexGrepNoMatchEnvelope,
   parseCodexCommandEnvelope,
 } from "@/lib/codex-command-action"
-import { parseSearchOutput } from "@/lib/search-output"
+import { countSearchOutput } from "@/lib/search-output"
 import { CLI_META_LINE_RE, parseCliExecutionEnvelope } from "./command"
 import { countLines } from "./format"
 
@@ -116,7 +116,7 @@ export function summarizeSearchResult(
   // empty result, and open a files-with-matches listing with "Found N files".
   const body = text.trim().replace(FOUND_PREAMBLE_RE, "").trim()
   if (!body || NO_RESULTS_RE.test(body)) return { kind: "none" }
-  const parsed = parseSearchOutput(body, { maxRows: Number.MAX_SAFE_INTEGER })
+  const parsed = countSearchOutput(body)
   if (parsed?.mode === "matches") {
     return {
       kind: "matches",

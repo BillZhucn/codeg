@@ -160,7 +160,7 @@ describe("CompletedTurnContent with nothing left to show", () => {
 })
 
 describe("CompletedTurnContent", () => {
-  it("collapses completed progress by default and keeps the answer visible", () => {
+  it("folds completed tools and thoughts but keeps the agent's notes and answer visible", () => {
     renderWithIntl(
       <CompletedTurnContent
         parts={freshCompletedParts()}
@@ -176,8 +176,12 @@ describe("CompletedTurnContent", () => {
     expect(trigger).toHaveAttribute("aria-expanded", "false")
     expect(screen.getByText("The fix is complete.")).toBeInTheDocument()
     expect(
-      screen.queryByText("I found the relevant component.")
+      screen.getByText("I found the relevant component.")
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByText("Inspecting the repository")
     ).not.toBeInTheDocument()
+    expect(screen.queryByText("src/app.tsx")).not.toBeInTheDocument()
 
     fireEvent.click(trigger)
 
@@ -186,6 +190,52 @@ describe("CompletedTurnContent", () => {
       screen.getByText("I found the relevant component.")
     ).toBeInTheDocument()
     expect(screen.getByText("The fix is complete.")).toBeInTheDocument()
+    expect(screen.getByText("src/app.tsx")).toBeInTheDocument()
+    fireEvent.click(trigger)
+    expect(screen.queryByText("I found the relevant component.")).toBeNull()
+    expect(screen.getByText("The fix is complete.")).toBeInTheDocument()
+  })
+
+  it("preserves notes across a nested goal in order without leaking private tool or thought text", () => {
+    const parts: AdaptedContentPart[] = [
+      { type: "text", text: "Before doing the check." },
+      {
+        type: "goal-run",
+        start: {
+          type: "tool-call",
+          toolCallId: "start",
+          toolName: "create_goal",
+          input: '{"objective":"Check type safety"}',
+          state: "output-available",
+        },
+        end: null,
+        isRunning: false,
+        items: [
+          { type: "reasoning", content: "private thought", isStreaming: false },
+          { type: "text", text: "The check is inconclusive." },
+          {
+            type: "tool-result",
+            toolCallId: "raw",
+            output: "private result",
+            state: "output-available",
+          },
+        ],
+      },
+      { type: "text", text: "Continuing with another check." },
+      COMPLETED_PARTS[2]!,
+      COMPLETED_PARTS[3]!,
+    ]
+    const { container } = renderWithIntl(
+      <CompletedTurnContent parts={parts} completed />
+    )
+    expect(container.textContent).toMatch(
+      /Before doing the check.*The check is inconclusive.*Continuing with another check.*The fix is complete/s
+    )
+    expect(container.textContent).not.toContain("private")
+    fireEvent.click(toggle())
+    expect(screen.getAllByText("The check is inconclusive.")).toHaveLength(1)
+    fireEvent.click(screen.getByRole("button", { name: /Check type safety/ }))
+    expect(screen.getAllByText("The check is inconclusive.")).toHaveLength(1)
   })
 
   it("re-mounts expanded after the virtualizer recycled the row", () => {
@@ -351,8 +401,9 @@ describe("CompletedTurnContent", () => {
 
     expect(toggle()).toHaveAttribute("aria-expanded", "false")
     expect(
-      screen.queryByText("I found the relevant component.")
-    ).not.toBeInTheDocument()
+      screen.getByText("I found the relevant component.")
+    ).toBeInTheDocument()
+    expect(screen.queryByText("src/app.tsx")).toBeNull()
   })
 
   it("shows a static duration header on a reply with nothing to fold", () => {

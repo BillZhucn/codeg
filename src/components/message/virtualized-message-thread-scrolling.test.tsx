@@ -42,7 +42,8 @@ import { VirtualizedMessageThread } from "@/components/message/virtualized-messa
 const observed: { target: Element; report: ResizeObserverCallback }[] = []
 
 function lay(viewportHeight: number, rowHeight: number) {
-  for (const { target, report } of observed) {
+  // Nodes added by this delivery are measured on the next one.
+  for (const { target, report } of [...observed]) {
     const height = target === scrollRef.current ? viewportHeight : rowHeight
     report(
       [{ target, contentRect: { height, width: 800 } } as ResizeObserverEntry],
@@ -83,6 +84,86 @@ afterEach(() => {
 })
 
 describe("VirtualizedMessageThread while it scrolls", () => {
+  it.each([false, true])(
+    "shows the requested row after one measurement when pre-mounted (%s)",
+    async (prepare) => {
+      const thread = (loading: boolean) => (
+        <VirtualizedMessageThread
+          items={loading ? [] : ["correct conversation"]}
+          preparing={loading}
+          getItemKey={(id) => id}
+          renderItem={(id) => <p>{id}</p>}
+          emptyState={<p>empty</p>}
+        />
+      )
+      const view = render(prepare ? thread(true) : <p>loading</p>)
+      await act(async () => {})
+      act(() => lay(500, 100))
+      expect(screen.queryByText("empty")).toBeNull()
+      const port = scrollRef.current
+      const container = port?.firstElementChild
+      view.rerender(thread(false))
+      await act(async () => {})
+      if (prepare) {
+        expect(container).toBeTruthy()
+        expect(scrollRef.current?.firstElementChild).toBe(container)
+      }
+      // With no pre-mount, the viewport is measured only now. The row
+      // created by that delivery still has its unmeasured visibility.
+      act(() => lay(500, 100))
+      const row = screen.getByText("correct conversation")
+      if (!prepare) {
+        expect(row).not.toBeVisible()
+        act(() => lay(500, 100))
+      }
+      expect(row).toBeVisible()
+    }
+  )
+
+  it("keeps normal empty and hidden states free of measurements", async () => {
+    const view = (preparing: boolean, visible: boolean) => (
+      <VirtualizedMessageThread<string>
+        items={[]}
+        preparing={preparing}
+        isVisible={visible}
+        getItemKey={(id) => id}
+        renderItem={(id) => id}
+        emptyState={<p>empty</p>}
+      />
+    )
+    const { rerender } = render(view(false, true))
+    expect(screen.getByText("empty")).toBeVisible()
+    rerender(view(true, false))
+    await act(async () => {})
+    expect(screen.queryByText("empty")).toBeNull()
+    expect(observed).toHaveLength(0)
+    rerender(view(true, true))
+    await act(async () => {})
+    expect(observed).toHaveLength(1)
+  })
+
+  it("starts a long first page at the tail without drawing the first messages", async () => {
+    const rendered = vi.fn((id: string) => <p>{id}</p>)
+    const thread = (items: string[]) => (
+      <VirtualizedMessageThread
+        items={items}
+        preparing={items.length === 0}
+        getItemKey={(id) => id}
+        renderItem={rendered}
+      />
+    )
+    const { rerender } = render(thread([]))
+    await act(async () => {})
+    act(() => lay(500, 100))
+    rerender(thread(Array.from({ length: 120 }, (_, i) => `m${i}`)))
+    // Count render calls as well as mounted DOM. A discarded pass over all
+    // 120 messages would still construct the markdown and activity trees.
+    expect(rendered.mock.calls.length).toBeLessThan(20)
+    expect(rendered.mock.calls.map(([id]) => id)).not.toContain("m0")
+    act(() => lay(500, 100))
+    expect(screen.getByText("m119")).toBeVisible()
+  })
+
   it("leaves pointer events alone on everything it has drawn", async () => {
     render(
       <VirtualizedMessageThread

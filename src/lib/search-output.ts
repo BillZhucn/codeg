@@ -39,7 +39,7 @@ export interface ParsedSearchOutput {
 }
 
 /** `<path>:<line>:<content>`, path lazy so a Windows drive letter still parses. */
-const MATCH_LINE_RE = /^(.*?):(\d+):([\s\S]*)$/
+const MATCH_LINE_RE = /^(.*?):(\d+):/
 /** ripgrep's context separator between non-adjacent hunks. */
 const CONTEXT_SEPARATOR_RE = /^--+$/
 /** Trailing extension, used to accept extension-only names from `ls`. */
@@ -80,70 +80,97 @@ export function parseSearchOutput(
   text: string,
   opts?: { maxRows?: number }
 ): ParsedSearchOutput | null {
-  const maxRows = opts?.maxRows ?? DEFAULT_MAX_ROWS
+  return scanSearchOutput(text, opts?.maxRows ?? DEFAULT_MAX_ROWS)
+}
+
+/** A step's count does not need a group, line text or DOM row per hit.
+ * Keep the same recognition threshold and path rules as the full viewer. */
+export function countSearchOutput(
+  text: string
+): Pick<ParsedSearchOutput, "mode" | "fileCount" | "matchCount"> | null {
+  return scanSearchOutput(text, null)
+}
+
+function scanSearchOutput(
+  text: string,
+  maxRows: number | null
+): ParsedSearchOutput | null {
   if (!text.trim()) return null
 
   const lines = text.replace(/\r\n?/g, "\n").split("\n")
   const matchGroups = new Map<string, SearchMatchLine[]>()
+  const noLines: SearchMatchLine[] = []
   const filePaths: string[] = []
+  let fileCount = 0
   const notes: string[] = []
   let considered = 0
   let matchLineCount = 0
 
   for (const raw of lines) {
     const line = raw.trimEnd()
-    if (!line.trim()) continue
-    if (CONTEXT_SEPARATOR_RE.test(line.trim())) continue
+    const trimmed = line.trimStart()
+    if (!trimmed || CONTEXT_SEPARATOR_RE.test(trimmed)) continue
     considered++
 
     const match = line.match(MATCH_LINE_RE)
     if (match && looksLikeMatchPath(match[1])) {
       const path = match[1]
-      const existing = matchGroups.get(path)
-      const entry = { line: Number(match[2]), text: match[3] }
-      if (existing) existing.push(entry)
-      else matchGroups.set(path, [entry])
+      if (maxRows === null) {
+        matchGroups.set(path, noLines)
+      } else {
+        const existing = matchGroups.get(path)
+        const entry = {
+          line: Number(match[2]),
+          text: line.slice(match[0].length),
+        }
+        if (existing) existing.push(entry)
+        else matchGroups.set(path, [entry])
+      }
       matchLineCount++
       continue
     }
 
-    if (looksLikeBarePath(line.trim())) {
-      filePaths.push(line.trim())
+    if (looksLikeBarePath(trimmed)) {
+      fileCount++
+      if (maxRows !== null) filePaths.push(trimmed)
       continue
     }
 
-    notes.push(line.trim())
+    if (maxRows !== null) notes.push(trimmed)
   }
 
   if (considered === 0) return null
   const threshold = Math.ceil(considered * MIN_PARSE_RATIO)
 
   if (matchLineCount > 0 && matchLineCount >= threshold) {
-    const groups = [...matchGroups].map(([path, lines]) => ({ path, lines }))
+    const groups =
+      maxRows === null
+        ? []
+        : [...matchGroups].map(([path, lines]) => ({ path, lines }))
     return capRows(
       {
         mode: "matches",
         groups,
         matchCount: matchLineCount,
-        fileCount: groups.length,
+        fileCount: matchGroups.size,
         hiddenCount: 0,
         notes,
       },
-      maxRows
+      maxRows ?? 0
     )
   }
 
-  if (filePaths.length > 0 && filePaths.length >= threshold) {
+  if (fileCount > 0 && fileCount >= threshold) {
     return capRows(
       {
         mode: "files",
         groups: filePaths.map((path) => ({ path, lines: [] })),
         matchCount: 0,
-        fileCount: filePaths.length,
+        fileCount,
         hiddenCount: 0,
         notes,
       },
-      maxRows
+      maxRows ?? 0
     )
   }
 

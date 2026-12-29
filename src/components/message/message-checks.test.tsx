@@ -127,6 +127,25 @@ beforeEach(() => {
 })
 
 describe("MessageChecks (10.3)", () => {
+  it("defers reads and subscriptions while preparing the viewport", async () => {
+    api.checks.mockResolvedValue([])
+    const view = (enabled: boolean) => (
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <MessageChecksProvider conversationId={42} enabled={enabled}>
+          <div data-testid="viewport" />
+        </MessageChecksProvider>
+      </NextIntlClientProvider>
+    )
+    const { rerender } = render(view(false))
+    const port = screen.getByTestId("viewport")
+    expect(api.checks).not.toHaveBeenCalled()
+    expect(bus.handlers).toHaveLength(0)
+    rerender(view(true))
+    await waitFor(() => expect(api.checks).toHaveBeenCalledTimes(1))
+    expect(bus.handlers).toHaveLength(1)
+    expect(screen.getByTestId("viewport")).toBe(port)
+  })
+
   it("offers nothing without a primary assistant, or for a draft", () => {
     roster.entries = [{ id: 8, kind: "worker" }]
     renderIn(<Probe text={REPLY} />)

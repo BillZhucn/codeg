@@ -1063,14 +1063,7 @@ pub async fn create_conversation_core_from(
     title: Option<String>,
     origin: Option<codeg_extension::hooks::Origin>,
 ) -> Result<i32, AppCommandError> {
-    let git_branch = if let Some(folder) = folder_service::get_folder_by_id(conn, folder_id)
-        .await
-        .map_err(AppCommandError::from)?
-    {
-        detect_git_branch(&folder.path).await
-    } else {
-        None
-    };
+    let git_branch = detect_folder_git_branch(conn, folder_id).await?;
 
     // Extensions' `conversation.create.before` (plan §7.6): no lock is held
     // here. The title as given while extensions are off. The committed title
@@ -1184,13 +1177,7 @@ pub async fn create_check_conversation_core(
     agent_type: AgentType,
     title: Option<String>,
 ) -> Result<conversation::Model, AppCommandError> {
-    let git_branch = match folder_service::get_folder_by_id(conn, folder_id)
-        .await
-        .map_err(AppCommandError::from)?
-    {
-        Some(folder) => detect_git_branch(&folder.path).await,
-        None => None,
-    };
+    let git_branch = detect_folder_git_branch(conn, folder_id).await?;
     // Extensions' `conversation.create.before`, as for any conversation of
     // its own (plan §7.6): no lock a host API call could need is held here
     // (the assistant's dispatch calls it under its own `dispatch_lock`).
@@ -1360,13 +1347,34 @@ async fn create_chat_conversation_inner(
     })
 }
 
-pub async fn detect_git_branch(path: &str) -> Option<String> {
-    let output = crate::process::tokio_command("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(path)
-        .output()
+/// Regular and check conversations take their branch snapshot before
+/// extension hooks. Read only the live folder path, never the saved branch
+/// or display alias, and let Git resolve linked worktrees and nested paths.
+async fn detect_folder_git_branch(
+    conn: &sea_orm::DatabaseConnection,
+    folder_id: i32,
+) -> Result<Option<String>, AppCommandError> {
+    use crate::db::entities::folder;
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
+
+    let path = folder::Entity::find_by_id(folder_id)
+        .select_only()
+        .column(folder::Column::Path)
+        .filter(folder::Column::DeletedAt.is_null())
+        .into_tuple::<String>()
+        .one(conn)
         .await
-        .ok()?;
+        .map_err(DbError::from)?;
+    Ok(match path {
+        Some(path) => detect_git_branch(&path).await,
+        None => None,
+    })
+}
+
+pub async fn detect_git_branch(path: &str) -> Option<String> {
+    // Only the first probe is shared with the UI. The persisted branch is
+    // absent for detached and unborn HEADs, even when the UI has a label.
+    let output = super::folders::git_abbrev_head(path).await.ok()?;
 
     if !output.status.success() {
         return None;

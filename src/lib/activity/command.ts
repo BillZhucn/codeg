@@ -532,8 +532,8 @@ export function extractAgentReportedExit(
   source: string | null | undefined
 ): CommandExit | null {
   if (!source) return null
-  const lines = source.split("\n").map((line) => line.trim())
-  const last = lines.filter((line) => line.length > 0).pop()
+  const text = source.trimEnd()
+  const last = text.slice(text.lastIndexOf("\n") + 1).trimStart()
   if (!last) return null
   const exited = last.match(OPENCODE_EXITED_RE)
   if (exited) return { code: Number(exited[1]), signal: null }

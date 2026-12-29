@@ -210,16 +210,17 @@ function start(): () => void {
 }
 
 /** The roster, kept up to date while anything holds it. */
-export function useRoster(): RosterEntry[] | null {
-  useRosterHold()
+export function useRoster(enabled = true): RosterEntry[] | null {
+  useRosterHold(enabled)
   return usePersonalAgentRoster((s) => s.entries)
 }
 
 /** Keep the roster read and its states coming, drawing nothing from it: for
  *  what reads a part of it by a selector of its own. `useRoster` redraws its
  *  caller with every assistant's every state. */
-export function useRosterHold(): void {
+export function useRosterHold(enabled = true): void {
   useEffect(() => {
+    if (!enabled) return
     holders += 1
     if (holders === 1) stop = start()
     return () => {
@@ -229,7 +230,7 @@ export function useRosterHold(): void {
         stop = null
       }
     }
-  }, [])
+  }, [enabled])
 }
 
 /** One assistant's live state, while the roster is held. */

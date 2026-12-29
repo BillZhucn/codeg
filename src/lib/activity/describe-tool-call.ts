@@ -352,7 +352,8 @@ function structuredExit(part: AdaptedToolCallPart): CommandExit | null {
 function describeCommand(
   part: AdaptedToolCallPart,
   payload: Payload,
-  base: ToolDescriptor
+  base: ToolDescriptor,
+  summaryOnly: boolean
 ): ToolDescriptor {
   const display =
     extractDisplayCommandFromToolInput(part.input) ??
@@ -360,24 +361,26 @@ function describeCommand(
     extractDisplayCommandFromToolInput(part.errorText) ??
     ""
   const metaTitle = extractClaudeCodeMetaTitle(part.meta)
-  const described = payload.field("description") ?? metaTitle
+  const described = summaryOnly
+    ? null
+    : (payload.field("description") ?? metaTitle)
   const description =
     described && described.trim() && described.trim() !== display.trim()
       ? described.trim()
       : null
   const command: CommandInfo = {
     display,
-    lineCount: display ? countLines(display) : 0,
-    heredoc: display ? detectHeredoc(display) : null,
+    lineCount: display && !summaryOnly ? countLines(display) : 0,
+    heredoc: display && !summaryOnly ? detectHeredoc(display) : null,
     description,
     session: null,
-    durationMs: extractWallTimeMs(payload.output),
+    durationMs: summaryOnly ? null : extractWallTimeMs(payload.output),
     announcedSession:
-      base.toolName.toLowerCase() === "exec_command"
+      !summaryOnly && base.toolName.toLowerCase() === "exec_command"
         ? extractAnnouncedSessionId(payload.output)
         : null,
   }
-  const launch = parseBackgroundLaunch(payload.output)
+  const launch = summaryOnly ? null : parseBackgroundLaunch(payload.output)
   const background = launch
     ? { taskId: launch.taskId }
     : toolCallMovedToBackground(part.meta) && isUnsettledToolCall(part)
@@ -651,19 +654,39 @@ function describeTodo(payload: Payload, base: ToolDescriptor): ToolDescriptor {
   return base
 }
 
-function describeUncached(part: AdaptedToolCallPart): ToolDescriptor {
+function describeUncached(
+  part: AdaptedToolCallPart,
+  summaryOnly = false
+): ToolDescriptor {
   const kind = toolStepKind(part)
   const toolName = normalizeToolName(part.toolName)
   const status = toolCallStatus(part)
   const base = {
     ...emptyDescriptor(kind, toolName, status),
-    approval: approvalFromMeta(part.meta),
+    approval: summaryOnly ? null : approvalFromMeta(part.meta),
+  }
+  // A collapsed header needs exact counts, statuses and retry targets. Full
+  // descriptions (including the result preview) belong to the expanded rows.
+  if (summaryOnly) {
+    if (kind === "mcp") return { ...base, mcp: mcpIdentityOf(part) }
+    if (kind === "edit") {
+      return {
+        ...base,
+        files: describeEditFiles(
+          toolName.toLowerCase(),
+          part.input,
+          part.output ?? null,
+          true
+        ),
+      }
+    }
+    if (kind === "shell-session" || kind === "generic") return base
   }
   const payload = payloadOf(part)
 
   switch (kind) {
     case "command":
-      return describeCommand(part, payload, base)
+      return describeCommand(part, payload, base, summaryOnly)
     case "shell-session":
       return describeShellSession(part, base)
     case "script":
@@ -686,7 +709,7 @@ function describeUncached(part: AdaptedToolCallPart): ToolDescriptor {
         detail: readRange(payload.parsed),
         notes: readNotes(payload.parsed),
         metric:
-          status === "succeeded" && part.output
+          !summaryOnly && status === "succeeded" && part.output
             ? lineMetric(readLineCount(part.output))
             : null,
       }
@@ -701,6 +724,13 @@ function describeUncached(part: AdaptedToolCallPart): ToolDescriptor {
         : path
           ? pathTarget(path)
           : null
+      if (summaryOnly && status !== "failed") {
+        return {
+          ...base,
+          kind: kind === "glob" && !pattern && path ? "list" : kind,
+          target,
+        }
+      }
       const text = searchResultText(
         toolName.toLowerCase(),
         part.output,
@@ -717,7 +747,7 @@ function describeUncached(part: AdaptedToolCallPart): ToolDescriptor {
         target,
         detail: pattern && path ? shortPath(path) : null,
         metric:
-          settled === "succeeded"
+          !summaryOnly && settled === "succeeded"
             ? searchMetric(summarizeSearchResult(text))
             : null,
       }
@@ -788,6 +818,12 @@ function lineMetric(lines: number | null): ToolMetric | null {
 }
 
 const cache = new WeakMap<AdaptedToolCallPart, ToolDescriptor>()
+
+/** A transient descriptor for summarizeActivity only. Never cache an
+ * incomplete row or keep a second model alive for closed history. */
+export function describeSummaryTool(part: AdaptedToolCallPart): ToolDescriptor {
+  return cache.get(part) ?? describeUncached(part, true)
+}
 
 /**
  * Describe one tool call. Cached per part object: settled turns keep their part

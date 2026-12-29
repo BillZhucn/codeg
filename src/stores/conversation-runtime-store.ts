@@ -1,6 +1,7 @@
 /// <reference lib="es2021.weakref" />
 
 import { create } from "zustand"
+import { rememberStreamBuild } from "@/lib/remember-stream-build"
 import type {
   CancelledTurnReports,
   LiveContentBlock,
@@ -1386,14 +1387,10 @@ export function buildStreamingTurnsFromLiveMessage(
       previous?.built,
       buildStreamingTurns(conversationId, liveMessage)
     )
-  lastStreamingBuilds.delete(key)
-  lastStreamingBuilds.set(key, {
+  rememberStreamBuild(lastStreamingBuilds, key, {
     built,
     source: typeof WeakRef === "function" ? new WeakRef(liveMessage) : null,
   })
-  if (lastStreamingBuilds.size > LAST_STREAMING_BUILDS) {
-    lastStreamingBuilds.delete(lastStreamingBuilds.keys().next().value!)
-  }
   return built
 }
 
@@ -2008,7 +2005,6 @@ const lastStreamingBuilds = new Map<
   string,
   { built: BuiltStreamingTurns; source: WeakRef<LiveMessage> | null }
 >()
-const LAST_STREAMING_BUILDS = 8
 
 /** Retain only the message the runtime session is still streaming. */
 function releaseInactiveStreamingBuilds(

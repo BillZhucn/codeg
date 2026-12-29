@@ -58,14 +58,16 @@ vi.mock("@/components/message/virtualized-message-thread", () => ({
   VirtualizedMessageThread: ({
     items,
     prependScopeKey,
+    preparing,
   }: {
     items: ThreadRenderItem[]
     prependScopeKey?: number
+    preparing?: boolean
   }) => {
     const cid = prependScopeKey ?? -1
     stats.rendersByCid.set(cid, (stats.rendersByCid.get(cid) ?? 0) + 1)
     stats.lastItemsByCid.set(cid, items)
-    return null
+    return <div data-testid="list" data-preparing={preparing} />
   },
 }))
 vi.mock("@/components/ai-elements/message-thread", () => ({
@@ -215,6 +217,60 @@ describe("hidden transcript pause", () => {
     delete (document as { visibilityState?: DocumentVisibilityState })
       .visibilityState
     vi.useRealTimers()
+  })
+
+  it("prepares only a visible saved conversation, then fills the same list", () => {
+    const tab = (id: number, loading = true, visible = true) => (
+      <MessageListView
+        conversationId={id}
+        agentType="codex"
+        availableCommands={[]}
+        connStatus="connected"
+        isVisible={visible}
+        detailLoading={loading}
+      />
+    )
+    const view = render(tab(-1))
+    expect(view.queryByTestId("list")).toBeNull()
+    view.rerender(tab(1, true, false))
+    expect(view.queryByTestId("list")).toBeNull()
+    view.rerender(tab(1))
+    const list = view.getByTestId("list")
+    expect(list.dataset.preparing).toBe("true")
+    expect(view.getByText("loading")).toBeVisible()
+    expect(stats.lastItemsByCid.get(1)).toEqual([])
+    act(() => {
+      useConversationRuntimeStore.setState({
+        byConversationId: new Map([[1, makeSession(1)]]),
+      })
+    })
+    view.rerender(tab(1, false))
+    expect(view.getByTestId("list")).toBe(list)
+    expect(list.dataset.preparing).toBe("false")
+    expect(view.queryByText("loading")).toBeNull()
+    expect(stats.lastItemsByCid.get(1)).toHaveLength(1)
+    view.rerender(tab(2))
+    expect(view.getByTestId("list")).not.toBe(list)
+    expect(stats.lastItemsByCid.get(2)).toEqual([])
+  })
+
+  it("keeps the loader through a retry and replaces it with an error only on failure", () => {
+    const tab = (loading: boolean) => (
+      <MessageListView
+        conversationId={3}
+        agentType="antigravity"
+        availableCommands={[]}
+        connStatus="connected"
+        detailLoading={loading}
+        detailError="transcript unavailable"
+      />
+    )
+    const view = render(tab(true))
+    expect(view.getByText("loading")).toBeVisible()
+    expect(view.queryByRole("alert")).toBeNull()
+    view.rerender(tab(false))
+    expect(view.getByRole("alert")).toHaveTextContent("transcript unavailable")
+    expect(view.queryByTestId("list")).toBeNull()
   })
 
   it("renders zero updates for 6 hidden tabs while streaming, and catches up immediately on switch", () => {

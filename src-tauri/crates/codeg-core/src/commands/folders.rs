@@ -25,6 +25,8 @@ use crate::models::GitCredentials;
 use crate::models::{FolderDetail, FolderGroupDetail, FolderHistoryEntry, SidebarLayoutEntry};
 use crate::web::event_bridge::EventEmitter;
 
+mod head_probe;
+
 /// Configure a git command for remote operations:
 /// - Always disable interactive prompts (prevent hanging in a GUI app)
 /// - If explicit credentials are provided, use them directly
@@ -1448,16 +1450,10 @@ pub struct GitHeadInfo {
     pub short_sha: Option<String>,
 }
 
-async fn git_output(
-    path: &str,
-    args: &[&str],
-) -> Result<std::process::Output, AppCommandError> {
-    crate::process::tokio_command("git")
-        .args(args)
-        .current_dir(path)
-        .output()
-        .await
-        .map_err(AppCommandError::io)
+/// Shared by read-only views and conversation creation. Push and other
+/// writers that construct a refspec still run their own probes.
+pub(super) async fn git_abbrev_head(path: &str) -> Result<std::process::Output, AppCommandError> {
+    head_probe::read(path, &["rev-parse", "--abbrev-ref", "HEAD"]).await
 }
 
 /// Resolve the current `HEAD` state. The common cases (on a branch / detached)
@@ -1466,7 +1462,7 @@ async fn git_output(
 pub async fn resolve_git_head(path: &str) -> Result<GitHeadInfo, AppCommandError> {
     // `rev-parse --abbrev-ref HEAD` prints the branch name, the literal "HEAD"
     // when detached, and fails on an unborn branch or a non-repository.
-    let head = git_output(path, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
+    let head = git_abbrev_head(path).await?;
     if head.status.success() {
         let name = String::from_utf8_lossy(&head.stdout).trim().to_string();
         if !name.is_empty() && name != "HEAD" {
@@ -1478,7 +1474,7 @@ pub async fn resolve_git_head(path: &str) -> Result<GitHeadInfo, AppCommandError
             });
         }
         // Detached HEAD — surface the short commit so the UI can label it.
-        let short_sha = git_output(path, &["rev-parse", "--short", "HEAD"])
+        let short_sha = head_probe::read(path, &["rev-parse", "--short", "HEAD"])
             .await
             .ok()
             .filter(|o| o.status.success())
@@ -1492,9 +1488,24 @@ pub async fn resolve_git_head(path: &str) -> Result<GitHeadInfo, AppCommandError
         });
     }
 
+    // Git already finished repository discovery. Only its unambiguous
+    // not-a-repository diagnostic short-circuits the next two probes. Unknown
+    // diagnostics (including a different locale) still take the full path.
+    if head.status.code() == Some(128)
+        && head.stdout.is_empty()
+        && head.stderr.starts_with(b"fatal: not a git repository (or any ")
+    {
+        return Ok(GitHeadInfo {
+            is_repo: false,
+            branch: None,
+            detached: false,
+            short_sha: None,
+        });
+    }
+
     // Unborn branch (after `git init`, before the first commit): `symbolic-ref`
     // still resolves the branch name where `rev-parse` cannot.
-    let sym = git_output(path, &["symbolic-ref", "--short", "HEAD"]).await?;
+    let sym = head_probe::read(path, &["symbolic-ref", "--short", "HEAD"]).await?;
     if sym.status.success() {
         let name = String::from_utf8_lossy(&sym.stdout).trim().to_string();
         if !name.is_empty() {
@@ -1510,7 +1521,7 @@ pub async fn resolve_git_head(path: &str) -> Result<GitHeadInfo, AppCommandError
     // Neither resolved a branch — authoritatively decide repo-ness. An unusual
     // work tree with no resolvable branch still counts as a repo so the UI
     // offers git operations rather than "initialize".
-    let inside = git_output(path, &["rev-parse", "--is-inside-work-tree"]).await?;
+    let inside = head_probe::read(path, &["rev-parse", "--is-inside-work-tree"]).await?;
     let is_repo =
         inside.status.success() && String::from_utf8_lossy(&inside.stdout).trim() == "true";
     Ok(GitHeadInfo {
@@ -1985,12 +1996,7 @@ pub async fn git_push_info(
             explicit
         }
         None => {
-            let branch_output = crate::process::tokio_command("git")
-                .args(["rev-parse", "--abbrev-ref", "HEAD"])
-                .current_dir(&path)
-                .output()
-                .await
-                .map_err(AppCommandError::io)?;
+            let branch_output = git_abbrev_head(&path).await?;
             String::from_utf8_lossy(&branch_output.stdout)
                 .trim()
                 .to_string()
@@ -6836,12 +6842,7 @@ async fn get_unpushed_hashes(
         let branch_name = if let Some(b) = branch {
             b.to_string()
         } else {
-            let branch_output = crate::process::tokio_command("git")
-                .args(["rev-parse", "--abbrev-ref", "HEAD"])
-                .current_dir(path)
-                .output()
-                .await
-                .map_err(AppCommandError::io)?;
+            let branch_output = git_abbrev_head(path).await?;
             if !branch_output.status.success() {
                 return Ok((None, has_upstream));
             }
@@ -7183,6 +7184,97 @@ mod tests {
             "git {args:?} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_head_views_and_conversation_share_one_launch_only() {
+        use crate::commands::conversation_ops::detect_git_branch;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        git_run(dir.path(), &["init", "-q"]);
+        git_run(dir.path(), &["commit", "-q", "--allow-empty", "-m", "first"]);
+        git_run(dir.path(), &["checkout", "-q", "-b", "one"]);
+
+        // The three independent reads still launch three commands when
+        // requested in sequence. Joining them costs exactly one command.
+        let start = head_probe::STARTS.get();
+        let before = (
+            get_git_head(path.to_owned()).await.unwrap(),
+            get_git_branch(path.to_owned()).await.unwrap(),
+            detect_git_branch(path).await,
+        );
+        assert_eq!(head_probe::STARTS.get() - start, 3);
+        let start = head_probe::STARTS.get();
+        let (head, branch, recorded) = tokio::join!(
+            get_git_head(path.to_owned()),
+            get_git_branch(path.to_owned()),
+            detect_git_branch(path),
+        );
+        assert_eq!(head_probe::STARTS.get() - start, 1);
+        assert_eq!((head.unwrap(), branch.unwrap(), recorded), before);
+
+        // Holding a handle to the old result does not retain a registry entry.
+        let old = head_probe::queue(path, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        let original = old.clone().await.unwrap();
+        git_run(dir.path(), &["checkout", "-q", "-b", "two"]);
+        assert_eq!(detect_git_branch(path).await.as_deref(), Some("two"));
+        assert_eq!(old.await.unwrap().stdout, original.stdout);
+    }
+
+    #[tokio::test]
+    async fn creation_branch_preserves_worktree_path_and_unborn_and_detached_rules() {
+        use crate::commands::conversation_ops::detect_git_branch;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("primary");
+        let linked = dir.path().join("linked tree");
+        std::fs::create_dir(&repo).unwrap();
+        git_run(&repo, &["init", "-q"]);
+        let path = repo.to_str().unwrap();
+        let (head, recorded) = tokio::join!(resolve_git_head(path), detect_git_branch(path));
+        assert!(head.unwrap().branch.is_some());
+        assert_eq!(recorded, None);
+
+        git_run(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        git_run(&repo, &["checkout", "-q", "-b", "primary-branch"]);
+        git_run(
+            &repo,
+            &["worktree", "add", "-q", "-b", "linked-branch", linked.to_str().unwrap()],
+        );
+        let subdir = linked.join("nested");
+        std::fs::create_dir(&subdir).unwrap();
+        let start = head_probe::STARTS.get();
+        let (root, other) = tokio::join!(
+            detect_git_branch(path),
+            detect_git_branch(subdir.to_str().unwrap()),
+        );
+        assert_eq!(head_probe::STARTS.get() - start, 2);
+        assert_eq!(root.as_deref(), Some("primary-branch"));
+        assert_eq!(other.as_deref(), Some("linked-branch"));
+
+        let db = fresh_in_memory_db().await;
+        let folder_id = crate::db::test_helpers::seed_folder(&db, subdir.to_str().unwrap()).await;
+        assert!(folder_service::seed_folder_alias(&db.conn, folder_id, "sidebar label")
+            .await
+            .unwrap());
+        let id = crate::commands::conversation_ops::create_conversation_core(
+            &db.conn,
+            folder_id,
+            AgentType::ClaudeCode,
+            None,
+        )
+        .await
+        .unwrap();
+        let row = crate::db::service::conversation_service::get_by_id(&db.conn, id)
+            .await
+            .unwrap();
+        assert_eq!(row.git_branch, other);
+
+        git_run(&repo, &["checkout", "-q", "--detach"]);
+        let (head, recorded) = tokio::join!(resolve_git_head(path), detect_git_branch(path));
+        assert!(head.unwrap().detached);
+        assert_eq!(recorded, None);
     }
 
     #[tokio::test]

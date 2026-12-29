@@ -1,5 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
+mod compact_tools;
+pub use compact_tools::WindowResponse;
+
 #[cfg(feature = "tauri-runtime")]
 use tauri::Manager;
 
@@ -1870,6 +1873,7 @@ pub async fn get_folder_conversation_outline_core(
 
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
+#[allow(clippy::too_many_arguments)]
 pub async fn get_folder_conversation(
     app: tauri::AppHandle,
     db: tauri::State<'_, AppDatabase>,
@@ -1878,9 +1882,10 @@ pub async fn get_folder_conversation(
     conversation_id: i32,
     tail_turns: Option<usize>,
     from_index: Option<usize>,
-) -> Result<DbConversationDetail, AppCommandError> {
+    compact_tools: Option<bool>,
+) -> Result<WindowResponse<DbConversationDetail>, AppCommandError> {
     let window = resolve_turn_window_req(tail_turns, from_index)?;
-    get_folder_conversation_with_live_core(
+    let detail = get_folder_conversation_with_live_core(
         &db.conn,
         &manager,
         &chat_channel_manager,
@@ -1888,7 +1893,8 @@ pub async fn get_folder_conversation(
         conversation_id,
         window,
     )
-    .await
+    .await?;
+    Ok(WindowResponse::detail(detail, compact_tools))
 }
 
 #[cfg(feature = "tauri-runtime")]
@@ -1898,8 +1904,11 @@ pub async fn get_folder_conversation_turns(
     conversation_id: i32,
     before_index: usize,
     limit: usize,
-) -> Result<ConversationTurnsPage, AppCommandError> {
-    get_folder_conversation_turns_core(&db.conn, conversation_id, before_index, limit).await
+    compact_tools: Option<bool>,
+) -> Result<WindowResponse<ConversationTurnsPage>, AppCommandError> {
+    let page =
+        get_folder_conversation_turns_core(&db.conn, conversation_id, before_index, limit).await?;
+    Ok(WindowResponse::page(page, compact_tools))
 }
 
 #[cfg(feature = "tauri-runtime")]
@@ -7190,6 +7199,53 @@ mod tests {
             user_text_turn("turn-2", "q2", at(-20)),
             assistant_text_turn("turn-3", "a2", at(-19), true),
         ]
+    }
+
+    #[test]
+    fn only_explicitly_requested_windows_pack_their_local_blocks() {
+        let mut detail = windowless_detail(four_turns());
+        let block = ContentBlock::ToolResult {
+            tool_use_id: Some("work".into()),
+            output_preview: Some("report".into()),
+            is_error: false,
+            agent_stats: Some(AgentExecutionStats {
+                tool_calls: vec![AgentToolCall {
+                    tool_name: "read".into(),
+                    input_preview: None,
+                    output_preview: None,
+                    is_error: false,
+                }; 32],
+                ..Default::default()
+            }),
+            images: vec![],
+            exit_code: None,
+        };
+        detail.turns[2].blocks.push(block.clone());
+        detail.turns[3].blocks.push(block);
+        let full = serde_json::to_vec(&detail).unwrap();
+        let export = WindowResponse::detail(detail.clone(), Some(true));
+        assert_eq!(serde_json::to_vec(&export).unwrap(), full);
+        apply_turn_window(
+            &mut detail,
+            crate::commands::turn_window::TurnWindowReq::Tail(1),
+        );
+        for opt in [None, Some(false)] {
+            let response = WindowResponse::detail(detail.clone(), opt);
+            assert_eq!(
+                serde_json::to_vec(&response).unwrap(),
+                serde_json::to_vec(&detail).unwrap()
+            );
+        }
+        let packed = serde_json::to_value(WindowResponse::detail(detail, Some(true))).unwrap();
+        assert_eq!(packed["turns_offset"], 2);
+        let user_calls = &packed["turns"][0]["blocks"][1]["agent_stats"]["tool_calls"];
+        assert_eq!(user_calls.as_array().unwrap().len(), 32);
+        let rows = packed["compact_tools_v1"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0], 1);
+        assert_eq!(rows[0][1], 1);
+        assert_eq!(rows[0][2].as_array().unwrap().len(), 32 * 4);
+        assert_eq!(rows[0][3], serde_json::json!([]));
     }
 
     #[test]

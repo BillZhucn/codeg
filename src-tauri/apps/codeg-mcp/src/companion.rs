@@ -42,6 +42,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{json, Value};
 use tokio::sync::{oneshot, Mutex};
 
@@ -715,12 +716,63 @@ pub struct SpawnedCall {
     pub future: futures_util::future::BoxFuture<'static, SpawnResult>,
 }
 
+/// Keep the embedded definitions borrowed while inspecting their names.
+/// Materializing a tool preserves all of its fields and their wire order.
+/// Messaging-only launches also need the delegate enum for get_agent_options.
+fn embedded_tools(features: CompanionFeatures) -> serde_json::Result<Value> {
+    #[derive(Deserialize)]
+    struct Header<'a> {
+        name: &'a str,
+    }
+
+    let catalog: Vec<&RawValue> = serde_json::from_str(TOOL_SCHEMA_JSON)?;
+    let mut visible = Vec::new();
+    let mut builtin_agents = None;
+    for raw in catalog {
+        let Header { name } = serde_json::from_str(raw.get())?;
+        let enabled = features.allows_tool(name);
+        let provides_enum =
+            name == "delegate_to_agent" && features.allows_tool("get_agent_options");
+        if !enabled && !provides_enum {
+            continue;
+        }
+        let tool: Value = serde_json::from_str(raw.get())?;
+        if provides_enum {
+            builtin_agents = tool.pointer("/inputSchema/properties/agent_type/enum").cloned();
+        }
+        if enabled {
+            visible.push(tool);
+        }
+    }
+    if let Some(variants) = builtin_agents {
+        if let Some(property) = visible
+            .iter_mut()
+            .find(|tool| tool.get("name").and_then(Value::as_str) == Some("get_agent_options"))
+            .and_then(|tool| tool.pointer_mut("/inputSchema/properties/agent_type"))
+            .and_then(Value::as_object_mut)
+        {
+            property.entry("enum").or_insert(variants);
+        }
+    }
+    Ok(Value::Array(visible))
+}
+
 /// Parse a stdin line and produce a [`LineAction`]. The binary handles the
 /// IO side; this function is pure aside from registering the inflight
 /// entry on `tools/call` so unit tests can drive it without stdio.
 pub async fn dispatch_line(
     ctx: &CompanionContext,
     inflight: Arc<InflightCalls>,
+    line: &str,
+) -> LineAction {
+    dispatch_stdio_line(ctx, &mut Some(inflight), line).await
+}
+
+/// The stdio loop owns one registry per session. Leave it unallocated until
+/// the first permitted tool call, including across repeated discovery.
+pub async fn dispatch_stdio_line(
+    ctx: &CompanionContext,
+    inflight: &mut Option<Arc<InflightCalls>>,
     line: &str,
 ) -> LineAction {
     let req: JsonRpcRequest = match serde_json::from_str(line) {
@@ -734,7 +786,9 @@ pub async fn dispatch_line(
     // the only notification we act on.
     if req.id.is_none() {
         if req.method == "notifications/cancelled" {
-            handle_cancel_notification(ctx, &inflight, &req.params).await;
+            if let Some(calls) = inflight.as_ref() {
+                handle_cancel_notification(ctx, calls, &req.params).await;
+            }
         }
         return LineAction::Silent;
     }
@@ -756,7 +810,7 @@ pub async fn dispatch_line(
             // The embedded schema is a JSON array of every tool the companion
             // can carry; filter to the groups enabled for this launch so a
             // disabled feature's tools never surface to the LLM.
-            let all: Value = match serde_json::from_str(TOOL_SCHEMA_JSON) {
+            let mut tools = match embedded_tools(ctx.features) {
                 Ok(v) => v,
                 Err(e) => {
                     return LineAction::Respond(err(
@@ -766,40 +820,6 @@ pub async fn dispatch_line(
                     ));
                 }
             };
-            let builtin_agent_enum = all
-                .as_array()
-                .and_then(|arr| {
-                    arr.iter()
-                        .find(|t| t.get("name").and_then(|v| v.as_str()) == Some("delegate_to_agent"))
-                })
-                .and_then(|t| t.pointer("/inputSchema/properties/agent_type/enum"))
-                .cloned();
-            let mut tools = match all.as_array() {
-                Some(arr) => Value::Array(
-                    arr.iter()
-                        .filter(|t| {
-                            t.get("name")
-                                .and_then(|v| v.as_str())
-                                .map(|n| ctx.features.allows_tool(n))
-                                .unwrap_or(false)
-                        })
-                        .cloned()
-                        .collect(),
-                ),
-                None => all,
-            };
-            if let (Some(enum_val), Some(arr)) = (builtin_agent_enum, tools.as_array_mut()) {
-                for tool in arr.iter_mut() {
-                    if tool.get("name").and_then(|v| v.as_str()) == Some("get_agent_options") {
-                        if let Some(prop) = tool
-                            .pointer_mut("/inputSchema/properties/agent_type")
-                            .and_then(Value::as_object_mut)
-                        {
-                            prop.entry("enum".to_string()).or_insert(enum_val.clone());
-                        }
-                    }
-                }
-            }
             if ctx.features.personal_agent {
                 offer_for_on_ask(&mut tools);
             }
@@ -827,9 +847,13 @@ pub async fn dispatch_line(
                     list.extend(extension_tools);
                 }
             }
-            LineAction::Respond(ok(id, json!({ "tools": tools })))
+            // Move the selected definitions into the reply without serializing
+            // the whole Value tree into a second Value.
+            let mut result = serde_json::Map::with_capacity(1);
+            result.insert("tools".to_owned(), tools);
+            LineAction::Respond(ok(id, Value::Object(result)))
         }
-        "tools/call" => build_tools_call_spawn(ctx.clone(), inflight, id, req.params).await,
+        "tools/call" => build_tools_call_spawn(ctx, inflight, id, req.params).await,
         _ => LineAction::Respond(err(id, -32601, format!("method not found: {}", req.method))),
     }
 }
@@ -1078,18 +1102,16 @@ fn local_delegation_refusal(error_code: &str, message: &str) -> BrokerResponse {
 /// arguments are obviously bogus, a synchronous error response). Registers
 /// the inflight entry and returns a future the binary should drive.
 async fn build_tools_call_spawn(
-    ctx: CompanionContext,
-    inflight: Arc<InflightCalls>,
+    ctx: &CompanionContext,
+    inflight: &mut Option<Arc<InflightCalls>>,
     id: Value,
-    params: Value,
+    mut params: Value,
 ) -> LineAction {
     let name = params
         .get("name")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
-    let socket = ctx.socket_path.clone();
     // Defense in depth: tools/list already hides tools whose feature group is
     // off, but a misbehaving client could still call one by name. A disabled
     // tool is rejected uniformly as "unknown tool" — indistinguishable from a
@@ -1098,6 +1120,12 @@ async fn build_tools_call_spawn(
     if !ctx.features.allows_tool(&name) {
         return LineAction::Respond(err(id, -32602, format!("unknown tool: {name}")));
     }
+    let inflight = Arc::clone(inflight.get_or_insert_with(|| Arc::new(InflightCalls::new())));
+    let arguments = params
+        .get_mut("arguments")
+        .map(Value::take)
+        .unwrap_or(Value::Null);
+    let socket = ctx.socket_path.clone();
     match name.as_str() {
         "delegate_to_agent" => {
             if let Err(msg) =
@@ -2059,7 +2087,7 @@ async fn build_tools_call_spawn(
         // name against what it bound to this launch; a cancel drops the round
         // trip, and the parent takes the closed socket as the cancel.
         other if crate::ext_tools::is_extension_tool_name(other) => {
-            let req = crate::ext_tools::call_request(&ctx, other, arguments);
+            let req = crate::ext_tools::call_request(ctx, other, arguments);
             let round_trip = Box::pin(async move {
                 codeg_protocol::acp::delegation::transport::client_call_extension_tool_round_trip(&socket, &req)
                     .await
@@ -5661,6 +5689,94 @@ mod tests {
             LineAction::Spawn(_) => panic!("expected Respond, got Spawn"),
             LineAction::Silent => panic!("expected Respond, got Silent"),
         }
+    }
+
+    #[test]
+    fn selected_schema_matches_the_full_catalog_in_wire_order() {
+        let all: Vec<Value> = serde_json::from_str(TOOL_SCHEMA_JSON).unwrap();
+        let builtin_agents = all
+            .iter()
+            .find(|tool| tool["name"] == "delegate_to_agent")
+            .unwrap()["inputSchema"]["properties"]["agent_type"]["enum"]
+            .clone();
+        let groups = [
+            "delegation", "feedback", "ask", "sessions", "session_messaging", "forge_watch",
+            "tasks", "result", "automations", "taskboard", "personal_agent", "browser",
+            "browser_eval", "computer", "computer_launch", "computer_clipboard",
+        ];
+        let combined = groups.join(",");
+        for config in groups.into_iter().chain([
+            "",
+            "delegation,feedback,ask,sessions",
+            "browser,browser_eval",
+            "computer,computer_launch,computer_clipboard",
+            combined.as_str(),
+        ]) {
+            let features = CompanionFeatures::parse(Some(config));
+            // Reference: load every definition, copy the visible ones, then
+            // fill the same builtin options even when delegation is off.
+            let mut expected: Vec<Value> = all
+                .iter()
+                .filter(|tool| features.allows_tool(tool["name"].as_str().unwrap()))
+                .cloned()
+                .collect();
+            for tool in &mut expected {
+                if tool["name"] == "get_agent_options" {
+                    tool["inputSchema"]["properties"]["agent_type"]
+                        .as_object_mut()
+                        .unwrap()
+                        .entry("enum")
+                        .or_insert_with(|| builtin_agents.clone());
+                }
+            }
+            let selected = embedded_tools(features).unwrap();
+            assert_eq!(
+                serde_json::to_vec(&selected).unwrap(),
+                serde_json::to_vec(&expected).unwrap(),
+                "features: {config}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_and_unknown_tools_leave_call_tracking_unallocated() {
+        let ctx = ctx_with(CompanionFeatures::parse(Some("feedback")));
+        let mut calls = None;
+        let initialize = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
+        let list = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+        let cancel = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":4}}"#;
+        for line in [initialize, list, list] {
+            let reply = unwrap_respond(dispatch_stdio_line(&ctx, &mut calls, line).await);
+            assert!(reply.error.is_none());
+        }
+        assert!(matches!(
+            dispatch_stdio_line(&ctx, &mut calls, cancel).await,
+            LineAction::Silent
+        ));
+        let denied = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"delegate_to_agent"}}"#;
+        let reply = unwrap_respond(dispatch_stdio_line(&ctx, &mut calls, denied).await);
+        assert_eq!(reply.error.unwrap().code, -32602);
+        assert!(calls.is_none());
+
+        let call = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"check_user_feedback"}}"#;
+        let LineAction::Spawn(first) = dispatch_stdio_line(&ctx, &mut calls, call).await else {
+            panic!("expected a feedback call");
+        };
+        let registry = Arc::clone(calls.as_ref().unwrap());
+        assert_eq!(registry.inner.lock().await.len(), 1);
+        assert!(matches!(
+            dispatch_stdio_line(&ctx, &mut calls, cancel).await,
+            LineAction::Silent
+        ));
+        assert!(first.future.await.response.is_none());
+        assert!(registry.inner.lock().await.is_empty());
+        let LineAction::Spawn(second) = dispatch_stdio_line(&ctx, &mut calls, call).await else {
+            panic!("expected another feedback call");
+        };
+        assert!(Arc::ptr_eq(&registry, calls.as_ref().unwrap()));
+        drain_and_cancel_all(&ctx, &registry, "test shutdown").await;
+        assert!(second.future.await.response.is_none());
+        assert!(registry.inner.lock().await.is_empty());
     }
 
     #[tokio::test]

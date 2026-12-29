@@ -17,8 +17,9 @@ import {
 } from "@/lib/adapters/ai-elements-adapter"
 import { buildBackgroundTaskRows } from "@/lib/background-task"
 import { buildDelegationTaskRows } from "@/lib/delegation-status"
+import { rememberStreamBuild } from "@/lib/remember-stream-build"
 import { delegationStepTaskId } from "./delegation-task"
-import { describeToolCall } from "./describe-tool-call"
+import { describeSummaryTool, describeToolCall } from "./describe-tool-call"
 import { groupActivitySteps } from "./group"
 import { combineStatuses, toolCallStatus, type StepStatus } from "./status"
 import { summarizeActivity } from "./summarize"
@@ -31,12 +32,15 @@ import type {
   NotePart,
 } from "./types"
 
-function toolStep(part: AdaptedToolCallPart): ActivityStep {
+function toolStep(
+  part: AdaptedToolCallPart,
+  summaryOnly: boolean
+): ActivityStep {
   return {
     type: "tool",
     key: `tool:${part.toolCallId}`,
     part,
-    tool: describeToolCall(part),
+    tool: summaryOnly ? describeSummaryTool(part) : describeToolCall(part),
   }
 }
 
@@ -250,7 +254,8 @@ function collectSteps(
   parts: AdaptedContentPart[],
   isStreaming: boolean,
   anchor: string,
-  previous: Previous | null
+  previous: Previous | null,
+  summaryOnly = false
 ): ActivityStep[] {
   const steps: ActivityStep[] = []
   const prior = (key: string) => previous?.steps.get(key)
@@ -285,7 +290,9 @@ function collectSteps(
                 type: "thought",
                 key,
                 part,
-                title: thoughtTitle(part.content, streaming),
+                title: summaryOnly
+                  ? null
+                  : thoughtTitle(part.content, streaming),
                 streaming,
               }
         )
@@ -296,7 +303,7 @@ function collectSteps(
         steps.push(
           prev?.type === "tool" && sameFields(prev.part, part)
             ? prev
-            : toolStep(part)
+            : toolStep(part, summaryOnly)
         )
         return
       }
@@ -331,7 +338,7 @@ function collectSteps(
       case "background-task-group": {
         if (part.polls.length === 0) return
         const key = `bg:${part.polls[0]!.toolCallId}`
-        const launches = launchesBefore(steps)
+        const launches = summaryOnly ? {} : launchesBefore(steps)
         const prev = prior(key)
         steps.push(
           prev?.type === "background-tasks" &&
@@ -356,7 +363,12 @@ function collectSteps(
           // The goal row has no answer slot: whatever prose the run holds
           // (the answer streaming inside a live run, notes before its closing
           // update_goal) stays a step, or it would never be drawn.
-          model: buildActivityUncached(part.items, part.isRunning, false),
+          model: buildActivityUncached(
+            part.items,
+            part.isRunning,
+            false,
+            summaryOnly
+          ),
         })
         return
       case "plan": {
@@ -387,24 +399,27 @@ function collectSteps(
 /** Reuse a recent model while a view or its parts still owns it. This index
  *  must not keep tool output alive after the original owner releases it. */
 const lastBuilt = new Map<string, WeakRef<ActivityModel>>()
-const LAST_BUILT_MAX = 8
 
 function buildActivityUncached(
   parts: AdaptedContentPart[],
   isStreaming: boolean,
-  splitAnswer = true
+  splitAnswer = true,
+  summaryOnly = false
 ): ActivityModel {
   const { body, trailing } = splitAnswer
     ? splitTrailingAnswerParts(parts)
     : { body: parts, trailing: [] }
   const anchor = replyAnchor(body)
   const slot = `${splitAnswer ? "reply" : "all"}:${anchor}`
-  const last = lastBuilt.get(slot)?.deref()
+  const last = summaryOnly ? null : lastBuilt.get(slot)?.deref()
   const previous = last ? previousOf(last) : null
   const steps = linkLaterDelegationPolls(
-    collectSteps(body, isStreaming, anchor, previous)
+    collectSteps(body, isStreaming, anchor, previous, summaryOnly)
   )
   const summary = summarizeActivity(steps)
+  // Nested goals only contribute their steps to a closed parent. Their own
+  // rows and group keys will be built with the rest of the timeline.
+  if (summaryOnly) return { steps, items: [], answer: trailing, summary }
   const model: ActivityModel = {
     steps,
     items: keepItems(
@@ -420,11 +435,7 @@ function buildActivityUncached(
         : summary,
   }
   if (typeof WeakRef === "function") {
-    lastBuilt.delete(slot)
-    lastBuilt.set(slot, new WeakRef(model))
-    if (lastBuilt.size > LAST_BUILT_MAX) {
-      lastBuilt.delete(lastBuilt.keys().next().value!)
-    }
+    rememberStreamBuild(lastBuilt, slot, new WeakRef(model))
   }
   return model
 }
@@ -455,6 +466,24 @@ export function hasVisibleAnswer(answer: AdaptedContentPart[]): boolean {
   return answer.some(
     (part) => part.type !== "text" || part.text.trim().length > 0
   )
+}
+
+/** User-facing notes, in transcript order. Tools and reasoning may contain
+ * text too, but are only drawn by their own rows on explicit expansion. */
+export function activityNotes(parts: AdaptedContentPart[]): NotePart[] {
+  const notes: NotePart[] = []
+  for (const part of parts) {
+    if (part.type === "goal-run") {
+      for (const note of activityNotes(part.items)) notes.push(note)
+    } else if (
+      (part.type === "text" && part.text.trim()) ||
+      part.type === "proposed-plan" ||
+      part.type === "turn-error"
+    ) {
+      notes.push(part)
+    }
+  }
+  return notes
 }
 
 const cache = new WeakMap<
@@ -495,4 +524,21 @@ export function buildActivity(
   const model = buildActivityUncached(parts, opts.isStreaming, !opts.keepAnswer)
   entry[slot] = model
   return model
+}
+
+/** Reuse an already-opened timeline during its close animation. On the
+ * first closed render retain only the header, not tool previews or groups. */
+export function foldedActivity(
+  parts: AdaptedContentPart[]
+):
+  | ActivityModel
+  | { items: null; hasSteps: boolean; summary: ActivityModel["summary"] } {
+  const ready = cache.get(parts)?.settled
+  if (ready) return ready
+  const { summary, steps } = buildActivityUncached(parts, false, true, true)
+  return {
+    items: null,
+    summary,
+    hasSteps: steps.some((s) => !isBlankInterruption(s)),
+  }
 }

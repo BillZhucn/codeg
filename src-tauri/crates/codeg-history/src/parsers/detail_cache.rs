@@ -33,6 +33,11 @@ use sha2::{Digest, Sha256};
 
 use crate::models::{AgentType, ConversationDetail};
 
+// Only platforms with validated cross-call detail reuse can benefit from
+// waiting. Unix deliberately does not keep those entries.
+#[cfg(not(unix))]
+pub(super) mod flight;
+
 #[cfg_attr(unix, allow(dead_code))]
 pub(crate) const DETAIL_CACHE_MAX_ENTRIES: usize = 16;
 #[cfg_attr(unix, allow(dead_code))]

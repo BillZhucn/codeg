@@ -3565,6 +3565,16 @@ impl AgentParser for CodexParser {
             let result = result.0;
             return Ok(result);
         }
+        // Search owns a snapshot for its page. Interactive readers instead
+        // select the current rollout after any overlapping read has finished.
+        #[cfg(not(unix))]
+        let _flight = self.search_batch.is_none().then(|| {
+            detail_cache::flight::begin(
+                &self.base_dir,
+                conversation_id,
+                detail_cache::flight::Source::Codex(self.text.cache_variant()),
+            )
+        });
         if !self.base_dir.exists() {
             return Err(ParseError::ConversationNotFound(
                 conversation_id.to_string(),

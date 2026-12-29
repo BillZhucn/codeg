@@ -28,6 +28,7 @@ const testState = vi.hoisted(() => ({
   receivedCache: undefined as unknown,
   // The rows virtua was last told to keep mounted.
   keepMounted: undefined as readonly number[] | undefined,
+  shift: false,
 }))
 
 vi.mock("use-stick-to-bottom", () => ({
@@ -52,6 +53,7 @@ vi.mock("virtua", async () => {
       onScrollEnd,
       cache,
       keepMounted,
+      shift,
     }: {
       children: ReactNode | ((row: unknown, index: number) => ReactNode)
       data?: readonly unknown[]
@@ -60,11 +62,13 @@ vi.mock("virtua", async () => {
       onScrollEnd?: () => void
       cache?: unknown
       keepMounted?: readonly number[]
+      shift?: boolean
     }) => {
       testState.onScroll = onScroll
       testState.onScrollEnd = onScrollEnd
       testState.receivedCache = cache
       testState.keepMounted = keepMounted
+      testState.shift = shift ?? false
       useImperativeHandle(ref, () => ({
         scrollToIndex: testState.virtuaScrollToIndex,
         getItemOffset: (index: number) => testState.itemOffset(index),
@@ -174,6 +178,7 @@ beforeEach(() => {
   testState.virtualizerCache = null
   testState.receivedCache = undefined
   testState.keepMounted = undefined
+  testState.shift = false
 })
 
 describe("VirtualizedMessageThread scroll API", () => {
@@ -350,6 +355,43 @@ describe("VirtualizedMessageThread near the end", () => {
     renderItem: () => null,
     bufferSize: 800,
   }
+
+  it.each(["settled", "wheel"])(
+    "positions the first page before keeping buffer rows or fetching history (%s)",
+    (release) => {
+      const onLoadOlder = vi.fn()
+      const list = (rows: typeof items, preparing = false) => (
+        <VirtualizedMessageThread
+          {...props}
+          items={rows}
+          preparing={preparing}
+          hasOlder={!preparing}
+          onLoadOlder={onLoadOlder}
+          prependScopeKey={7}
+        />
+      )
+      const view = render(list([], true))
+      expect(testState.shift).toBe(false)
+      view.rerender(list(items))
+      expect(testState.shift).toBe(true)
+      act(() => testState.onScroll?.(4500))
+      expect(testState.keepMounted).toBeUndefined()
+      act(() => testState.onScroll?.(30))
+      expect(onLoadOlder).not.toHaveBeenCalled()
+      if (release === "wheel") {
+        fireEvent.wheel(screen.getByTestId("viewport"))
+      } else {
+        act(() => testState.onScrollEnd?.())
+      }
+      act(() => testState.onScroll?.(4500))
+      expect(testState.keepMounted).toContain(items.length)
+      act(() => testState.onScroll?.(30))
+      expect(onLoadOlder).toHaveBeenCalledTimes(1)
+
+      view.rerender(list([...items, { id: "next" }]))
+      expect(testState.shift).toBe(false)
+    }
+  )
 
   it("keeps the rows from the buffer above the view to the end mounted", async () => {
     const view = render(<VirtualizedMessageThread items={items} {...props} />)
@@ -959,6 +1001,45 @@ describe("VirtualizedMessageThread hidden collapse and scroll restoration", () =
 
     await waitFor(() => expect(secondViewport.scrollTop).toBe(1_850))
     expect(testState.stopScroll).toHaveBeenCalled()
+  })
+
+  it("leaves a cached tab's measurements and scroll anchor intact during loading", () => {
+    const snapshot = { snap: "cached" }
+    testState.virtualizerCache = snapshot
+    const view = (loading: boolean) => (
+      <VirtualizedMessageThread
+        items={loading ? [] : items}
+        preparing={loading}
+        getItemKey={(item) => item.id}
+        renderItem={() => null}
+        scrollRestoreKey="restored"
+      />
+    )
+    const tab = render(view(false))
+    const port = screen.getByTestId("viewport")
+    setViewportBox(port, {
+      clientHeight: 500,
+      scrollHeight: 5_000,
+      scrollTop: 1_240,
+    })
+    testState.stickState.isAtBottom = false
+    fireEvent.scroll(port)
+    tab.unmount()
+
+    testState.onScroll = undefined
+    const restored = render(view(true))
+    expect(testState.onScroll).toBeUndefined()
+    setViewportBox(screen.getByTestId("viewport"), {
+      clientHeight: 500,
+      scrollHeight: 5_000,
+      scrollTop: 0,
+    })
+    restored.rerender(view(false))
+    expect(testState.receivedCache).toBe(snapshot)
+    expect(testState.virtuaScrollToIndex).toHaveBeenCalledWith(12, {
+      align: "start",
+      offset: 40,
+    })
   })
 
   it("refreshes and reuses virtua CacheSnapshot on remount with matching items", async () => {

@@ -3932,12 +3932,14 @@ pub async fn spawn_agent_connection(
     let knob_env = if agent_type.is_custom() {
         let launch_env = crate::acp::ext_launch::agent_env(&runtime_env, &seed.launch);
         if let Some(meta) = snapshot.meta {
-            launch_knob_env(agent_type, family, &meta.distribution, &launch_env).into_owned()
+            std::borrow::Cow::Owned(
+                launch_knob_env(agent_type, family, &meta.distribution, &launch_env).into_owned(),
+            )
         } else {
-            launch_env.into_owned()
+            launch_env
         }
     } else {
-        runtime_env.clone()
+        std::borrow::Cow::Borrowed(&runtime_env)
     };
     // Record what this launch's environment freezes before the state is shared:
     // the emit path and the preference replay both read it, and both run after
@@ -3998,6 +4000,7 @@ pub async fn spawn_agent_connection(
         initial_state.pi_enabled_model_patterns =
             crate::commands::acp::pi_enabled_model_patterns_for_env(&knob_env, &launch_cwd);
     }
+    drop(knob_env);
     // Fixed by the owner at creation; codex reads it from its launch
     // environment (`apply_prompt_suggestion_env_policy`).
     let wants_prompt_suggestions = initial_state.wants_prompt_suggestions;
@@ -4202,19 +4205,8 @@ pub async fn spawn_agent_connection(
     // Whether codeg hosts the `fs/*` + `terminal/*` channels at all, or hands
     // them back to the agent so the agent's OWN sandbox covers them (#436).
     // Resolved here for the same reason as `fs_policy`: it reads the full
-    // per-agent `runtime_env`, which does not survive into `run_connection`.
+    // per-agent `runtime_env` before MCP discovery takes ownership.
     let host_tools = HostToolsPolicy::from_env(&runtime_env);
-
-    // Where this launch's Claude writes its transcripts, for the background
-    // watcher. Resolved here for the same reason as `fs_policy`: a
-    // `CLAUDE_CONFIG_DIR` in the per-agent env moves them, and only the full
-    // `runtime_env` knows about it.
-    let claude_projects_dir = crate::parsers::claude::resolve_claude_projects_dir_for_env(
-        &crate::parsers::AgentEnv::from_overrides(runtime_env.clone()),
-    );
-    // Where this launch's agent keeps its MCP servers, for the same reason: a
-    // `CODEX_HOME` or `CLAUDE_CONFIG_DIR` in the per-agent env moves the file.
-    let mcp_env = crate::parsers::AgentEnv::from_overrides(runtime_env.clone());
 
     let mut terminal_base_env = terminal_env_from_runtime(&runtime_env);
     // Also surface a codeg-installed OfficeCLI on the terminal's PATH: agents run
@@ -4244,6 +4236,8 @@ pub async fn spawn_agent_connection(
     // settings save can be compared against it to detect a stale running session.
     let config_fingerprint =
         crate::commands::acp::fingerprint_config(agent_type, &runtime_env);
+    let (claude_projects_dir, mcp_env) =
+        launch_discovery_paths(agent_type, snapshot.supports_mcp, runtime_env);
 
     // Insert the entry BEFORE spawning the background task so that a
     // fast-failing `run_connection` can never remove it before it was
@@ -11502,8 +11496,9 @@ fn load_mcp_servers_for_agent_with_env_and_label(
     };
 
     let mut out = Vec::with_capacity(entries.len());
+    let mut resolve = mcp_command_resolver(resolve_mcp_command);
     for (name, spec) in entries {
-        match canonical_spec_to_mcp_server(&name, &spec) {
+        match canonical_spec_with_resolver(&name, &spec, &mut resolve) {
             Ok(server) => out.push(server),
             Err(err) => {
                 tracing::warn!(target: "codeg_lib::acp::connection", 
@@ -11949,10 +11944,6 @@ where
              anyway. Turn that per-agent switch off to restore the delegation tools."
         );
     }
-    // Which agents the user switched off, so the companion's advertised enum
-    // tracks the live toggle. Only fetch disabled identifiers, skipped when
-    // delegation is off, and it fails open: the spawn-time disabled check is
-    // the hard gate either way.
     // The personal agent never delegates and never writes to the board
     // directly: its work goes out through `dispatch`, owned by the runtime, so
     // a switch of its session cannot cancel what it handed out.
@@ -11961,11 +11952,6 @@ where
         && host_tools.hosts_channels()
         && !groups.personal_agent;
     let forge_watch_enabled = injection.forge_watch.is_enabled().await && !groups.personal_agent;
-    let disabled = if delegation_enabled {
-        injection.agent_availability.disabled_agent_wire_slugs().await
-    } else {
-        Vec::new()
-    };
     let flags = CompanionFeatureFlags {
         delegation: delegation_enabled,
         // The personal agent takes the owner's words only as queued messages
@@ -12027,7 +12013,16 @@ where
     // truth for the builtin list and its order. Either flag is omitted when
     // empty, which also keeps an older codeg-mcp binary — one that rejects
     // unknown flags at startup — working for installations needing neither.
-    let (custom_slugs, disabled_builtins) = delegate_target_args(&disabled);
+    // Only delegation queries disabled identifiers. Messaging alone still
+    // advertises custom targets to get_agent_options, exactly as before.
+    let (custom_slugs, disabled_builtins) = if flags.delegation {
+        let disabled = injection.agent_availability.disabled_agent_wire_slugs().await;
+        delegate_target_args(&disabled)
+    } else if flags.session_messaging {
+        delegate_target_args(&[])
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let token = uuid::Uuid::new_v4().to_string();
     injection
         .tokens
@@ -12043,7 +12038,7 @@ where
     // Extension seam (§7.7): the broker resolves this launch's extension tool
     // calls by its token, against the snapshot taken above.
     crate::acp::ext_tools::bind_launch_tools(&token, extension_tools);
-    let mut server = McpServerStdio::new("codeg-mcp", binary_path.clone());
+    let mut server = McpServerStdio::new("codeg-mcp", binary_path);
     let mut args = vec![
         "--parent-connection-id".to_string(),
         parent_connection_id.to_string(),
@@ -12104,6 +12099,25 @@ fn delegate_target_args(disabled_wire_slugs: &[String]) -> (Vec<String>, Vec<Str
     (custom_slugs, disabled_builtins)
 }
 
+/// Move the launch overrides once, after the settings fingerprint is final.
+/// Only Claude's watcher needs its projects directory. Agents that read their
+/// own MCP config never need a copy of the overrides in the ACP handshake.
+fn launch_discovery_paths(
+    agent_type: AgentType,
+    supports_mcp: bool,
+    runtime_env: BTreeMap<String, String>,
+) -> (Option<PathBuf>, crate::parsers::AgentEnv) {
+    let env = crate::parsers::AgentEnv::from_overrides(runtime_env);
+    let projects = (agent_type == AgentType::ClaudeCode)
+        .then(|| crate::parsers::claude::resolve_claude_projects_dir_for_env(&env));
+    let mcp = if supports_mcp && !agent_reads_own_mcp_config(agent_type) {
+        env
+    } else {
+        crate::parsers::AgentEnv::inherited()
+    };
+    (projects, mcp)
+}
+
 /// Resolve an MCP server `command` to an absolute path.
 ///
 /// The ACP spec requires `McpServerStdio.command` to be an absolute path.
@@ -12122,7 +12136,37 @@ fn resolve_mcp_command(command: &str) -> PathBuf {
     PathBuf::from(crate::process::normalized_program(command))
 }
 
+/// Several stdio servers can run through the same launcher. Search PATH just
+/// once per successful bare name while converting this particular config.
+/// Keep relative paths and failures uncached, and retain no launch state.
+fn mcp_command_resolver(
+    mut lookup: impl FnMut(&str) -> PathBuf,
+) -> impl FnMut(&str) -> PathBuf {
+    let mut resolved = HashMap::<String, PathBuf>::new();
+    move |command: &str| {
+        if let Some(path) = resolved.get(command) {
+            return path.clone();
+        }
+        let path = lookup(command);
+        if path.is_absolute()
+            && Path::new(command).file_name() == Some(std::ffi::OsStr::new(command))
+        {
+            resolved.insert(command.to_owned(), path.clone());
+        }
+        path
+    }
+}
+
+#[cfg(test)]
 fn canonical_spec_to_mcp_server(name: &str, spec: &serde_json::Value) -> Result<McpServer, String> {
+    canonical_spec_with_resolver(name, spec, resolve_mcp_command)
+}
+
+fn canonical_spec_with_resolver(
+    name: &str,
+    spec: &serde_json::Value,
+    resolve: impl FnOnce(&str) -> PathBuf,
+) -> Result<McpServer, String> {
     let obj = spec
         .as_object()
         .ok_or_else(|| "spec must be a JSON object".to_string())?;
@@ -12143,7 +12187,7 @@ fn canonical_spec_to_mcp_server(name: &str, spec: &serde_json::Value) -> Result<
             // command (e.g. "npx"), resolve it via PATH so the agent can
             // actually spawn the server. Fall back to the raw value when
             // resolution fails — the agent will surface a clearer error.
-            let command_path = resolve_mcp_command(command);
+            let command_path = resolve(command);
             let mut server = McpServerStdio::new(name, command_path);
             if let Some(args) = obj.get("args").and_then(serde_json::Value::as_array) {
                 let args: Vec<String> = args
@@ -12238,7 +12282,7 @@ async fn run_connection(
     fs_policy: FsAccessPolicy,
     host_tools: HostToolsPolicy,
     // Where a Claude launch writes its transcripts (see `spawn_if_claude`).
-    claude_projects_dir: PathBuf,
+    claude_projects_dir: Option<PathBuf>,
     // The environment the agent was launched with, for finding the config
     // file its MCP servers are read from (`load_mcp_servers_for_agent_with_env`).
     mcp_env: crate::parsers::AgentEnv,
@@ -12354,15 +12398,17 @@ async fn run_connection(
     // exists) is what lets the first arm process records written before the
     // transcript file is discovered.
     let prompt_ledger = background_watch::PromptLedger::shared();
-    let _bg_watch = background_watch::spawn_if_claude(
-        &connection_id,
-        agent_type,
-        Arc::clone(&state),
-        emitter.clone(),
-        cwd_string.clone(),
-        Arc::clone(&prompt_ledger),
-        claude_projects_dir,
-    );
+    let _bg_watch = claude_projects_dir.and_then(|projects| {
+        background_watch::spawn_if_claude(
+            &connection_id,
+            agent_type,
+            Arc::clone(&state),
+            emitter.clone(),
+            cwd_string.clone(),
+            Arc::clone(&prompt_ledger),
+            projects,
+        )
+    });
 
     // For after the connection ends; the closure below takes the originals.
     let terminals = Arc::clone(&terminal_runtime);
@@ -13170,6 +13216,10 @@ async fn run_connection(
                 }
                 Vec::new()
             };
+
+            // No subsequent request (including forks) rereads this environment.
+            // Don't retain the per-launch settings for the whole session.
+            drop(mcp_env);
 
             // Inject the built-in `codeg-mcp` MCP server. Stdio is
             // unconditionally supported by the ACP wire — no `mcp_caps`
@@ -49524,7 +49574,7 @@ mod tests {
                         FsAccessPolicy::from_env(&cwd, agent_type, &BTreeMap::new()),
                         HostToolsPolicy::from_env(&BTreeMap::new()),
                         // Watched only for a Claude launch.
-                        cwd.join("claude-projects"),
+                        Some(cwd.join("claude-projects")),
                         mcp_env,
                         Arc::new(StderrTail::new()),
                         crate::acp::ext_launch::LaunchExtensions::default(),
@@ -51078,6 +51128,58 @@ mod tests {
             "sessionId must serialize in camelCase"
         );
         assert!(json.get("cwd").is_some());
+    }
+
+    #[test]
+    fn mcp_discovery_keeps_only_the_launch_inputs_each_agent_uses() {
+        let overrides = BTreeMap::from([
+            ("CODEX_HOME".to_owned(), "codex-alt".to_owned()),
+            ("CLAUDE_CONFIG_DIR".to_owned(), "claude-alt".to_owned()),
+        ]);
+        let (projects, env) = launch_discovery_paths(AgentType::Codex, true, overrides.clone());
+        assert!(projects.is_none());
+        assert_eq!(env.var("CODEX_HOME").as_deref(), Some("codex-alt"));
+        let (projects, env) = launch_discovery_paths(AgentType::ClaudeCode, true, overrides.clone());
+        assert_eq!(projects, Some(PathBuf::from("claude-alt").join("projects")));
+        assert_eq!(env.var("CLAUDE_CONFIG_DIR").as_deref(), Some("claude-alt"));
+        for (agent, supports_mcp) in [(AgentType::Antigravity, true), (AgentType::Codex, false)] {
+            let (projects, env) = launch_discovery_paths(agent, supports_mcp, overrides.clone());
+            assert!(projects.is_none());
+            assert_eq!(env, crate::parsers::AgentEnv::inherited());
+        }
+    }
+
+    #[test]
+    fn mcp_servers_share_only_successful_launcher_resolution_within_one_launch() {
+        let executable = std::env::current_exe().unwrap();
+        let probes = std::cell::Cell::new(0);
+        let lookup = |cmd: &str| {
+            probes.set(probes.get() + 1);
+            if cmd == "missing" {
+                PathBuf::from(cmd)
+            } else {
+                executable.clone()
+            }
+        };
+        let mut resolve = mcp_command_resolver(lookup);
+        for name in ["alpha", "beta", "gamma"] {
+            let spec = serde_json::json!({ "command": "node", "args": [name] });
+            let McpServer::Stdio(server) =
+                canonical_spec_with_resolver(name, &spec, &mut resolve).unwrap()
+            else {
+                panic!("expected a stdio entry");
+            };
+            assert_eq!(server.command, executable);
+            assert_eq!(server.args, [name]);
+        }
+        assert_eq!(probes.get(), 1);
+        for _ in 0..2 {
+            assert_eq!(resolve("missing"), PathBuf::from("missing"));
+            assert_eq!(resolve("./node"), executable);
+        }
+        assert_eq!(probes.get(), 5);
+        assert_eq!(mcp_command_resolver(lookup)("node"), executable);
+        assert_eq!(probes.get(), 6);
     }
 
     #[test]
@@ -60740,6 +60842,38 @@ mod tests {
             injection.tokens.lookup("any-token").await.is_none(),
             "disabled broker must not register a delegate token"
         );
+    }
+
+    #[tokio::test]
+    async fn a_missing_companion_never_reads_disabled_agents() {
+        struct UnexpectedLookup;
+        #[async_trait::async_trait]
+        impl AgentAvailabilityLookup for UnexpectedLookup {
+            async fn disabled_agent_wire_slugs(&self) -> Vec<String> {
+                panic!("no companion consumes the list");
+            }
+        }
+        let injection = test_delegation_injection(Arc::new(UnexpectedLookup));
+        injection
+            .broker
+            .set_config(crate::acp::delegation::broker::DelegationConfig {
+                enabled: true,
+                ..Default::default()
+            })
+            .await;
+        let mut servers = Vec::new();
+        let result = inject_codeg_mcp_with_binary_locator(
+            &mut servers,
+            &injection,
+            "test-parent",
+            Path::new("/tmp"),
+            LaunchGroups::default(),
+            HostToolsPolicy::Default,
+            || None,
+        )
+        .await;
+        assert!(result.is_none());
+        assert!(servers.is_empty());
     }
 
     /// The root of a `codeg-cli` run given `--output-schema` gets a companion

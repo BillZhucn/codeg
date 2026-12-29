@@ -14,7 +14,12 @@ import {
   toolResult,
   toolUse,
 } from "./__fixtures__/mockup-turn"
-import { buildActivity, rowIdentity } from "./build-activity"
+import {
+  activityNotes,
+  buildActivity,
+  foldedActivity,
+  rowIdentity,
+} from "./build-activity"
 import type { ActivityItem } from "./types"
 
 function rows(items: ActivityItem[]): string[] {
@@ -35,6 +40,74 @@ function rows(items: ActivityItem[]): string[] {
     }
   })
 }
+
+describe("folded activity", () => {
+  it("keeps exact counts and failure recovery without caching incomplete rows", () => {
+    const parts = adaptMessageTurn(
+      MOCKUP_ASSISTANT_TURN,
+      MOCKUP_ADAPTER_TEXT
+    ).content
+    const header = foldedActivity(parts)
+    expect(header.items).toBeNull()
+    const model = buildActivity(parts, { isStreaming: false })
+    expect(header.summary).toEqual(model.summary)
+    expect(foldedActivity(parts)).toBe(model)
+    const read = model.steps.find((step) => step.key === "tool:t1")
+    expect(read?.type === "tool" && read.tool.metric).toEqual({
+      kind: "lines",
+      count: 84,
+    })
+  })
+
+  it("preserves exit status, retry identities, edits, and the jump target", () => {
+    const parts = adaptMessageTurn(
+      {
+        id: "fold-failed",
+        role: "assistant",
+        timestamp: "2026-10-22T09:00:00Z",
+        blocks: [
+          toolUse("exec", "Bash", { command: "pnpm run checks" }),
+          toolResult("exec", "error\nExited with code 1\n\n"),
+          toolUse("edit", "Edit", {
+            file_path: "src/app.ts",
+            old_string: "one",
+            new_string: "two",
+          }),
+          toolResult("edit", "ok"),
+          toolUse("mcp", "mcp__files__ls", { path: "." }),
+          toolResult("mcp", "failed", true),
+          toolUse("mcp2", "mcp__files__ls", { path: "." }),
+          toolResult("mcp2", "ok"),
+          toolUse("last", "Read", { file_path: "src/app.ts" }),
+          toolResult("last", "failed", true),
+        ],
+      },
+      MOCKUP_ADAPTER_TEXT
+    ).content
+    const header = foldedActivity(parts)
+    expect(header.summary).toEqual(
+      buildActivity(parts, { isStreaming: false }).summary
+    )
+    expect(header.summary.firstUnrecoveredKey).not.toBeNull()
+  })
+
+  it("keeps proposals, errors and prose in order, with no hidden output", () => {
+    const parts: AdaptedContentPart[] = [
+      { type: "text", text: "First note" },
+      { type: "reasoning", content: "private", isStreaming: false },
+      { type: "proposed-plan", markdown: "Plan", isStreaming: false },
+      {
+        type: "tool-result",
+        toolCallId: "raw",
+        state: "output-available",
+        output: "private",
+      },
+      { type: "turn-error", message: "Not finished" },
+      { type: "text", text: " \n" },
+    ]
+    expect(activityNotes(parts)).toEqual([parts[0], parts[2], parts[4]])
+  })
+})
 
 describe("buildActivity on the reference turn", () => {
   const parts = adaptMessageTurn(

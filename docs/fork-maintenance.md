@@ -154,6 +154,50 @@
     - `bash scripts/test-superpowers-skill-layouts.sh`
 - **重型编译与全矩阵测试统一交由远程 CI**：完整前端静态导出构建（`pnpm build`）、全量前端单测，以及 `AGENTS.md`「代码检查与测试」中列出的 Linux + Windows 6 单元 Rust `desktop` / `server` / `crates` 编译、测试与 `clippy`，统一交由 GitHub Actions（`.github/workflows/fork-test.yml`）在 PR 转为 Ready 后执行，**不得**在本地整套复跑。
 
+## 会话交互的按需性能测试
+
+这些测试默认跳过。它们不接触工作区的真实会话，不调用模型，也不随客户端启动。比较分支时固定依赖、机器、窗口大小和供电模式。按原版、候选版、候选版、原版交错运行，保留每组样本数、中位数和第 95 百分位数。计时不作跨机器的硬门槛。内容、顺序、身份、权限和输入输出必须一致。
+
+### 点击至消息可见
+
+在有完整 Git 历史和 Chrome 的环境运行。默认比较 `dfc93c0bf` 与工作树的虚拟消息列表。可用 `CODEG_VIEWPORT_BASE` 指定兼容基线的完整提交哈希，用 `CODEG_TEST_CHROME` 指定 Chromium。每组使用独立临时配置并在退出后删除。仅在回环地址提供临时页面，不开调试端口。
+
+```powershell
+$env:CODEG_VIEWPORT_BENCH = '1'
+node node_modules/vitest/vitest.mjs run src/lib/session-viewport.perf.test.ts --no-cache --maxWorkers=1 --disableConsoleIntercept
+Remove-Item Env:CODEG_VIEWPORT_BENCH
+```
+
+生产模式的 React、MessageThread 和 Virtua 运行在无界面 Chromium 内。测试页模拟 10、50、150 个可切换入口，每次取一页 120 行，固定等待 45 ms 模拟数据返回。点击后每个动画帧检查目标末行是否可见且命中测试通过，并检查串会话。每组开 10 次，去掉前两次。输出点击到可见、数据到达到可见、帧数和延后处理的尺寸通知数。帧观测是可绘制时间的近似，未计入 Tauri、真实网络和原生历史解析。结束时的堆大小也只代表该测试页。
+
+### 新建、提问和发送
+
+```powershell
+$env:CODEG_SESSION_BENCH = '1'
+node node_modules/vitest/vitest.mjs run src/components/conversations/session-interactions.perf.test.tsx --no-cache --maxWorkers=1 --disableConsoleIntercept
+Remove-Item Env:CODEG_SESSION_BENCH
+```
+
+对 Codex、Claude Code、Antigravity 分别测普通和提问草稿。测量 1、5、10 路同步输出下的挂载、连接就绪、首发与续发的乐观回显和发送调用。普通首发从发送计，带预填内容的提问首发从打开计。另测 5、8、9、10 路轮转下的内容复用。使用真实的会话状态、连接生命周期和抽屉组件，jsdom 中的输入、消息展示和后端使用简化替身。没有测模型首字或桌面绘制。
+
+### 长历史与磁盘
+
+```powershell
+$env:CODEG_HISTORY_BENCH = '1'
+node node_modules/vitest/vitest.mjs run src/lib/history-window.perf.test.ts --no-cache --maxWorkers=1 --disableConsoleIntercept
+Remove-Item Env:CODEG_HISTORY_BENCH
+```
+
+在内存中交替解析原有和紧凑的页面，按原始 JSON 累计约 1、10、100、400 MiB。每页包含 500 次嵌套工具调用和 1,000 个时间线条目。分别报告取得摘要、再展开全部记录的总耗时与字节数。这项测试只测传输后的前端处理。不要当作同样大小的原生会话文件首次打开耗时。
+
+Rust 验证交给 Fork CI。核对三种代理冷读并发时打开主文件的次数、失效与失败恢复、跨页工具结果、提示正文、紧凑响应还原、Git 查询取消和 MCP 工具列表一致性。原始历史和统计检查点始终是完整来源。折叠后仍展示中途正文，展开直接用本页数据，不为取回步骤再次读取文件。
+
+### Windows 资源抽样
+
+用 PowerShell 7 手动运行 `./scripts/bench/measure-session-process.ps1 -Seconds 30`。先在空闲窗口测一次，再重复相同操作。多实例时用 `-CodegId` 指定进程。请在两个版本分别使用相同配置和负载，勿为测试重启有活动会话的客户端。
+
+只做首尾两次采样。主进程和归属它的 WebView2 进程分别按 PID、创建时间匹配，进程数不稳定时应重新采样。工作集求和可能重复计算共享页，私有提交量不等于物理内存。进程传输字节含管道，整机物理磁盘计数包含其他应用，二者都不能直接归因为 Codeg 的 SSD 写入。工具不保存命令行、聊天、文件路径或后台任务。
+
 ## 8. Fork 定制模块速查表
 
 - **本机 HTML 预览**：在「设置 → 内置浏览器 → HTML 可信目录」添加生成报告的专用目录，确认解析后的真实路径。仅本机内置预览默认运行该目录及子目录的脚本。脚本不能联网，文件读取限于工作区和可信目录的交集。关闭某份文件的脚本后，本次会话保留该选择。移除目录时，如果仍有上级目录被信任，子目录仍在其范围内。

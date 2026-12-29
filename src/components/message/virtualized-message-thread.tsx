@@ -65,6 +65,11 @@ const THREAD_ROW = "mx-auto chat-row-w px-4 @max-[40rem]/chat-shell:px-1"
 
 /** The loader row's place among the rows virtua draws (see `hasOlder`). */
 const LOAD_OLDER_ROW = Symbol("load-older-row")
+// Give virtua a valid first index while the transcript is empty. With zero
+// physical rows its first shift can visit every message in the incoming page
+// before it narrows the range to the tail. This zero-height row is replaced
+// by the last message and remeasured when the page arrives.
+const MEASURE_ROW = Symbol("measure-row")
 
 /** Room (rem, so it follows the app zoom) left above a part of a row that
  *  `revealFromAbove` brings into view, so it does not land on the edge. */
@@ -197,6 +202,8 @@ interface VirtualizedMessageThreadProps<T> {
   renderItem: (item: T, index: number) => ReactNode
   /** Shown when `items` is empty. */
   emptyState?: ReactNode
+  /** Mount the empty scrollport while a visible conversation first loads. */
+  preparing?: boolean
   /**
    * Hint for the initial height (px) of an unmeasured item.
    * Virtua auto-measures every item once mounted, so this only
@@ -290,6 +297,7 @@ function VirtualizedMessageThreadImpl<T>({
   getItemKey,
   renderItem,
   emptyState,
+  preparing = false,
   itemSize,
   bufferSize = 800,
   gap = 16,
@@ -334,11 +342,14 @@ function VirtualizedMessageThreadImpl<T>({
   // runs from user interactions, so it always reads a committed value.
   const rowOffset = hasOlder ? 1 : 0
   const rowOffsetRef = useRef(rowOffset)
+  const itemsCountRef = useRef(items.length)
+  const positioningFirstPage = useRef(false)
 
   const scrollToIndex = useCallback<MessageScrollContextValue["scrollToIndex"]>(
     (index, opts) => {
       const handle = virtualizerHandleRef.current
-      if (!handle) return
+      if (!handle || itemsCountRef.current === 0) return
+      positioningFirstPage.current = false
       const target = index + rowOffsetRef.current
       // A jump up to a message leaves the bottom, so it releases the
       // stick-to-bottom lock the way the user's own scroll would (see
@@ -392,6 +403,14 @@ function VirtualizedMessageThreadImpl<T>({
     }
   }, [scrollApiRef, scrollContextValue])
 
+  // Virtua consumes a cache snapshot only at mount. A restored tab needs
+  // actual rows to validate it, so only a cold tab measures its port early.
+  const measureEmpty =
+    preparing &&
+    items.length === 0 &&
+    !isSurfaceHidden &&
+    (scrollRestoreKey == null || !tabScrollCache.has(scrollRestoreKey))
+
   // virtua's `shift` for reverse infinite scroll, derived from the explicit
   // prepend signal (see the prop doc — key heuristics fail under cross-page
   // assistant-run merges). Derived-state-during-render pattern (not a ref —
@@ -406,20 +425,42 @@ function VirtualizedMessageThreadImpl<T>({
     epoch: number
     items: T[]
     shift: boolean
-  }>({ scope: prependScopeKey, epoch: prependEpoch, items, shift: false })
+    measureEmpty: boolean
+    firstPage: boolean
+  }>({
+    scope: prependScopeKey,
+    epoch: prependEpoch,
+    items,
+    shift: false,
+    measureEmpty,
+    firstPage: false,
+  })
   if (
     prependMark.items !== items ||
+    prependMark.measureEmpty !== measureEmpty ||
     prependMark.epoch !== prependEpoch ||
     prependMark.scope !== prependScopeKey
   ) {
+    // The first batch goes before the empty list's end. This lets virtua
+    // draw the tail immediately instead of measuring the top, scrolling
+    // over all the intervening rows, and then measuring the bottom.
+    const firstPage =
+      prependMark.measureEmpty &&
+      items.length > 0 &&
+      prependMark.scope === prependScopeKey &&
+      !isSurfaceHidden
     setPrependMark({
       scope: prependScopeKey,
       epoch: prependEpoch,
       items,
-      shift: shouldShiftForPrepend(
-        { scope: prependMark.scope, epoch: prependMark.epoch },
-        { scope: prependScopeKey, epoch: prependEpoch }
-      ),
+      measureEmpty,
+      firstPage,
+      shift:
+        firstPage ||
+        shouldShiftForPrepend(
+          { scope: prependMark.scope, epoch: prependMark.epoch },
+          { scope: prependScopeKey, epoch: prependEpoch }
+        ),
     })
   }
   const shift =
@@ -428,6 +469,13 @@ function VirtualizedMessageThreadImpl<T>({
     prependMark.scope === prependScopeKey
       ? prependMark.shift
       : false
+
+  // Only the viewport is known initially. Holding extra rows based on
+  // estimated heights triggers a second resize that pushes the tail off
+  // screen again. Let the initial scroll settle or yield to user input.
+  useLayoutEffect(() => {
+    positioningFirstPage.current = prependMark.firstPage
+  }, [prependMark.firstPage])
 
   // Near-top trigger, armed only on the downward CROSSING of the threshold —
   // see LOAD_OLDER_THRESHOLD_PX. Prop values are mirrored into a ref
@@ -444,7 +492,6 @@ function VirtualizedMessageThreadImpl<T>({
   const stickStateRef = useRef(stickState)
   const stickIsAtBottomRef = useRef(stickIsAtBottom)
   const scrollToBottomRef = useRef(scrollToBottom)
-  const itemsCountRef = useRef(items.length)
   const mountedRef = useRef(false)
   const lastKnownScrollRef = useRef<SavedScrollState | null>(null)
   const pendingRestoreRef = useRef<SavedScrollState | null>(null)
@@ -497,7 +544,7 @@ function VirtualizedMessageThreadImpl<T>({
   )
 
   const recordScrollPosition = useCallback(() => {
-    if (isSurfaceHiddenRef.current) return
+    if (preparing || isSurfaceHiddenRef.current) return
     if (pendingRestoreRef.current !== null) return
     if (anchorRestoreActiveRef.current) return
     const viewport = scrollRef.current
@@ -546,7 +593,7 @@ function VirtualizedMessageThreadImpl<T>({
     if (key != null) {
       tabScrollCache.set(key, next)
     }
-  }, [scrollRef, readCurrentIsAtBottom])
+  }, [preparing, scrollRef, readCurrentIsAtBottom])
 
   const refreshCachedVirtualizerSnapshot = useCallback(() => {
     const existing = lastKnownScrollRef.current
@@ -776,7 +823,7 @@ function VirtualizedMessageThreadImpl<T>({
     scheduleRestore,
   ])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!isSurfaceHidden && items.length > 0 && pendingRestoreRef.current) {
       scheduleRestore()
     }
@@ -828,6 +875,7 @@ function VirtualizedMessageThreadImpl<T>({
       recordScrollPosition()
     }
     const cancelRestoreOnUserInput = () => {
+      positioningFirstPage.current = false
       if (pendingRestoreRef.current !== null) {
         pendingRestoreRef.current = null
         cancelPendingRestoreFrames()
@@ -952,6 +1000,7 @@ function VirtualizedMessageThreadImpl<T>({
   // Where the kept rows start with the view at `offset`.
   const updateKeptRows = useCallback(
     (offset: number) => {
+      if (positioningFirstPage.current) return
       const handle = virtualizerHandleRef.current
       if (!handle || isSurfaceHiddenRef.current || handle.viewportSize <= 0)
         return
@@ -984,6 +1033,7 @@ function VirtualizedMessageThreadImpl<T>({
   // Rows appended under a still view move the end away from it. Read a frame
   // later, once virtua has laid the rows out, like the viewport top.
   useEffect(() => {
+    if (items.length === 0) return
     const frame = requestAnimationFrame(() =>
       updateKeptRows(virtualizerHandleRef.current?.scrollOffset ?? 0)
     )
@@ -1002,6 +1052,9 @@ function VirtualizedMessageThreadImpl<T>({
       updateKeptRows(offset)
       const prev = prevScrollOffsetRef.current
       prevScrollOffsetRef.current = offset
+      // Correcting the first size estimate can cross the threshold without
+      // the user ever scrolling up. That must not request another page.
+      if (positioningFirstPage.current) return
       const s = loadOlderStateRef.current
       if (!s.hasOlder || s.isLoadingOlder || !s.onLoadOlder) return
       if (
@@ -1022,6 +1075,7 @@ function VirtualizedMessageThreadImpl<T>({
     if (anchorRestoreActiveRef.current) {
       clearAnchorRestoreGuard()
     }
+    positioningFirstPage.current = false
     recordScrollPosition()
     updateKeptRows(handle?.scrollOffset ?? 0)
   }, [clearAnchorRestoreGuard, recordScrollPosition, updateKeptRows])
@@ -1134,9 +1188,14 @@ function VirtualizedMessageThreadImpl<T>({
   // render — a reply streaming into a long thread re-renders the thread on
   // every batch, and drawing every row of it each time only for virtua to
   // drop all but the few on screen cost a pass over the whole thread.
-  const rows = useMemo<(T | typeof LOAD_OLDER_ROW)[]>(
-    () => (hasOlder ? [LOAD_OLDER_ROW, ...items] : items),
-    [hasOlder, items]
+  const rows = useMemo<(T | typeof LOAD_OLDER_ROW | typeof MEASURE_ROW)[]>(
+    () =>
+      measureEmpty
+        ? [MEASURE_ROW]
+        : hasOlder
+          ? [LOAD_OLDER_ROW, ...items]
+          : items,
+    [measureEmpty, hasOlder, items]
   )
   const initialVirtualizerCache = useMemo<CacheSnapshot | undefined>(() => {
     if (scrollRestoreKey == null || items.length === 0) return undefined
@@ -1154,7 +1213,11 @@ function VirtualizedMessageThreadImpl<T>({
     return undefined
   }, [scrollRestoreKey, items, rows.length, hasOlder, getItemKey])
   const total = items.length
-  const renderRow = (row: T | typeof LOAD_OLDER_ROW, index: number) => {
+  const renderRow = (
+    row: T | typeof LOAD_OLDER_ROW | typeof MEASURE_ROW,
+    index: number
+  ) => {
+    if (row === MEASURE_ROW) return <div key="measure" aria-hidden="true" />
     if (row === LOAD_OLDER_ROW) {
       return (
         <div key="load-older-row" style={styles.first}>
@@ -1204,8 +1267,10 @@ function VirtualizedMessageThreadImpl<T>({
         scrollClassName="chat-scroll-port scrollbar-thin overscroll-contain [overflow-anchor:none] outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset data-[focus-origin=pointer]:focus-visible:ring-0"
         {...contentProps}
       >
-        {items.length === 0 ? (
-          (emptyState ?? null)
+        {items.length === 0 && !measureEmpty ? (
+          preparing ? null : (
+            (emptyState ?? null)
+          )
         ) : (
           <Virtualizer
             ref={virtualizerHandleRef}

@@ -495,7 +495,8 @@ function changeFromUnifiedDiff(path: string, diff: string): EditFileChange {
 export function describeEditFiles(
   toolName: string,
   input: string | null,
-  output: string | null
+  output: string | null,
+  pathsOnly = false
 ): EditFileChange[] {
   const raw = input ?? ""
   // OpenCode's live stream spells the arguments in camelCase.
@@ -527,6 +528,7 @@ export function describeEditFiles(
   if (parsed) {
     const changes = extractEditChangesPayload(parsed)
     if (changes.length > 0) {
+      if (pathsOnly) return changes.map(({ path }) => pathOnly(path))
       return changes.map((change) => {
         if (change.unifiedDiff && change.unifiedDiff.trim().length > 0) {
           return changeFromUnifiedDiff(
@@ -551,6 +553,7 @@ export function describeEditFiles(
       str(parsed, "notebook_path") ??
       str(parsed, "filePath")
     if (filePath) {
+      if (pathsOnly) return [pathOnly(filePath)]
       const outputDiff = output && /^@@ /m.test(output) ? output : null
       if (toolName === "write") {
         const content = str(parsed, "content") ?? str(parsed, "new_source")
@@ -635,6 +638,7 @@ export function describeEditFiles(
     if (!candidate || !looksLikeDiffPayload(candidate)) continue
     const diff = unescapeInlineEscapes(candidate)
     const paths = unifiedDiffFiles(diff)
+    if (pathsOnly && paths.length > 0) return paths.map(pathOnly)
     if (paths.length === 1) return [changeFromUnifiedDiff(paths[0]!, diff)]
     if (paths.length > 1) {
       return paths.map((path) => ({
@@ -664,6 +668,17 @@ function startLineAdjusted(
     /^@@ -(\d+),(\d+) \+(\d+),(\d+) @@/gm,
     (_, _o, oc, _n, nc) => `@@ -${startLine},${oc} +${startLine},${nc} @@`
   )
+}
+
+// Only file identity participates in the folded counts and retry signatures.
+function pathOnly(path: string): EditFileChange {
+  return {
+    path,
+    op: "update",
+    additions: null,
+    deletions: null,
+    lineRange: null,
+  }
 }
 
 export interface EditDiff {
