@@ -78,6 +78,7 @@ import {
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Skeleton } from "@/components/ui/skeleton"
 import { toErrorMessage } from "@/lib/app-error"
+import { ShareAudience } from "@/components/computer/share-audience"
 import {
   computerAvailable,
   computerListShareableWindows,
@@ -95,6 +96,7 @@ import {
   useComputerStore,
 } from "@/lib/computer/computer-store"
 import type {
+  GrantAudience,
   GrantLevel,
   NotGrantable,
   PickerWindow,
@@ -163,6 +165,7 @@ function Thumbnail({ targetId }: { targetId: string }) {
 function WindowTile({
   item: w,
   level,
+  audience,
   viaApp,
   viaScreen,
   pending,
@@ -172,6 +175,7 @@ function WindowTile({
 }: {
   item: PickerWindow
   level: GrantLevel
+  audience?: GrantAudience
   /** Shared with its whole application: its level is the application's. */
   viaApp: boolean
   /** Shared with the entire screen: its level is the screen's. */
@@ -218,6 +222,7 @@ function WindowTile({
           >
             {w.title || t("untitled")}
           </p>
+          {level !== "none" && <ShareAudience audience={audience} />}
         </div>
         <LevelControl
           label={t("levelLabel", { app: appName })}
@@ -366,12 +371,14 @@ export function ComputerWindowPicker({
   ): {
     level: GrantLevel
     wholeApp: boolean
+    audience?: GrantAudience
     appId?: string
     wholeScreen: boolean
   } => {
     if (!sharedKnown) {
       return {
         level: w.level,
+        audience: w.audience,
         wholeApp: !!w.wholeApp,
         appId: w.appId,
         wholeScreen: !!w.wholeScreen,
@@ -380,6 +387,7 @@ export function ComputerWindowPicker({
     const s = shared.find((x) => x.targetId === w.targetId)
     return {
       level: s?.level ?? "none",
+      audience: s?.audience,
       wholeApp: !!s?.wholeApp,
       appId: s?.appId,
       wholeScreen: !!s?.wholeScreen,
@@ -787,6 +795,7 @@ export function ComputerWindowPicker({
                             key={w.targetId}
                             item={w}
                             level={levelOf(w)}
+                            audience={stateOf(w).audience}
                             viaApp={stateOf(w).wholeApp}
                             viaScreen={stateOf(w).wholeScreen}
                             pending={

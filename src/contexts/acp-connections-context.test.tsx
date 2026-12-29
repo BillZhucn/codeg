@@ -44,6 +44,7 @@ import { useConnectionLifecycle } from "@/hooks/use-connection-lifecycle"
 import { useAcpAgents } from "@/hooks/use-acp-agents"
 import { parsePermissionToolCall } from "@/lib/permission-request"
 import { subscribe } from "@/lib/platform"
+import type { ComputerAccessRequest } from "@/lib/computer/types"
 import { saveConfigPreference } from "@/lib/selector-prefs-storage"
 import { inferLiveToolName } from "@/lib/tool-call-normalization"
 import type { AttachHandlers } from "@/lib/transport/types"
@@ -85,6 +86,9 @@ const h = vi.hoisted(() => {
   return {
     attach,
     stream,
+    onAccess: null as
+      | ((requests: Map<string, ComputerAccessRequest>) => void)
+      | null,
     // getEventStream() returns this — default the web/attach stub; set to null
     // per-test to exercise the desktop firehose path.
     eventStreamValue: stream as { attach: typeof attach } | null,
@@ -172,6 +176,15 @@ vi.mock("@/lib/platform", () => {
     },
   }
 })
+
+vi.mock("@/lib/computer/access-requests", () => ({
+  watchComputerAccessRequests: (listener: typeof h.onAccess) => {
+    h.onAccess = listener
+    return () => {
+      h.onAccess = null
+    }
+  },
+}))
 
 vi.mock("@/lib/pet/api", () => ({
   listActivePetSessions: h.listActivePetSessions,
@@ -356,6 +369,44 @@ beforeEach(() => {
   h.recordAlert.mockClear()
   h.rememberAdvertisedCommands.mockClear()
   h.openSettingsWindow.mockClear()
+})
+
+it("routes pending desktop access by connection, including requests that predate attach", async () => {
+  await mountProvider()
+  const request: ComputerAccessRequest = {
+    id: "access-1",
+    connectionId: "spawned-conn",
+    conversationId: 42,
+    folderId: 5,
+    agent: "Codex",
+    appName: "Notes",
+    title: "Draft",
+    targetId: "w12",
+    wholeApp: false,
+    level: "read",
+    reason: "Check the title",
+  }
+  act(() => h.onAccess!(new Map([[request.connectionId, request]])))
+  expect(h.store!.getAttention().get(42)).toBe("permission")
+  h.acpFindConnectionForConversation.mockResolvedValue(null)
+  await act(async () => {
+    await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
+  })
+  startSessionTurn()
+  expect(h.store!.getConnection(TAB)?.pendingComputerAccess).toEqual(request)
+  expect(h.store!.getConnection(TAB)?.pendingPermission).toBeNull()
+  const other = {
+    ...request,
+    id: "access-2",
+    connectionId: "other",
+    conversationId: 43,
+  }
+  act(() => h.onAccess!(new Map([[other.connectionId, other]])))
+  expect(h.store!.getConnection(TAB)?.pendingComputerAccess).toBeUndefined()
+  expect(h.store!.getAttention().has(42)).toBe(false)
+  expect(h.store!.getAttention().get(43)).toBe("permission")
+  act(() => h.onAccess!(new Map()))
+  expect(h.store!.getAttention().has(43)).toBe(false)
 })
 
 function latestAttachHandlers(): AttachHandlers {

@@ -7064,6 +7064,27 @@
     "signInUaHint": "Google 拒絕在內嵌瀏覽器中登入。開啟後，分頁只對 Google 的登入頁面（accounts.google.com）呈現 Firefox 身分；其他地方一律以自身所在引擎的身分示人，不會冒充 Firefox。僅對嵌入式分頁生效，獨立視窗不適用；登入頁把你跳轉到別的網站時，到那裡的第一個請求仍帶著登入身分。"
   },
   "ComputerUse": {
+    "access": {
+      "read": "{agent} 要求檢視 {app}",
+      "control": "{agent} 要求控制 {app}",
+      "wholeApp": "包括此應用程式目前及之後開啟的所有視窗、選單和快速鍵。",
+      "audience": "分享範圍",
+      "session": "目前對話",
+      "project": "目前專案",
+      "global": "所有對話",
+      "projectHint": "此專案中具備電腦使用工具的智慧體都能存取。",
+      "globalHint": "所有專案的智慧體都能存取。",
+      "limits": "允許後將取代原有分享。閒置逾時設定仍然有效，你可以隨時停止分享。",
+      "duration": "有效期限",
+      "disconnect": "直到對話中斷連線",
+      "default": "依預設設定",
+      "minutes": "最多 {minutes} 分鐘",
+      "deny": "拒絕",
+      "error": "無法確認結果，請檢查要求是否仍在等待處理。",
+      "oneSession": "僅一個對話",
+      "oneProject": "專案 #{id}",
+      "until": "至 {time}"
+    },
     "title": "電腦操作",
     "preview": "預覽",
     "refresh": "重新整理",
@@ -7146,7 +7167,7 @@
     "openSettings": "開啟詳細設定",
     "picker": {
       "title": "把視窗分享給智慧體",
-      "description": "所有對話中的智慧體都能讀取你分享的視窗，並在你允許操作的視窗裡點擊和輸入。你停止分享、視窗關閉，或閒置超過設定中的時長後，分享即結束。",
+      "description": "在這裡新建的分享適用於所有對話。調整現有分享的操作權限會保留原本的分享範圍。你可以隨時停止分享。",
       "count": "{count, plural, other {# 個視窗}}",
       "sharedCount": "{count, plural, other {已分享 # 個}}",
       "loading": "正在載入視窗…",

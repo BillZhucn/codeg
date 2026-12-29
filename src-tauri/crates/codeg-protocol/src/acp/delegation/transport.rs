@@ -511,9 +511,15 @@ pub struct BrokerBrowserTabOpRequest {
     pub op: crate::acp::browser_tools::BrowserTabOp,
 }
 
-/// List the running applications. Backs `computer_list_apps`. Token-scoped
-/// only, like the browser listing: the desktop belongs to the user, not to a
-/// conversation, and what any agent may *read* of it is the per-window grant.
+/// Prompt for a window or its app. The token determines the requesting
+/// connection. The agent cannot supply a conversation, project or audience.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrokerComputerAccessRequest {
+    pub token: String,
+    pub request: crate::acp::computer_tools::ComputerAccessRequest,
+}
+
+/// List applications, disclosing sharing only for the token's caller.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrokerComputerAppsRequest {
     pub token: String,
@@ -631,6 +637,7 @@ pub enum BrokerMessage {
     BrowserTabOp(BrokerBrowserTabOpRequest),
     ComputerApps(BrokerComputerAppsRequest),
     ComputerWindows(BrokerComputerWindowsRequest),
+    ComputerAccess(BrokerComputerAccessRequest),
     ComputerCapture(BrokerComputerCaptureRequest),
     ComputerSnapshot(BrokerComputerSnapshotRequest),
     ComputerVerify(BrokerComputerVerifyRequest),
@@ -1241,6 +1248,15 @@ pub async fn client_computer_windows_round_trip(
     req: &BrokerComputerWindowsRequest,
 ) -> io::Result<BrokerResponse> {
     message_round_trip(socket_path, &BrokerMessage::ComputerWindows(req.clone())).await
+}
+
+/// Wait for a person to decide. Cancelling the call closes the one-shot
+/// stream so the listener can drop the pending prompt immediately.
+pub async fn client_computer_access_round_trip(
+    socket_path: &str,
+    req: &BrokerComputerAccessRequest,
+) -> io::Result<BrokerResponse> {
+    message_round_trip(socket_path, &BrokerMessage::ComputerAccess(req.clone())).await
 }
 
 /// Dispatch a `computer_screenshot` request and read back the serialized

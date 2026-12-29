@@ -310,6 +310,14 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             post(handlers::computer::computer_reveal_helper),
         )
         .route(
+            "/computer_access_requests",
+            post(handlers::computer::computer_access_requests),
+        )
+        .route(
+            "/computer_resolve_access",
+            post(handlers::computer::computer_resolve_access),
+        )
+        .route(
             "/computer_list_shareable_windows",
             post(handlers::computer::computer_list_shareable_windows),
         )

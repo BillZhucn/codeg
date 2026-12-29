@@ -56,7 +56,8 @@ use codeg_protocol::acp::delegation::transport::{
     client_browser_console_round_trip, client_browser_eval_round_trip,
     client_browser_snapshot_round_trip, client_browser_tab_op_round_trip,
     client_browser_tabs_round_trip, client_cancel, client_cancel_task_round_trip,
-    client_commit_feedback, client_computer_act_round_trip, client_computer_apps_round_trip,
+    client_commit_feedback, client_computer_access_round_trip, client_computer_act_round_trip,
+    client_computer_apps_round_trip,
     client_computer_capture_round_trip, client_computer_clipboard_round_trip,
     client_computer_launch_round_trip, client_computer_snapshot_round_trip,
     client_computer_verify_round_trip, client_computer_windows_round_trip,
@@ -73,7 +74,8 @@ use codeg_protocol::acp::delegation::transport::{
     BrokerBrowserActRequest, BrokerBrowserCaptureRequest, BrokerBrowserConsoleRequest,
     BrokerBrowserEvalRequest, BrokerBrowserSnapshotRequest, BrokerBrowserTabOpRequest,
     BrokerBrowserTabsRequest, BrokerCancelRequest, BrokerCancelTaskRequest,
-    BrokerCommitFeedbackRequest, BrokerComputerActRequest, BrokerComputerAppsRequest,
+    BrokerCommitFeedbackRequest, BrokerComputerAccessRequest, BrokerComputerActRequest,
+    BrokerComputerAppsRequest,
     BrokerComputerCaptureRequest, BrokerComputerClipboardRequest, BrokerComputerLaunchRequest,
     BrokerComputerSnapshotRequest, BrokerComputerVerifyRequest, BrokerComputerWindowsRequest,
     BrokerCreateAutomationRequest, BrokerCreateWorkTaskRequest, BrokerFeedbackRequest,
@@ -219,7 +221,7 @@ pub struct CompanionFeatures {
     /// tab can picture, and this is not one of them. Never on with `browser`
     /// off; the parent will not emit it, and `allows_tool` requires both.
     pub browser_eval: bool,
-    /// Computer use: `computer_list_apps` / `computer_list_windows` /
+    /// Computer use: `computer_list_apps` / `computer_list_windows` / `computer_request_access` /
     /// `computer_screenshot` / `computer_snapshot` / `computer_verify`, and
     /// the actions `computer_click` / `computer_drag` / `computer_scroll` /
     /// `computer_type` / `computer_press_key` / `computer_hold_key` /
@@ -386,6 +388,7 @@ impl CompanionFeatures {
             "browser_eval" => self.browser && self.browser_eval,
             "computer_list_apps"
             | "computer_list_windows"
+            | "computer_request_access"
             | "computer_screenshot"
             | "computer_snapshot"
             | "computer_verify"
@@ -1843,6 +1846,20 @@ async fn build_tools_call_spawn(
             let round_trip =
                 Box::pin(async move { client_computer_windows_round_trip(&socket, &req).await });
             register_and_spawn(inflight, id, None, round_trip, render_computer_windows_result)
+                .await
+        }
+        "computer_request_access" => {
+            let request = match computer_access_request(arguments) {
+                Ok(request) => request,
+                Err(msg) => return LineAction::Respond(err(id, -32602, msg)),
+            };
+            let req = BrokerComputerAccessRequest {
+                token: ctx.token.clone(),
+                request,
+            };
+            let round_trip =
+                Box::pin(async move { client_computer_access_round_trip(&socket, &req).await });
+            register_and_spawn(inflight, id, None, round_trip, render_computer_access_result)
                 .await
         }
         "computer_screenshot" => {
@@ -4170,6 +4187,37 @@ fn computer_optional_u32(arguments: &Value, tool: &str, key: &str) -> Result<Opt
     }
 }
 
+/// The agent only proposes a target and level. The user chooses which
+/// conversation or project can use it and whether to share it globally.
+fn computer_access_request(
+    arguments: Value,
+) -> Result<codeg_protocol::acp::computer_tools::ComputerAccessRequest, String> {
+    let request: codeg_protocol::acp::computer_tools::ComputerAccessRequest =
+        serde_json::from_value(arguments)
+            .map_err(|err| format!("computer_request_access: {err}"))?;
+    request
+        .validate()
+        .map_err(|note| format!("computer_request_access: {note}"))?;
+    Ok(request)
+}
+
+fn render_computer_access_result(outcome: &Value) -> Value {
+    let decision = match outcome.get("level").and_then(Value::as_str) {
+        Some("control") => "Access granted: read and control.",
+        Some("read") => "Read-only access granted. Do not attempt actions.",
+        _ => "Access not granted. Do not retry without a new user instruction.",
+    };
+    let note = outcome
+        .get("note")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    json!({
+        "content": [{ "type": "text", "text": format!("{decision} {note}") }],
+        "isError": false,
+        "structuredContent": outcome.clone(),
+    })
+}
+
 /// Build the `computer_screenshot` request: the window, and an optional cap
 /// on the image's long edge.
 pub fn computer_capture_request(arguments: &Value) -> Result<(String, Option<u32>), String> {
@@ -4407,9 +4455,9 @@ pub fn render_computer_windows_result(outcome: &Value) -> Value {
             }
             if any_unshared {
                 out.push_str(
-                    "\nA window marked \"not shared\" cannot be read. Ask the user to share it: in \
-                     codeg's status bar they open Computer use and press \"Share a window…\" — it \
-                     is theirs to give.",
+                    "\nFor a window marked \"not shared\", use computer_request_access with its \
+                     targetId and the minimum level needed. Only the user can approve. Do not \
+                     ask for never-shareable windows or repeat a denied request.",
                 );
             }
             if let Some(input) = outcome.get("input") {
@@ -9150,6 +9198,7 @@ mod tests {
             vec![
                 "computer_list_apps".to_string(),
                 "computer_list_windows".to_string(),
+                "computer_request_access".to_string(),
                 "computer_screenshot".to_string(),
                 "computer_snapshot".to_string(),
                 "computer_verify".to_string(),
@@ -9297,6 +9346,43 @@ mod tests {
         let call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"computer_list_windows","arguments":{}}}"#;
         let resp = unwrap_respond(dispatch_with_features(SESSIONS_ONLY, call).await);
         assert_eq!(resp.error.unwrap().code, -32602);
+    }
+
+    #[test]
+    fn access_requests_only_propose_a_window_level_and_reason() {
+        let valid = json!({"targetId":"w7","level":"control","reason":"Open the document"});
+        let request = computer_access_request(valid.clone()).unwrap();
+        assert!(!request.whole_app);
+        assert_eq!(request.target_id, "w7");
+        for (key, value) in [
+            ("targetId", json!("d1")),
+            ("targetId", json!("w")),
+            ("targetId", json!("w+7")),
+            ("level", json!("none")),
+            ("reason", json!("   ")),
+            ("reason", json!("a\nb")),
+            ("reason", json!("a\u{202e}b")),
+            ("reason", json!("a".repeat(501))),
+            ("wholeApp", json!("yes")),
+            ("scope", json!("global")),
+            ("connectionId", json!("another-agent")),
+        ] {
+            let mut args = valid.clone();
+            args[key] = value;
+            assert!(computer_access_request(args).is_err(), "{key}");
+        }
+
+        let decision = render_computer_access_result(&json!({"level":"read","note":"View only"}));
+        assert!(decision["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Read-only"));
+        assert_eq!(decision["structuredContent"]["level"], "read");
+        let refusal = render_computer_access_result(&json!({"level":"none","note":"Declined"}));
+        assert!(refusal["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Do not retry"));
     }
 
     /// Arguments are checked here, strictly: a missing window, a size that is
@@ -9915,7 +10001,7 @@ mod tests {
         assert!(text.contains("w2  Mail (pid 6)"), "{text}");
         assert!(text.contains("[not shared]"), "{text}");
         assert!(text.contains("[never shareable: codeg's own window]"), "{text}");
-        assert!(text.contains("Share a window"), "{text}");
+        assert!(text.contains("computer_request_access"), "{text}");
         assert!(!text.contains("Input:"), "{text}");
     }
 

@@ -41,9 +41,15 @@
 //! helper). It does not wait for the queue, and it leaves nothing behind:
 //! what the person shares next is shared as usual.
 //!
-//! Sharing and unsharing are Tauri commands only. There is no HTTP face for
-//! them: deciding what of this screen an agent may see is for the person at
-//! this screen.
+//! Grants come only from the person's panel (the desktop's own windows, or
+//! the opted-in server's authenticated clients). An MCP request can only
+//! open a prompt, never answer one.
+
+pub mod access;
+
+use access::AccessDesk;
+#[cfg(feature = "tauri-runtime")]
+use access::{AccessDecision, AccessPrompt, AudienceChoice};
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -55,6 +61,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
 use crate::acp::computer_tools::{
+    ComputerAccessOutcome, ComputerAccessRequest,
     app_grant_required_note, background_next_step, blocked_note, chord_beyond_note,
     control_required_note, cut_away_note, grant_required_note, no_pointing_note, no_such_ref_note,
     no_such_target_note, not_actionable_note, permission_missing_note, reshared_note,
@@ -77,6 +84,7 @@ use crate::acp::computer_tools::{
 };
 use crate::app_error::AppCommandError;
 use crate::computer::agent::{
+    ComputerCaller, GrantAudience,
     grantable, visible_title, ActivityOutcome, Blocklist, ComputerAction, ComputerActivityPayload,
     ComputerGrantPayload, GrantChange, GrantLevel, GrantScope, NotGrantable, SelfIdentity,
 };
@@ -429,6 +437,7 @@ impl SharingPolicy {
 /// A read that passed steps 1–3, and what step 4 checks it against.
 struct Admitted {
     ticket: ReadTicket,
+    caller: ComputerCaller,
     /// The switch-off count when the read was admitted.
     switched_off: u64,
     /// The Stop count when the read was admitted.
@@ -449,6 +458,7 @@ pub struct ComputerService {
     desktop: Option<DesktopUi>,
     backend: Arc<LocalBackend>,
     targets: TargetTable,
+    access: AccessDesk,
     config: ComputerToolsRuntimeConfig,
     me: SelfIdentity,
     /// Held for every call that reaches the driver. See the module note.
@@ -576,7 +586,12 @@ impl ComputerService {
     /// (switching off ends every grant and stops the helper; a longer
     /// blocklist or a shorter timeout ends what they now forbid), and ending
     /// grants whose time runs out.
-    pub fn start(host: ComputerHost, config: ComputerToolsRuntimeConfig) -> Arc<Self> {
+    pub fn start(
+        host: ComputerHost,
+        config: ComputerToolsRuntimeConfig,
+        connections: crate::acp::manager::ConnectionManager,
+        db: sea_orm::DatabaseConnection,
+    ) -> Arc<Self> {
         let (events, settings_events) = match &host {
             #[cfg(feature = "tauri-runtime")]
             ComputerHost::Desktop(app) => (
@@ -621,6 +636,7 @@ impl ComputerService {
             desktop,
             backend,
             targets: TargetTable::new(),
+            access: AccessDesk::new(connections, db),
             config: config.clone(),
             me: SelfIdentity::current(),
             turn: tokio::sync::Mutex::new(()),
@@ -673,6 +689,7 @@ impl ComputerService {
                     break;
                 };
                 service.sweep().await;
+                service.reap_sessions().await;
             }
         });
         service
@@ -686,6 +703,9 @@ impl ComputerService {
     fn policy_changed(&self, before: &ComputerToolsConfig, after: &ComputerToolsConfig) {
         let ended = {
             let _gate = self.grant_gate.lock().unwrap_or_else(|p| p.into_inner());
+            if !after.enabled || blocklist_of(before).entries() != blocklist_of(after).entries() {
+                self.cancel_requests();
+            }
             *self.policy.lock().unwrap_or_else(|p| p.into_inner()) = SharingPolicy::of(after);
             if before.enabled && !after.enabled {
                 self.targets.revoke_all(GrantChange::Disabled)
@@ -768,19 +788,14 @@ impl ComputerService {
     /// that may still be pasted or read back: written by an agent, or copied
     /// out of a window still shared for reading under the sharing it was
     /// copied under. Whether the clipboard still holds it the helper checks.
-    fn owned_clipboard(&self) -> Option<u64> {
+    fn owned_clipboard(&self, caller: &ComputerCaller, ttl: Option<Duration>) -> Option<u64> {
         let owned = self
             .clipboard
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()?;
         if let Some((target_id, epoch)) = &owned.source {
-            let entry = self.targets.get(target_id)?;
-            let readable = entry
-                .grant
-                .as_ref()
-                .is_some_and(|g| g.level.allows(GrantLevel::Read));
-            if entry.epoch != *epoch || !readable {
+            if !self.targets.readable_for(caller, target_id, *epoch, now_ms(), ttl) {
                 return None;
             }
         }
@@ -887,6 +902,7 @@ impl ComputerService {
         let (ended, stop) = {
             let _gate = self.grant_gate.lock().unwrap_or_else(|p| p.into_inner());
             let stop = self.stops.fetch_add(1, Ordering::AcqRel) + 1;
+            self.cancel_requests();
             // The backend holds actions to it from this moment, not from
             // when its `Halt` goes out below.
             self.backend.note_stop(stop);
@@ -1194,13 +1210,15 @@ impl ComputerService {
     }
 
     /// Steps 1–3: everything that has to hold before the helper is asked.
-    async fn begin(&self, target_id: &str) -> Result<Admitted, Refusal> {
+    async fn begin(&self, connection_id: &str, target_id: &str) -> Result<Admitted, Refusal> {
         // Counted before the grant is looked at: a Stop after this revokes
         // the grant, or is caught by `finish`.
         let stop = self.stop_count();
         let config = self.usable().await?;
         let blocklist = blocklist_of(&config);
-        let ticket = match self.targets.begin_read(
+        let caller = self.access.caller(connection_id).await?;
+        let ticket = match self.targets.begin_read_for(
+            &caller,
             target_id,
             now_ms(),
             config.grant_ttl,
@@ -1226,6 +1244,7 @@ impl ComputerService {
         self.check_identity(&ticket.target_id, &ticket.identity)?;
         Ok(Admitted {
             ticket,
+            caller,
             switched_off: config.switched_off,
             stop,
         })
@@ -1276,7 +1295,12 @@ impl ComputerService {
         // was read.
         self.check_identity(&ticket.target_id, &ticket.identity)?;
         let blocklist = blocklist_of(&config);
-        match self.targets.finish_read(ticket, &self.me, &blocklist, mark) {
+        if !self.access.still_current(&admitted.caller).await {
+            return Err(refused());
+        }
+        match self.targets.finish_read_at(
+            ticket, now_ms(), config.grant_ttl, &self.me, &blocklist, mark,
+        ) {
             Ok(generation) => Ok(generation),
             Err((why, ended)) => {
                 self.announce(&ended.into_iter().collect::<Vec<_>>());
@@ -1292,14 +1316,14 @@ impl ComputerService {
     }
 
     /// The window's title as the agent may see it now.
-    fn title_for(&self, target_id: &str, raw: Option<String>) -> Option<String> {
-        let entry = self.targets.get(target_id)?;
-        let level = entry.grant.as_ref().map_or(GrantLevel::None, |g| g.level);
+    fn title_for(&self, admitted: &Admitted, raw: Option<String>) -> Option<String> {
+        let entry = self.targets.get(&admitted.ticket.target_id)?;
+        let level = entry.grant_for(&admitted.caller)?.level;
         let title = raw.filter(|t| !t.is_empty()).unwrap_or(entry.title);
         visible_title(level, &title)
     }
 
-    pub async fn agent_list_apps(&self) -> ComputerAppsOutcome {
+    pub async fn agent_list_apps(&self, connection_id: &str) -> ComputerAppsOutcome {
         let _turn = self.turn.lock().await;
         let stop = self.stop_count();
         let config = match self.usable().await {
@@ -1308,6 +1332,11 @@ impl ComputerService {
         };
         let blocklist = blocklist_of(&config);
         let listed = self.backend.list_apps().await;
+        self.sweep().await;
+        let caller = match self.access.caller(connection_id).await {
+            Ok(caller) => caller,
+            Err(r) => return ComputerAppsOutcome::refused(r.slug, r.note),
+        };
         // A Stop that came while the helper was listing cuts this off too.
         if self.stopped_since(stop) {
             return ComputerAppsOutcome::refused(ERROR_STOPPED, STOPPED_NOTE);
@@ -1326,7 +1355,7 @@ impl ComputerService {
                             pid: app.pid,
                         },
                         active: app.active,
-                        level: self.targets.app_level(&app),
+                        level: self.targets.app_level_for(&caller, &app),
                     })
                     .collect(),
                 error: None,
@@ -1339,7 +1368,11 @@ impl ComputerService {
         }
     }
 
-    pub async fn agent_list_windows(&self, pid: Option<u32>) -> ComputerWindowsOutcome {
+    pub async fn agent_list_windows(
+        &self,
+        connection_id: &str,
+        pid: Option<u32>,
+    ) -> ComputerWindowsOutcome {
         let _turn = self.turn.lock().await;
         let stop = self.stop_count();
         let config = match self.usable().await {
@@ -1351,6 +1384,10 @@ impl ComputerService {
         // Grants that have already ended by the rules as they are now must
         // not show — neither as a level nor as a title.
         self.sweep().await;
+        let caller = match self.access.caller(connection_id).await {
+            Ok(caller) => caller,
+            Err(r) => return ComputerWindowsOutcome::refused(r.slug, r.note),
+        };
         // A Stop that came while the helper was listing, or since, cuts this
         // off too; nothing below waits on anything.
         if self.stopped_since(stop) {
@@ -1363,8 +1400,8 @@ impl ComputerService {
                 ComputerWindowsOutcome {
                     windows: entries
                         .iter()
-                        .filter(|e| e.worth_listing())
-                        .map(|e| e.agent_summary(&self.me, &blocklist))
+                        .filter(|e| e.worth_listing_for(&caller))
+                        .map(|e| e.agent_summary_for(&caller, &self.me, &blocklist))
                         .collect(),
                     screen: self.targets.shared_screen().map(|screen| AgentScreen {
                         target_id: SCREEN_TARGET_ID.to_string(),
@@ -1384,6 +1421,7 @@ impl ComputerService {
 
     async fn capture_inner(
         &self,
+        connection_id: &str,
         target_id: &str,
         max_dimension: Option<u32>,
     ) -> Result<WindowCapture, Refusal> {
@@ -1391,7 +1429,7 @@ impl ComputerService {
             return self.capture_screen(max_dimension).await;
         }
         let _turn = self.turn.lock().await;
-        let admitted = self.begin(target_id).await?;
+        let admitted = self.begin(connection_id, target_id).await?;
         let ticket = &admitted.ticket;
         let max = max_dimension
             .unwrap_or(DEFAULT_MAX_DIMENSION)
@@ -1426,7 +1464,7 @@ impl ComputerService {
             width: raw.width,
             height: raw.height,
             window_bounds,
-            title: self.title_for(target_id, raw.title),
+            title: self.title_for(&admitted, raw.title),
         })
     }
 
@@ -1501,10 +1539,11 @@ impl ComputerService {
 
     pub async fn agent_capture(
         &self,
+        connection_id: &str,
         target_id: &str,
         max_dimension: Option<u32>,
     ) -> ComputerCaptureOutcome {
-        match self.capture_inner(target_id, max_dimension).await {
+        match self.capture_inner(connection_id, target_id, max_dimension).await {
             Ok(capture) => {
                 self.record(target_id, ComputerAction::Capture, ActivityOutcome::Done);
                 ComputerCaptureOutcome::image(target_id, capture)
@@ -1518,6 +1557,7 @@ impl ComputerService {
 
     async fn snapshot_inner(
         &self,
+        connection_id: &str,
         target_id: &str,
         request: SnapshotRequest,
     ) -> Result<WindowSnapshot, Refusal> {
@@ -1528,7 +1568,7 @@ impl ComputerService {
             ));
         }
         let _turn = self.turn.lock().await;
-        let admitted = self.begin(target_id).await?;
+        let admitted = self.begin(connection_id, target_id).await?;
         let ticket = &admitted.ticket;
         let raw = self
             .backend
@@ -1575,7 +1615,7 @@ impl ComputerService {
         Ok(WindowSnapshot {
             target_id: target_id.to_string(),
             generation,
-            title: self.title_for(target_id, raw.title),
+            title: self.title_for(&admitted, raw.title),
             window_bounds: raw.window_bounds.filter(|b: &Rect| !b.is_empty()),
             tree,
             element_count: raw.element_count,
@@ -1586,10 +1626,11 @@ impl ComputerService {
 
     pub async fn agent_snapshot(
         &self,
+        connection_id: &str,
         target_id: &str,
         request: SnapshotRequest,
     ) -> ComputerSnapshotOutcome {
-        match self.snapshot_inner(target_id, request).await {
+        match self.snapshot_inner(connection_id, target_id, request).await {
             Ok(snapshot) => {
                 self.record(target_id, ComputerAction::Snapshot, ActivityOutcome::Done);
                 ComputerSnapshotOutcome::tree(target_id, snapshot)
@@ -1603,6 +1644,7 @@ impl ComputerService {
 
     async fn verify_inner(
         &self,
+        connection_id: &str,
         target_id: &str,
         request: VerifyRequest,
     ) -> Result<VerifyOutcome, Refusal> {
@@ -1613,7 +1655,7 @@ impl ComputerService {
             ));
         }
         let _turn = self.turn.lock().await;
-        let admitted = self.begin(target_id).await?;
+        let admitted = self.begin(connection_id, target_id).await?;
         let ticket = &admitted.ticket;
         let raw = self
             .backend
@@ -1633,10 +1675,11 @@ impl ComputerService {
 
     pub async fn agent_verify(
         &self,
+        connection_id: &str,
         target_id: &str,
         request: VerifyRequest,
     ) -> ComputerVerifyOutcome {
-        match self.verify_inner(target_id, request).await {
+        match self.verify_inner(connection_id, target_id, request).await {
             Ok(verify) => {
                 self.record(target_id, ComputerAction::Verify, ActivityOutcome::Done);
                 ComputerVerifyOutcome::verdict(target_id, verify)
@@ -1659,6 +1702,7 @@ impl ComputerService {
     async fn act_once(
         &self,
         _turn: &tokio::sync::MutexGuard<'_, ()>,
+        connection_id: &str,
         target_id: &str,
         request: &ComputerActRequest,
         requested: Option<ActDelivery>,
@@ -1681,8 +1725,10 @@ impl ComputerService {
         let blocklist = blocklist_of(&config);
         // What pastes may go only while the clipboard holds what an agent put
         // there itself; the helper checks it is still so as the action goes.
-        let owned = self.owned_clipboard();
-        let ticket = match self.targets.begin_act(
+        let caller = self.access.caller(connection_id).await?;
+        let owned = self.owned_clipboard(&caller, config.grant_ttl);
+        let ticket = match self.targets.begin_act_for(
+            &caller,
             target_id,
             now_ms(),
             config.grant_ttl,
@@ -1715,6 +1761,9 @@ impl ComputerService {
         // between either revoked it above or shows here.
         if self.stopped_since(stop) {
             return Err(stopped());
+        }
+        if !self.targets.controlled(target_id, epoch, now_ms(), config.grant_ttl) {
+            return Err(Refusal::refused(ERROR_GRANT_REQUIRED, reshared_note(target_id)));
         }
         let clipboard = ClipboardUse {
             track: copies(request),
@@ -1950,7 +1999,11 @@ impl ComputerService {
     /// only what an agent put there itself, while the clipboard still holds
     /// it (see [`OwnedClipboard`]); or put text there, which an agent may
     /// then paste.
-    pub async fn agent_clipboard(&self, op: ClipboardOp) -> ComputerClipboardOutcome {
+    pub async fn agent_clipboard(
+        &self,
+        connection_id: &str,
+        op: ClipboardOp,
+    ) -> ComputerClipboardOutcome {
         let _turn = self.turn.lock().await;
         let stop = self.stop_count();
         let config = match self.usable().await {
@@ -1963,7 +2016,11 @@ impl ComputerService {
         match op {
             ClipboardOp::Read => {
                 let action = ComputerAction::ClipboardRead;
-                let Some(expect) = self.owned_clipboard() else {
+                let caller = match self.access.caller(connection_id).await {
+                    Ok(caller) => caller,
+                    Err(r) => return ComputerClipboardOutcome::refused(r.slug, r.note),
+                };
+                let Some(expect) = self.owned_clipboard(&caller, config.grant_ttl) else {
                     self.record("", action, ActivityOutcome::Refused);
                     return ComputerClipboardOutcome::refused(
                         ERROR_GRANT_REQUIRED,
@@ -1976,7 +2033,8 @@ impl ComputerService {
                 }
                 // The window it was copied from may have been taken back, or
                 // shared again, while it was being read.
-                if read.is_ok() && self.owned_clipboard() != Some(expect) {
+                if read.is_ok() && (!self.access.still_current(&caller).await
+                    || self.owned_clipboard(&caller, config.grant_ttl) != Some(expect)) {
                     self.record("", action, ActivityOutcome::Refused);
                     return ComputerClipboardOutcome::refused(
                         ERROR_GRANT_REQUIRED,
@@ -2060,6 +2118,7 @@ impl ComputerService {
     /// ([`Presses`]), counted from the first press in real time.
     pub async fn agent_act(
         &self,
+        connection_id: &str,
         target_id: &str,
         request: ComputerActRequest,
         delivery: Option<ActDelivery>,
@@ -2089,7 +2148,7 @@ impl ComputerService {
         };
         let first = {
             let turn = self.turn.lock().await;
-            self.act_once(&turn, target_id, &request, delivery, None)
+            self.act_once(&turn, connection_id, target_id, &request, delivery, None)
                 .await
         };
         let first = match first {
@@ -2134,7 +2193,7 @@ impl ComputerService {
                 if time_up(tokio::time::Instant::now()) {
                     break;
                 }
-                self.act_once(&turn, target_id, &request, delivery, Some(later))
+                self.act_once(&turn, connection_id, target_id, &request, delivery, Some(later))
                     .await
             };
             match press {
@@ -2263,41 +2322,65 @@ impl McpComputerTools {
 
 #[async_trait::async_trait]
 impl ComputerToolAccess for McpComputerTools {
-    async fn list_apps(&self) -> ComputerAppsOutcome {
-        self.service.agent_list_apps().await
+    async fn request_access(
+        &self,
+        connection_id: &str,
+        request: ComputerAccessRequest,
+    ) -> ComputerAccessOutcome {
+        self.service.request_access(connection_id, request).await
     }
 
-    async fn list_windows(&self, pid: Option<u32>) -> ComputerWindowsOutcome {
-        self.service.agent_list_windows(pid).await
+    async fn list_apps(&self, connection_id: &str) -> ComputerAppsOutcome {
+        self.service.agent_list_apps(connection_id).await
     }
 
-    async fn capture(&self, target_id: &str, max_dimension: Option<u32>) -> ComputerCaptureOutcome {
-        self.service.agent_capture(target_id, max_dimension).await
+    async fn list_windows(&self, connection_id: &str, pid: Option<u32>) -> ComputerWindowsOutcome {
+        self.service.agent_list_windows(connection_id, pid).await
     }
 
-    async fn snapshot(&self, target_id: &str, request: SnapshotRequest) -> ComputerSnapshotOutcome {
-        self.service.agent_snapshot(target_id, request).await
+    async fn capture(
+        &self,
+        connection_id: &str,
+        target_id: &str,
+        max_dimension: Option<u32>,
+    ) -> ComputerCaptureOutcome {
+        self.service.agent_capture(connection_id, target_id, max_dimension).await
     }
 
-    async fn verify(&self, target_id: &str, request: VerifyRequest) -> ComputerVerifyOutcome {
-        self.service.agent_verify(target_id, request).await
+    async fn snapshot(
+        &self,
+        connection_id: &str,
+        target_id: &str,
+        request: SnapshotRequest,
+    ) -> ComputerSnapshotOutcome {
+        self.service.agent_snapshot(connection_id, target_id, request).await
+    }
+
+    async fn verify(
+        &self,
+        connection_id: &str,
+        target_id: &str,
+        request: VerifyRequest,
+    ) -> ComputerVerifyOutcome {
+        self.service.agent_verify(connection_id, target_id, request).await
     }
 
     async fn launch_app(&self, name: Option<String>, key: Option<String>) -> ComputerLaunchOutcome {
         self.service.agent_launch_app(name, key).await
     }
 
-    async fn clipboard(&self, op: ClipboardOp) -> ComputerClipboardOutcome {
-        self.service.agent_clipboard(op).await
+    async fn clipboard(&self, connection_id: &str, op: ClipboardOp) -> ComputerClipboardOutcome {
+        self.service.agent_clipboard(connection_id, op).await
     }
 
     async fn act(
         &self,
+        connection_id: &str,
         target_id: &str,
         request: ComputerActRequest,
         delivery: Option<ActDelivery>,
     ) -> ComputerActOutcome {
-        self.service.agent_act(target_id, request, delivery).await
+        self.service.agent_act(connection_id, target_id, request, delivery).await
     }
 }
 
@@ -2332,6 +2415,8 @@ pub struct ComputerStatus {
 #[serde(rename_all = "camelCase")]
 pub struct PickerWindow {
     pub target_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audience: Option<GrantAudience>,
     pub app_name: String,
     pub app_key: String,
     pub pid: u32,
@@ -2375,6 +2460,31 @@ fn service(app: &AppHandle) -> Result<Arc<ComputerService>, AppCommandError> {
 
 fn backend_error(e: BackendError) -> AppCommandError {
     AppCommandError::configuration_invalid(e.to_string())
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub async fn computer_access_requests(app: AppHandle) -> Result<Vec<AccessPrompt>, AppCommandError> {
+    Ok(service(&app)?.access_requests())
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub async fn computer_resolve_access(
+    app: AppHandle,
+    id: String,
+    level: GrantLevel,
+    audience: AudienceChoice,
+    expires_minutes: Option<u32>,
+) -> Result<(), AppCommandError> {
+    service(&app)?
+        .resolve_access(AccessDecision {
+            id,
+            level,
+            audience,
+            expires_minutes,
+        })
+        .await
 }
 
 // The panel's commands. Each is a `_core` function the desktop app's Tauri
@@ -2518,6 +2628,7 @@ pub async fn computer_list_shareable_windows_core(
             (e, whole_app)
         })
         .map(|(e, whole_app)| PickerWindow {
+            audience: e.grant.as_ref().map(|g| g.audience.clone()),
             whole_screen: e
                 .grant
                 .as_ref()
@@ -2755,7 +2866,11 @@ pub async fn computer_share_app(
 
 /// Stop sharing every window.
 pub fn computer_revoke_all_core(service: &ComputerService) {
-    let ended = service.targets.revoke_all(GrantChange::Revoked);
+    let ended = {
+        let _gate = service.grant_gate.lock().unwrap_or_else(|p| p.into_inner());
+        service.cancel_requests();
+        service.targets.revoke_all(GrantChange::Revoked)
+    };
     service.announce_change(ended);
 }
 

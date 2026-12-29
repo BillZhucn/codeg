@@ -602,6 +602,8 @@ mod group_13 {
         crate::commands::computer::computer_open_permission_settings,
         crate::commands::computer::computer_reveal_helper,
         crate::commands::computer::computer_list_shareable_windows,
+        crate::commands::computer::computer_access_requests,
+        crate::commands::computer::computer_resolve_access,
         crate::commands::computer::computer_window_thumbnail,
         crate::commands::computer::computer_share_window,
         crate::commands::computer::computer_share_windows,

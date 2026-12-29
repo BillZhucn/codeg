@@ -4516,6 +4516,7 @@ export const ConversationTabView = memo(function ConversationTabView({
           : undefined
       }
       pendingPermission={conn.pendingPermission}
+      pendingComputerAccess={conn.pendingComputerAccess}
       pendingQuestion={conn.pendingQuestion}
       pendingAskQuestion={conn.pendingAskQuestion}
       pendingPlanApproval={conn.pendingPlanApproval}
@@ -4868,6 +4869,7 @@ function isConnectionHibernationExempt(
       conn.status === "connecting" ||
       conn.isViewer ||
       conn.pendingPermission != null ||
+      conn.pendingComputerAccess != null ||
       conn.pendingQuestion != null ||
       conn.pendingAskQuestion != null ||
       conn.pendingPlanApproval != null)

@@ -48,6 +48,7 @@ interface ConnectionLiveSlice {
   attached: boolean
   agentType: AgentType | null
   pendingPermission: ConnectionState["pendingPermission"]
+  pendingComputerAccess?: ConnectionState["pendingComputerAccess"]
   pendingAskQuestion: ConnectionState["pendingAskQuestion"]
   pendingPlanApproval: ConnectionState["pendingPlanApproval"]
 }
@@ -80,12 +81,14 @@ function createLiveSliceSnapshot(
       return DETACHED_SLICE
     }
     const pendingPermission = conn.pendingPermission ?? null
+    const pendingComputerAccess = conn.pendingComputerAccess
     const pendingAskQuestion = conn.pendingAskQuestion ?? null
     const pendingPlanApproval = conn.pendingPlanApproval ?? null
     if (
       last.attached &&
       last.agentType === conn.agentType &&
       last.pendingPermission === pendingPermission &&
+      last.pendingComputerAccess === pendingComputerAccess &&
       last.pendingAskQuestion === pendingAskQuestion &&
       last.pendingPlanApproval === pendingPlanApproval
     ) {
@@ -95,6 +98,7 @@ function createLiveSliceSnapshot(
       attached: true,
       agentType: conn.agentType,
       pendingPermission,
+      pendingComputerAccess,
       pendingAskQuestion,
       pendingPlanApproval,
     }
@@ -133,17 +137,29 @@ export function useDelegationTaskLive(
   // them across the connection's other updates: a new value re-renders the
   // prompt cards the row hands it to.
   const running = binding?.status === "running"
-  const { pendingPermission, pendingAskQuestion, pendingPlanApproval } = slice
+  const {
+    pendingPermission,
+    pendingComputerAccess,
+    pendingAskQuestion,
+    pendingPlanApproval,
+  } = slice
   const prompts = useMemo(
     () =>
       running
         ? blockingPrompts({
             pendingPermission,
+            pendingComputerAccess,
             pendingAskQuestion,
             pendingPlanApproval,
           })
         : null,
-    [running, pendingPermission, pendingAskQuestion, pendingPlanApproval]
+    [
+      running,
+      pendingPermission,
+      pendingComputerAccess,
+      pendingAskQuestion,
+      pendingPlanApproval,
+    ]
   )
   return {
     childConnectionId,

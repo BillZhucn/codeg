@@ -657,6 +657,11 @@ async fn computer_use_is_refused_where_it_is_not_served() {
     for (route, args) in [
         ("/api/computer_status", json!({})),
         ("/api/computer_shared_state", json!({})),
+        ("/api/computer_access_requests", json!({})),
+        (
+            "/api/computer_resolve_access",
+            json!({ "id": "old", "level": "read", "audience": "session" }),
+        ),
         (
             "/api/computer_share_window",
             json!({ "targetId": "w1", "level": "control" }),
@@ -683,7 +688,12 @@ async fn computer_use_is_refused_where_it_is_not_served() {
 #[tokio::test]
 async fn computer_use_requires_a_token() {
     let (server, _data, _static) = build_test_server().await;
-    for route in ["/api/computer_available", "/api/computer_share_screen"] {
+    for route in [
+        "/api/computer_available",
+        "/api/computer_share_screen",
+        "/api/computer_access_requests",
+        "/api/computer_resolve_access",
+    ] {
         let resp = server.post(route).json(&json!({ "level": "read" })).await;
         assert_eq!(resp.status_code(), 401, "{route}");
     }
@@ -704,6 +714,8 @@ async fn a_server_that_shares_its_screen_answers_its_web_clients() {
             emitter: state.emitter.clone(),
         },
         state.computer_tools_config.clone(),
+        state.connection_manager.clone_ref(),
+        state.db.conn.clone(),
     );
     assert!(state.computer_service.set(service).is_ok());
     assert!(state.computer_tools_config.is_served());
@@ -730,6 +742,21 @@ async fn a_server_that_shares_its_screen_answers_its_web_clients() {
         .await;
     assert_eq!(resp.status_code(), 200);
     assert_eq!(resp.json::<Value>(), json!({ "shared": [], "apps": [] }));
+
+    let resp = server
+        .post("/api/computer_access_requests")
+        .add_header("authorization", auth.clone())
+        .json(&json!({}))
+        .await;
+    assert_eq!(resp.json::<Value>(), json!([]));
+
+    // No pending prompt. An unsolicited decision must never create a grant.
+    let resp = server
+        .post("/api/computer_resolve_access")
+        .add_header("authorization", auth.clone())
+        .json(&json!({ "id": "old", "level": "control", "audience": "global" }))
+        .await;
+    assert_eq!(resp.status_code(), 422);
 
     let resp = server
         .post("/api/computer_share_screen")

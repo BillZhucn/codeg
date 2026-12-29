@@ -58,6 +58,12 @@ pub enum ComputerEvents {
 }
 
 impl ComputerEvents {
+    /// Notify only the computer panel's own transport. The request (which
+    /// can contain a window title) is retrieved from the UI command.
+    pub fn access_changed(&self) {
+        self.send("computer-access-changed", &());
+    }
+
     fn send<T: Serialize>(&self, channel: &str, payload: &T) {
         match self {
             #[cfg(feature = "tauri-runtime")]

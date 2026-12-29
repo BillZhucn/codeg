@@ -7064,6 +7064,27 @@
     "signInUaHint": "Google refuse la connexion depuis les navigateurs intégrés. Si activé, les onglets se présentent comme Firefox uniquement aux pages de connexion de Google (accounts.google.com) ; partout ailleurs, ils se présentent comme le moteur dans lequel ils s'exécutent, jamais comme Firefox. Onglets intégrés uniquement, pas la fenêtre séparée ; lorsqu'une page de connexion vous redirige vers un autre site, la première requête vers celui-ci porte encore l'identité de connexion."
   },
   "ComputerUse": {
+    "access": {
+      "read": "{agent} souhaite consulter {app}",
+      "control": "{agent} souhaite contrôler {app}",
+      "wholeApp": "Inclut toutes les fenêtres actuelles et futures, les menus et les raccourcis.",
+      "audience": "Partager avec",
+      "session": "Cette session",
+      "project": "Ce projet",
+      "global": "Toutes les sessions",
+      "projectHint": "Tous les agents de ce projet disposant de l’outil de contrôle de l’ordinateur pourront y accéder.",
+      "globalHint": "Les agents de tous les projets pourront y accéder.",
+      "limits": "Cette décision remplace tout partage antérieur de la cible. La limite d’inactivité s’applique toujours. Vous pouvez arrêter le partage à tout moment.",
+      "duration": "Durée",
+      "disconnect": "Jusqu’à la déconnexion",
+      "default": "Limite par défaut",
+      "minutes": "Jusqu’à {minutes} min",
+      "deny": "Refuser",
+      "error": "Impossible de confirmer la décision. Vérifiez si la demande est toujours en attente.",
+      "oneSession": "Une seule session",
+      "oneProject": "Projet n° {id}",
+      "until": "jusqu’à {time}"
+    },
     "title": "Utilisation de l'ordinateur",
     "preview": "Aperçu",
     "refresh": "Actualiser",
@@ -7146,7 +7167,7 @@
     "openSettings": "Ouvrir les réglages détaillés",
     "picker": {
       "title": "Partager une fenêtre avec les agents",
-      "description": "Les agents de toutes les conversations peuvent lire les fenêtres que vous partagez, et cliquer et taper dans celles où vous les laissez agir. Le partage prend fin quand vous l'arrêtez, que la fenêtre se ferme ou qu'elle reste inutilisée pendant la durée définie dans les réglages.",
+      "description": "Les nouveaux partages créés ici concernent toutes les conversations. Modifier les droits d’un partage existant conserve ses destinataires. Vous pouvez arrêter le partage à tout moment.",
       "count": "{count, plural, one {# fenêtre} other {# fenêtres}}",
       "sharedCount": "{count, plural, one {# partagée} other {# partagées}}",
       "loading": "Chargement des fenêtres…",

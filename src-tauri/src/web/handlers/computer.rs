@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app_error::AppCommandError;
 use crate::app_state::AppState;
+use crate::commands::computer::access::{AccessDecision, AccessPrompt};
 use crate::commands::computer::{
     computer_driver_info_core, computer_driver_install_core, computer_driver_uninstall_core,
     computer_list_shareable_windows_core, computer_request_permission_core,
@@ -191,6 +192,20 @@ pub async fn computer_shared_state(
     Extension(state): Extension<Arc<AppState>>,
 ) -> Result<Json<SharedState>, AppCommandError> {
     Ok(Json(computer_shared_state_core(served(&state)?)))
+}
+
+pub async fn computer_access_requests(
+    Extension(state): Extension<Arc<AppState>>,
+) -> Result<Json<Vec<AccessPrompt>>, AppCommandError> {
+    Ok(Json(served(&state)?.access_requests()))
+}
+
+pub async fn computer_resolve_access(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(decision): Json<AccessDecision>,
+) -> Result<Json<()>, AppCommandError> {
+    served(&state)?.resolve_access(decision).await?;
+    Ok(Json(()))
 }
 
 #[derive(Deserialize)]

@@ -7064,6 +7064,27 @@
     "signInUaHint": "Google 拒绝在内嵌浏览器中登录。开启后，标签页只对 Google 的登录页面（accounts.google.com）呈现 Firefox 身份；其他地方一律以自身所在引擎的身份示人，不会冒充 Firefox。仅对嵌入式标签页生效，独立窗口不适用；登录页把你跳转到别的站点时，到那里的第一个请求仍带着登录身份。"
   },
   "ComputerUse": {
+    "access": {
+      "read": "{agent} 请求查看 {app}",
+      "control": "{agent} 请求控制 {app}",
+      "wholeApp": "包括该应用当前和后续打开的所有窗口，以及菜单和快捷键。",
+      "audience": "共享范围",
+      "session": "当前会话",
+      "project": "当前项目",
+      "global": "所有会话",
+      "projectHint": "当前项目中有电脑使用工具的智能体都能访问。",
+      "globalHint": "所有项目的智能体都能访问。",
+      "limits": "允许后会替换原有共享。闲置超时设置仍然生效，你可以随时停止共享。",
+      "duration": "有效期",
+      "disconnect": "直到会话断开",
+      "default": "按默认设置",
+      "minutes": "最多 {minutes} 分钟",
+      "deny": "拒绝",
+      "error": "暂时无法确认结果，请检查请求是否仍在等待处理。",
+      "oneSession": "仅一个会话",
+      "oneProject": "项目 #{id}",
+      "until": "到 {time} 截止"
+    },
     "title": "电脑操作",
     "preview": "预览",
     "refresh": "刷新",
@@ -7146,7 +7167,7 @@
     "openSettings": "打开详细设置",
     "picker": {
       "title": "把窗口共享给智能体",
-      "description": "所有对话中的智能体都能读取你共享的窗口，并在你允许操作的窗口里点击和输入。你停止共享、窗口关闭，或闲置超过设置中的时长后，共享即结束。",
+      "description": "在这里新建的共享对所有会话生效。调整已有共享的查看或控制权限会保留原来的共享范围。你可以随时停止共享。",
       "count": "{count, plural, other {# 个窗口}}",
       "sharedCount": "{count, plural, other {已共享 # 个}}",
       "loading": "正在加载窗口…",

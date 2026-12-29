@@ -580,6 +580,8 @@ async fn async_main(
                 emitter: state.emitter.clone(),
             },
             state.computer_tools_config.clone(),
+            state.connection_manager.clone_ref(),
+            state.db.conn.clone(),
         );
         let _ = state.computer_service.set(service);
         eprintln!(

@@ -1,5 +1,5 @@
 //! Listener-facing access for computer use (`computer_list_apps`,
-//! `computer_list_windows`, `computer_screenshot`, `computer_snapshot`,
+//! `computer_list_windows`, `computer_request_access`, `computer_screenshot`, `computer_snapshot`,
 //! `computer_verify`, and the actions `computer_click`, `computer_drag`,
 //! `computer_scroll`, `computer_type`, `computer_press_key`,
 //! `computer_hold_key`, `computer_set_value`, `computer_restore`,
@@ -12,8 +12,8 @@
 //! panel's activity list, as any other.
 //!
 //! What this module owns is the shape of the answer — a refusal is a value,
-//! not a transport error, so the agent can relay "ask the user to share that
-//! window" instead of losing its turn — the words of each refusal, each of
+//! not a transport error, so the agent can request access to a window
+//! without losing its turn — the words of each refusal, each of
 //! which says whether trying again can help (a model takes that sentence
 //! literally), and the answer where there is no
 //! desktop at all ([`NoComputerDesktop`]): server mode, where the group is not
@@ -22,6 +22,7 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+use crate::computer::agent::GrantLevel;
 use crate::computer::types::{
     ActDelivery, ActReport, AgentAppSummary, AgentScreen, AgentWindowSummary, ComputerActRequest,
     VerifyOutcome, VerifyRequest, WindowCapture, WindowSnapshot,
@@ -110,10 +111,63 @@ pub const DEFAULT_MAX_DIMENSION: u32 = 1568;
 pub const NO_DESKTOP_NOTE: &str =
     "Computer use is not available in this session: there are no windows to read.";
 
-/// How to share a window, for every refusal that ends in "ask the user".
-const SHARE_HOW: &str = "Ask the user to share it: in codeg's status bar they open Computer use \
-                         and press \"Share a window…\". Sharing is theirs to give — there is no \
-                         way to take it, and no point retrying until they have.";
+/// How to ask without making the person look for the window.
+const SHARE_HOW: &str = "Use computer_request_access to ask for this window. Only the user can \
+                         approve. Do not retry after a refusal.";
+
+/// The companion can suggest a target and level. Only the host knows the
+/// caller's identity, and only the person may choose who receives access.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ComputerAccessRequest {
+    pub target_id: String,
+    #[serde(default)]
+    pub whole_app: bool,
+    pub level: GrantLevel,
+    pub reason: String,
+}
+
+impl ComputerAccessRequest {
+    /// Check the same bounds at the MCP and broker boundaries. The screen
+    /// can only be shared manually, never by approving a window request.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.target_id.strip_prefix('w').is_none_or(|id| {
+            id.starts_with('0')
+                || !id.bytes().all(|b| b.is_ascii_digit())
+                || id.parse::<u64>().is_err()
+        }) {
+            return Err("Use a window targetId from computer_list_windows, not the screen.");
+        }
+        if self.level == GrantLevel::None {
+            return Err("Request either read or control.");
+        }
+        if self.reason.trim().is_empty()
+            || self.reason.chars().count() > 500
+            || self.reason.chars().any(|c| {
+                c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+        {
+            return Err("Give a one-line reason of 1 to 500 characters.");
+        }
+        Ok(())
+    }
+}
+
+/// The actual decision. A person can grant less than the requested level.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputerAccessOutcome {
+    pub level: GrantLevel,
+    pub note: String,
+}
+
+impl ComputerAccessOutcome {
+    pub fn denied(note: impl Into<String>) -> Self {
+        Self {
+            level: GrantLevel::None,
+            note: note.into(),
+        }
+    }
+}
 
 /// What `computer_list_apps` answers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,7 +294,7 @@ pub struct InputPolicy {
 /// used to learn which gate a window stops at.
 pub fn grant_required_note(target_id: &str) -> String {
     format!(
-        "Window {target_id} is not shared with agents, or no longer is (sharing ends when the \
+        "Window {target_id} is not shared with this caller, or no longer is (sharing ends when the \
          window closes, when its application quits, after a while unused, or when the user takes \
          it back). {SHARE_HOW} If the window may have closed, call computer_list_windows first."
     )
@@ -268,9 +322,8 @@ pub fn permission_missing_note(permission: &str) -> String {
 
 pub fn control_required_note(target_id: &str) -> String {
     format!(
-        "Window {target_id} is shared with you for reading only. Ask the user to let you act on \
-         it: in codeg's status bar they open Computer use and set that window to \"Read and \
-         act\". Only they can; retrying will not change it. You can still read the window."
+        "Window {target_id} is shared with you for reading only. Use computer_request_access \
+         with level 'control' if you need to act. Do not retry after a refusal."
     )
 }
 
@@ -281,7 +334,7 @@ pub fn chord_beyond_note() -> String {
          not reach, so it was not pressed; retrying will not change it. {} For anything else, \
          act on an element: computer_click by ref, or computer_set_value. An application the \
          user shares as a whole takes its own shortcuts too, and its menus \
-         (computer_invoke_menu) — that is theirs to choose.",
+         (computer_invoke_menu). Use computer_request_access with wholeApp true to ask.",
         crate::computer::keys::window_chords_note(crate::computer::keys::Platform::current())
     )
 }
@@ -372,9 +425,8 @@ pub const SCREEN_RULES_CHANGED_NOTE: &str = "The user's never-share list changed
 /// asked of a window shared on its own.
 pub fn app_grant_required_note(target_id: &str) -> String {
     format!(
-        "Menus act on the whole application, and window {target_id} is shared on its own. Ask \
-         the user to share its application as a whole, for \"Read and act\", in codeg's Computer \
-         use panel — only they can."
+        "Menus act on the whole application, and window {target_id} is shared on its own. \
+         To ask the user, call computer_request_access with wholeApp true and level 'control'."
     )
 }
 
@@ -413,8 +465,8 @@ pub const CLIPBOARD_WRITTEN_NOTE: &str =
 
 /// Said with an application started for an agent.
 pub const LAUNCHED_NOTE: &str = "It was started in the background. Its windows are not shared \
-     with you by this: find them with computer_list_windows, and ask the user to share the one \
-     you need — only they can.";
+     with you by this: find them with computer_list_windows, then use computer_request_access \
+     for the one you need.";
 
 /// Said for a frame no window can have.
 pub const BAD_FRAME_NOTE: &str = "That frame cannot be given to a window: every number must be a \
@@ -665,30 +717,54 @@ impl ComputerVerifyOutcome {
     }
 }
 
-/// Listener-facing access to computer use. The production impl
-/// (`crate::commands::computer::McpComputerTools`) exists only in the desktop
-/// build; server mode and tests use [`NoComputerDesktop`].
+/// The broker supplies the caller from the authenticated connection. The
+/// desktop and servers with computer use enabled implement this interface.
+/// Other hosts use [`NoComputerDesktop`].
 #[async_trait]
 pub trait ComputerToolAccess: Send + Sync {
+    /// Wait for a person to approve or deny. Dropping this future on caller
+    /// disconnect must also dismiss the pending request.
+    async fn request_access(
+        &self,
+        connection_id: &str,
+        request: ComputerAccessRequest,
+    ) -> ComputerAccessOutcome;
+
     /// The running applications.
-    async fn list_apps(&self) -> ComputerAppsOutcome;
+    async fn list_apps(&self, connection_id: &str) -> ComputerAppsOutcome;
 
     /// Every normal window, or `pid`'s only.
-    async fn list_windows(&self, pid: Option<u32>) -> ComputerWindowsOutcome;
+    async fn list_windows(&self, connection_id: &str, pid: Option<u32>) -> ComputerWindowsOutcome;
 
     /// A screenshot of one shared window.
-    async fn capture(&self, target_id: &str, max_dimension: Option<u32>) -> ComputerCaptureOutcome;
+    async fn capture(
+        &self,
+        connection_id: &str,
+        target_id: &str,
+        max_dimension: Option<u32>,
+    ) -> ComputerCaptureOutcome;
 
     /// The accessibility tree of one shared window.
-    async fn snapshot(&self, target_id: &str, request: SnapshotRequest) -> ComputerSnapshotOutcome;
+    async fn snapshot(
+        &self,
+        connection_id: &str,
+        target_id: &str,
+        request: SnapshotRequest,
+    ) -> ComputerSnapshotOutcome;
 
     /// Check predicates against one shared window.
-    async fn verify(&self, target_id: &str, request: VerifyRequest) -> ComputerVerifyOutcome;
+    async fn verify(
+        &self,
+        connection_id: &str,
+        target_id: &str,
+        request: VerifyRequest,
+    ) -> ComputerVerifyOutcome;
 
     /// Act on one window shared for control — brought to the front for it
     /// or not as `delivery` asks, or as the person set it when it does not.
     async fn act(
         &self,
+        connection_id: &str,
         target_id: &str,
         request: ComputerActRequest,
         delivery: Option<ActDelivery>,
@@ -699,41 +775,65 @@ pub trait ComputerToolAccess: Send + Sync {
     async fn launch_app(&self, name: Option<String>, key: Option<String>) -> ComputerLaunchOutcome;
 
     /// Read back what the agent put on the clipboard, or put text there.
-    async fn clipboard(&self, op: ClipboardOp) -> ComputerClipboardOutcome;
+    async fn clipboard(&self, connection_id: &str, op: ClipboardOp) -> ComputerClipboardOutcome;
 }
 
-/// The answer where there is no desktop: server mode, and the stub in every
+/// The answer where there is no desktop, and the stub in every
 /// test that does not care about one.
 pub struct NoComputerDesktop;
 
 #[async_trait]
 impl ComputerToolAccess for NoComputerDesktop {
-    async fn list_apps(&self) -> ComputerAppsOutcome {
+    async fn request_access(
+        &self,
+        _connection_id: &str,
+        _request: ComputerAccessRequest,
+    ) -> ComputerAccessOutcome {
+        ComputerAccessOutcome::denied(NO_DESKTOP_NOTE)
+    }
+
+    async fn list_apps(&self, _connection_id: &str) -> ComputerAppsOutcome {
         ComputerAppsOutcome::refused(ERROR_UNAVAILABLE, NO_DESKTOP_NOTE)
     }
 
-    async fn list_windows(&self, _pid: Option<u32>) -> ComputerWindowsOutcome {
+    async fn list_windows(
+        &self,
+        _connection_id: &str,
+        _pid: Option<u32>,
+    ) -> ComputerWindowsOutcome {
         ComputerWindowsOutcome::refused(ERROR_UNAVAILABLE, NO_DESKTOP_NOTE)
     }
 
-    async fn capture(&self, target_id: &str, _max: Option<u32>) -> ComputerCaptureOutcome {
+    async fn capture(
+        &self,
+        _connection_id: &str,
+        target_id: &str,
+        _max: Option<u32>,
+    ) -> ComputerCaptureOutcome {
         ComputerCaptureOutcome::refused(target_id, ERROR_UNAVAILABLE, NO_DESKTOP_NOTE)
     }
 
     async fn snapshot(
         &self,
+        _connection_id: &str,
         target_id: &str,
         _request: SnapshotRequest,
     ) -> ComputerSnapshotOutcome {
         ComputerSnapshotOutcome::refused(target_id, ERROR_UNAVAILABLE, NO_DESKTOP_NOTE)
     }
 
-    async fn verify(&self, target_id: &str, _request: VerifyRequest) -> ComputerVerifyOutcome {
+    async fn verify(
+        &self,
+        _connection_id: &str,
+        target_id: &str,
+        _request: VerifyRequest,
+    ) -> ComputerVerifyOutcome {
         ComputerVerifyOutcome::refused(target_id, ERROR_UNAVAILABLE, NO_DESKTOP_NOTE)
     }
 
     async fn act(
         &self,
+        _connection_id: &str,
         target_id: &str,
         _request: ComputerActRequest,
         _delivery: Option<ActDelivery>,
@@ -749,7 +849,7 @@ impl ComputerToolAccess for NoComputerDesktop {
         ComputerLaunchOutcome::refused(ERROR_UNAVAILABLE, NO_DESKTOP_NOTE)
     }
 
-    async fn clipboard(&self, _op: ClipboardOp) -> ComputerClipboardOutcome {
+    async fn clipboard(&self, _connection_id: &str, _op: ClipboardOp) -> ComputerClipboardOutcome {
         ComputerClipboardOutcome::refused(ERROR_UNAVAILABLE, NO_DESKTOP_NOTE)
     }
 }

@@ -1781,6 +1781,7 @@ export function CanvasConversationSurface({
               : undefined
           }
           pendingPermission={conn.pendingPermission}
+          pendingComputerAccess={conn.pendingComputerAccess}
           pendingQuestion={conn.pendingQuestion}
           pendingAskQuestion={conn.pendingAskQuestion}
           pendingPlanApproval={conn.pendingPlanApproval}

@@ -1449,6 +1449,8 @@ mod tauri_app {
                     let computer_service = crate::commands::computer::ComputerService::start(
                         crate::commands::computer::ComputerHost::Desktop(app.handle().clone()),
                         computer_tools_config.clone(),
+                        cm_state.clone_ref(),
+                        db_conn.clone(),
                     );
                     app.manage(computer_service.clone());
 

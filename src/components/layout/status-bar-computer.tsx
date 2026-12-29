@@ -57,6 +57,7 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover"
 import { ComputerWindowPicker } from "@/components/computer/computer-window-picker"
+import { ShareAudience } from "@/components/computer/share-audience"
 import { openSettingsWindow } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
 import {
@@ -75,7 +76,7 @@ import {
   type ComputerActivityLine,
 } from "@/lib/computer/computer-store"
 import { stopShortcutLabel } from "@/lib/computer/stop-shortcut"
-import type { GrantLevel } from "@/lib/computer/types"
+import type { GrantAudience, GrantLevel } from "@/lib/computer/types"
 import { useComputerEnabled } from "@/lib/computer/use-computer-enabled"
 import {
   codegHoldsPermission,
@@ -108,6 +109,8 @@ function SharedRow({
   screen = false,
   name,
   detail,
+  audience,
+  expiresAt,
   level,
   onLevel,
 }: {
@@ -115,6 +118,8 @@ function SharedRow({
   screen?: boolean
   name: string
   detail?: string
+  audience?: GrantAudience
+  expiresAt?: number
   level: GrantLevel
   onLevel: (level: GrantLevel) => void
 }) {
@@ -130,6 +135,7 @@ function SharedRow({
             {detail}
           </span>
         )}
+        <ShareAudience audience={audience} expiresAt={expiresAt} />
       </span>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
@@ -447,6 +453,8 @@ function ComputerPopover() {
                     key={a.appId}
                     whole
                     name={a.appName}
+                    audience={a.audience}
+                    expiresAt={a.expiresAt}
                     detail={t("shared.wholeApp", { count: a.windows })}
                     level={a.level}
                     onLevel={(level) => void setAppLevel(a.appId, level)}
@@ -456,6 +464,8 @@ function ComputerPopover() {
                   <SharedRow
                     key={w.targetId}
                     name={w.appName}
+                    audience={w.audience}
+                    expiresAt={w.expiresAt}
                     detail={w.title}
                     level={w.level}
                     onLevel={(level) => void setLevel(w.targetId, level)}

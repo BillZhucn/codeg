@@ -7064,6 +7064,27 @@
     "signInUaHint": "Google verweigert die Anmeldung aus eingebetteten Browsern. Wenn eingeschaltet, geben sich Tabs nur gegenüber Googles Anmeldeseiten (accounts.google.com) als Firefox aus; überall sonst geben sie sich als die Engine aus, in der sie laufen, nie als Firefox. Nur in eingebetteten Tabs, nicht im separaten Fenster; leitet eine Anmeldeseite auf eine andere Website weiter, trägt die erste Anfrage dort noch die Anmeldekennung."
   },
   "ComputerUse": {
+    "access": {
+      "read": "{agent} möchte {app} ansehen",
+      "control": "{agent} möchte {app} steuern",
+      "wholeApp": "Umfasst alle aktuellen und künftigen Fenster, Menüs und Tastenkürzel.",
+      "audience": "Freigeben für",
+      "session": "Diese Sitzung",
+      "project": "Dieses Projekt",
+      "global": "Alle Sitzungen",
+      "projectHint": "Alle Agenten mit Computerzugriff in diesem Projekt erhalten Zugriff.",
+      "globalHint": "Agenten aus allen Projekten erhalten Zugriff.",
+      "limits": "Die Freigabe ersetzt eine bestehende Freigabe für dieses Ziel. Das Zeitlimit bei Inaktivität gilt weiter. Du kannst die Freigabe jederzeit beenden.",
+      "duration": "Dauer",
+      "disconnect": "Bis zur Trennung",
+      "default": "Standardlimit",
+      "minutes": "Bis zu {minutes} Min.",
+      "deny": "Ablehnen",
+      "error": "Entscheidung konnte nicht bestätigt werden. Prüfe, ob die Anfrage noch offen ist.",
+      "oneSession": "Eine Sitzung",
+      "oneProject": "Projekt #{id}",
+      "until": "bis {time}"
+    },
     "title": "Computernutzung",
     "preview": "Vorschau",
     "refresh": "Aktualisieren",
@@ -7146,7 +7167,7 @@
     "openSettings": "Alle Einstellungen öffnen",
     "picker": {
       "title": "Ein Fenster für Agenten freigeben",
-      "description": "Agenten in jeder Unterhaltung können die Fenster lesen, die du freigibst, und in denen klicken und tippen, in denen du sie handeln lässt. Eine Freigabe endet, wenn du sie beendest, das Fenster geschlossen wird oder es so lange ungenutzt bleibt wie in den Einstellungen festgelegt.",
+      "description": "Neue Freigaben gelten hier für alle Unterhaltungen. Wenn du die Berechtigungen einer Freigabe änderst, bleibt ihr Empfängerkreis gleich. Du kannst die Freigabe jederzeit beenden.",
       "count": "{count, plural, one {# Fenster} other {# Fenster}}",
       "sharedCount": "{count, plural, one {# freigegeben} other {# freigegeben}}",
       "loading": "Fenster werden geladen …",

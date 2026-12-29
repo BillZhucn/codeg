@@ -36,6 +36,8 @@ import type {
 } from "@/components/chat/message-input"
 import type { ComposerQuoteCommentsBinding } from "@/components/chat/composer/composer-quote-tiles"
 import { PermissionDialog } from "@/components/chat/permission-dialog"
+import { ComputerAccessCard } from "@/components/chat/computer-access-card"
+import type { ComputerAccessRequest } from "@/lib/computer/types"
 import { BlockingPromptScrollArea } from "@/components/chat/blocking-prompt-scroll-area"
 import { QuestionDialog } from "@/components/chat/question-dialog"
 import { AskQuestionCard } from "@/components/chat/ask-question-card"
@@ -67,6 +69,7 @@ interface ConversationShellProps {
    *  surfaces without a connection of their own — the button is then hidden. */
   onRemoteControlOff?: () => void
   pendingPermission: PendingPermission | null
+  pendingComputerAccess?: ComputerAccessRequest
   pendingQuestion: PendingQuestion | null
   /** Awaiting-answer multiple-choice `ask_user_question`. */
   pendingAskQuestion: PendingQuestionState | null
@@ -211,6 +214,7 @@ export const ConversationShell = memo(function ConversationShell({
   remoteControl,
   onRemoteControlOff,
   pendingPermission,
+  pendingComputerAccess,
   pendingQuestion,
   pendingAskQuestion,
   pendingPlanApproval,
@@ -278,6 +282,7 @@ export const ConversationShell = memo(function ConversationShell({
   )
 
   const hasBlockingPrompt = Boolean(
+    pendingComputerAccess ||
     pendingPermission ||
     pendingQuestion ||
     (pendingAskQuestion && pendingAskQuestion.questions.length > 0) ||
@@ -334,6 +339,19 @@ export const ConversationShell = memo(function ConversationShell({
         <div className="flex min-h-0 flex-col">
           {hasBlockingPrompt && (
             <BlockingPromptScrollArea>
+              {pendingComputerAccess && (
+                <div
+                  className={cn(
+                    "mx-auto w-full chat-content-w pb-3",
+                    CHAT_DOCK_PX
+                  )}
+                >
+                  <ComputerAccessCard
+                    key={pendingComputerAccess.id}
+                    request={pendingComputerAccess}
+                  />
+                </div>
+              )}
               {pendingPermission && (
                 <div className="mx-auto w-full chat-content-w px-4 pb-3">
                   {/* Below the transcript, so outside its image scope: a request or a

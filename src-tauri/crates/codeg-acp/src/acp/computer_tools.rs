@@ -222,8 +222,10 @@ mod tests {
     fn refusals_name_the_window_and_the_next_step() {
         let note = grant_required_note("w7");
         assert!(note.contains("w7"));
-        assert!(note.contains("Share a window"));
-        assert!(note.contains("no point retrying"));
+        assert!(note.contains("computer_request_access"));
+        assert!(note.contains("Do not retry"));
+        assert!(control_required_note("w7").contains("computer_request_access"));
+        assert!(app_grant_required_note("w7").contains("wholeApp true"));
 
         let note = no_such_target_note("w9");
         assert!(note.contains("computer_list_windows"));
@@ -319,26 +321,40 @@ mod tests {
     async fn no_desktop_answers_unavailable_everywhere() {
         let none = NoComputerDesktop;
         assert_eq!(
-            none.list_apps().await.error.as_deref(),
+            none.request_access(
+                "conn",
+                ComputerAccessRequest {
+                    target_id: "w1".into(),
+                    whole_app: false,
+                    level: GrantLevel::Read,
+                    reason: "Check progress".into(),
+                },
+            )
+            .await
+            .level,
+            GrantLevel::None
+        );
+        assert_eq!(
+            none.list_apps("conn").await.error.as_deref(),
             Some(ERROR_UNAVAILABLE)
         );
         assert_eq!(
-            none.list_windows(None).await.error.as_deref(),
+            none.list_windows("conn", None).await.error.as_deref(),
             Some(ERROR_UNAVAILABLE)
         );
         assert_eq!(
-            none.capture("w1", None).await.error.as_deref(),
+            none.capture("conn", "w1", None).await.error.as_deref(),
             Some(ERROR_UNAVAILABLE)
         );
         assert_eq!(
-            none.snapshot("w1", SnapshotRequest::default())
+            none.snapshot("conn", "w1", SnapshotRequest::default())
                 .await
                 .error
                 .as_deref(),
             Some(ERROR_UNAVAILABLE)
         );
         assert_eq!(
-            none.verify("w1", VerifyRequest::default())
+            none.verify("conn", "w1", VerifyRequest::default())
                 .await
                 .error
                 .as_deref(),

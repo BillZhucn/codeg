@@ -39,8 +39,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::agent::{
-    generation, grantable, level_of, visible_title, Blocklist, ComputerGrant, ComputerGrantPayload,
-    GrantChange, GrantLevel, GrantScope, NotGrantable, SelfIdentity,
+    generation, grantable, level_of, visible_title, Blocklist, ComputerCaller, ComputerGrant,
+    ComputerGrantPayload, GrantAccess, GrantAudience, GrantChange, GrantLevel, GrantScope,
+    NotGrantable, SelfIdentity,
 };
 use super::keys::{classify, classify_for_app, classify_for_screen, Chord, ChordClass, Platform};
 use super::protocol::{
@@ -122,16 +123,36 @@ impl TargetEntry {
     /// stays listed whatever its visibility (its application may just be
     /// hidden), so that its sharing is never out of sight.
     pub fn worth_listing(&self) -> bool {
+        self.visible_without_grant() || self.grant.is_some()
+    }
+
+    /// A private grant must not make a hidden helper window appear to
+    /// callers outside its audience.
+    pub fn worth_listing_for(&self, caller: &ComputerCaller) -> bool {
+        self.visible_without_grant() || self.grant_for(caller).is_some()
+    }
+
+    fn visible_without_grant(&self) -> bool {
         self.on_screen
             || self.minimized == Some(true)
             || self.hidden == Some(true)
             || self.on_current_space == Some(false)
-            || self.grant.is_some()
     }
 
-    /// The window as an agent may see it.
-    pub fn agent_summary(&self, me: &SelfIdentity, blocklist: &Blocklist) -> AgentWindowSummary {
-        let level = level_of(self.grant.as_ref());
+    pub fn grant_for(&self, caller: &ComputerCaller) -> Option<&ComputerGrant> {
+        self.grant.as_ref().filter(|g| g.audience.allows(caller))
+    }
+
+    /// The window as an agent may see it. Do not expose another caller's
+    /// title, grant level or sharing scope.
+    pub fn agent_summary_for(
+        &self,
+        caller: &ComputerCaller,
+        me: &SelfIdentity,
+        blocklist: &Blocklist,
+    ) -> AgentWindowSummary {
+        let grant = self.grant_for(caller);
+        let level = level_of(grant);
         AgentWindowSummary {
             target_id: self.target_id.clone(),
             app: AgentAppRef {
@@ -144,14 +165,8 @@ impl TargetEntry {
             minimized: self.minimized,
             hidden: self.hidden,
             level,
-            whole_app: self
-                .grant
-                .as_ref()
-                .is_some_and(|g| g.scope == GrantScope::App),
-            whole_screen: self
-                .grant
-                .as_ref()
-                .is_some_and(|g| g.scope == GrantScope::Screen),
+            whole_app: grant.is_some_and(|g| g.scope == GrantScope::App),
+            whole_screen: grant.is_some_and(|g| g.scope == GrantScope::Screen),
             title: visible_title(level, &self.title),
             note: grantable(&self.app, me, blocklist)
                 .err()
@@ -169,6 +184,10 @@ pub struct SharedWindow {
     pub app_key: String,
     pub title: String,
     pub level: GrantLevel,
+    #[serde(default)]
+    pub audience: GrantAudience,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
     pub granted_at: i64,
     pub last_used_at: i64,
     /// Shared with its whole application ([`SharedApp`]), not on its own.
@@ -233,6 +252,10 @@ pub struct SharedApp {
     pub app_name: String,
     pub app_key: String,
     pub level: GrantLevel,
+    #[serde(default)]
+    pub audience: GrantAudience,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
     pub granted_at: i64,
     pub last_used_at: i64,
     /// How many of its windows are shared with it now.
@@ -732,6 +755,20 @@ impl TargetTable {
         me: &SelfIdentity,
         blocklist: &Blocklist,
     ) -> Result<Option<ComputerGrantPayload>, ShareError> {
+        self.share_for(None, target_id, level, now, me, blocklist)
+    }
+
+    /// A manual level change (no explicit access) preserves the current
+    /// audience and deadline. A new manual share is global.
+    pub fn share_for(
+        &self,
+        access: Option<GrantAccess>,
+        target_id: &str,
+        level: GrantLevel,
+        now: i64,
+        me: &SelfIdentity,
+        blocklist: &Blocklist,
+    ) -> Result<Option<ComputerGrantPayload>, ShareError> {
         let mut inner = self.lock();
         let Inner {
             entries,
@@ -758,27 +795,23 @@ impl TargetTable {
             return Err(ShareError::Gone);
         }
         grantable(&entry.app, me, blocklist).map_err(ShareError::NotGrantable)?;
-        if level_of(entry.grant.as_ref()) == level {
-            return Ok(None);
+        let mut grant = ComputerGrant::new(level, now);
+        Self::apply_access(&mut grant, access, entry.grant.as_ref());
+        Ok(Self::grant_with(entry, &grant))
+    }
+
+    fn apply_access(
+        grant: &mut ComputerGrant,
+        access: Option<GrantAccess>,
+        current: Option<&ComputerGrant>,
+    ) {
+        if let Some(access) = access {
+            grant.audience = access.audience;
+            grant.expires_at = access.expires_at;
+        } else if let Some(current) = current {
+            grant.audience = current.audience.clone();
+            grant.expires_at = current.expires_at;
         }
-        match entry.grant.as_mut() {
-            // A change of level on a live grant is the same grant: the reads
-            // already made under it stay valid, and the clock keeps running
-            // from the last one.
-            Some(grant) => grant.level = level,
-            None => {
-                entry.grant = Some(ComputerGrant::new(level, now));
-                entry.epoch += 1;
-                entry.reads = 0;
-                entry.snapshot_mark = None;
-                entry.capture_mark = None;
-            }
-        }
-        Ok(Some(ComputerGrantPayload {
-            target_id: target_id.to_string(),
-            change: GrantChange::Granted,
-            level,
-        }))
     }
 
     /// Share an application as a whole at `level` — the one `target` names —
@@ -790,6 +823,20 @@ impl TargetTable {
     /// ([`ShareError::ScreenShared`]).
     pub fn share_app(
         &self,
+        target: AppTarget<'_>,
+        level: GrantLevel,
+        now: i64,
+        me: &SelfIdentity,
+        blocklist: &Blocklist,
+    ) -> Result<AppChange, ShareError> {
+        self.share_app_for(None, target, level, now, me, blocklist)
+    }
+
+    /// The application and all its current and future windows share the
+    /// same audience, deadline and idle clock.
+    pub fn share_app_for(
+        &self,
+        access: Option<GrantAccess>,
         target: AppTarget<'_>,
         level: GrantLevel,
         now: i64,
@@ -832,7 +879,13 @@ impl TargetTable {
             ));
         }
         grantable(&app, me, blocklist).map_err(ShareError::NotGrantable)?;
+        let mut grant = ComputerGrant::of_app(level, now);
+        Self::apply_access(&mut grant, access, apps.get(&identity).map(|s| &s.grant));
         let app_changed = match apps.get_mut(&identity) {
+            Some(share) if !Self::same_access(&share.grant, &grant) => {
+                share.grant = grant;
+                true
+            }
             Some(share) if share.grant.level == level => false,
             // The same share at another level: its clock keeps running.
             Some(share) => {
@@ -845,7 +898,7 @@ impl TargetTable {
                     identity.clone(),
                     AppShare {
                         app_id: format!("a{next_app_id}"),
-                        grant: ComputerGrant::of_app(level, now),
+                        grant,
                         app,
                     },
                 );
@@ -867,25 +920,27 @@ impl TargetTable {
         })
     }
 
-    /// Give `entry` its share of a grant on more than itself — its whole
-    /// application's, or the entire screen's — at that grant's level, in its
-    /// scope and on its clock. A window already shared keeps the reads made
-    /// under its grant, as a change of level does.
+    fn same_access(a: &ComputerGrant, b: &ComputerGrant) -> bool {
+        a.audience == b.audience && a.expires_at == b.expires_at
+    }
+
+    /// A change of level keeps the grant's reads and idle clock. A different
+    /// audience or deadline is a new grant, even at the same level. Invalidate
+    /// pending reads and any references minted under the old grant.
     fn grant_with(entry: &mut TargetEntry, shared: &ComputerGrant) -> Option<ComputerGrantPayload> {
         let (level, scope) = (shared.level, shared.scope);
-        match entry.grant.as_mut() {
-            Some(grant) if grant.scope == scope && grant.level == level => return None,
-            Some(grant) => {
-                grant.level = level;
-                grant.scope = scope;
+        if let Some(grant) = entry.grant.as_mut().filter(|g| Self::same_access(g, shared)) {
+            if grant.scope == scope && grant.level == level {
+                return None;
             }
-            None => {
-                entry.grant = Some(shared.clone());
-                entry.epoch += 1;
-                entry.reads = 0;
-                entry.snapshot_mark = None;
-                entry.capture_mark = None;
-            }
+            grant.level = level;
+            grant.scope = scope;
+        } else {
+            entry.grant = Some(shared.clone());
+            entry.epoch += 1;
+            entry.reads = 0;
+            entry.snapshot_mark = None;
+            entry.capture_mark = None;
         }
         Some(ComputerGrantPayload {
             target_id: entry.target_id.clone(),
@@ -1050,6 +1105,43 @@ impl TargetTable {
             change,
             level: GrantLevel::None,
         })
+    }
+
+    /// Snapshot the sessions whose connections the host needs to check.
+    /// A shared application can still exist while all its windows are closed.
+    pub fn session_audiences(&self) -> BTreeSet<String> {
+        let inner = self.lock();
+        inner
+            .entries
+            .values()
+            .filter_map(|e| e.grant.as_ref())
+            .chain(inner.apps.values().map(|s| &s.grant))
+            .filter_map(|g| match &g.audience {
+                GrantAudience::Session(id) => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// End only the grants owned by a disconnected session, including
+    /// whole applications with no windows open at the moment.
+    pub fn revoke_session(&self, connection_id: &str) -> AppChange {
+        let mut inner = self.lock();
+        let owns = |grant: &ComputerGrant| {
+            matches!(&grant.audience, GrantAudience::Session(id) if id == connection_id)
+        };
+        let before = inner.apps.len();
+        inner.apps.retain(|_, s| !owns(&s.grant));
+        let windows = inner
+            .entries
+            .values_mut()
+            .filter(|e| e.grant.as_ref().is_some_and(owns))
+            .filter_map(|e| Self::revoke_entry(e, GrantChange::Revoked))
+            .collect();
+        AppChange {
+            windows,
+            app_changed: inner.apps.len() != before,
+        }
     }
 
     /// End every grant, for one reason — the applications shared as a whole
@@ -1230,8 +1322,9 @@ impl TargetTable {
     /// and the grant has not lapsed. A lapsed grant is ended here and its
     /// payloads returned alongside the refusal, because the caller is the one
     /// holding an emitter.
-    pub fn begin_read(
+    pub fn begin_read_for(
         &self,
+        caller: &ComputerCaller,
         target_id: &str,
         now: i64,
         ttl: Option<Duration>,
@@ -1254,7 +1347,7 @@ impl TargetTable {
             let ended = Self::end_grant(entries, apps, screen, target_id, GrantChange::Revoked);
             return Err((ReadRefusal::NotGrantable(why), ended));
         }
-        let Some(grant) = entry.grant.as_ref() else {
+        let Some(grant) = entry.grant_for(caller) else {
             return Err((ReadRefusal::GrantRequired, Vec::new()));
         };
         let (level, scope) = (grant.level, grant.scope);
@@ -1290,9 +1383,11 @@ impl TargetTable {
     /// Returns the generation that names this read. `mark`, when the read
     /// leaves one, becomes the window's latest snapshot or screenshot under
     /// that generation — what later actions resolve refs and points against.
-    pub fn finish_read(
+    pub fn finish_read_at(
         &self,
         ticket: &ReadTicket,
+        now: i64,
+        ttl: Option<Duration>,
         me: &SelfIdentity,
         blocklist: &Blocklist,
         mark: Option<ReadMark>,
@@ -1312,6 +1407,16 @@ impl TargetTable {
             && level_of(entry.grant.as_ref()).allows(GrantLevel::Read);
         if !still {
             return Err((ReadRefusal::GrantRequired, Vec::new()));
+        }
+        if Self::lapsed(entry, apps, screen, now, ttl) {
+            let ended = Self::end_grant(
+                entries,
+                apps,
+                screen,
+                &ticket.target_id,
+                GrantChange::Expired,
+            );
+            return Err((ReadRefusal::GrantRequired, ended));
         }
         if let Err(why) = grantable(&entry.app, me, blocklist) {
             let ended = Self::end_grant(
@@ -1378,11 +1483,12 @@ impl TargetTable {
     /// window than the agent was allowed to know.
     ///
     /// Counts as use of the grant, like a read.
-    // One argument per thing the decision reads, as `begin_read` takes them,
+    // One argument per thing the decision reads, as `begin_read_for` takes them,
     // and whether a paste may go (`resolve`).
     #[allow(clippy::too_many_arguments)]
-    pub fn begin_act(
+    pub fn begin_act_for(
         &self,
+        caller: &ComputerCaller,
         target_id: &str,
         now: i64,
         ttl: Option<Duration>,
@@ -1405,7 +1511,7 @@ impl TargetTable {
             let ended = Self::end_grant(entries, apps, screen, target_id, GrantChange::Revoked);
             return Err((ActDenied::NotGrantable(why), ended));
         }
-        let Some(grant) = entry.grant.as_ref() else {
+        let Some(grant) = entry.grant_for(caller) else {
             return Err((ActDenied::GrantRequired, Vec::new()));
         };
         let level = grant.level;
@@ -1434,6 +1540,41 @@ impl TargetTable {
         })
     }
 
+    /// Recheck a clipboard source before reading or pasting what came from
+    /// it. Checking its epoch alone would expose it to a different caller.
+    pub fn readable_for(
+        &self,
+        caller: &ComputerCaller,
+        target_id: &str,
+        epoch: u64,
+        now: i64,
+        ttl: Option<Duration>,
+    ) -> bool {
+        let inner = self.lock();
+        inner.entries.get(target_id).is_some_and(|entry| {
+            entry.epoch == epoch
+                && level_of(entry.grant_for(caller)).allows(GrantLevel::Read)
+                && !Self::lapsed(entry, &inner.apps, &inner.screen, now, ttl)
+        })
+    }
+
+    /// Recheck a ticket admitted by `begin_act_for` immediately before
+    /// dispatch. Replacing the audience always advances its epoch.
+    pub fn controlled(
+        &self,
+        target_id: &str,
+        epoch: u64,
+        now: i64,
+        ttl: Option<Duration>,
+    ) -> bool {
+        let inner = self.lock();
+        inner.entries.get(target_id).is_some_and(|entry| {
+            entry.epoch == epoch
+                && level_of(entry.grant.as_ref()).allows(GrantLevel::Control)
+                && !Self::lapsed(entry, &inner.apps, &inner.screen, now, ttl)
+        })
+    }
+
     /// Every window with a grant in force, oldest grant first.
     pub fn shared(&self) -> Vec<SharedWindow> {
         let inner = self.lock();
@@ -1448,6 +1589,8 @@ impl TargetTable {
                     app_key: e.app.key().unwrap_or_default().to_string(),
                     title: e.title.clone(),
                     level: grant.level,
+                    audience: grant.audience.clone(),
+                    expires_at: grant.expires_at,
                     granted_at: grant.granted_at,
                     last_used_at: grant.last_used_at,
                     whole_app: grant.scope == GrantScope::App,
@@ -1479,6 +1622,8 @@ impl TargetTable {
                 app_name: share.app.name.clone(),
                 app_key: identity.key.clone(),
                 level: share.grant.level,
+                audience: share.grant.audience.clone(),
+                expires_at: share.grant.expires_at,
                 granted_at: share.grant.granted_at,
                 last_used_at: share.grant.last_used_at,
                 windows: inner
@@ -1649,11 +1794,11 @@ impl TargetTable {
 
     /// What `app` — as a listing of applications names it — is shared for as
     /// a whole; [`GrantLevel::None`] when it is not.
-    pub fn app_level(&self, app: &RawApp) -> GrantLevel {
+    pub fn app_level_for(&self, caller: &ComputerCaller, app: &RawApp) -> GrantLevel {
         self.lock()
             .apps
             .iter()
-            .find(|(identity, _)| identity.names(app))
+            .find(|(identity, share)| identity.names(app) && share.grant.audience.allows(caller))
             .map_or(GrantLevel::None, |(_, share)| share.grant.level)
     }
 
@@ -2033,6 +2178,64 @@ fn point_in(mark: Option<&CaptureMark>, target: &PointTarget) -> Result<WindowPo
 mod tests {
     use super::*;
 
+    // Existing tests model public shares. Only they can use the anonymous
+    // caller shortcuts; production code always supplies a broker identity.
+    impl TargetEntry {
+        fn agent_summary(&self, me: &SelfIdentity, blocklist: &Blocklist) -> AgentWindowSummary {
+            self.agent_summary_for(&ComputerCaller::default(), me, blocklist)
+        }
+    }
+
+    impl TargetTable {
+        fn app_level(&self, app: &RawApp) -> GrantLevel {
+            self.app_level_for(&ComputerCaller::default(), app)
+        }
+
+        fn begin_read(
+            &self,
+            id: &str,
+            now: i64,
+            ttl: Option<Duration>,
+            me: &SelfIdentity,
+            blocklist: &Blocklist,
+        ) -> Result<ReadTicket, (ReadRefusal, Vec<ComputerGrantPayload>)> {
+            self.begin_read_for(&ComputerCaller::default(), id, now, ttl, me, blocklist)
+        }
+
+        fn finish_read(
+            &self,
+            ticket: &ReadTicket,
+            me: &SelfIdentity,
+            blocklist: &Blocklist,
+            mark: Option<ReadMark>,
+        ) -> Result<String, (ReadRefusal, Vec<ComputerGrantPayload>)> {
+            self.finish_read_at(ticket, 0, None, me, blocklist, mark)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn begin_act(
+            &self,
+            id: &str,
+            now: i64,
+            ttl: Option<Duration>,
+            me: &SelfIdentity,
+            blocklist: &Blocklist,
+            request: &ComputerActRequest,
+            paste_ok: bool,
+        ) -> Result<ActTicket, (ActDenied, Vec<ComputerGrantPayload>)> {
+            self.begin_act_for(
+                &ComputerCaller::default(),
+                id,
+                now,
+                ttl,
+                me,
+                blocklist,
+                request,
+                paste_ok,
+            )
+        }
+    }
+
     fn raw_app(pid: u32, started_at: u64, bundle: &str) -> RawApp {
         RawApp {
             pid,
@@ -2090,6 +2293,164 @@ mod tests {
         table
             .finish_read(ticket, &me(), &Blocklist::new(&[]), None)
             .map_err(|(why, _)| why)
+    }
+
+    fn caller(connection: &str, folder_id: Option<i32>) -> ComputerCaller {
+        ComputerCaller {
+            connection_id: connection.to_string(),
+            folder_id,
+        }
+    }
+
+    fn access(audience: GrantAudience, expires_at: Option<i64>) -> Option<GrantAccess> {
+        Some(GrantAccess {
+            audience,
+            expires_at,
+        })
+    }
+
+    #[test]
+    fn a_private_window_hides_its_title_actions_and_clipboard_from_project_peers() {
+        let table = TargetTable::new();
+        let list = Blocklist::new(&[]);
+        let owner = caller("alpha", Some(1));
+        let peer = caller("beta", Some(1));
+        let (listed, _) = table.observe(&[window(10, 111, 5, "Private")], None);
+        let id = &listed[0].target_id;
+        table
+            .share_for(
+                access(GrantAudience::Session("alpha".into()), Some(10_000)),
+                id,
+                GrantLevel::Read,
+                1_000,
+                &me(),
+                &list,
+            )
+            .unwrap();
+        // A manual level change must not silently make a private grant global.
+        share(&table, id, GrantLevel::Control);
+        let mut entry = table.get(id).unwrap();
+        let private = entry.agent_summary_for(&owner, &me(), &list);
+        assert_eq!(private.title.as_deref(), Some("Private"));
+        assert_eq!(private.level, GrantLevel::Control);
+        let public = entry.agent_summary_for(&peer, &me(), &list);
+        assert_eq!(public.title, None);
+        assert_eq!(public.level, GrantLevel::None);
+        entry.on_screen = false;
+        assert!(!entry.worth_listing_for(&peer));
+        assert!(entry.worth_listing_for(&owner));
+        assert!(table.readable_for(&owner, id, entry.epoch, 2_000, None));
+        assert!(!table.readable_for(&peer, id, entry.epoch, 2_000, None));
+        let denied = table.begin_read_for(&peer, id, 2_000, None, &me(), &list);
+        assert_eq!(denied.unwrap_err().0, ReadRefusal::GrantRequired);
+        let act = |who| {
+            table.begin_act_for(
+                who,
+                id,
+                2_000,
+                None,
+                &me(),
+                &list,
+                &ComputerActRequest::Restore,
+                false,
+            )
+        };
+        assert_eq!(act(&peer).unwrap_err().0, ActDenied::GrantRequired);
+        assert_eq!(table.shared()[0].last_used_at, 1_000);
+        assert!(act(&owner).is_ok());
+        let wire = serde_json::to_value(&table.shared()[0]).unwrap();
+        assert_eq!(wire["expiresAt"], 10_000);
+        assert_eq!(
+            wire["audience"],
+            serde_json::json!({"kind": "session", "id": "alpha"})
+        );
+        assert!(table.session_audiences().contains("alpha"));
+        assert_eq!(table.revoke_session("beta"), AppChange::default());
+        assert_eq!(table.revoke_session("alpha").windows.len(), 1);
+        assert!(!table.controlled(id, entry.epoch, 2_000, None));
+        share(&table, id, GrantLevel::Read);
+        assert!(read(&table, id).is_ok());
+    }
+
+    #[test]
+    fn whole_app_membership_follows_the_project_and_new_windows_inherit_its_deadline() {
+        let table = TargetTable::new();
+        let list = Blocklist::new(&[]);
+        let first = window(10, 111, 5, "First");
+        let (listed, _) = table.observe(std::slice::from_ref(&first), None);
+        let target = AppTarget::Window(&listed[0].target_id);
+        table
+            .share_app_for(
+                access(GrantAudience::Project(7), Some(3_000)),
+                target,
+                GrantLevel::Read,
+                1_000,
+                &me(),
+                &list,
+            )
+            .unwrap();
+        share_app(&table, target, GrantLevel::Control).unwrap();
+        let (later, _) = table.observe(&[first, window(10, 111, 6, "Later")], None);
+        let entry = &later[1];
+        let id = &entry.target_id;
+        let peer = caller("peer", Some(7));
+        assert_eq!(table.app_level_for(&peer, &entry.app), GrantLevel::Control);
+        assert!(entry.agent_summary_for(&peer, &me(), &list).whole_app);
+        assert_eq!(table.shared_apps()[0].audience, GrantAudience::Project(7));
+        assert_eq!(table.shared_apps()[0].expires_at, Some(3_000));
+        for other in [caller("other", Some(8)), caller("chat", None)] {
+            let summary = entry.agent_summary_for(&other, &me(), &list);
+            assert!(!summary.whole_app);
+            assert_eq!(summary.title, None);
+            assert_eq!(table.app_level_for(&other, &entry.app), GrantLevel::None);
+            assert!(!table.readable_for(&other, id, entry.epoch, 2_000, None));
+        }
+        assert!(table.session_audiences().is_empty());
+        assert_eq!(table.revoke_session("peer"), AppChange::default());
+        let ticket = table
+            .begin_read_for(&peer, id, 2_999, None, &me(), &list)
+            .unwrap();
+        assert!(table.controlled(id, ticket.epoch, 2_999, None));
+        assert!(!table.controlled(id, ticket.epoch, 3_000, None));
+        let (_, ended) = table
+            .finish_read_at(&ticket, 3_000, None, &me(), &list, None)
+            .unwrap_err();
+        assert_eq!(ended.len(), 2);
+        assert!(ended.iter().all(|e| e.change == GrantChange::Expired));
+        assert!(table.shared_apps().is_empty());
+    }
+
+    #[test]
+    fn audience_change_resets_references_and_pending_reads_even_at_the_same_level() {
+        let table = TargetTable::new();
+        let list = Blocklist::new(&[]);
+        let (id, _, _) = shared_and_read(&table, GrantLevel::Control);
+        let ticket = table.begin_read(&id, 2_000, None, &me(), &list).unwrap();
+        let target = AppTarget::Window(&id);
+        for (i, session) in ["alpha", "beta"].into_iter().enumerate() {
+            let changed = table
+                .share_app_for(
+                    access(GrantAudience::Session(session.into()), None),
+                    target,
+                    GrantLevel::Control,
+                    3_000,
+                    &me(),
+                    &list,
+                )
+                .unwrap();
+            assert!(changed.app_changed);
+            assert_eq!(changed.windows.len(), 1);
+            let entry = table.get(&id).unwrap();
+            assert_eq!(entry.epoch, ticket.epoch + i as u64 + 1);
+            assert!(entry.capture_mark.is_none() && entry.snapshot_mark.is_none());
+            assert_eq!(finish(&table, &ticket), Err(ReadRefusal::GrantRequired));
+        }
+        assert_eq!(table.revoke_session("alpha"), AppChange::default());
+        assert_eq!(table.session_audiences(), BTreeSet::from(["beta".into()]));
+        let ended = table.revoke_session("beta");
+        assert!(ended.app_changed);
+        assert_eq!(ended.windows.len(), 1);
+        assert!(table.shared().is_empty() && table.shared_apps().is_empty());
     }
 
     /// The same window keeps its id across listings; the same window id under

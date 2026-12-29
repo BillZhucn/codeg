@@ -200,6 +200,10 @@ Rust 验证交给 Fork CI。核对三种代理冷读并发时打开主文件的�
 
 ## 8. Fork 定制模块速查表
 
+- **Computer Use 主动请求与共享范围**。开启电脑操作后启动的智能体可以调用 `computer_request_access` 请求一个窗口或整个应用。请求卡片由用户选择只读、允许操作或拒绝。会话权限随当前连接断开或切换会话而失效。项目权限按已绑定的 Codeg 项目目录 ID 匹配，单独登记的工作树互相隔离。普通聊天和个人助手专用目录没有项目选项。全局授权对同一实例中具备电脑操作工具的会话有效。
+  - 一次请求最多等待 5 分钟。支持另设 15 分钟或 1 小时的绝对时限，空闲超时仍生效。每个目标一次保留一份共享，批准新范围会替换旧范围。底栏新建共享沿用全局范围，调整已有共享的读写等级保留原范围和时限。整屏只能手动共享。停止全部共享也会取消待处理请求。
+  - `src-tauri/apps/codeg-mcp/src/companion.rs` 和 `src-tauri/crates/codeg-acp/src/acp/delegation/listener.rs` 传递请求和已验证的连接身份。`src-tauri/src/commands/computer/access.rs` 核实用户的选择和当前会话，`src-tauri/crates/codeg-protocol/src/computer/targets.rs` 检查实际读取、操作和剪贴板来源。`src/components/chat/computer-access-card.tsx` 仅接受用户明确选择，独立于工具自动批准设置。
+
 - **本机 HTML 预览**：在「设置 → 内置浏览器 → HTML 可信目录」添加生成报告的专用目录，确认解析后的真实路径。仅本机内置预览默认运行该目录及子目录的脚本。脚本不能联网，文件读取限于工作区和可信目录的交集。关闭某份文件的脚本后，本次会话保留该选择。移除目录时，如果仍有上级目录被信任，子目录仍在其范围内。
   - `src-tauri/src/browser/doc_guest/{trust,watch}.rs` 管理本机数据目录下的 `html-preview-trust.json` 和文件变更监听。连续写入合并 180 毫秒后刷新，单文档最多监听 128 个目录和 4096 个文件。监听无法启动时沿用文件保存触发的刷新。
   - `src/components/files/doc-guest-cache.ts` 每个窗口最多保留两个已隐藏的可信预览，30 秒后释放。切换回来时仅复用同一文件和根目录中仍指向原页面的视图。内联预览、远程文件和未信任目录不继承此授权。

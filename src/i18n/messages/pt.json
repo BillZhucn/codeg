@@ -7064,6 +7064,27 @@
     "signInUaHint": "O Google recusa login a partir de navegadores incorporados. Quando ativado, as abas se apresentam como Firefox apenas às páginas de login do Google (accounts.google.com); em todo o resto elas se apresentam como o mecanismo em que são executadas, nunca como Firefox. Apenas em abas incorporadas, não na janela separada; quando uma página de login redireciona para outro site, a primeira solicitação a ele ainda leva a identidade de login."
   },
   "ComputerUse": {
+    "access": {
+      "read": "{agent} quer visualizar {app}",
+      "control": "{agent} quer controlar {app}",
+      "wholeApp": "Inclui todas as janelas atuais e futuras, menus e atalhos.",
+      "audience": "Compartilhar com",
+      "session": "Esta sessão",
+      "project": "Este projeto",
+      "global": "Todas as sessões",
+      "projectHint": "Todos os agentes deste projeto com a ferramenta de uso do computador terão acesso.",
+      "globalHint": "Os agentes de todos os projetos terão acesso.",
+      "limits": "Isso substitui o compartilhamento anterior desse item. O limite de inatividade continua valendo. Você pode parar de compartilhar a qualquer momento.",
+      "duration": "Duração",
+      "disconnect": "Até desconectar",
+      "default": "Limite padrão",
+      "minutes": "Até {minutes} min",
+      "deny": "Recusar",
+      "error": "Não foi possível confirmar a decisão. Verifique se a solicitação ainda está pendente.",
+      "oneSession": "Uma sessão",
+      "oneProject": "Projeto nº {id}",
+      "until": "até {time}"
+    },
     "title": "Uso do computador",
     "preview": "Prévia",
     "refresh": "Atualizar",
@@ -7146,7 +7167,7 @@
     "openSettings": "Abrir ajustes detalhados",
     "picker": {
       "title": "Compartilhar uma janela com os agentes",
-      "description": "Os agentes de qualquer conversa podem ler as janelas que você compartilhar, e clicar e digitar naquelas em que você deixar que ajam. O compartilhamento termina quando você o interrompe, a janela fecha ou fica sem uso pelo tempo definido nos ajustes.",
+      "description": "Novos compartilhamentos feitos aqui valem para todas as conversas. Alterar as permissões de um compartilhamento mantém seu alcance. Você pode parar de compartilhar a qualquer momento.",
       "count": "{count, plural, one {# janela} other {# janelas}}",
       "sharedCount": "{count, plural, one {# compartilhada} other {# compartilhadas}}",
       "loading": "Carregando janelas…",

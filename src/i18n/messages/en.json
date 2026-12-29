@@ -7064,6 +7064,27 @@
     "signInUaHint": "Google refuses to sign in from embedded browsers. When on, tabs present a Firefox identity to Google's sign-in pages only (accounts.google.com); everywhere else they identify as the engine they run in, never as Firefox. Embedded tabs only, not the separate-window surface; when a sign-in page redirects you to another site, the first request there still carries the sign-in identity."
   },
   "ComputerUse": {
+    "access": {
+      "read": "{agent} wants to view {app}",
+      "control": "{agent} wants to control {app}",
+      "wholeApp": "Includes all current and future windows, menus and shortcuts.",
+      "audience": "Share with",
+      "session": "This session",
+      "project": "This project",
+      "global": "All sessions",
+      "projectHint": "All agents with Computer Use in this project will have access.",
+      "globalHint": "Agents in every project will have access.",
+      "limits": "This replaces any previous share for this target. The idle limit still applies. You can stop sharing at any time.",
+      "duration": "Duration",
+      "disconnect": "Until disconnect",
+      "default": "Use default limit",
+      "minutes": "Up to {minutes} min",
+      "deny": "Deny",
+      "error": "Could not confirm this decision. Check whether the request is still pending.",
+      "oneSession": "One session",
+      "oneProject": "Project #{id}",
+      "until": "until {time}"
+    },
     "title": "Computer use",
     "preview": "Preview",
     "refresh": "Refresh",
@@ -7146,7 +7167,7 @@
     "openSettings": "Open full settings",
     "picker": {
       "title": "Share a window with agents",
-      "description": "Agents in every conversation can read the windows you share, and click and type in the ones you let them act on. Sharing ends when you stop it, the window closes, or it goes unused for the time set in Settings.",
+      "description": "New shares here apply to every conversation. Changing a shared window’s access level keeps its audience. You can stop sharing at any time.",
       "count": "{count, plural, one {# window} other {# windows}}",
       "sharedCount": "{count, plural, one {# shared} other {# shared}}",
       "loading": "Loading windows…",

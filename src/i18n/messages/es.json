@@ -7064,6 +7064,27 @@
     "signInUaHint": "Google rechaza iniciar sesión desde navegadores integrados. Si está activado, las pestañas se presentan como Firefox solo ante las páginas de inicio de sesión de Google (accounts.google.com); en el resto se presentan como el motor en el que se ejecutan, nunca como Firefox. Solo en pestañas integradas, no en la ventana separada; cuando una página de inicio de sesión te redirige a otro sitio, la primera solicitud allí aún lleva la identidad de inicio de sesión."
   },
   "ComputerUse": {
+    "access": {
+      "read": "{agent} quiere ver {app}",
+      "control": "{agent} quiere controlar {app}",
+      "wholeApp": "Incluye todas las ventanas actuales y futuras, los menús y los atajos.",
+      "audience": "Compartir con",
+      "session": "Esta sesión",
+      "project": "Este proyecto",
+      "global": "Todas las sesiones",
+      "projectHint": "Todos los agentes de este proyecto con la herramienta de uso del equipo tendrán acceso.",
+      "globalHint": "Los agentes de todos los proyectos tendrán acceso.",
+      "limits": "Esto sustituye los permisos anteriores para este destino. Se mantiene el límite de inactividad. Puedes dejar de compartir en cualquier momento.",
+      "duration": "Duración",
+      "disconnect": "Hasta desconectar",
+      "default": "Límite por defecto",
+      "minutes": "Hasta {minutes} min",
+      "deny": "Denegar",
+      "error": "No se pudo confirmar la decisión. Comprueba si la solicitud sigue pendiente.",
+      "oneSession": "Una sesión",
+      "oneProject": "Proyecto n.º {id}",
+      "until": "hasta las {time}"
+    },
     "title": "Uso del ordenador",
     "preview": "Versión preliminar",
     "refresh": "Actualizar",
@@ -7146,7 +7167,7 @@
     "openSettings": "Abrir ajustes detallados",
     "picker": {
       "title": "Compartir una ventana con los agentes",
-      "description": "Los agentes de cualquier conversación pueden leer las ventanas que compartas y hacer clic y escribir en aquellas en las que les permitas actuar. El uso compartido termina cuando lo detienes, la ventana se cierra o pasa sin uso el tiempo fijado en los ajustes.",
+      "description": "Las nuevas ventanas que compartas aquí estarán disponibles en todas las conversaciones. Cambiar los permisos de una ventana compartida mantiene su alcance. Puedes dejar de compartir en cualquier momento.",
       "count": "{count, plural, one {# ventana} other {# ventanas}}",
       "sharedCount": "{count, plural, one {# compartida} other {# compartidas}}",
       "loading": "Cargando ventanas…",

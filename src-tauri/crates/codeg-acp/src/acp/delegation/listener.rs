@@ -24,16 +24,17 @@ use crate::acp::browser_tools::{
     ERROR_NO_SUCH_TAB,
 };
 use crate::acp::computer_tools::{
-    ComputerActOutcome, ComputerAppsOutcome, ComputerCaptureOutcome, ComputerSnapshotOutcome,
-    ComputerToolAccess, ComputerVerifyOutcome, ComputerWindowsOutcome, ERROR_NO_SUCH_TARGET,
+    ComputerAccessOutcome, ComputerActOutcome, ComputerAppsOutcome, ComputerCaptureOutcome,
+    ComputerSnapshotOutcome, ComputerToolAccess, ComputerVerifyOutcome, ComputerWindowsOutcome,
+    ERROR_NO_SUCH_TARGET,
 };
 use crate::acp::delegation::transport::{
     read_frame, write_frame, BrokerAskRequest, BrokerBrowserActRequest,
     BrokerBrowserCaptureRequest, BrokerBrowserConsoleRequest, BrokerBrowserEvalRequest,
     BrokerBrowserSnapshotRequest, BrokerBrowserTabOpRequest, BrokerBrowserTabsRequest,
-    BrokerCancelRequest, BrokerCancelTaskRequest, BrokerComputerActRequest,
-    BrokerComputerAppsRequest, BrokerComputerCaptureRequest, BrokerComputerLaunchRequest,
-    BrokerComputerSnapshotRequest,
+    BrokerCancelRequest, BrokerCancelTaskRequest, BrokerComputerAccessRequest,
+    BrokerComputerActRequest, BrokerComputerAppsRequest, BrokerComputerCaptureRequest,
+    BrokerComputerLaunchRequest, BrokerComputerSnapshotRequest,
     BrokerComputerVerifyRequest, BrokerComputerWindowsRequest, BrokerCommitFeedbackRequest,
     BrokerFeedbackRequest, BrokerListAssistantsRequest, BrokerMessage, BrokerRequest,
     BrokerCreateAutomationRequest, BrokerCreateWorkTaskRequest, BrokerResponse,
@@ -847,6 +848,17 @@ impl DelegationListener {
             BrokerMessage::ComputerWindows(req) => {
                 computer_response(&self.process_computer_windows(req).await)?
             }
+            BrokerMessage::ComputerAccess(req) => {
+                // Cancelling the tool drops the companion's one-shot stream.
+                // Drop the request future in turn to retire the pending card.
+                let mut probe = [0u8; 1];
+                let outcome = tokio::select! {
+                    biased;
+                    _ = conn.read(&mut probe) => return Ok(()),
+                    answer = self.process_computer_access(req) => answer,
+                };
+                computer_response(&outcome)?
+            }
             BrokerMessage::ComputerCapture(req) => {
                 // Like the browser capture: the read runs to its own end, so
                 // the activity line it writes on the codeg side is never
@@ -1532,10 +1544,10 @@ impl DelegationListener {
     /// caller that cannot prove it is a companion learns nothing about what
     /// is running.
     async fn process_computer_apps(&self, req: BrokerComputerAppsRequest) -> ComputerAppsOutcome {
-        if self.tokens.lookup(&req.token).await.is_none() {
+        let Some(entry) = self.tokens.lookup(&req.token).await else {
             return ComputerAppsOutcome::default();
-        }
-        self.computer.list_apps().await
+        };
+        self.computer.list_apps(&entry.parent_connection_id).await
     }
 
     /// Validate the token and list the windows. Same unauthenticated answer as
@@ -1544,10 +1556,27 @@ impl DelegationListener {
         &self,
         req: BrokerComputerWindowsRequest,
     ) -> ComputerWindowsOutcome {
-        if self.tokens.lookup(&req.token).await.is_none() {
+        let Some(entry) = self.tokens.lookup(&req.token).await else {
             return ComputerWindowsOutcome::default();
+        };
+        self.computer
+            .list_windows(&entry.parent_connection_id, req.pid)
+            .await
+    }
+
+    async fn process_computer_access(
+        &self,
+        req: BrokerComputerAccessRequest,
+    ) -> ComputerAccessOutcome {
+        let Some(entry) = self.tokens.lookup(&req.token).await else {
+            return ComputerAccessOutcome::denied("Invalid or expired session token.");
+        };
+        if let Err(note) = req.request.validate() {
+            return ComputerAccessOutcome::denied(note);
         }
-        self.computer.list_windows(req.pid).await
+        self.computer
+            .request_access(&entry.parent_connection_id, req.request)
+            .await
     }
 
     /// An invalid token is told the window does not exist — the answer a
@@ -1557,56 +1586,67 @@ impl DelegationListener {
         &self,
         req: BrokerComputerCaptureRequest,
     ) -> ComputerCaptureOutcome {
-        if self.tokens.lookup(&req.token).await.is_none() {
+        let Some(entry) = self.tokens.lookup(&req.token).await else {
             return ComputerCaptureOutcome::refused(
                 &req.target_id,
                 ERROR_NO_SUCH_TARGET,
                 crate::acp::computer_tools::no_such_target_note(&req.target_id),
             );
-        }
-        self.computer.capture(&req.target_id, req.max_dimension).await
+        };
+        self.computer
+            .capture(&entry.parent_connection_id, &req.target_id, req.max_dimension)
+            .await
     }
 
     async fn process_computer_snapshot(
         &self,
         req: BrokerComputerSnapshotRequest,
     ) -> ComputerSnapshotOutcome {
-        if self.tokens.lookup(&req.token).await.is_none() {
+        let Some(entry) = self.tokens.lookup(&req.token).await else {
             return ComputerSnapshotOutcome::refused(
                 &req.target_id,
                 ERROR_NO_SUCH_TARGET,
                 crate::acp::computer_tools::no_such_target_note(&req.target_id),
             );
-        }
-        self.computer.snapshot(&req.target_id, req.request).await
+        };
+        self.computer
+            .snapshot(&entry.parent_connection_id, &req.target_id, req.request)
+            .await
     }
 
     async fn process_computer_verify(
         &self,
         req: BrokerComputerVerifyRequest,
     ) -> ComputerVerifyOutcome {
-        if self.tokens.lookup(&req.token).await.is_none() {
+        let Some(entry) = self.tokens.lookup(&req.token).await else {
             return ComputerVerifyOutcome::refused(
                 &req.target_id,
                 ERROR_NO_SUCH_TARGET,
                 crate::acp::computer_tools::no_such_target_note(&req.target_id),
             );
-        }
-        self.computer.verify(&req.target_id, req.request).await
+        };
+        self.computer
+            .verify(&entry.parent_connection_id, &req.target_id, req.request)
+            .await
     }
 
     /// Same unauthenticated answer as a read: an invalid token is told the
     /// window does not exist, and nothing is done.
     async fn process_computer_act(&self, req: BrokerComputerActRequest) -> ComputerActOutcome {
-        if self.tokens.lookup(&req.token).await.is_none() {
+        let Some(entry) = self.tokens.lookup(&req.token).await else {
             return ComputerActOutcome::refused(
                 &req.target_id,
                 ERROR_NO_SUCH_TARGET,
                 crate::acp::computer_tools::no_such_target_note(&req.target_id),
             );
-        }
+        };
         self.computer
-            .act(&req.target_id, req.request, req.delivery)
+            .act(
+                &entry.parent_connection_id,
+                &req.target_id,
+                req.request,
+                req.delivery,
+            )
             .await
     }
 
@@ -1631,13 +1671,15 @@ impl DelegationListener {
         &self,
         req: crate::acp::delegation::transport::BrokerComputerClipboardRequest,
     ) -> crate::acp::computer_tools::ComputerClipboardOutcome {
-        if self.tokens.lookup(&req.token).await.is_none() {
+        let Some(entry) = self.tokens.lookup(&req.token).await else {
             return crate::acp::computer_tools::ComputerClipboardOutcome::refused(
                 crate::acp::computer_tools::ERROR_UNAVAILABLE,
                 crate::acp::computer_tools::NO_DESKTOP_NOTE,
             );
-        }
-        self.computer.clipboard(req.op).await
+        };
+        self.computer
+            .clipboard(&entry.parent_connection_id, req.op)
+            .await
     }
 
     /// Validate the token and hand the progress report to the task engine,
@@ -4845,15 +4887,45 @@ mod tests {
 
     #[async_trait]
     impl ComputerToolAccess for StubComputer {
-        async fn list_apps(&self) -> ComputerAppsOutcome {
+        async fn request_access(
+            &self,
+            connection_id: &str,
+            request: crate::acp::computer_tools::ComputerAccessRequest,
+        ) -> ComputerAccessOutcome {
+            self.calls.lock().await.push(format!(
+                "access {connection_id} {} {} {:?} {}",
+                request.target_id, request.whole_app, request.level, request.reason
+            ));
+            if request.reason == "wait" {
+                return std::future::pending().await;
+            }
+            ComputerAccessOutcome {
+                level: crate::computer::agent::GrantLevel::Read,
+                note: "Read only".into(),
+            }
+        }
+
+        async fn list_apps(&self, connection_id: &str) -> ComputerAppsOutcome {
+            assert_eq!(connection_id, "conn-1");
             self.calls.lock().await.push("apps".into());
             ComputerAppsOutcome::default()
         }
-        async fn list_windows(&self, pid: Option<u32>) -> ComputerWindowsOutcome {
+        async fn list_windows(
+            &self,
+            connection_id: &str,
+            pid: Option<u32>,
+        ) -> ComputerWindowsOutcome {
+            assert_eq!(connection_id, "conn-1");
             self.calls.lock().await.push(format!("windows {pid:?}"));
             ComputerWindowsOutcome::default()
         }
-        async fn capture(&self, target_id: &str, max: Option<u32>) -> ComputerCaptureOutcome {
+        async fn capture(
+            &self,
+            connection_id: &str,
+            target_id: &str,
+            max: Option<u32>,
+        ) -> ComputerCaptureOutcome {
+            assert_eq!(connection_id, "conn-1");
             self.calls
                 .lock()
                 .await
@@ -4866,9 +4938,11 @@ mod tests {
         }
         async fn snapshot(
             &self,
+            connection_id: &str,
             target_id: &str,
             request: crate::acp::computer_tools::SnapshotRequest,
         ) -> ComputerSnapshotOutcome {
+            assert_eq!(connection_id, "conn-1");
             self.calls
                 .lock()
                 .await
@@ -4881,9 +4955,11 @@ mod tests {
         }
         async fn verify(
             &self,
+            connection_id: &str,
             target_id: &str,
             request: crate::computer::types::VerifyRequest,
         ) -> ComputerVerifyOutcome {
+            assert_eq!(connection_id, "conn-1");
             self.calls
                 .lock()
                 .await
@@ -4896,10 +4972,12 @@ mod tests {
         }
         async fn act(
             &self,
+            connection_id: &str,
             target_id: &str,
             request: crate::computer::types::ComputerActRequest,
             delivery: Option<crate::computer::types::ActDelivery>,
         ) -> ComputerActOutcome {
+            assert_eq!(connection_id, "conn-1");
             let kind = serde_json::to_value(&request).unwrap()["kind"].clone();
             self.calls.lock().await.push(format!(
                 "act {target_id} {} {delivery:?}",
@@ -4929,8 +5007,10 @@ mod tests {
 
         async fn clipboard(
             &self,
+            connection_id: &str,
             op: crate::acp::computer_tools::ClipboardOp,
         ) -> crate::acp::computer_tools::ComputerClipboardOutcome {
+            assert_eq!(connection_id, "conn-1");
             self.calls.lock().await.push(format!("clipboard {op:?}"));
             crate::acp::computer_tools::ComputerClipboardOutcome::refused(
                 crate::acp::computer_tools::ERROR_UNAVAILABLE,
@@ -4960,6 +5040,58 @@ mod tests {
             computer,
             Arc::new(crate::acp::result_tool::NoResultTool),
         )
+    }
+
+    fn access_message(token: &str, target_id: &str, reason: &str) -> BrokerMessage {
+        BrokerMessage::ComputerAccess(BrokerComputerAccessRequest {
+            token: token.into(),
+            request: crate::acp::computer_tools::ComputerAccessRequest {
+                target_id: target_id.into(),
+                whole_app: true,
+                level: crate::computer::agent::GrantLevel::Control,
+                reason: reason.into(),
+            },
+        })
+    }
+
+    #[tokio::test]
+    async fn access_forwards_the_authenticated_caller_and_returns_the_actual_decision() {
+        let computer = Arc::new(StubComputer::default());
+        let listener = make_computer_listener(browser_tokens().await, computer.clone());
+        for msg in [
+            access_message("forged", "w7", "Check status"),
+            access_message("tok", "d1", "Check status"),
+            access_message("tok", "w7", " "),
+        ] {
+            let answer = browser_round_trip(listener.clone(), msg).await;
+            assert_eq!(answer.outcome["level"], "none");
+        }
+        let answer = browser_round_trip(listener, access_message("tok", "w7", "Check status")).await;
+        assert_eq!(answer.outcome["level"], "read");
+        assert_eq!(
+            computer.calls.lock().await.as_slice(),
+            &["access conn-1 w7 true Control Check status".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_computer_access_call_abandons_the_wait() {
+        let computer = Arc::new(StubComputer::default());
+        let listener = make_computer_listener(browser_tokens().await, computer.clone());
+        let (mut client, mut server) = duplex(4096);
+        let serving = tokio::spawn(async move { listener.serve_one(&mut server).await });
+        write_frame(&mut client, &access_message("tok", "w7", "wait"))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while computer.calls.lock().await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            drop(client);
+            serving.await.unwrap().unwrap();
+        })
+        .await
+        .expect("peer close must release the pending access request");
     }
 
     /// With a valid token every computer message reaches the access impl with
@@ -5018,6 +5150,16 @@ mod tests {
             }),
         )
         .await;
+        browser_round_trip(
+            listener.clone(),
+            BrokerMessage::ComputerClipboard(
+                crate::acp::delegation::transport::BrokerComputerClipboardRequest {
+                    token: token(),
+                    op: crate::acp::computer_tools::ClipboardOp::Read,
+                },
+            ),
+        )
+        .await;
         let acted = browser_round_trip(
             listener,
             BrokerMessage::ComputerAct(BrokerComputerActRequest {
@@ -5044,6 +5186,7 @@ mod tests {
                 "capture w7 Some(800)".to_string(),
                 "snapshot w7 Some(0)".to_string(),
                 "verify w7 1".to_string(),
+                "clipboard Read".to_string(),
                 "act w7 setValue Some(Foreground)".to_string(),
             ]
         );

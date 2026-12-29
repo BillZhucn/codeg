@@ -34,6 +34,42 @@ pub const CODEG_BUNDLE_ID: &str = "app.codeg";
 /// otherwise just another executable.
 pub const CODEG_EXECUTABLES: &[&str] = &["codeg.exe", "codeg"];
 
+/// The broker's authenticated connection and its Codeg project, if any.
+/// These values are resolved by the host, never supplied by the model.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ComputerCaller {
+    pub connection_id: String,
+    pub folder_id: Option<i32>,
+}
+
+/// Who may use a grant, distinct from *what* is shared ([`GrantScope`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "camelCase")]
+pub enum GrantAudience {
+    #[default]
+    Global,
+    Session(String),
+    Project(i32),
+}
+
+impl GrantAudience {
+    pub fn allows(&self, caller: &ComputerCaller) -> bool {
+        match self {
+            Self::Global => true,
+            Self::Session(id) => !id.is_empty() && id == &caller.connection_id,
+            Self::Project(id) => caller.folder_id == Some(*id),
+        }
+    }
+}
+
+/// The user's explicit choice when accepting an agent's request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantAccess {
+    pub audience: GrantAudience,
+    /// Unix milliseconds, independent of the idle timer.
+    pub expires_at: Option<i64>,
+}
+
 /// A grant in force on one window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -50,6 +86,10 @@ pub struct ComputerGrant {
     /// application.
     #[serde(default)]
     pub scope: GrantScope,
+    #[serde(default)]
+    pub audience: GrantAudience,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
 }
 
 /// What a person shared when they shared a window: the window, or its whole
@@ -74,6 +114,8 @@ impl ComputerGrant {
             granted_at: now,
             last_used_at: now,
             scope: GrantScope::Window,
+            audience: GrantAudience::Global,
+            expires_at: None,
         }
     }
 
@@ -93,7 +135,8 @@ impl ComputerGrant {
         }
     }
 
-    /// Whether the grant has gone unused for longer than `ttl`.
+    /// Whether the grant has reached its absolute deadline or gone unused
+    /// for longer than `ttl`.
     ///
     /// Unlike a browser grant, which ends only when the person takes it back
     /// or the page leaves its origin, a window grant also lapses on its own.
@@ -111,13 +154,18 @@ impl ComputerGrant {
     /// has been idle can no longer be told, and the answer that is safe is
     /// "too long".
     pub fn lapsed(&self, now: i64, ttl: Option<Duration>) -> bool {
+        if self.expires_at.is_some_and(|end| now >= end) {
+            return true;
+        }
+        let idle_since = self.granted_at.max(self.last_used_at);
+        if (ttl.is_some() || self.expires_at.is_some())
+            && idle_since.saturating_sub(now) > MAX_CLOCK_SKEW_MS
+        {
+            return true;
+        }
         let Some(ttl) = ttl else {
             return false;
         };
-        let idle_since = self.granted_at.max(self.last_used_at);
-        if idle_since.saturating_sub(now) > MAX_CLOCK_SKEW_MS {
-            return true;
-        }
         let ttl_ms = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
         now.saturating_sub(idle_since) >= ttl_ms
     }

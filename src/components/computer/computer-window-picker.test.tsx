@@ -95,9 +95,13 @@ describe("ComputerWindowPicker", () => {
   /** A window shared before this window of codeg loaded is shown as shared —
    * the list says so, and the store has not been told anything yet. */
   it("shows a grant the store has not heard of yet", async () => {
-    api.computerListShareableWindows.mockResolvedValue([window("read")])
+    api.computerListShareableWindows.mockResolvedValue([
+      window("read", { audience: { kind: "session", id: "opaque" } }),
+    ])
     mount()
     const levels = await levelsOf("TextEdit")
+    expect(screen.getByText("One session")).toBeInTheDocument()
+    expect(screen.queryByText(/opaque/)).toBeNull()
     expect(levels.getByRole("button", { name: "Read" })).toHaveAttribute(
       "aria-pressed",
       "true"

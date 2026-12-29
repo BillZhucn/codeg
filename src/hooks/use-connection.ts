@@ -109,6 +109,7 @@ export interface UseConnectionReturn {
    *  `ConnectionState.remoteControl`. */
   remoteControl: RemoteControlInfo | null
   pendingPermission: PendingPermission | null
+  pendingComputerAccess?: ConnectionState["pendingComputerAccess"]
   pendingUserMessage: PendingUserMessage | null
   /** Feedback-note ids this turn's live message adopted as mid-turn user turns
    *  (native steering). The notes list drops their strips so one message shows
@@ -403,6 +404,7 @@ export function useConnection(contextKey: string): UseConnectionReturn {
   const promptSuggestion = connection?.promptSuggestion ?? null
   const remoteControl = connection?.remoteControl ?? null
   const pendingPermission = connection?.pendingPermission ?? null
+  const pendingComputerAccess = connection?.pendingComputerAccess
   const pendingUserMessage = connection?.pendingUserMessage ?? null
   const steeredMessageIds =
     connection?.steeredMessageIds ?? EMPTY_STEERED_MESSAGE_IDS
@@ -557,6 +559,7 @@ export function useConnection(contextKey: string): UseConnectionReturn {
       promptSuggestion,
       remoteControl,
       pendingPermission,
+      pendingComputerAccess,
       pendingUserMessage,
       steeredMessageIds,
       snapshotSyncRev,
@@ -619,6 +622,7 @@ export function useConnection(contextKey: string): UseConnectionReturn {
       promptSuggestion,
       remoteControl,
       pendingPermission,
+      pendingComputerAccess,
       pendingUserMessage,
       steeredMessageIds,
       snapshotSyncRev,

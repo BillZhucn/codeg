@@ -350,6 +350,7 @@ describe("StatusBarComputer", () => {
           appId: "a1",
           appName: "TextEdit",
           appKey: "com.apple.TextEdit",
+          audience: { kind: "project", id: 42 },
           level: "control",
           grantedAt: 1,
           lastUsedAt: 1,
@@ -364,6 +365,7 @@ describe("StatusBarComputer", () => {
     await waitFor(() => expect(trigger.title).toContain("2 windows shared"))
     fireEvent.click(trigger)
     expect(await screen.findByText("Whole app · 2 windows")).toBeInTheDocument()
+    expect(screen.getByText("Project #42")).toBeInTheDocument()
     expect(screen.queryByText("notes.txt")).toBeNull()
     fireEvent.click(screen.getByRole("button", { name: "Stop" }))
     await waitFor(() =>

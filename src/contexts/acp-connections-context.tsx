@@ -22,6 +22,8 @@ import {
 import { useTranslations } from "next-intl"
 import { readyDraftAgent } from "@/hooks/use-acp-agents"
 import { subscribe, getEventStream, onTransportReconnect } from "@/lib/platform"
+import { watchComputerAccessRequests } from "@/lib/computer/access-requests"
+import type { ComputerAccessRequest } from "@/lib/computer/types"
 import { listActivePetSessions } from "@/lib/pet/api"
 import type { PetSessionsPayload } from "@/lib/pet/types"
 import type { BlockingPromptKind } from "@/lib/blocking-prompts"
@@ -460,6 +462,8 @@ export interface ConnectionState {
   usageReportId?: string | null
   liveMessage: LiveMessage | null
   pendingPermission: PendingPermission | null
+  /** A separate, human-only decision. Never offered to an ask delegate. */
+  pendingComputerAccess?: ComputerAccessRequest
   /** In-flight user prompt for the current turn — set from a `user_message`
    *  event or a snapshot's `pending_user_message`. A VIEWER mirrors this into
    *  the runtime as a synthesized user turn; `null` outside an active turn. */
@@ -904,6 +908,10 @@ type Action =
       /** When present, only clear if the current question_id matches (guards a
        *  late `question_resolved` from wiping a freshly-raised question). */
       questionId?: string
+    }
+  | {
+      type: "COMPUTER_ACCESS_CHANGED"
+      contextKey: string
     }
   | {
       type: "SET_PLAN_APPROVAL"
@@ -2405,13 +2413,24 @@ function foldCancelledTurnReport(
 
 function connectionsReducer(
   state: ConnectionsMap,
-  action: Action
+  action: Action,
+  accessRequests?: ReadonlyMap<string, ComputerAccessRequest>
 ): ConnectionsMap {
   switch (action.type) {
+    case "COMPUTER_ACCESS_CHANGED": {
+      const conn = state.get(action.contextKey)
+      if (!conn) return state
+      const request = accessRequests?.get(conn.connectionId)
+      if (request?.id === conn.pendingComputerAccess?.id) return state
+      const next = new Map(state)
+      next.set(action.contextKey, { ...conn, pendingComputerAccess: request })
+      return next
+    }
     case "CONNECTION_CREATED": {
       const next = new Map(state)
       next.set(action.contextKey, {
         connectionId: action.connectionId,
+        pendingComputerAccess: accessRequests?.get(action.connectionId),
         contextKey: action.contextKey,
         agentType: action.agentType,
         workingDir: action.workingDir,
@@ -2484,6 +2503,7 @@ function connectionsReducer(
       const next = new Map(state)
       next.set(action.contextKey, {
         connectionId: action.connectionId,
+        pendingComputerAccess: accessRequests?.get(action.connectionId),
         contextKey: action.contextKey,
         agentType: action.agentType,
         workingDir: null,
@@ -4608,6 +4628,9 @@ interface TurnFailureState {
 
 export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   const t = useTranslations("Folder.chat.acpConnections")
+  // Requests can arrive before the connection is attached to this window.
+  // Resolve by host connection id, never by tab key (reused on reconnect).
+  const accessRequestsRef = useRef(new Map<string, ComputerAccessRequest>())
   // Separate namespace: the agent-supplied vocabulary this provider has to
   // re-label lives under its own catalogue (see `lib/agent-label-vocabulary`).
   const vocabularyT = useTranslations("AgentVocabulary")
@@ -4933,6 +4956,18 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     const remoteMarks = remoteAttentionEntriesRef.current.filter(
       (entry) => !localHydratedConnectionIds.has(entry.connectionId)
     )
+    for (const request of accessRequestsRef.current.values()) {
+      if (
+        request.conversationId != null &&
+        !keyByConnectionId.has(request.connectionId)
+      ) {
+        remoteMarks.push({
+          kind: "permission",
+          connectionId: request.connectionId,
+          conversationId: request.conversationId,
+        })
+      }
+    }
     const next = buildAttentionIndex(candidates, remoteMarks)
     if (sameAttentionIndex(store.attention, next)) return
     store.attention = next
@@ -5494,7 +5529,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   const dispatch = useCallback(
     (action: Action) => {
       const prev = storeRef.current.connections
-      const next = connectionsReducer(prev, action)
+      const next = connectionsReducer(prev, action, accessRequestsRef.current)
       if (next === prev) return // no change
 
       if (action.type === "EVENT_APPLIED") {
@@ -8385,6 +8420,23 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     // handler deliberately isn't a dep; it's reached through
     // `handleMappedEventRef` so a changing closure can't churn the listener.
   }, [bufferUnmappedEvent, dispatch, resolveListenerReadyWaiters])
+
+  useEffect(
+    () =>
+      watchComputerAccessRequests((requests) => {
+        accessRequestsRef.current = requests
+        for (const [contextKey, conn] of storeRef.current.connections) {
+          if (
+            conn.pendingComputerAccess?.id !==
+            requests.get(conn.connectionId)?.id
+          ) {
+            dispatch({ type: "COMPUTER_ACCESS_CHANGED", contextKey })
+          }
+        }
+        refreshAttention()
+      }),
+    [dispatch, refreshAttention]
+  )
 
   // Keep global attention marks in sync with the backend for sessions this
   // client is not locally attached to (especially mobile/web clients where

@@ -25,6 +25,7 @@ import { toast } from "sonner"
 
 import { AskQuestionCard } from "@/components/chat/ask-question-card"
 import { PermissionDialog } from "@/components/chat/permission-dialog"
+import { ComputerAccessCard } from "@/components/chat/computer-access-card"
 import { PlanApprovalCard } from "@/components/chat/plan-approval-card"
 import {
   useAcpActions,
@@ -70,7 +71,10 @@ export function usePersonalAgentAttachment(
 
 type Prompts = Pick<
   ConnectionState,
-  "pendingPermission" | "pendingAskQuestion" | "pendingPlanApproval"
+  | "pendingPermission"
+  | "pendingAskQuestion"
+  | "pendingPlanApproval"
+  | "pendingComputerAccess"
 >
 
 /** The prompts connection `connectionId` is parked on (`null`: no such
@@ -91,6 +95,7 @@ function usePendingPrompts(connectionId: string): Prompts | null {
     if (
       last &&
       last.pendingPermission === conn.pendingPermission &&
+      last.pendingComputerAccess === conn.pendingComputerAccess &&
       last.pendingAskQuestion === conn.pendingAskQuestion &&
       last.pendingPlanApproval === conn.pendingPlanApproval
     ) {
@@ -98,6 +103,7 @@ function usePendingPrompts(connectionId: string): Prompts | null {
     }
     const next = {
       pendingPermission: conn.pendingPermission,
+      pendingComputerAccess: conn.pendingComputerAccess,
       pendingAskQuestion: conn.pendingAskQuestion,
       pendingPlanApproval: conn.pendingPlanApproval,
     }
@@ -184,6 +190,12 @@ export function BlockingPrompts({
     )
   return (
     <>
+      {conn.pendingComputerAccess && drawn(conn.pendingComputerAccess.id) && (
+        <ComputerAccessCard
+          key={conn.pendingComputerAccess.id}
+          request={conn.pendingComputerAccess}
+        />
+      )}
       {conn.pendingPermission && drawn(conn.pendingPermission.request_id)
         ? fold(
             conn.pendingPermission.request_id,

@@ -7,6 +7,27 @@
 /** Same enum, same spelling, as the browser's grant level. */
 export type GrantLevel = "none" | "read" | "control"
 
+export type GrantAudience =
+  | { kind: "session"; id: string }
+  | { kind: "project"; id: number }
+  | { kind: "global" }
+
+/** A live request from a single connection. Never persisted in the transcript. */
+export interface ComputerAccessRequest {
+  id: string
+  connectionId: string
+  conversationId: number | null
+  folderId: number | null
+  folderName?: string | null
+  agent: string
+  appName: string
+  title: string
+  targetId: string
+  wholeApp: boolean
+  level: "read" | "control"
+  reason: string
+}
+
 /** A macOS permission the helper may need. */
 export type OsPermission = "accessibility" | "screenRecording"
 
@@ -55,6 +76,8 @@ export interface CodegTccStatus {
 
 /** A window with a grant in force. */
 export interface SharedWindow {
+  audience?: GrantAudience
+  expiresAt?: number
   targetId: string
   appName: string
   appKey: string
@@ -84,6 +107,8 @@ export interface SharedScreen {
 /** An application shared as a whole: every window of it, the ones it opens
  *  later too, its menus and its own shortcuts. */
 export interface SharedApp {
+  audience?: GrantAudience
+  expiresAt?: number
   appId: string
   appName: string
   appKey: string
@@ -119,6 +144,7 @@ export type NotGrantable = "codeg" | "blocklisted" | "unidentified"
 
 /** One window as the share picker shows it. */
 export interface PickerWindow {
+  audience?: GrantAudience
   targetId: string
   appName: string
   appKey: string

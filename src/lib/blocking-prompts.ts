@@ -8,15 +8,15 @@ import type {
 } from "@/lib/types"
 
 /**
- * What a connection is parked on until the user answers: the three prompts
- * that resolve WITHOUT driving a new turn — a permission request, a codeg-mcp
- * `ask_user_question`, a plan approval. The same three the backend's
- * `blocked_on` reports for a delegated task (Rust `BlockedKind`). The legacy
+ * Prompts that resolve without driving a new turn. Computer access has its
+ * own explicit decision path and shares the permission attention marker.
+ * The legacy
  * free-text `pendingQuestion` is not one of them: it is answered by sending a
  * prompt.
  */
 export interface BlockingPrompts {
   permission: PendingPermission | null
+  computerAccess?: ConnectionState["pendingComputerAccess"]
   askQuestion: PendingQuestionState | null
   planApproval: PendingPlanApprovalState | null
   /** One stable id per decision asked for (`permission:<request_id>`, …): a
@@ -26,7 +26,10 @@ export interface BlockingPrompts {
 
 type PromptFields = Pick<
   ConnectionState,
-  "pendingPermission" | "pendingAskQuestion" | "pendingPlanApproval"
+  | "pendingPermission"
+  | "pendingAskQuestion"
+  | "pendingPlanApproval"
+  | "pendingComputerAccess"
 >
 
 /**
@@ -49,7 +52,7 @@ export function blockingPromptKind(
   prompts: BlockingPrompts | null | undefined
 ): BlockingPromptKind | null {
   if (!prompts) return null
-  if (prompts.permission) return "permission"
+  if (prompts.permission || prompts.computerAccess) return "permission"
   if (prompts.askQuestion) return "question"
   if (prompts.planApproval) return "plan"
   return null
@@ -61,6 +64,7 @@ export function blockingPrompts(
 ): BlockingPrompts | null {
   if (!conn) return null
   const permission = conn.pendingPermission ?? null
+  const computerAccess = conn.pendingComputerAccess
   // A question set with no questions renders no card, so it asks nothing.
   const askQuestion =
     conn.pendingAskQuestion && conn.pendingAskQuestion.questions.length > 0
@@ -68,9 +72,10 @@ export function blockingPrompts(
       : null
   const planApproval = conn.pendingPlanApproval ?? null
   const ids: string[] = []
+  if (computerAccess) ids.push(`computer:${computerAccess.id}`)
   if (permission) ids.push(`permission:${permission.request_id}`)
   if (askQuestion) ids.push(`question:${askQuestion.question_id}`)
   if (planApproval) ids.push(`plan:${planApproval.approval_id}`)
   if (ids.length === 0) return null
-  return { permission, askQuestion, planApproval, ids }
+  return { permission, computerAccess, askQuestion, planApproval, ids }
 }

@@ -15,6 +15,7 @@ import { memo, useCallback } from "react"
 
 import { AskQuestionCard } from "@/components/chat/ask-question-card"
 import { PermissionDialog } from "@/components/chat/permission-dialog"
+import { ComputerAccessCard } from "@/components/chat/computer-access-card"
 import { PlanApprovalCard } from "@/components/chat/plan-approval-card"
 import { useAcpActions } from "@/contexts/acp-connections-context"
 import type { BlockingPrompts } from "@/lib/blocking-prompts"
@@ -59,6 +60,14 @@ function ConnectionBlockingPromptsImpl({
 
   return (
     <>
+      {prompts.computerAccess && (
+        <div className={itemClassName}>
+          <ComputerAccessCard
+            key={prompts.computerAccess.id}
+            request={prompts.computerAccess}
+          />
+        </div>
+      )}
       {prompts.permission && (
         <div className={itemClassName}>
           <PermissionDialog
