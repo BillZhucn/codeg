@@ -1,17 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-import type { CodexResetStatus } from "@/lib/types"
-import { useCodexResetStore } from "./codex-reset-store"
+import type { PublicResetStatus } from "@/lib/types"
+import { useAgyResetStore, useCodexResetStore } from "./public-reset-store"
 
 const h = vi.hoisted(() => ({
   codexReset: vi.fn(),
+  agyReset: vi.fn(),
 }))
 
 vi.mock("@/lib/api", () => ({
   usageLimitsCodexResetStatus: h.codexReset,
+  usageLimitsAgyResetStatus: h.agyReset,
 }))
 
-const emptyStatus: CodexResetStatus = {
+const emptyStatus: PublicResetStatus = {
   state: {
     kind: "available",
     latest_global: null,
@@ -27,8 +29,10 @@ describe("useCodexResetStore.watch", () => {
   beforeEach(() => {
     vi.useFakeTimers()
     vi.clearAllMocks()
+    h.agyReset.mockResolvedValue(null)
     h.codexReset.mockResolvedValue(emptyStatus)
     useCodexResetStore.setState({ status: null, lang: null, loading: false })
+    useAgyResetStore.setState({ status: null, lang: null, loading: false })
   })
 
   afterEach(() => {

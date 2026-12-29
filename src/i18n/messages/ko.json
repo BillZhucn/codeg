@@ -14958,6 +14958,8 @@
     "statusBarHint": "가장 빠듯한 한도 창 두 개를 표시합니다.",
     "codexResetTrackerTitle": "Codex 공개 초기화 추적",
     "codexResetTrackerHint": "didcodexreset.com(비공식)에서 공개 초기화 정보를 읽기 전용으로 조회합니다. 자격 증명은 전송하지 않습니다.",
+    "agyResetTrackerTitle": "Antigravity 공개 초기화 공지 추적",
+    "agyResetTrackerHint": "agyreset.com(비공식)에서 공개 초기화 공지를 읽기 전용으로 조회합니다. 인증 정보나 계정 데이터는 전송하지 않습니다.",
     "pacing": {
       "unitDay": "일",
       "unitHour": "시간",
@@ -14980,6 +14982,14 @@
         "fast": "다소 빠름",
         "too_fast": "너무 빠름"
       }
+    },
+    "agyReset": {
+      "title": "Antigravity 공개 초기화 추적",
+      "latest": "최근 공개 초기화",
+      "recent": "지난 24시간 내 초기화 공지 있음",
+      "completed": "초기화 공지",
+      "allModels": "모든 모델",
+      "disclaimer": "초기화는 공지에 명시된 모델에만 적용됩니다. 개인 한도와 갱신 시간은 계정에서 확인하세요. 인증 정보는 전송하지 않습니다."
     },
     "codexReset": {
       "title": "Codex 공개 초기화 추적",

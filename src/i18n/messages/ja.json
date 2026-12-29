@@ -14958,6 +14958,8 @@
     "statusBarHint": "最も逼迫している 2 つの枠を表示します。",
     "codexResetTrackerTitle": "Codex 公開リセットを追跡",
     "codexResetTrackerHint": "didcodexreset.com（非公式）から公開リセット情報を読み取り専用で取得します。認証情報は送信しません。",
+    "agyResetTrackerTitle": "Antigravity の公開リセット情報を追跡",
+    "agyResetTrackerHint": "agyreset.com（非公式）から公開リセット情報を読み取り専用で取得します。認証情報やアカウント情報は送信しません。",
     "pacing": {
       "unitDay": "日",
       "unitHour": "時間",
@@ -14980,6 +14982,14 @@
         "fast": "やや速い",
         "too_fast": "速すぎ"
       }
+    },
+    "agyReset": {
+      "title": "Antigravity の公開リセット情報",
+      "latest": "直近の公開リセット",
+      "recent": "過去24時間以内にリセットの告知あり",
+      "completed": "リセット告知あり",
+      "allModels": "すべてのモデル",
+      "disclaimer": "リセットの対象は告知に記載されたモデルのみです。ご自身の利用枠と更新時刻はアカウントでご確認ください。認証情報は送信しません。"
     },
     "codexReset": {
       "title": "Codex 公開リセット追跡",

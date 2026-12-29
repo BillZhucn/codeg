@@ -14958,6 +14958,8 @@
     "statusBarHint": "يعرض أضيق نافذتَي حدود.",
     "codexResetTrackerTitle": "تتبع إعادات التعيين العامة لـ Codex",
     "codexResetTrackerHint": "حالة للقراءة فقط من didcodexreset.com (غير رسمي). لا يرسل أي بيانات اعتماد أو حساب.",
+    "agyResetTrackerTitle": "متابعة إعلانات تصفير حصص Antigravity",
+    "agyResetTrackerHint": "للقراءة فقط من agyreset.com (غير رسمي). لا تُرسل بيانات الاعتماد أو الحساب.",
     "pacing": {
       "unitDay": "يوم",
       "unitHour": "ساعة",
@@ -14980,6 +14982,14 @@
         "fast": "أسرع قليلاً",
         "too_fast": "سريع جداً"
       }
+    },
+    "agyReset": {
+      "title": "متابعة إعلانات تصفير حصص Antigravity",
+      "latest": "آخر تصفير مُعلن",
+      "recent": "إعلان تصفير خلال آخر 24 ساعة",
+      "completed": "أُعلن التصفير",
+      "allModels": "جميع النماذج",
+      "disclaimer": "يشمل التصفير النماذج المحددة في الإعلان فقط. راجع حسابك لمعرفة حصتك وموعد تجديدها. لا تُرسل بيانات الاعتماد."
     },
     "codexReset": {
       "title": "متتبع التصفير العام لـ Codex",

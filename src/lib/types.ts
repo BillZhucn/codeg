@@ -6098,12 +6098,17 @@ export interface UsageLimitsSettings {
   status_bar: boolean
   /** Fetch public Codex reset announcements from didcodexreset.com. */
   codex_reset_tracker: boolean
+  /** Fetch public Antigravity reset announcements from agyreset.com. */
+  agy_reset_tracker: boolean
 }
 
-export interface CodexResetRecord {
+export type ResetSite = "codex" | "antigravity"
+
+export interface PublicResetRecord {
   id: string
   kind: string
   reset_type: string | null
+  model_scope?: string | null
   announced_at: string | null
   effective_at: string | null
   completed_at: string | null
@@ -6114,27 +6119,28 @@ export interface CodexResetRecord {
   source_url: string | null
   detail_url: string | null
   schedule_state: string | null
+  schedule_end_at?: string | null
   schedule_constraint: string | null
   schedule_timezone: string | null
 }
 
-export interface CodexResetSnapshotData {
-  latest_global: CodexResetRecord | null
-  latest_banked: CodexResetRecord | null
-  next_scheduled: CodexResetRecord | null
+export interface PublicResetSnapshotData {
+  latest_global: PublicResetRecord | null
+  latest_banked: PublicResetRecord | null
+  next_scheduled: PublicResetRecord | null
 }
 
-export type CodexResetState =
-  | ({ kind: "available" } & CodexResetSnapshotData)
+export type PublicResetState =
+  | ({ kind: "available" } & PublicResetSnapshotData)
   | {
       kind: "unavailable"
       message: string
-      last: CodexResetSnapshotData | null
+      last: PublicResetSnapshotData | null
     }
   | { kind: "disabled" }
 
-export interface CodexResetStatus {
-  state: CodexResetState
+export interface PublicResetStatus {
+  state: PublicResetState
   fetched_at: string | null
   next_read_at: string | null
   retry_at: string | null

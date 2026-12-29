@@ -155,6 +155,19 @@ export function UsageLimitsSettingsDialog({
               aria-label={t("codexResetTrackerTitle")}
             />
           </SettingRow>
+          <SettingRow
+            title={t("agyResetTrackerTitle")}
+            hint={t("agyResetTrackerHint")}
+          >
+            <Switch
+              checked={settings.agy_reset_tracker ?? true}
+              disabled={!settings.enabled}
+              onCheckedChange={(agy_reset_tracker) =>
+                save({ ...settings, agy_reset_tracker })
+              }
+              aria-label={t("agyResetTrackerTitle")}
+            />
+          </SettingRow>
           {rows.length > 0 ? (
             <div>
               <div className="text-[0.8125rem] font-medium">

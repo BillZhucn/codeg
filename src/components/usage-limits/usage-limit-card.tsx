@@ -19,7 +19,6 @@ import type {
 } from "@/lib/extensions/types.gen"
 import type {
   AgentType,
-  CodexResetStatus,
   UsageBalance,
   UsageFigures,
   UsageProblem,
@@ -49,10 +48,7 @@ import {
 } from "@/lib/usage-limits/pacing"
 import type { LimitsReadout } from "@/lib/usage-limits/view-prefs"
 import { cn } from "@/lib/utils"
-import {
-  CodexScheduledResetCallout,
-  pendingScheduledResetOf,
-} from "./codex-reset-tracker"
+import { PublicResetCallout, type ResetNotice } from "./public-reset-tracker"
 import { formatResetText } from "./reset-text"
 import { UsageReportRefreshButton } from "./usage-refresh"
 
@@ -647,14 +643,14 @@ export function UsageLimitCard({
   now,
   pending = false,
   onRefresh,
-  codexReset = null,
+  resetNotice = null,
 }: {
   report: UsageReport
   readout: LimitsReadout
   now: number
   pending?: boolean
   onRefresh: (id: string) => void
-  codexReset?: CodexResetStatus | null
+  resetNotice?: ResetNotice | null
 }) {
   const t = useTranslations("UsageLimits")
   const tExt = useTranslations("extensions.B7")
@@ -677,8 +673,6 @@ export function UsageLimitCard({
     latestTimestamp(report.live_at, report.succeeded_at) ?? report.checked_at
   const windows = figures ? orderWindows(figures.windows) : []
   const extra = figures?.balances.find((b) => b.id === "extra_usage")
-  const pendingCodexReset =
-    report.source === "codex" ? pendingScheduledResetOf(codexReset, now) : null
   const busy = report.fetching || pending
 
   let note: { text: string; tone: "amber" | "gray" } | null = null
@@ -822,12 +816,8 @@ export function UsageLimitCard({
         </div>
       ) : null}
 
-      {pendingCodexReset ? (
-        <CodexScheduledResetCallout
-          record={pendingCodexReset}
-          windows={windows}
-          now={now}
-        />
+      {resetNotice ? (
+        <PublicResetCallout notice={resetNotice} windows={windows} now={now} />
       ) : null}
     </article>
   )

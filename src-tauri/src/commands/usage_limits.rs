@@ -4,19 +4,20 @@ use std::path::Path;
 
 use crate::app_error::AppCommandError;
 use crate::db::AppDatabase;
-use crate::usage_limits::codex_reset::{self, CodexResetStatus};
 use crate::usage_limits::model::{
     UsageLimitsHistorySnapshot, UsageLimitsSettings, UsageLimitsSnapshot,
 };
+use crate::usage_limits::public_reset::{self, PublicResetStatus, ResetSite};
 use crate::usage_limits::service;
 use crate::web::event_bridge::EventEmitter;
 
-pub async fn usage_limits_codex_reset_status_core(
+pub async fn usage_limits_public_reset_status_core(
     db: &AppDatabase,
+    site: ResetSite,
     lang: Option<String>,
     manual: bool,
-) -> CodexResetStatus {
-    codex_reset::status(db, lang, manual).await
+) -> PublicResetStatus {
+    public_reset::status(db, site, lang, manual).await
 }
 
 pub async fn usage_limits_snapshot_core(db: &AppDatabase, data_dir: &Path) -> UsageLimitsSnapshot {
@@ -118,6 +119,28 @@ pub async fn usage_limits_codex_reset_status(
     db: tauri::State<'_, AppDatabase>,
     lang: Option<String>,
     manual: Option<bool>,
-) -> Result<CodexResetStatus, AppCommandError> {
-    Ok(usage_limits_codex_reset_status_core(&db, lang, manual.unwrap_or(false)).await)
+) -> Result<PublicResetStatus, AppCommandError> {
+    Ok(usage_limits_public_reset_status_core(
+        &db,
+        ResetSite::Codex,
+        lang,
+        manual.unwrap_or(false),
+    )
+    .await)
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn usage_limits_agy_reset_status(
+    db: tauri::State<'_, AppDatabase>,
+    lang: Option<String>,
+    manual: Option<bool>,
+) -> Result<PublicResetStatus, AppCommandError> {
+    Ok(usage_limits_public_reset_status_core(
+        &db,
+        ResetSite::Antigravity,
+        lang,
+        manual.unwrap_or(false),
+    )
+    .await)
 }

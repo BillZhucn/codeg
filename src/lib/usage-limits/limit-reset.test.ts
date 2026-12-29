@@ -113,6 +113,7 @@ function snapshot(windows: UsageWindow[], agents = ["claude_code"]) {
       disabled_agents: [],
       status_bar: true,
       codex_reset_tracker: true,
+      agy_reset_tracker: true,
     },
     reports: [report],
     agents: [],

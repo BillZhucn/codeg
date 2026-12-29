@@ -325,7 +325,7 @@ import type {
   TokenUsageReport,
   TokenUsageSyncResult,
   TokenUsageSyncStatus,
-  CodexResetStatus,
+  PublicResetStatus,
   UsageLimitsHistorySnapshot,
   UsageLimitsSettings,
   UsageLimitsSnapshot,
@@ -5554,8 +5554,18 @@ export async function usageLimitsSaveSettings(
 /** Public, keyless Codex reset status from didcodexreset.com (cached in backend). */
 export async function usageLimitsCodexResetStatus(
   options: { lang?: string; manual?: boolean } = {}
-): Promise<CodexResetStatus> {
+): Promise<PublicResetStatus> {
   return getTransport().call("usage_limits_codex_reset_status", {
+    lang: options.lang ?? null,
+    manual: options.manual ?? false,
+  })
+}
+
+/** Public, keyless Antigravity reset status from agyreset.com (cached in backend). */
+export async function usageLimitsAgyResetStatus(
+  options: { lang?: string; manual?: boolean } = {}
+): Promise<PublicResetStatus> {
+  return getTransport().call("usage_limits_agy_reset_status", {
     lang: options.lang ?? null,
     manual: options.manual ?? false,
   })

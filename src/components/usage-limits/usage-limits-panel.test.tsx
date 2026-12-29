@@ -17,7 +17,10 @@ import {
   resetExtensionsStore,
   useExtensionsStore,
 } from "@/stores/extensions-store"
-import { useCodexResetStore } from "@/stores/codex-reset-store"
+import {
+  useAgyResetStore,
+  useCodexResetStore,
+} from "@/stores/public-reset-store"
 import { useUsageLimitsStore } from "@/stores/usage-limits-store"
 import { ComposerUsageLimits } from "./composer-usage-limits"
 import { UsageLimitsPanel } from "./usage-limits-panel"
@@ -28,6 +31,7 @@ const h = vi.hoisted(() => ({
   refresh: vi.fn(),
   save: vi.fn(),
   codexReset: vi.fn(),
+  agyReset: vi.fn(),
   info: vi.fn(),
   error: vi.fn(),
 }))
@@ -40,6 +44,7 @@ vi.mock("@/lib/api", () => ({
   usageLimitsRefresh: h.refresh,
   usageLimitsSaveSettings: h.save,
   usageLimitsCodexResetStatus: h.codexReset,
+  usageLimitsAgyResetStatus: h.agyReset,
   listModelProviders: vi.fn().mockResolvedValue([]),
   modelFingerprintBankStatus: vi.fn().mockResolvedValue({
     ready: false,
@@ -82,6 +87,7 @@ const snapshot: UsageLimitsSnapshot = {
     disabled_agents: [],
     status_bar: true,
     codex_reset_tracker: true,
+    agy_reset_tracker: true,
   },
   reports: [
     {
@@ -142,10 +148,12 @@ function withIntl(children: React.ReactNode) {
 describe("UsageLimitsPanel", () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    h.agyReset.mockResolvedValue(null)
     localStorage.clear()
     resetExtensionsStore()
     useUsageLimitsStore.setState({ snapshot: null })
     useCodexResetStore.setState({ status: null, lang: null, loading: false })
+    useAgyResetStore.setState({ status: null, lang: null, loading: false })
     useUsageViewPrefs.setState({ readout: "used" })
     h.snapshot.mockResolvedValue(snapshot)
     h.history.mockResolvedValue({ reports: [] })
@@ -469,6 +477,94 @@ describe("UsageLimitsPanel", () => {
         expect.stringMatching(/Checked a moment ago\. Refresh again in \d+ s\./)
       )
     )
+  })
+
+  it("shows Gemini announcements separately and allows disabling only the AGY tracker", async () => {
+    const user = userEvent.setup()
+    const both: UsageLimitsSnapshot = {
+      ...snapshot,
+      reports: [
+        ...snapshot.reports,
+        {
+          ...snapshot.reports[0],
+          id: "antigravity:1",
+          source: "antigravity",
+          agents: ["antigravity"],
+          state: { kind: "not_fetched" },
+        },
+      ],
+    }
+    h.snapshot.mockResolvedValue(both)
+    h.refresh.mockResolvedValue(both)
+    h.save.mockImplementation(async (settings) => ({
+      ...both,
+      revision: both.revision + 1,
+      settings,
+    }))
+    const iso = new Date(Date.now() - 60 * 60_000).toISOString()
+    h.agyReset.mockResolvedValue({
+      state: {
+        kind: "available",
+        latest_global: {
+          id: "agy-1",
+          kind: "reset_completed",
+          reset_type: "global",
+          model_scope: "gemini",
+          announced_at: iso,
+          completed_at: null,
+          effective_at: null,
+          text: "Original",
+          translated_text: "Gemini quota refreshed.",
+          detail_url: "https://agyreset.com/history/1",
+        },
+        latest_banked: null,
+        next_scheduled: null,
+      },
+      fetched_at: iso,
+      next_read_at: null,
+      retry_at: null,
+    })
+    render(withIntl(<UsageLimitsPanel />))
+    const callout = await screen.findByTestId(
+      "antigravity-card-completed-reset"
+    )
+    expect(callout).toHaveTextContent("Gemini quota refreshed.")
+    expect(
+      within(callout).getByRole("link", { name: "Details" })
+    ).toHaveAttribute("href", "https://agyreset.com/history/1")
+    const tracker = within(screen.getByTestId("antigravity-reset-tracker"))
+    expect(tracker.getByText("Gemini")).toBeInTheDocument()
+    expect(
+      tracker.getByText(en.UsageLimits.agyReset.recent)
+    ).toBeInTheDocument()
+    expect(tracker.queryByText("Latest banked reset")).toBeNull()
+    expect(tracker.getByRole("link", { name: "agyreset.com" })).toHaveAttribute(
+      "href",
+      "https://agyreset.com/"
+    )
+    expect(screen.getByTestId("codex-reset-tracker")).not.toHaveTextContent(
+      "Gemini quota refreshed."
+    )
+    await user.click(
+      tracker.getByRole("button", { name: /Refresh public reset/ })
+    )
+    expect(h.agyReset).toHaveBeenCalledWith({ lang: "en", manual: true })
+    expect(h.codexReset).not.toHaveBeenCalledWith({ lang: "en", manual: true })
+    await user.click(screen.getByRole("button", { name: "Limit settings" }))
+    await user.click(
+      await screen.findByRole("switch", {
+        name: en.UsageLimits.agyResetTrackerTitle,
+      })
+    )
+    expect(h.save).toHaveBeenCalledWith({
+      ...both.settings,
+      agy_reset_tracker: false,
+    })
+    await waitFor(() =>
+      expect(screen.queryByTestId("antigravity-reset-tracker")).toBeNull()
+    )
+    expect(screen.queryByTestId("antigravity-card-completed-reset")).toBeNull()
+    expect(screen.getByTestId("codex-reset-tracker")).toBeInTheDocument()
   })
 
   it("hides the Codex public reset tracker when disabled in settings", async () => {

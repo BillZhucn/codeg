@@ -6,20 +6,25 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { resetAcpAgentsStore } from "@/hooks/use-acp-agents"
 import en from "@/i18n/messages/en.json"
 import type {
-  CodexResetStatus,
+  PublicResetStatus,
   UsageLimitsSnapshot,
   UsageReport,
   UsageWindow,
 } from "@/lib/types"
 import { useUsageViewPrefs } from "@/lib/usage-limits/view-prefs"
-import { useCodexResetStore } from "@/stores/codex-reset-store"
+import {
+  useAgyResetStore,
+  useCodexResetStore,
+} from "@/stores/public-reset-store"
 import { useUsageLimitsStore } from "@/stores/usage-limits-store"
+import { resetNoticeOf } from "./public-reset-tracker"
 import { UsageLimitsStatusSummary } from "./status-bar-summary"
 
 const h = vi.hoisted(() => ({
   snapshot: vi.fn(),
   refresh: vi.fn(),
   codexReset: vi.fn(),
+  agyReset: vi.fn(),
   setRoute: vi.fn(),
   agents: vi.fn(),
   info: vi.fn(),
@@ -32,6 +37,7 @@ vi.mock("@/lib/api", () => ({
   usageLimitsSnapshot: h.snapshot,
   usageLimitsRefresh: h.refresh,
   usageLimitsCodexResetStatus: h.codexReset,
+  usageLimitsAgyResetStatus: h.agyReset,
   acpListAgents: h.agents,
 }))
 vi.mock("@/lib/platform", () => ({
@@ -89,6 +95,7 @@ function snapshotWith(statusBar: boolean): UsageLimitsSnapshot {
       disabled_agents: [],
       status_bar: statusBar,
       codex_reset_tracker: true,
+      agy_reset_tracker: true,
     },
     reports: [
       report("codex:1", "codex", [win("five_hour", 92), win("weekly", 41)]),
@@ -97,6 +104,45 @@ function snapshotWith(statusBar: boolean): UsageLimitsSnapshot {
     ],
     agents: [],
   }
+}
+
+function agyStatus(now: number) {
+  const latest = {
+    id: "agy",
+    kind: "reset_completed",
+    reset_type: "global",
+    model_scope: "gemini",
+    announced_at: new Date(now - 3600000).toISOString(),
+    effective_at: null,
+    completed_at: null,
+    text: "Gemini refreshed",
+    translated_text: null,
+    author_name: null,
+    author_handle: null,
+    source_url: null,
+    detail_url: null,
+    schedule_state: null,
+    schedule_constraint: null,
+    schedule_timezone: null,
+  }
+  return {
+    state: {
+      kind: "available",
+      latest_global: latest,
+      latest_banked: null,
+      next_scheduled: {
+        ...latest,
+        id: "sched",
+        kind: "reset_scheduled",
+        text: "Gemini reset planned",
+        effective_at: new Date(now + 3600000).toISOString(),
+        schedule_state: "pending",
+      },
+    },
+    fetched_at: new Date(now).toISOString(),
+    next_read_at: null,
+    retry_at: null,
+  } satisfies PublicResetStatus
 }
 
 function renderSummary() {
@@ -110,6 +156,7 @@ function renderSummary() {
 describe("UsageLimitsStatusSummary", () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    h.agyReset.mockResolvedValue(null)
     resetAcpAgentsStore()
     h.agents.mockResolvedValue([])
     h.codexReset.mockResolvedValue({
@@ -122,10 +169,11 @@ describe("UsageLimitsStatusSummary", () => {
       fetched_at: null,
       next_read_at: null,
       retry_at: null,
-    } satisfies CodexResetStatus)
+    } satisfies PublicResetStatus)
     localStorage.clear()
     useUsageLimitsStore.setState({ snapshot: null })
     useCodexResetStore.setState({ status: null, lang: null, loading: false })
+    useAgyResetStore.setState({ status: null, lang: null, loading: false })
     useUsageViewPrefs.setState({ readout: "used" })
   })
 
@@ -728,7 +776,7 @@ describe("UsageLimitsStatusSummary", () => {
         report("claude:1", "claude", [win("five_hour", 30)]),
       ],
     }
-    const pendingStatus: CodexResetStatus = {
+    const pendingStatus: PublicResetStatus = {
       state: {
         kind: "available",
         latest_global: null,
@@ -801,6 +849,100 @@ describe("UsageLimitsStatusSummary", () => {
     await waitFor(() =>
       expect(h.codexReset).toHaveBeenCalledWith({ lang: "en", manual: true })
     )
+  })
+
+  it("prioritizes AGY schedules, compares only the Gemini clock and keeps Codex separate", async () => {
+    const now = Date.now()
+    const snap = snapshotWith(true)
+    snap.reports.push(
+      report("antigravity:1", "antigravity", [
+        {
+          ...win("claude", 30),
+          kind: "weekly",
+          scope_label: "Claude and GPT",
+          resets_at: new Date(now + 86400000).toISOString(),
+        },
+        {
+          ...win("gemini", 10),
+          kind: "weekly",
+          scope_label: "Gemini",
+          resets_at: new Date(now + 600000).toISOString(),
+        },
+      ])
+    )
+    h.snapshot.mockResolvedValue(snap)
+    h.refresh.mockResolvedValue(snap)
+    h.agyReset.mockResolvedValue(agyStatus(now))
+    renderSummary()
+    const badge = await screen.findByTestId(
+      "status-bar-antigravity-scheduled-reset"
+    )
+    expect(badge).toHaveTextContent("Gemini · Public reset")
+    expect(badge.title).not.toContain("Before weekly reset")
+    expect(screen.queryByTestId("status-bar-codex-scheduled-reset")).toBeNull()
+    await userEvent.click(screen.getByTestId("usage-limits-status-summary"))
+    const callout = screen.getByTestId(
+      "status-bar-antigravity-scheduled-reset-callout"
+    )
+    expect(callout).toHaveTextContent("Gemini reset planned")
+    expect(
+      within(callout).getByRole("link", { name: "Details" })
+    ).toHaveAttribute("href", "https://agyreset.com/")
+    await userEvent.click(screen.getByTestId("usage-limits-summary-refresh"))
+    expect(h.agyReset).toHaveBeenCalledWith({ lang: "en", manual: true })
+  })
+
+  it("shows a recent AGY announcement without requiring a pre-announced schedule", async () => {
+    const snap = snapshotWith(true)
+    snap.reports = [report("agy", "antigravity", [])]
+    const status = agyStatus(Date.now())
+    h.snapshot.mockResolvedValue(snap)
+    h.refresh.mockResolvedValue(snap)
+    h.agyReset.mockResolvedValue({
+      ...status,
+      state: { ...status.state, next_scheduled: null },
+    })
+    renderSummary()
+    expect(
+      await screen.findByTestId("status-bar-antigravity-completed-reset")
+    ).toHaveTextContent("Gemini · Reset announced")
+    expect(h.codexReset).not.toHaveBeenCalled()
+  })
+
+  it("keeps open windows, rejects expired or fulfilled schedules and expires AGY notices after 24h", () => {
+    const now = Date.now()
+    const status = agyStatus(now)
+    const day = 86400000
+    const open = {
+      ...status,
+      state: {
+        ...status.state,
+        next_scheduled: {
+          ...status.state.next_scheduled,
+          effective_at: new Date(now - 3600000).toISOString(),
+          schedule_end_at: new Date(now + 3600000).toISOString(),
+        },
+      },
+    }
+    expect(resetNoticeOf("codex", open, now)?.mode).toBe("scheduled")
+    expect(resetNoticeOf("antigravity", open, now + 3600000)?.mode).toBe(
+      "completed"
+    )
+    expect(resetNoticeOf("antigravity", open, now + day - 3600000)).toBeNull()
+    expect(resetNoticeOf("codex", open, now + 3600000)).toBeNull()
+    open.state.next_scheduled.schedule_state = "fulfilled"
+    expect(resetNoticeOf("antigravity", open, now)?.mode).toBe("completed")
+  })
+
+  it("does not request AGY status with its tracker disabled", async () => {
+    const snap = snapshotWith(true)
+    snap.reports.push(report("agy", "antigravity", [win("weekly", 30)]))
+    snap.settings.agy_reset_tracker = false
+    h.snapshot.mockResolvedValue(snap)
+    h.refresh.mockResolvedValue(snap)
+    renderSummary()
+    await waitFor(() => expect(h.codexReset).toHaveBeenCalled())
+    expect(h.agyReset).not.toHaveBeenCalled()
   })
 
   it("omits Codex public reset UI from both bar and popover when no schedule is pending", async () => {
@@ -936,7 +1078,7 @@ describe("UsageLimitsStatusSummary", () => {
       fetched_at: new Date(now).toISOString(),
       next_read_at: null,
       retry_at: null,
-    } satisfies CodexResetStatus)
+    } satisfies PublicResetStatus)
 
     renderSummary()
     const summary = await screen.findByTestId("usage-limits-status-summary")

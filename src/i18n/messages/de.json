@@ -14958,6 +14958,8 @@
     "statusBarHint": "Zeigt die zwei am stärksten ausgelasteten Limit-Fenster.",
     "codexResetTrackerTitle": "Öffentliche Codex-Resets verfolgen",
     "codexResetTrackerHint": "Schreibgeschützter Status von didcodexreset.com (inoffiziell). Sendet niemals Zugangsdaten oder Kontodaten.",
+    "agyResetTrackerTitle": "Öffentliche Antigravity-Resets verfolgen",
+    "agyResetTrackerHint": "Ruft öffentliche Meldungen von agyreset.com (inoffiziell) nur lesend ab. Sendet keine Zugangs- oder Kontodaten.",
     "pacing": {
       "unitDay": "Tag",
       "unitHour": "Std.",
@@ -14980,6 +14982,14 @@
         "fast": "Etwas schnell",
         "too_fast": "Zu schnell"
       }
+    },
+    "agyReset": {
+      "title": "Öffentlicher Antigravity-Reset-Tracker",
+      "latest": "Letzter öffentlich gemeldeter Reset",
+      "recent": "Reset in den letzten 24 Std. gemeldet",
+      "completed": "Reset gemeldet",
+      "allModels": "Alle Modelle",
+      "disclaimer": "Der Reset gilt nur für die in der Meldung genannten Modelle. Dein persönliches Kontingent und die nächste Auffüllung findest du in deinem Konto. Es werden keine Zugangsdaten gesendet."
     },
     "codexReset": {
       "title": "Öffentlicher Codex-Reset-Tracker",

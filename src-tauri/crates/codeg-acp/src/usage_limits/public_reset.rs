@@ -1,9 +1,5 @@
-//! Public, keyless Codex reset announcements from `didcodexreset.com`.
-//!
-//! Never sends credentials, tokens, cookies, or local account data. Only
-//! issues an HTTPS GET to `didcodexreset.com/openapi/v1/status` with an
-//! allowlisted optional `lang` parameter, caching responses in memory so
-//! repeated renders or manual clicks never hammer the public endpoint.
+//! Public reset announcements. Only the language goes to the selected site,
+//! never credentials, cookies or local usage data.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -13,11 +9,43 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::models::agent::AgentType;
 use crate::usage_limits::http;
 use crate::usage_limits::model::UsageProblem;
 
-pub const API_BASE_URL: &str = "https://didcodexreset.com/openapi/v1/status";
-const ALLOWED_HOSTS: &[&str] = &["didcodexreset.com"];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetSite {
+    Codex,
+    Antigravity,
+}
+
+impl ResetSite {
+    fn host(self) -> &'static str {
+        match self {
+            Self::Codex => "didcodexreset.com",
+            Self::Antigravity => "agyreset.com",
+        }
+    }
+
+    fn enabled(self, settings: &super::model::UsageLimitsSettings) -> bool {
+        let (enabled, agent) = match self {
+            Self::Codex => (settings.codex_reset_tracker, AgentType::Codex),
+            Self::Antigravity => (settings.agy_reset_tracker, AgentType::Antigravity),
+        };
+        settings.enabled && enabled && !settings.disabled_agents.contains(&agent)
+    }
+
+    // Hold a separate lock per site so an outage cannot block the other tracker.
+    fn cache(self) -> &'static SiteCache {
+        static CODEX: LazyLock<SiteCache> = LazyLock::new(SiteCache::default);
+        static AGY: LazyLock<SiteCache> = LazyLock::new(SiteCache::default);
+        match self {
+            Self::Codex => &CODEX,
+            Self::Antigravity => &AGY,
+        }
+    }
+}
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTO_TTL_SECS: i64 = 15 * 60;
 const MIN_INTERVAL_SECS: i64 = 60;
@@ -25,10 +53,11 @@ const ERROR_RETRY_SECS: i64 = 5 * 60;
 const MAX_RETRY_AFTER_SECS: u64 = 60 * 60;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CodexResetRecord {
+pub struct PublicResetRecord {
     pub id: String,
     pub kind: String,
     pub reset_type: Option<String>,
+    pub model_scope: Option<String>,
     pub announced_at: Option<DateTime<Utc>>,
     pub effective_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
@@ -39,40 +68,41 @@ pub struct CodexResetRecord {
     pub source_url: Option<String>,
     pub detail_url: Option<String>,
     pub schedule_state: Option<String>,
+    pub schedule_end_at: Option<DateTime<Utc>>,
     pub schedule_constraint: Option<String>,
     pub schedule_timezone: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CodexResetSnapshotData {
-    pub latest_global: Option<CodexResetRecord>,
-    pub latest_banked: Option<CodexResetRecord>,
-    pub next_scheduled: Option<CodexResetRecord>,
+pub struct PublicResetSnapshotData {
+    pub latest_global: Option<PublicResetRecord>,
+    pub latest_banked: Option<PublicResetRecord>,
+    pub next_scheduled: Option<PublicResetRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum CodexResetState {
-    Available(CodexResetSnapshotData),
+pub enum PublicResetState {
+    Available(PublicResetSnapshotData),
     Unavailable {
         message: String,
-        last: Option<CodexResetSnapshotData>,
+        last: Option<PublicResetSnapshotData>,
     },
     Disabled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CodexResetStatus {
-    pub state: CodexResetState,
+pub struct PublicResetStatus {
+    pub state: PublicResetState,
     pub fetched_at: Option<DateTime<Utc>>,
     pub next_read_at: Option<DateTime<Utc>>,
     pub retry_at: Option<DateTime<Utc>>,
 }
 
-impl CodexResetStatus {
+impl PublicResetStatus {
     pub fn disabled() -> Self {
         Self {
-            state: CodexResetState::Disabled,
+            state: PublicResetState::Disabled,
             fetched_at: None,
             next_read_at: None,
             retry_at: None,
@@ -82,15 +112,14 @@ impl CodexResetStatus {
 
 #[derive(Debug, Clone)]
 struct CacheSlot {
-    status: CodexResetStatus,
+    status: PublicResetStatus,
     last_attempt: DateTime<Utc>,
-    last_data: Option<CodexResetSnapshotData>,
+    last_data: Option<PublicResetSnapshotData>,
 }
 
-static CACHE: LazyLock<tokio::sync::Mutex<HashMap<Option<&'static str>, CacheSlot>>> =
-    LazyLock::new(|| tokio::sync::Mutex::new(HashMap::new()));
+type SiteCache = tokio::sync::Mutex<HashMap<Option<&'static str>, CacheSlot>>;
 
-/// Maps app locales onto the language tags `didcodexreset.com` accepts.
+/// Maps app locales onto the language tags both trackers accept.
 /// Unrecognized values become `None` so unknown params never trigger HTTP 422.
 pub fn normalize_lang(raw: Option<&str>) -> Option<&'static str> {
     let lower = raw?.trim().to_ascii_lowercase();
@@ -107,10 +136,11 @@ pub fn normalize_lang(raw: Option<&str>) -> Option<&'static str> {
     }
 }
 
-fn status_url(lang: Option<&'static str>) -> String {
+fn status_url(site: ResetSite, lang: Option<&'static str>) -> String {
+    let base = format!("https://{}/openapi/v1/status", site.host());
     match lang {
-        Some(tag) => format!("{API_BASE_URL}?lang={tag}"),
-        None => API_BASE_URL.to_string(),
+        Some(tag) => format!("{base}?lang={tag}"),
+        None => base,
     }
 }
 
@@ -132,14 +162,14 @@ fn parse_rfc3339(value: Option<&Value>) -> Option<DateTime<Utc>> {
         .map(|dt| dt.with_timezone(&Utc))
 }
 
-fn validate_detail_url(raw: Option<String>) -> Option<String> {
+fn validate_detail_url(site: ResetSite, raw: Option<String>) -> Option<String> {
     let candidate = raw?;
     let parsed = url::Url::parse(&candidate).ok()?;
     if parsed.scheme() != "https" {
         return None;
     }
     let host = parsed.host_str()?;
-    if !host.eq_ignore_ascii_case("didcodexreset.com") {
+    if !host.eq_ignore_ascii_case(site.host()) {
         return None;
     }
     if parsed.port().is_some() || !parsed.username().is_empty() || parsed.password().is_some() {
@@ -161,7 +191,7 @@ fn validate_source_url(raw: Option<String>) -> Option<String> {
     Some(parsed.into())
 }
 
-fn parse_record(value: Option<&Value>) -> Option<CodexResetRecord> {
+fn parse_record(site: ResetSite, value: Option<&Value>) -> Option<PublicResetRecord> {
     let obj = value?.as_object()?;
     let id = non_empty_str(obj.get("id"))?;
     let kind = non_empty_str(obj.get("kind"))?;
@@ -176,10 +206,11 @@ fn parse_record(value: Option<&Value>) -> Option<CodexResetRecord> {
         .or_else(|| parse_rfc3339(obj.get("scheduleWindow").and_then(|w| w.get("startAt"))));
     let author = obj.get("author");
     let source = obj.get("source");
-    Some(CodexResetRecord {
+    Some(PublicResetRecord {
         id,
         kind,
         reset_type: non_empty_str(obj.get("resetType")),
+        model_scope: non_empty_str(obj.get("scope").and_then(|s| s.get("modelScope"))),
         announced_at: parse_rfc3339(obj.get("announcedAt")),
         effective_at,
         completed_at: parse_rfc3339(obj.get("completedAt")),
@@ -188,14 +219,18 @@ fn parse_record(value: Option<&Value>) -> Option<CodexResetRecord> {
         author_name: non_empty_str(author.and_then(|a| a.get("displayName"))),
         author_handle: non_empty_str(author.and_then(|a| a.get("handle"))),
         source_url: validate_source_url(non_empty_str(source.and_then(|s| s.get("url")))),
-        detail_url: validate_detail_url(non_empty_str(obj.get("detailUrl"))),
+        detail_url: validate_detail_url(site, non_empty_str(obj.get("detailUrl"))),
         schedule_state: non_empty_str(obj.get("scheduleState")),
+        schedule_end_at: parse_rfc3339(obj.get("scheduleWindow").and_then(|w| w.get("endAt"))),
         schedule_constraint: non_empty_str(obj.get("scheduleConstraint")),
         schedule_timezone: non_empty_str(obj.get("scheduleTimezone")),
     })
 }
 
-pub fn parse_status_response(body: &str) -> Result<CodexResetSnapshotData, String> {
+fn parse_status_response(
+    site: ResetSite,
+    body: &str,
+) -> Result<PublicResetSnapshotData, String> {
     if body.trim_start().starts_with('<') {
         return Err("the reset tracker endpoint answered HTML".into());
     }
@@ -208,10 +243,10 @@ pub fn parse_status_response(body: &str) -> Result<CodexResetSnapshotData, Strin
         .get("data")
         .filter(|value| value.is_object())
         .ok_or_else(|| "reset tracker response missing data object".to_string())?;
-    Ok(CodexResetSnapshotData {
-        latest_global: parse_record(data.get("latestGlobal")),
-        latest_banked: parse_record(data.get("latestBanked")),
-        next_scheduled: parse_record(data.get("nextScheduled")),
+    Ok(PublicResetSnapshotData {
+        latest_global: parse_record(site, data.get("latestGlobal")),
+        latest_banked: parse_record(site, data.get("latestBanked")),
+        next_scheduled: parse_record(site, data.get("nextScheduled")),
     })
 }
 
@@ -234,7 +269,7 @@ fn should_serve_cached(slot: &CacheSlot, now: DateTime<Utc>, manual: bool) -> bo
     if manual {
         return false;
     }
-    matches!(slot.status.state, CodexResetState::Available(_))
+    matches!(slot.status.state, PublicResetState::Available(_))
         && slot
             .status
             .fetched_at
@@ -242,15 +277,16 @@ fn should_serve_cached(slot: &CacheSlot, now: DateTime<Utc>, manual: bool) -> bo
 }
 
 async fn fetch_with<F, Fut>(
+    site: ResetSite,
     cache: &mut HashMap<Option<&'static str>, CacheSlot>,
     lang: Option<&'static str>,
     manual: bool,
     now: DateTime<Utc>,
     fetcher: F,
-) -> CodexResetStatus
+) -> PublicResetStatus
 where
     F: FnOnce(String, DateTime<Utc>) -> Fut,
-    Fut: std::future::Future<Output = Result<CodexResetSnapshotData, FetchFailure>>,
+    Fut: std::future::Future<Output = Result<PublicResetSnapshotData, FetchFailure>>,
 {
     if let Some(slot) = cache
         .get(&lang)
@@ -264,11 +300,11 @@ where
     let previous_fetched_at = previous.as_ref().and_then(|slot| slot.status.fetched_at);
     let next_read_at = Some(now + chrono::Duration::seconds(MIN_INTERVAL_SECS));
 
-    let url = status_url(lang);
+    let url = status_url(site, lang);
     let (status, last_data) = match fetcher(url, now).await {
         Ok(data) => (
-            CodexResetStatus {
-                state: CodexResetState::Available(data.clone()),
+            PublicResetStatus {
+                state: PublicResetState::Available(data.clone()),
                 fetched_at: Some(now),
                 next_read_at,
                 retry_at: None,
@@ -282,13 +318,14 @@ where
             let wait = retry_after_secs.clamp(MIN_INTERVAL_SECS as u64, MAX_RETRY_AFTER_SECS);
             let retry_at = Some(now + chrono::Duration::seconds(wait as i64));
             tracing::warn!(
-                target: "codeg_lib::usage_limits::codex_reset",
+                target: "codeg_lib::usage_limits::public_reset",
                 retry_after_secs = wait,
-                "didcodexreset.com returned 429"
+                host = site.host(),
+                "public reset tracker returned 429"
             );
             (
-                CodexResetStatus {
-                    state: CodexResetState::Unavailable {
+                PublicResetStatus {
+                    state: PublicResetState::Unavailable {
                         message,
                         last: previous_data.clone(),
                     },
@@ -302,13 +339,14 @@ where
         Err(FetchFailure::Other(message)) => {
             let retry_at = Some(now + chrono::Duration::seconds(ERROR_RETRY_SECS));
             tracing::warn!(
-                target: "codeg_lib::usage_limits::codex_reset",
+                target: "codeg_lib::usage_limits::public_reset",
                 error = %message,
-                "failed to fetch Codex public reset status"
+                host = site.host(),
+                "failed to fetch public reset status"
             );
             (
-                CodexResetStatus {
-                    state: CodexResetState::Unavailable {
+                PublicResetStatus {
+                    state: PublicResetState::Unavailable {
                         message,
                         last: previous_data.clone(),
                     },
@@ -332,7 +370,11 @@ where
     status
 }
 
-async fn fetch_remote(url: String, now: DateTime<Utc>) -> Result<CodexResetSnapshotData, FetchFailure> {
+async fn fetch_remote(
+    site: ResetSite,
+    url: String,
+    now: DateTime<Utc>,
+) -> Result<PublicResetSnapshotData, FetchFailure> {
     let headers = [
         ("Accept", "application/json".to_string()),
         (
@@ -340,7 +382,7 @@ async fn fetch_remote(url: String, now: DateTime<Utc>) -> Result<CodexResetSnaps
             format!("codeg/{}", env!("CARGO_PKG_VERSION")),
         ),
     ];
-    let answer = http::get(&url, ALLOWED_HOSTS, &headers, "", REQUEST_TIMEOUT)
+    let answer = http::get(&url, &[site.host()], &headers, "", REQUEST_TIMEOUT)
         .await
         .map_err(|problem| match problem {
             UsageProblem::Failed { message } => FetchFailure::Other(message),
@@ -360,33 +402,29 @@ async fn fetch_remote(url: String, now: DateTime<Utc>) -> Result<CodexResetSnaps
         };
         return Err(FetchFailure::Other(message));
     }
-    parse_status_response(&answer.body).map_err(FetchFailure::Other)
+    parse_status_response(site, &answer.body).map_err(FetchFailure::Other)
 }
 
 /// Reads usage-limits settings and returns either `Disabled` or the cached
-/// public Codex reset status. Boxed once here so the root crate avoids
+/// public reset status. Boxed once here so the root crate avoids
 /// directly awaiting `settings::load`.
 #[codeg_macros::boxed_async]
 pub async fn status(
     db: &crate::db::AppDatabase,
+    site: ResetSite,
     lang: Option<String>,
     manual: bool,
-) -> CodexResetStatus {
+) -> PublicResetStatus {
     let settings = super::settings::load(&db.conn).await;
-    if !settings.enabled || !settings.codex_reset_tracker {
-        return CodexResetStatus::disabled();
+    if !site.enabled(&settings) {
+        return PublicResetStatus::disabled();
     }
-    fetch_status(lang, manual).await
-}
-
-/// Fetches the latest public Codex reset status with in-memory TTL and
-/// backoff caching. Holds the async mutex across the request to deduplicate
-/// concurrent callers without spamming `didcodexreset.com`.
-pub async fn fetch_status(lang: Option<String>, manual: bool) -> CodexResetStatus {
     let normalized = normalize_lang(lang.as_deref());
-    let mut cache = CACHE.lock().await;
-    let now = Utc::now();
-    fetch_with(&mut cache, normalized, manual, now, fetch_remote).await
+    let mut cache = site.cache().lock().await;
+    fetch_with(site, &mut cache, normalized, manual, Utc::now(), |url, now| {
+        fetch_remote(site, url, now)
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -451,6 +489,51 @@ mod tests {
     }"#;
 
     #[test]
+    fn separates_sites_and_preserves_affected_models() {
+        let agy = ResetSite::Antigravity;
+        assert!(!std::ptr::eq(agy.cache(), ResetSite::Codex.cache()));
+        assert_eq!(
+            status_url(agy, normalize_lang(Some("zh-CN"))),
+            "https://agyreset.com/openapi/v1/status?lang=zh-CN"
+        );
+        let body = r#"{"ok":true,"data":{
+            "latestGlobal":{"id":"1","kind":"reset_completed","resetType":"global",
+                "scope":{"modelScope":"gemini"},"translatedText":"Gemini 已重置",
+                "detailUrl":"https://agyreset.com/zh/history/1"},
+            "latestBanked":null,
+            "nextScheduled":{"id":"2","kind":"reset_scheduled","scheduleState":"pending",
+                "detailUrl":"https://didcodexreset.com/history/2"}
+        }}"#;
+        let parsed = parse_status_response(agy, body).unwrap();
+        let latest = parsed.latest_global.unwrap();
+        assert_eq!(latest.model_scope.as_deref(), Some("gemini"));
+        assert_eq!(latest.translated_text.as_deref(), Some("Gemini 已重置"));
+        assert_eq!(latest.detail_url.as_deref(), Some("https://agyreset.com/zh/history/1"));
+        assert!(parsed.next_scheduled.unwrap().detail_url.is_none());
+        let codex = parse_status_response(ResetSite::Codex, body).unwrap();
+        assert!(codex.latest_global.unwrap().detail_url.is_none());
+    }
+
+    #[test]
+    fn respects_independent_tracker_and_agent_settings() {
+        let mut settings = crate::usage_limits::model::UsageLimitsSettings {
+            enabled: true,
+            codex_reset_tracker: false,
+            ..Default::default()
+        };
+        assert!(ResetSite::Antigravity.enabled(&settings));
+        assert!(!ResetSite::Codex.enabled(&settings));
+        settings.agy_reset_tracker = false;
+        assert!(!ResetSite::Antigravity.enabled(&settings));
+        settings.agy_reset_tracker = true;
+        settings.disabled_agents.push(AgentType::Antigravity);
+        assert!(!ResetSite::Antigravity.enabled(&settings));
+        settings.disabled_agents.clear();
+        settings.enabled = false;
+        assert!(!ResetSite::Antigravity.enabled(&settings));
+    }
+
+    #[test]
     fn normalizes_only_supported_languages() {
         assert_eq!(normalize_lang(Some("zh-CN")), Some("zh-CN"));
         assert_eq!(normalize_lang(Some("zh_hans")), Some("zh-CN"));
@@ -468,7 +551,7 @@ mod tests {
 
     #[test]
     fn parses_status_payload_and_schedule_window_fallback() {
-        let parsed = parse_status_response(SAMPLE_PAYLOAD).expect("valid payload");
+        let parsed = parse_status_response(ResetSite::Codex, SAMPLE_PAYLOAD).expect("valid payload");
         let global = parsed.latest_global.expect("latestGlobal");
         assert_eq!(global.id, "2131602423676641488");
         assert_eq!(global.author_name.as_deref(), Some("Tibo"));
@@ -482,6 +565,7 @@ mod tests {
 
         let next = parsed.next_scheduled.expect("nextScheduled");
         assert_eq!(next.schedule_state.as_deref(), Some("pending"));
+        assert_eq!(next.schedule_end_at, next.effective_at);
         assert_eq!(next.schedule_constraint.as_deref(), Some("deadline"));
         assert_eq!(next.schedule_timezone.as_deref(), Some("PST"));
         assert_eq!(
@@ -511,7 +595,7 @@ mod tests {
             }
           }
         }"#;
-        let parsed = parse_status_response(unsafe_payload).expect("valid envelope");
+        let parsed = parse_status_response(ResetSite::Codex, unsafe_payload).expect("valid envelope");
         let first = parsed.latest_global.unwrap();
         assert_eq!(first.source_url, None);
         assert_eq!(first.detail_url, None);
@@ -519,9 +603,9 @@ mod tests {
         assert_eq!(second.source_url, None);
         assert_eq!(second.detail_url, None);
 
-        assert!(parse_status_response("<html>blocked</html>").is_err());
-        assert!(parse_status_response(r#"{"ok":false,"data":{}}"#).is_err());
-        assert!(parse_status_response(r#"{"ok":true}"#).is_err());
+        assert!(parse_status_response(ResetSite::Codex, "<html>blocked</html>").is_err());
+        assert!(parse_status_response(ResetSite::Codex, r#"{"ok":false,"data":{}}"#).is_err());
+        assert!(parse_status_response(ResetSite::Codex, r#"{"ok":true}"#).is_err());
     }
 
     #[tokio::test]
@@ -531,22 +615,23 @@ mod tests {
         let t0 = DateTime::parse_from_rfc3339("2026-12-19T16:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let sample = parse_status_response(SAMPLE_PAYLOAD).unwrap();
+        let sample = parse_status_response(ResetSite::Codex, SAMPLE_PAYLOAD).unwrap();
 
         // First call fetches.
         let calls_ref = Arc::clone(&calls);
         let sample_ref = sample.clone();
-        let first = fetch_with(&mut cache, Some("zh-CN"), false, t0, move |_url, _now| async move {
+        let first = fetch_with(ResetSite::Codex, &mut cache, Some("zh-CN"), false, t0, move |_url, _now| async move {
             calls_ref.fetch_add(1, Ordering::SeqCst);
             Ok(sample_ref)
         })
         .await;
-        assert!(matches!(first.state, CodexResetState::Available(_)));
+        assert!(matches!(first.state, PublicResetState::Available(_)));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // Auto call within TTL hits cache.
         let calls_ref = Arc::clone(&calls);
         let _ = fetch_with(
+            ResetSite::Codex,
             &mut cache,
             Some("zh-CN"),
             false,
@@ -562,6 +647,7 @@ mod tests {
         // Manual call within 60s cooldown hits cache.
         let calls_ref = Arc::clone(&calls);
         let _ = fetch_with(
+            ResetSite::Codex,
             &mut cache,
             Some("zh-CN"),
             true,
@@ -577,7 +663,7 @@ mod tests {
         // Manual call after 60s fetches; 429 preserves last data and sets backoff.
         let calls_ref = Arc::clone(&calls);
         let t_rl = t0 + chrono::Duration::seconds(90);
-        let rate_limited = fetch_with(&mut cache, Some("zh-CN"), true, t_rl, move |_url, _now| async move {
+        let rate_limited = fetch_with(ResetSite::Codex, &mut cache, Some("zh-CN"), true, t_rl, move |_url, _now| async move {
             calls_ref.fetch_add(1, Ordering::SeqCst);
             Err(FetchFailure::RateLimited {
                 message: "rate limited".into(),
@@ -587,7 +673,7 @@ mod tests {
         .await;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         match rate_limited.state {
-            CodexResetState::Unavailable { message, last } => {
+            PublicResetState::Unavailable { message, last } => {
                 assert_eq!(message, "rate limited");
                 assert_eq!(last, Some(sample.clone()));
             }
@@ -603,6 +689,7 @@ mod tests {
         let calls_ref = Arc::clone(&calls);
         let sample_retry = sample.clone();
         let _ = fetch_with(
+            ResetSite::Codex,
             &mut cache,
             Some("zh-CN"),
             true,
@@ -620,6 +707,7 @@ mod tests {
         let calls_ref = Arc::clone(&calls);
         let t_after_backoff = t_rl + chrono::Duration::seconds(181);
         let recovered = fetch_with(
+            ResetSite::Codex,
             &mut cache,
             Some("zh-CN"),
             false,
@@ -631,7 +719,7 @@ mod tests {
         )
         .await;
         assert_eq!(calls.load(Ordering::SeqCst), 3);
-        assert!(matches!(recovered.state, CodexResetState::Available(_)));
+        assert!(matches!(recovered.state, PublicResetState::Available(_)));
         assert_eq!(recovered.fetched_at, Some(t_after_backoff));
     }
 }

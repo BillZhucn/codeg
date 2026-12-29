@@ -79,5 +79,6 @@ mod tests {
         assert!(parsed.status_bar);
         // Saved before the Codex public reset tracker existed: it shows.
         assert!(parsed.codex_reset_tracker);
+        assert!(parsed.agy_reset_tracker);
     }
 }

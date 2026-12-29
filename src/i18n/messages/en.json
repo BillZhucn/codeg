@@ -14958,6 +14958,8 @@
     "statusBarHint": "Shows the two tightest limit windows.",
     "codexResetTrackerTitle": "Track public Codex resets",
     "codexResetTrackerHint": "Read-only status from didcodexreset.com (unofficial). Never sends credentials or account data.",
+    "agyResetTrackerTitle": "Track public Antigravity resets",
+    "agyResetTrackerHint": "Reads public announcements from agyreset.com (unofficial). Never sends credentials or account data.",
     "pacing": {
       "unitDay": "day",
       "unitHour": "hr",
@@ -14980,6 +14982,14 @@
         "fast": "Ahead of pace",
         "too_fast": "Burning fast"
       }
+    },
+    "agyReset": {
+      "title": "Antigravity public reset tracker",
+      "latest": "Latest public reset",
+      "recent": "Reset announced in the last 24h",
+      "completed": "Reset announced",
+      "allModels": "All models",
+      "disclaimer": "Resets apply only to the models listed in the announcement. Check your account for your quota and refresh time. No credentials are sent."
     },
     "codexReset": {
       "title": "Codex public reset tracker",

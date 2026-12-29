@@ -14958,6 +14958,8 @@
     "statusBarHint": "顯示最緊張的兩個額度視窗。",
     "codexResetTrackerTitle": "追蹤 Codex 公開重設公告",
     "codexResetTrackerHint": "從 didcodexreset.com（非官方）唯讀取得公開重設資訊，不傳送任何憑證或帳號資料。",
+    "agyResetTrackerTitle": "追蹤 Antigravity 公開重設公告",
+    "agyResetTrackerHint": "從 agyreset.com（非官方）唯讀取得公開重設公告，不傳送憑證或帳號資料。",
     "pacing": {
       "unitDay": "天",
       "unitHour": "時",
@@ -14980,6 +14982,14 @@
         "fast": "偏快",
         "too_fast": "過快"
       }
+    },
+    "agyReset": {
+      "title": "Antigravity 公開重設追蹤",
+      "latest": "最近一次公開重設",
+      "recent": "過去 24 小時內有重設公告",
+      "completed": "已重設",
+      "allModels": "所有模型",
+      "disclaimer": "重設範圍以公告列出的模型為準。個人額度與更新時間以帳號顯示為準。查詢時不傳送憑證。"
     },
     "codexReset": {
       "title": "Codex 公開重設追蹤",

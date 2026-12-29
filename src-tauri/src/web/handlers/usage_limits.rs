@@ -6,13 +6,13 @@ use serde::Deserialize;
 use crate::app_error::AppCommandError;
 use crate::app_state::AppState;
 use crate::commands::usage_limits::{
-    usage_limits_codex_reset_status_core, usage_limits_history_core, usage_limits_refresh_core,
+    usage_limits_public_reset_status_core, usage_limits_history_core, usage_limits_refresh_core,
     usage_limits_save_settings_core, usage_limits_snapshot_core,
 };
-use crate::usage_limits::codex_reset::CodexResetStatus;
 use crate::usage_limits::model::{
     UsageLimitsHistorySnapshot, UsageLimitsSettings, UsageLimitsSnapshot,
 };
+use crate::usage_limits::public_reset::{PublicResetStatus, ResetSite};
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -23,7 +23,7 @@ pub struct UsageLimitsHistoryParams {
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-pub struct UsageLimitsCodexResetParams {
+pub struct UsageLimitsPublicResetParams {
     #[serde(default)]
     pub lang: Option<String>,
     #[serde(default)]
@@ -94,11 +94,27 @@ pub async fn usage_limits_save_settings(
 
 pub async fn usage_limits_codex_reset_status(
     Extension(state): Extension<Arc<AppState>>,
-    Json(params): Json<UsageLimitsCodexResetParams>,
-) -> Result<Json<CodexResetStatus>, AppCommandError> {
+    Json(params): Json<UsageLimitsPublicResetParams>,
+) -> Result<Json<PublicResetStatus>, AppCommandError> {
     Ok(Json(
-        usage_limits_codex_reset_status_core(
+        usage_limits_public_reset_status_core(
             &state.db,
+            ResetSite::Codex,
+            params.lang,
+            params.manual.unwrap_or(false),
+        )
+        .await,
+    ))
+}
+
+pub async fn usage_limits_agy_reset_status(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<UsageLimitsPublicResetParams>,
+) -> Result<Json<PublicResetStatus>, AppCommandError> {
+    Ok(Json(
+        usage_limits_public_reset_status_core(
+            &state.db,
+            ResetSite::Antigravity,
             params.lang,
             params.manual.unwrap_or(false),
         )

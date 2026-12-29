@@ -318,6 +318,8 @@ pub struct UsageLimitsSettings {
     /// Fetch public Codex reset announcements from didcodexreset.com (keyless,
     /// read-only, never sends credentials).
     pub codex_reset_tracker: bool,
+    /// Fetch public Antigravity announcements from agyreset.com.
+    pub agy_reset_tracker: bool,
 }
 
 impl Default for UsageLimitsSettings {
@@ -328,6 +330,7 @@ impl Default for UsageLimitsSettings {
             disabled_agents: Vec::new(),
             status_bar: true,
             codex_reset_tracker: true,
+            agy_reset_tracker: true,
         }
     }
 }

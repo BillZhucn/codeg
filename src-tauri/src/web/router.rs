@@ -2666,6 +2666,10 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             "/usage_limits_codex_reset_status",
             post(handlers::usage_limits::usage_limits_codex_reset_status),
         )
+        .route(
+            "/usage_limits_agy_reset_status",
+            post(handlers::usage_limits::usage_limits_agy_reset_status),
+        )
         // ─── Work tasks ───
         .route("/work_task_list", post(handlers::work_task::work_task_list))
         .route("/work_task_get", post(handlers::work_task::work_task_get))

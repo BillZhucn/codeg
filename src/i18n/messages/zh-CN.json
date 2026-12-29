@@ -14958,6 +14958,8 @@
     "statusBarHint": "显示最紧张的两个额度窗口。",
     "codexResetTrackerTitle": "追踪 Codex 公开重置公告",
     "codexResetTrackerHint": "从 didcodexreset.com（非官方）只读获取公开重置信息，不发送任何凭证或账号数据。",
+    "agyResetTrackerTitle": "追踪 Antigravity 公开重置公告",
+    "agyResetTrackerHint": "从 agyreset.com（非官方）只读获取公开重置公告，不发送凭证或账号数据。",
     "pacing": {
       "unitDay": "天",
       "unitHour": "时",
@@ -14980,6 +14982,14 @@
         "fast": "偏快",
         "too_fast": "过快"
       }
+    },
+    "agyReset": {
+      "title": "Antigravity 公开重置追踪",
+      "latest": "最近一次公开重置",
+      "recent": "过去 24 小时内有重置公告",
+      "completed": "已重置",
+      "allModels": "全部模型",
+      "disclaimer": "重置范围以公告列出的模型为准。个人额度和刷新时间以账号显示为准。查询时不发送凭证。"
     },
     "codexReset": {
       "title": "Codex 公开重置追踪",

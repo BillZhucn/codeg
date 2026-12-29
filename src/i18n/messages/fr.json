@@ -14958,6 +14958,8 @@
     "statusBarHint": "Affiche les deux fenêtres de limite les plus tendues.",
     "codexResetTrackerTitle": "Suivre les resets publics de Codex",
     "codexResetTrackerHint": "Statut en lecture seule depuis didcodexreset.com (non officiel). N'envoie jamais d'identifiants.",
+    "agyResetTrackerTitle": "Suivre les resets publics d’Antigravity",
+    "agyResetTrackerHint": "Consulte les annonces publiques sur agyreset.com (non officiel) en lecture seule. Aucun identifiant ni aucune donnée de compte ne sont envoyés.",
     "pacing": {
       "unitDay": "j",
       "unitHour": "h",
@@ -14980,6 +14982,14 @@
         "fast": "Un peu rapide",
         "too_fast": "Trop rapide"
       }
+    },
+    "agyReset": {
+      "title": "Suivi des resets publics d’Antigravity",
+      "latest": "Dernier reset public",
+      "recent": "Reset annoncé au cours des dernières 24 h",
+      "completed": "Reset annoncé",
+      "allModels": "Tous les modèles",
+      "disclaimer": "Le reset concerne uniquement les modèles mentionnés dans l’annonce. Consultez votre compte pour connaître votre quota et son heure de renouvellement. Aucun identifiant n’est envoyé."
     },
     "codexReset": {
       "title": "Suivi public des resets Codex",

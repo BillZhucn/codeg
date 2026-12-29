@@ -6,12 +6,12 @@
 //! Tauri or Axum; `service` ties them to codeg's settings and events.
 
 pub mod backoff;
-pub mod codex_reset;
 pub mod history;
 pub mod http;
 pub mod model;
 pub mod ownership;
 pub mod passive;
+pub mod public_reset;
 pub mod service;
 pub mod settings;
 pub mod sources;

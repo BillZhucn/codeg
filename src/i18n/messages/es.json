@@ -14958,6 +14958,8 @@
     "statusBarHint": "Muestra las dos ventanas de límite más ajustadas.",
     "codexResetTrackerTitle": "Seguir reinicios públicos de Codex",
     "codexResetTrackerHint": "Estado de solo lectura de didcodexreset.com (no oficial). Nunca envía credenciales ni datos de cuenta.",
+    "agyResetTrackerTitle": "Seguir reinicios públicos de Antigravity",
+    "agyResetTrackerHint": "Consulta los anuncios públicos de agyreset.com (no oficial) en modo de solo lectura. No envía credenciales ni datos de cuenta.",
     "pacing": {
       "unitDay": "día",
       "unitHour": "h",
@@ -14980,6 +14982,14 @@
         "fast": "Algo rápido",
         "too_fast": "Muy rápido"
       }
+    },
+    "agyReset": {
+      "title": "Rastreador público de reinicios de Antigravity",
+      "latest": "Último reinicio público",
+      "recent": "Reinicio anunciado en las últimas 24 h",
+      "completed": "Reinicio anunciado",
+      "allModels": "Todos los modelos",
+      "disclaimer": "El reinicio solo se aplica a los modelos indicados en el anuncio. Consulta tu cuenta para ver tu cuota y cuándo se renueva. No se envían credenciales."
     },
     "codexReset": {
       "title": "Rastreador público de reinicios de Codex",

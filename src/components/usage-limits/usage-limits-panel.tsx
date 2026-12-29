@@ -18,12 +18,12 @@ import {
 } from "@/lib/usage-limits/format"
 import { useNow } from "@/lib/usage-limits/use-now"
 import { useUsageViewPrefs } from "@/lib/usage-limits/view-prefs"
-import { useCodexResetStore } from "@/stores/codex-reset-store"
 import { useUsageLimitsStore } from "@/stores/usage-limits-store"
 import {
-  CodexResetTrackerSection,
-  codexResetWaitMs,
-} from "./codex-reset-tracker"
+  PublicResetTrackerSection,
+  publicResetWaitMs,
+  usePublicResetTrackers,
+} from "./public-reset-tracker"
 import { ModelFingerprintDialog } from "@/components/model-fingerprint/model-fingerprint-dialog"
 import { useNotApplicableText } from "./not-applicable"
 import { UsageLimitCard } from "./usage-limit-card"
@@ -44,10 +44,6 @@ export function UsageLimitsPanel() {
   const locale = useLocale()
   const snapshot = useUsageLimitsStore((s) => s.snapshot)
   const watch = useUsageLimitsStore((s) => s.watch)
-  const codexResetStatus = useCodexResetStore((s) => s.status)
-  const codexResetLoading = useCodexResetStore((s) => s.loading)
-  const fetchCodexReset = useCodexResetStore((s) => s.fetch)
-  const watchCodexReset = useCodexResetStore((s) => s.watch)
   const readout = useUsageViewPrefs((s) => s.readout)
   const setReadout = useUsageViewPrefs((s) => s.setReadout)
   const { agents } = useAcpAgents()
@@ -71,19 +67,7 @@ export function UsageLimitsPanel() {
     () => (snapshot ? sortReports(snapshot.reports) : []),
     [snapshot]
   )
-  const hasCodex =
-    reports.some((r) => r.source === "codex") ||
-    rows.some((row) => row.agent_type === "codex")
-  const codexResetEnabled = Boolean(
-    snapshot?.settings.enabled &&
-    (snapshot.settings.codex_reset_tracker ?? true) &&
-    hasCodex
-  )
-
-  useEffect(
-    () => (codexResetEnabled ? watchCodexReset(locale) : undefined),
-    [codexResetEnabled, locale, watchCodexReset]
-  )
+  const resets = usePublicResetTrackers(snapshot, now, rows)
 
   const toastRefreshWait = (waitMs: number) => {
     if (waitMs <= 0) return
@@ -95,24 +79,22 @@ export function UsageLimitsPanel() {
     )
   }
 
-  const refreshCodexReset = () => {
-    const prev = useCodexResetStore.getState().status
-    const prevKey = prev
-      ? `${prev.fetched_at ?? ""}|${prev.retry_at ?? ""}|${prev.next_read_at ?? ""}`
-      : ""
-    void fetchCodexReset(locale, true).then((next) => {
-      if (!next) return
-      const nextKey = `${next.fetched_at ?? ""}|${next.retry_at ?? ""}|${next.next_read_at ?? ""}`
-      if (prev && nextKey === prevKey) {
-        toastRefreshWait(codexResetWaitMs(next, Date.now()))
-      }
-    })
+  const refreshTracker = async (tracker: (typeof resets.trackers)[number]) => {
+    const prev = tracker.status
+    const next = await tracker.refresh()
+    if (
+      prev &&
+      next &&
+      prev.fetched_at === next.fetched_at &&
+      prev.retry_at === next.retry_at &&
+      prev.next_read_at === next.next_read_at
+    ) {
+      toastRefreshWait(publicResetWaitMs(next))
+    }
   }
 
   const refresh = (ids?: string[]) => {
-    if (!ids && codexResetEnabled) {
-      void fetchCodexReset(locale, true)
-    }
+    if (!ids) resets.refreshAll()
     refreshLimits(ids)
   }
   const without = rows.filter((row) => row.status.kind !== "report")
@@ -216,11 +198,7 @@ export function UsageLimitsPanel() {
                   now={now}
                   pending={isPending(report.id)}
                   onRefresh={(id) => refresh([id])}
-                  codexReset={
-                    report.source === "codex" && codexResetEnabled
-                      ? codexResetStatus
-                      : null
-                  }
+                  resetNotice={resets.noticeFor(report.source)}
                 />
               ))}
             </div>
@@ -234,14 +212,16 @@ export function UsageLimitsPanel() {
             />
           ) : null}
 
-          {codexResetEnabled ? (
-            <CodexResetTrackerSection
-              status={codexResetStatus}
-              loading={codexResetLoading}
+          {resets.trackers.map((tracker) => (
+            <PublicResetTrackerSection
+              key={tracker.site}
+              site={tracker.site}
+              status={tracker.status}
+              loading={tracker.loading}
               now={now}
-              onRefresh={refreshCodexReset}
+              onRefresh={() => void refreshTracker(tracker)}
             />
-          ) : null}
+          ))}
 
           {snapshot.settings.enabled && without.length > 0 ? (
             <NotApplicableList rows={without} describe={notApplicableText} />
