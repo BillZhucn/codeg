@@ -15,6 +15,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { DbConversationDetail, MessageTurn } from "@/lib/types"
+import { FNV_SEED_HEX } from "@/lib/turn-window"
 import type { LiveMessage } from "@/contexts/acp-connections-context"
 import {
   getTimelineTurns,
@@ -151,6 +152,177 @@ beforeEach(() => {
 afterEach(() => {
   resetConversationRuntimeStore()
   vi.useRealTimers()
+})
+
+describe("a Codex turn whose end arrived without the whole reply", () => {
+  function transcript() {
+    const d = persisted()
+    d.summary.agent_type = "codex"
+    d.turns[1].completed_at = "2026-10-20T00:00:00.000Z"
+    d.turns[1].usage = {
+      input_tokens: 12,
+      output_tokens: 8,
+      cache_creation_input_tokens: 0,
+      cache_read_input_tokens: 0,
+    }
+    return d
+  }
+
+  async function settle(d: DbConversationDetail) {
+    mockGet.mockResolvedValue(d)
+    actions().completeTurn(CID)
+    actions().syncTurnMetadata(DB_ID, CID)
+    await vi.advanceTimersByTimeAsync(30_000)
+  }
+
+  it("recovers the missing tail from the stats read, without a second fetch", async () => {
+    seedStreamingOwner()
+    await settle(transcript())
+    expect(texts()).toEqual(["write it", FULL_REPLY])
+    expect(mockGet).toHaveBeenCalledTimes(1)
+    expect(session()?.localTurns[1]).toMatchObject({
+      id: "live--7-lm-1",
+      usage: { output_tokens: 8 },
+    })
+  })
+
+  it("matches across Codex message separators and preserves earlier work", async () => {
+    seedStreamingOwner({
+      liveMessage: live("lm", "检查完毕。\n\n第一行 ✅\n第二"),
+    })
+    const d = transcript()
+    d.turns.splice(1, 0, assistantTurn("p-progress", "检查完毕。"))
+    d.turns[2].blocks = [{ type: "text", text: "第一行 ✅\n第二行。" }]
+    await settle(d)
+    expect(texts()).toEqual(["write it", "检查完毕。\n\n第一行 ✅\n第二行。"])
+  })
+
+  it("does not attach a rewritten round with the same words to an older prompt", async () => {
+    const prompt = {
+      ...userTurn("local-u", "write it"),
+      agent_message_id: "old",
+    }
+    seedStreamingOwner({ optimisticTurns: [prompt] })
+    const d = transcript()
+    d.turns[0].agent_message_id = "new"
+    await settle(d)
+    expect(texts()).toEqual(["write it", "Line 1. Line 2. "])
+  })
+
+  it("repairs a clipped earlier round even if the next prompt cancelled its sync", async () => {
+    seedStreamingOwner({
+      localTurns: [
+        userTurn("local-prev", "first"),
+        assistantTurn("prev", "Earlier"),
+      ],
+    })
+    const d = transcript()
+    d.turns.unshift(
+      userTurn("p-prev", "first"),
+      assistantTurn("p-a0", "Earlier reply.")
+    )
+    await settle(d)
+    expect(texts()).toEqual(["first", "Earlier reply.", "write it", FULL_REPLY])
+  })
+
+  it("does not patch a later prompt while the read is in flight", async () => {
+    seedStreamingOwner()
+    let finish!: (d: DbConversationDetail) => void
+    mockGet.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve
+      })
+    )
+    actions().completeTurn(CID)
+    const cancel = actions().syncTurnMetadata(DB_ID, CID)
+    await vi.advanceTimersByTimeAsync(1600)
+    actions().appendOptimisticTurn(CID, userTurn("local-next", "next"), "t2")
+    finish(transcript())
+    await vi.advanceTimersByTimeAsync(0)
+    expect(texts()).toEqual(["write it", "Line 1. Line 2. ", "next"])
+    cancel()
+  })
+
+  it("restores the rest of a progress update, intervening work and the final answer once", async () => {
+    const image = {
+      type: "image" as const,
+      data: "YWJj",
+      mime_type: "image/png",
+    }
+    const prompt = userTurn("local-u", "look")
+    prompt.blocks.unshift(image)
+    seedStreamingOwner({
+      optimisticTurns: [prompt],
+      liveMessage: live("lm-1", "正在查看"),
+      batchBoundaryPrefixHash: FNV_SEED_HEX,
+    })
+    const d = transcript()
+    const parsed = userTurn("p-u", "look")
+    parsed.blocks.push(image)
+    const progress = assistantTurn("a0", "正在查看图片。")
+    progress.blocks.push({
+      type: "tool_use",
+      tool_use_id: "call",
+      tool_name: "Read",
+      input_preview: null,
+    })
+    d.turns = [parsed, progress, d.turns[1]]
+    await settle({
+      ...d,
+      turns_offset: 0,
+      turns_total: 3,
+      prefix_hash: FNV_SEED_HEX,
+    })
+    expect(texts()).toEqual([
+      "[image]look",
+      "正在查看图片。[tool_use]" + FULL_REPLY,
+    ])
+    expect(mockGet).toHaveBeenCalledTimes(1)
+    actions().syncTurnMetadata(DB_ID, CID)
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(texts()).toEqual([
+      "[image]look",
+      "正在查看图片。[tool_use]" + FULL_REPLY,
+    ])
+  })
+
+  it.each([
+    "different session",
+    "unverified window",
+    "different prompt",
+    "different picture",
+    "diverged",
+    "shorter",
+    "still running",
+    "ambiguous repeat",
+    "different agent",
+  ])("keeps the live text when the transcript is %s", async (reason) => {
+    seedStreamingOwner({ batchBoundaryPrefixHash: FNV_SEED_HEX })
+    const d = transcript()
+    if (reason === "different session") d.summary.external_id = "other"
+    if (reason === "different agent") d.summary.agent_type = "claude_code"
+    if (reason === "unverified window")
+      Object.assign(d, {
+        turns_offset: 0,
+        turns_total: 2,
+        prefix_hash: "wrong",
+      })
+    if (reason === "different prompt")
+      d.turns[0] = userTurn("u", "something else")
+    if (reason === "different picture")
+      d.turns[0].blocks.push({
+        type: "image",
+        mime_type: "image/png",
+        data: "YWJj",
+      })
+    if (reason === "diverged")
+      d.turns[1] = assistantTurn("a", "Line 1. Another answer entirely.")
+    if (reason === "shorter") d.turns[1] = assistantTurn("a", "Line 1.")
+    if (reason === "still running") d.in_flight_user_turn_id = d.turns[0].id
+    if (reason === "ambiguous repeat") d.turns.push(userTurn("u2", "write it"))
+    await settle(d)
+    expect(texts()).toEqual(["write it", "Line 1. Line 2. "])
+  })
 })
 
 describe("a turn that ended while this client was away", () => {

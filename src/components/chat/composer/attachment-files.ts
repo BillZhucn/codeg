@@ -125,6 +125,8 @@ export function pointWithinElement(
 export function blobToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
+    reader.onabort = () =>
+      reject(new DOMException("Read aborted", "AbortError"))
     reader.onerror = () => {
       reject(reader.error ?? new Error("Failed to read blob"))
     }
@@ -134,9 +136,12 @@ export function blobToBase64(blob: Blob): Promise<string> {
         return
       }
       const markerIndex = reader.result.indexOf(",")
-      resolve(
-        markerIndex >= 0 ? reader.result.slice(markerIndex + 1) : reader.result
-      )
+      const data = reader.result.slice(markerIndex + 1)
+      if (markerIndex < 0 || !data) {
+        reject(new Error("Empty image data"))
+        return
+      }
+      resolve(data)
     }
     reader.readAsDataURL(blob)
   })

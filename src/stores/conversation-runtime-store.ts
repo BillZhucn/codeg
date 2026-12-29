@@ -2152,6 +2152,8 @@ function keepUnchangedStreamingTurns(
  *  own id onto user turns. */
 export interface TurnMetadataPatch {
   index: number
+  /** A verified continuation of a clipped reply, from the same read. */
+  recoveredBlocks?: ContentBlock[]
   usage?: TurnUsage | null
   duration_ms?: number | null
   model?: string | null
@@ -2229,6 +2231,56 @@ function positionPastAssistantTurns(
     if (turns[i].role === "assistant" && ++seen === count) return i + 1
   }
   return turns.length
+}
+
+/**
+ * A client can receive turn_complete without the last few deltas. Keep the
+ * live ids, tool cards and formatting. Only extend the last text block when
+ * the conversation's own transcript continues the same prose, in order.
+ * A cut during commentary may also hide later calls and the entire answer.
+ */
+function recoveredReplyBlocks(
+  local: readonly MessageTurn[],
+  parsed: readonly MessageTurn[]
+): ContentBlock[] | undefined {
+  const blocks = local[local.length - 1]?.blocks
+  const tail = blocks?.[blocks.length - 1]
+  if (tail?.type !== "text" || !tail.text.trim()) return
+  const last = parsed[parsed.length - 1]?.blocks
+  const end = last?.[last.length - 1]
+  if (end?.type !== "text" || end.text.trim() === tail.text.trim()) return
+
+  const head = replyText(local)
+  const full = replyText(parsed)
+  if (full.length <= head.length || !full.startsWith(head)) return
+
+  // Locate the cut by position, not a substring search: the same opening
+  // can occur in both a progress update and the final paragraph.
+  const recorded = parsed.flatMap((turn) => turn.blocks)
+  let remaining = head.length
+  for (const [i, block] of recorded.entries()) {
+    if (block.type !== "text") continue
+    const length = block.text.replace(/\s+/g, "").length
+    if (remaining > length) {
+      remaining -= length
+      continue
+    }
+    // codex_message_text separates consecutive messages with blank lines
+    // in a single live block. The parser keeps separate assistant turns.
+    let cut = 0
+    while (remaining > 0) {
+      if (!/\s/.test(block.text[cut++])) remaining--
+    }
+    const prefix = block.text.slice(0, cut).trimStart()
+    const live = tail.text.trimEnd()
+    if (!live.endsWith(prefix)) return
+    const suffix = block.text.slice(cut)
+    return [
+      ...blocks.slice(0, -1),
+      { type: "text", text: suffix ? live + suffix : tail.text },
+      ...recorded.slice(i + 1),
+    ]
+  }
 }
 
 type TurnStatsPatch = Pick<
@@ -2358,6 +2410,8 @@ export function computeTurnMetadataPatches(params: {
    * path, history that was never loaded) and rounds pair from the END.
    */
   parseOpensAtBatch: boolean
+  /** Only when a settled Codex batch and its history boundary were verified. */
+  recoverReplyTails?: boolean
 }): TurnMetadataPatch[] {
   const { localTurns } = params
   const sessionTurns = params.parsedTurns.slice(
@@ -2422,6 +2476,7 @@ export function computeTurnMetadataPatches(params: {
   // line splits a round into; where the two sides hold different numbers of
   // runs, only the round's last run is named.
   const patches: TurnMetadataPatch[] = []
+  const recovered = new Map<number, ContentBlock[]>()
   const names = new Map<number, string>()
   const assistantAgentIds = new Map<number, string>()
   const userNames: { index: number; parsed: MessageTurn }[] = []
@@ -2468,6 +2523,32 @@ export function computeTurnMetadataPatches(params: {
       const parsedUser = parsedUsers[p - 1]
       if (localUser !== undefined && parsedUser !== undefined) {
         userNames.push({ index: localUser, parsed: sessionTurns[parsedUser] })
+
+        // Never infer body text from the looser positional stats match.
+        // The prompt must agree (including pictures), with no failed attempt
+        // splitting the reply. Compare image payloads only for a real gap.
+        const prompt = localTurns[localUser]
+        if (
+          params.recoverReplyTails &&
+          (!prompt.agent_message_id ||
+            prompt.agent_message_id ===
+              sessionTurns[parsedUser].agent_message_id) &&
+          localRuns[r].length === 1 &&
+          parsedRuns[p].length === 1
+        ) {
+          const round = localRounds[r]
+          const blocks = recoveredReplyBlocks(
+            round.map((i) => localTurns[i]),
+            parsedRounds[p]
+          )
+          if (
+            blocks &&
+            canonicalPromptMatchKey(prompt) ===
+              canonicalPromptMatchKey(sessionTurns[parsedUser])
+          ) {
+            recovered.set(round[round.length - 1], blocks)
+          }
+        }
       }
     })
   }
@@ -2475,6 +2556,7 @@ export function computeTurnMetadataPatches(params: {
   localTurns.forEach((turn, index) => {
     if (turn.role !== "assistant") return
     const turnStats = stats.get(index)
+    const recoveredBlocks = recovered.get(index)
     const sourceTurnId = names.get(index)
     const agentMessageId = assistantAgentIds.get(index)
     // `source_turn_id` counts as something worth emitting on its own: a turn
@@ -2487,12 +2569,14 @@ export function computeTurnMetadataPatches(params: {
       !turnStats?.model &&
       !turnStats?.completed_at &&
       !sourceTurnId &&
-      !agentMessageId
+      !agentMessageId &&
+      !recoveredBlocks
     ) {
       return
     }
     patches.push({
       index,
+      ...(recoveredBlocks ? { recoveredBlocks } : {}),
       usage: turnStats?.usage,
       duration_ms: turnStats?.duration_ms,
       model: turnStats?.model,
@@ -4402,6 +4486,7 @@ function reducer(
         const newAgentMessageId =
           turn.agent_message_id ?? patch.agent_message_id
         if (
+          patch.recoveredBlocks ||
           newUsage !== turn.usage ||
           newDuration !== turn.duration_ms ||
           newModel !== turn.model ||
@@ -4411,6 +4496,7 @@ function reducer(
         ) {
           patchedTurns[patch.index] = {
             ...turn,
+            blocks: patch.recoveredBlocks ?? turn.blocks,
             usage: newUsage,
             duration_ms: newDuration,
             model: newModel,
@@ -7243,6 +7329,19 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
                     parsedTurns,
                     persistedAssistantCount,
                     parseOpensAtBatch: windowVerified || legacyCut,
+                    // Reuse this read. A normal completion must not launch
+                    // another history fetch or replace the entire timeline.
+                    recoverReplyTails:
+                      (windowVerified || legacyCut) &&
+                      parsed.summary.agent_type === "codex" &&
+                      parsed.summary.id === dbConversationId &&
+                      cur.externalId != null &&
+                      cur.externalId === parsed.summary.external_id &&
+                      cur.localTurns === session.localTurns &&
+                      !cur.liveMessage &&
+                      !cur.pendingOutOfTurnContent &&
+                      !cur.backgroundTurns.length &&
+                      !parsed.in_flight_user_turn_id,
                   })
             // An unverified window is worth another look ONLY when the
             // transcript is behind: `fromIndex` clamps to the total, so an

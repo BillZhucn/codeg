@@ -361,6 +361,7 @@ export function TaskMessageComposer({
           <ComposerImageThumbnails
             attachments={attach.imageAttachments}
             onRemove={attach.removeAttachment}
+            onRetry={attach.retryImage}
           />
         </div>
       ) : null}

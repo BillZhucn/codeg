@@ -48,6 +48,9 @@ export interface ImageInputAttachment {
    *  flight (`uri` not yet assigned). Sends are blocked while any image is
    *  uploading; never serialized into prompt blocks. */
   uploading?: boolean
+  /** In-memory only. A failed read or upload stays visible and blocks sending
+   * until the user retries or removes this image. */
+  failedFile?: File
 }
 
 export type InputAttachment = ResourceInputAttachment | ImageInputAttachment

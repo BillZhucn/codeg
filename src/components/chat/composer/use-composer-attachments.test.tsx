@@ -1,6 +1,8 @@
 import { Editor } from "@tiptap/core"
-import { act, renderHook, waitFor } from "@testing-library/react"
+import { act, fireEvent, renderHook, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+
+import { toast } from "sonner"
 
 import type { ClipboardFile } from "@/lib/clipboard-files"
 import { openFileDialog } from "@/lib/platform"
@@ -13,9 +15,12 @@ import type { RichComposerHandle } from "./rich-composer"
 import { useComposerAttachments } from "./use-composer-attachments"
 
 // A desktop window, local unless a test binds it to a remote workspace.
-const env = vi.hoisted(() => ({ remoteId: null as number | null }))
+const env = vi.hoisted(() => ({
+  desktop: true,
+  remoteId: null as number | null,
+}))
 vi.mock("@/lib/platform", () => ({
-  isDesktop: () => true,
+  isDesktop: () => env.desktop,
   openFileDialog: vi.fn(),
 }))
 vi.mock("@/lib/transport", async (importOriginal) => ({
@@ -55,6 +60,7 @@ let editor: Editor
 
 beforeEach(() => {
   editor = new Editor({ extensions: buildComposerExtensions() })
+  env.desktop = true
   env.remoteId = null
   clipboard.files = []
   api.readFileBase64.mockClear()
@@ -63,6 +69,7 @@ beforeEach(() => {
 
 afterEach(() => {
   editor.destroy()
+  vi.restoreAllMocks()
 })
 
 function renderAttachments(caps = { image: true, embedded_context: true }) {
@@ -107,6 +114,171 @@ function fileBadgeUris(): string[] {
   return uris
 }
 
+describe("local images on the web", () => {
+  beforeEach(() => {
+    env.desktop = false
+    vi.mocked(toast.error).mockClear()
+  })
+
+  function openInput() {
+    const input = document.querySelector<HTMLInputElement>('input[type="file"]')
+    if (!input) throw new Error("picker is not mounted")
+    return input
+  }
+
+  it("keeps the picker mounted until cancel, selection or unmount", async () => {
+    const { result, unmount } = renderAttachments()
+    await result.current.handleUploadLocalFiles()
+    const first = openInput()
+    expect(first.hidden).toBe(true)
+    expect(first.multiple).toBe(true)
+    first.dispatchEvent(new Event("cancel"))
+    expect(first.isConnected).toBe(false)
+    expect(result.current.hasUploadingImage).toBe(false)
+
+    await result.current.handleUploadLocalFiles()
+    const second = openInput()
+    const file = pastedFile("shot.png", 3, "image/png")
+    fireEvent.change(second, { target: { files: [file] } })
+    expect(second.isConnected).toBe(false)
+    await waitFor(() => expect(result.current.hasUploadingImage).toBe(false))
+    expect(result.current.imagePromptBlocks()).toMatchObject([
+      { type: "image", data: "AAAA", uri: "file:///uploads/tab-1/shot.png" },
+    ])
+
+    await result.current.handleUploadLocalFiles()
+    const third = openInput()
+    unmount()
+    expect(third.isConnected).toBe(false)
+    fireEvent.change(third, { target: { files: [file] } })
+    expect(api.uploadAttachment).toHaveBeenCalledTimes(1)
+  })
+
+  it("isolates a read error and an empty photo from valid images and files", async () => {
+    const { result } = renderAttachments()
+    const bad = pastedFile("missing.heic", 3)
+    Object.defineProperty(bad, "arrayBuffer", {
+      value: vi.fn().mockRejectedValue(new Error("unreadable photo")),
+    })
+    vi.spyOn(FileReader.prototype, "readAsDataURL").mockImplementationOnce(
+      function (this: FileReader) {
+        this.dispatchEvent(new ProgressEvent("error"))
+      }
+    )
+    await act(async () => {
+      await result.current.appendFilesFromInput([
+        bad,
+        pastedFile("empty.png", 0),
+        pastedFile("ok.jpg", 3),
+        pastedFile("notes.md", 1),
+      ])
+    })
+    expect(result.current.intakePending).toBe(false)
+    expect(result.current.hasUploadingImage).toBe(true)
+    expect(vi.mocked(toast.error)).toHaveBeenCalledWith("attachReadFailed")
+    expect(vi.mocked(toast.error)).toHaveBeenCalledTimes(2)
+    expect(result.current.imageAttachments).toMatchObject([
+      { name: "missing.heic", failedFile: bad, uploading: false },
+      { name: "ok.jpg", data: "AAAA", uri: "file:///uploads/tab-1/ok.jpg" },
+    ])
+    expect(fileBadgeUris()).toEqual(["file:///uploads/tab-1/notes.md"])
+    expect(result.current.imagePromptBlocks()).toEqual([
+      {
+        type: "image",
+        data: "AAAA",
+        uri: "file:///uploads/tab-1/ok.jpg",
+        mime_type: "image/jpeg",
+      },
+    ])
+    expect(api.uploadAttachment).toHaveBeenCalledTimes(2)
+    act(() =>
+      result.current.removeAttachment(result.current.imageAttachments[0].id)
+    )
+    expect(result.current.hasUploadingImage).toBe(false)
+    expect(result.current.imagePromptBlocks()).toMatchObject([
+      { type: "image", data: "AAAA", uri: "file:///uploads/tab-1/ok.jpg" },
+    ])
+  })
+
+  it("recovers an aborted FileReader from a complete in-memory copy", async () => {
+    const { result } = renderAttachments()
+    const file = pastedFile("photo.png", 3, "image/png")
+    const read = vi.fn(async () => new Uint8Array([1, 2, 3]).buffer)
+    Object.defineProperty(file, "arrayBuffer", { value: read })
+    vi.spyOn(FileReader.prototype, "readAsDataURL").mockImplementationOnce(
+      function (this: FileReader) {
+        this.dispatchEvent(new ProgressEvent("abort"))
+      }
+    )
+    await act(async () => {
+      await result.current.appendFilesFromInput([file])
+    })
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(result.current.hasUploadingImage).toBe(false)
+    expect(result.current.imagePromptBlocks()).toMatchObject([
+      { type: "image", data: "AQID", uri: "file:///uploads/tab-1/photo.png" },
+    ])
+    const uploaded = api.uploadAttachment.mock.calls[0][0]
+    expect(uploaded).not.toBe(file)
+    expect(uploaded).toMatchObject({
+      name: "photo.png",
+      type: "image/png",
+      size: 3,
+    })
+  })
+
+  it("keeps a failed upload and blocks sending until an explicit retry succeeds", async () => {
+    const { result } = renderAttachments()
+    const photo = pastedFile("shot.png", 3)
+    api.uploadAttachment.mockRejectedValueOnce(new Error("offline"))
+    await act(async () => {
+      await result.current.appendFilesFromInput([photo])
+    })
+    const failed = result.current.imageAttachments[0]
+    expect(failed).toMatchObject({
+      failedFile: photo,
+      data: "AAAA",
+      uploading: false,
+    })
+    expect(result.current.intakePending).toBe(false)
+    expect(result.current.hasUploadingImage).toBe(true)
+    expect(result.current.imagePromptBlocks()).toEqual([])
+    expect(api.uploadAttachment).toHaveBeenCalledTimes(1)
+    await act(async () => {
+      await Promise.all([
+        result.current.retryImage(failed),
+        result.current.retryImage(failed),
+      ])
+    })
+    expect(api.uploadAttachment).toHaveBeenCalledTimes(2)
+    expect(result.current.hasUploadingImage).toBe(false)
+    expect(result.current.imageAttachments[0].failedFile).toBeUndefined()
+    expect(result.current.imagePromptBlocks()).toMatchObject([
+      { type: "image", data: "AAAA", uri: "file:///uploads/tab-1/shot.png" },
+    ])
+  })
+
+  it("never uploads a photo removed while its preview is being read", async () => {
+    const { result } = renderAttachments()
+    let pending!: Promise<void>
+    act(() => {
+      pending = result.current.appendFilesFromInput([
+        pastedFile("removed.png", 3),
+      ])
+    })
+    expect(result.current.imagePromptBlocks()).toEqual([])
+    act(() =>
+      result.current.removeAttachment(result.current.imageAttachments[0].id)
+    )
+    await act(async () => {
+      await pending
+    })
+    expect(result.current.hasUploadingImage).toBe(false)
+    expect(result.current.imageAttachments).toEqual([])
+    expect(api.uploadAttachment).not.toHaveBeenCalled()
+  })
+})
+
 describe("image placement", () => {
   it("keeps a screenshot above the editor across capability changes", async () => {
     const caps = { image: false, embedded_context: false }
@@ -116,7 +288,9 @@ describe("image placement", () => {
         paste([pastedFile("image.png", 3, "image/png")])
       )
     })
-    await waitFor(() => expect(result.current.imageAttachments).toHaveLength(1))
+    await waitFor(() =>
+      expect(result.current.imageAttachments[0]?.data).toBe("AAAA")
+    )
     expect(fileBadgeUris()).toEqual([])
     expect(result.current.imagePromptBlocks()).toMatchObject([
       { type: "image", data: "AAAA" },

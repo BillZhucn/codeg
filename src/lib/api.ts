@@ -6383,7 +6383,7 @@ export const UPLOAD_MAX_BYTES = 20 * 1024 * 1024
 // hits the call-stack limit somewhere around a few hundred KB. Chunk the
 // buffer so an upload at the full `UPLOAD_MAX_BYTES` encodes without
 // blowing the stack.
-function arrayBufferToBase64(buf: ArrayBuffer): string {
+export function arrayBufferToBase64(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf)
   let binary = ""
   const chunkSize = 0x8000

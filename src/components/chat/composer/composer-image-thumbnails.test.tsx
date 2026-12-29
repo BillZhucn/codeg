@@ -55,6 +55,7 @@ function renderStrip() {
         <ComposerImageThumbnails
           attachments={[ATTACHMENT]}
           onRemove={vi.fn()}
+          onRetry={vi.fn()}
         />
       </div>
     </NextIntlClientProvider>
@@ -74,6 +75,23 @@ beforeEach(() => {
 })
 
 describe("ComposerImageThumbnails", () => {
+  it("offers a failed photo for retry without discarding its preview", () => {
+    const failed = { ...ATTACHMENT, failedFile: new File(["a"], "shot.png") }
+    const retry = vi.fn()
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <ComposerImageThumbnails
+          attachments={[failed]}
+          onRemove={vi.fn()}
+          onRetry={retry}
+        />
+      </NextIntlClientProvider>
+    )
+    expect(screen.getByAltText(failed.name)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }))
+    expect(retry).toHaveBeenCalledWith(failed)
+  })
+
   it("offers Copy image on right-click instead of the composer text menu", async () => {
     renderStrip()
 

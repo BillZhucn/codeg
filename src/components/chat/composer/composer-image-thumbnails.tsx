@@ -41,10 +41,12 @@ function toDisplay(attachment: ImageInputAttachment): UserImageDisplay {
 export function ComposerImageThumbnails({
   attachments,
   onRemove,
+  onRetry,
   disabled = false,
 }: {
   attachments: ImageInputAttachment[]
   onRemove: (id: string) => void
+  onRetry: (attachment: ImageInputAttachment) => void
   /** The box is locked (sending): the images stay as they are. */
   disabled?: boolean
 }) {
@@ -76,6 +78,44 @@ export function ComposerImageThumbnails({
             <X className="h-3 w-3" />
           </button>
         )
+        if (attachment.failedFile) {
+          return (
+            <div
+              key={attachment.id}
+              className="relative flex h-14 shrink-0 items-center gap-2 rounded-md border border-destructive/60 bg-muted/30 pl-1 pr-7"
+            >
+              {attachment.data && !unavailable.has(attachment.id) ? (
+                <Image
+                  src={`data:${attachment.mimeType};base64,${attachment.data}`}
+                  alt={attachment.name}
+                  onError={() =>
+                    setUnavailable((ids) => new Set(ids).add(attachment.id))
+                  }
+                  width={44}
+                  height={44}
+                  unoptimized
+                  className="size-11 rounded object-cover"
+                />
+              ) : (
+                <span
+                  className="max-w-28 truncate text-xs"
+                  title={attachment.name}
+                >
+                  {attachment.name}
+                </span>
+              )}
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => onRetry(attachment)}
+                className="h-full px-1 text-xs font-medium text-destructive disabled:opacity-50"
+              >
+                {t("attachRetry")}
+              </button>
+              {remove}
+            </div>
+          )
+        }
         if (!attachment.data || unavailable.has(attachment.id)) {
           return (
             <div

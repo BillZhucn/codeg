@@ -16,6 +16,7 @@ import { Selection } from "@tiptap/pm/state"
 import { toast } from "sonner"
 
 import {
+  arrayBufferToBase64,
   isEmptyAttachmentError,
   readFileBase64,
   uploadAttachment,
@@ -199,6 +200,7 @@ export interface ComposerAttachments {
     opts?: { append?: boolean; focus?: boolean }
   ) => void
   removeAttachment: (id: string) => void
+  retryImage: (attachment: ImageInputAttachment) => Promise<void>
   clearAttachments: () => void
   /** The image blocks for a send, in the encoding the agent accepts. Inline
    *  badge payloads are folded in by the caller's document walk. */
@@ -212,6 +214,22 @@ export interface ComposerAttachments {
     text: string
     mimeType?: string | null
   }) => void
+}
+
+// A picker may return a transient file. If FileReader fails, make a single
+// in-memory copy and use it for both the preview and the upload.
+async function readImageFile(file: File) {
+  try {
+    return { file, data: await blobToBase64(file) }
+  } catch (error) {
+    if (typeof file.arrayBuffer !== "function") throw error
+    const bytes = await file.arrayBuffer()
+    if (bytes.byteLength !== file.size) throw error
+    return {
+      file: new File([bytes], file.name, { type: file.type }),
+      data: arrayBufferToBase64(bytes),
+    }
+  }
 }
 
 export function useComposerAttachments({
@@ -572,133 +590,123 @@ export function useComposerAttachments({
     [appendResourceLinks, uploadAndAppendFiles]
   )
 
-  const appendImageAttachments = useCallback(
-    async (files: File[]) => {
-      if (files.length === 0) return
-      // Web / remote-workspace mode: the prompt request runs through the
-      // HTTP API, whose body must stay small (axum's 2 MiB default limit —
-      // a couple of inline base64 screenshots would 413 the send). Stream
-      // the bytes through the upload endpoint instead; the base64 stays
-      // local for the thumbnail and the transport strips it from the sent
-      // block (`stripUploadedImagePayloads`), leaving the server to
-      // re-inline the bytes from the uploaded file (`prompt_hydration`).
-      // Desktop-local mode keeps the inline path — Tauri IPC has no body
-      // limit and nothing hydrates an image from a desktop upload.
-      const uploadImages = !showNativePaperclip
+  // A removed image or a closed composer must not start another upload
+  // when a slow read finishes.
+  const pendingImages = useRef(new Set<string>())
+  useEffect(() => {
+    const pending = pendingImages.current
+    return () => pending.clear()
+  }, [])
 
-      const oversized = uploadImages
-        ? files.filter((f) => f.size > UPLOAD_MAX_BYTES)
-        : []
-      if (oversized.length > 0) {
-        toast.error(
-          tAttach("attachUploadTooLarge", {
-            limit: Math.round(UPLOAD_MAX_BYTES / (1024 * 1024)),
-            names: oversized.map((f) => f.name).join(", "),
-          })
+  const processImages = useCallback(
+    async (entries: { image: ImageInputAttachment; file: File }[]) => {
+      const pending = pendingImages.current
+      const update = (image: ImageInputAttachment) =>
+        setAttachments((prev) =>
+          prev.map((a) => (a.id === image.id ? image : a))
         )
-      }
-      const accepted = files.filter((file) => {
-        if (uploadImages && file.size > UPLOAD_MAX_BYTES) return false
-        if (file.size === 0) {
-          // Matches `uploadAttachment`'s EmptyAttachmentError semantics:
-          // dropped silently, no toast, no broken thumbnail.
-          console.warn(
-            `[${logLabel}] skipping empty image attachment: ${file.name}`
-          )
-          return false
-        }
-        return true
-      })
-      if (accepted.length === 0) return
+      for (const { image } of entries) pending.add(image.id)
 
-      const parsed = await Promise.all(
-        accepted.map(async (file, index) => {
-          const mimeType =
-            file.type && file.type.startsWith("image/")
-              ? file.type
-              : (mimeTypeFromPath(file.name) ?? "image/png")
-          const base64Data = await blobToBase64(file)
-          return {
-            attachment: {
-              id: `image:${Date.now()}:${index}:${randomUUID()}`,
-              type: "image" as const,
-              data: base64Data,
-              uri: null,
-              name: file.name || `image-${Date.now()}-${index + 1}`,
-              mimeType,
-              ...(uploadImages ? { uploading: true } : {}),
-            },
-            file,
-          }
-        })
-      )
-      // Thumbnails appear immediately; uploads settle in the background and
-      // flip `uploading` off (send is gated on that by the host).
-      setAttachments((prev) => [...prev, ...parsed.map((p) => p.attachment)])
-      if (!uploadImages) return
-
-      const failed: Array<{ name: string; reason: unknown }> = []
-      const quotaRejected: string[] = []
-      const CONCURRENCY = 3
+      // Bound reads as well as uploads: several full-size photos can otherwise
+      // be decoded concurrently before the first thumbnail appears.
       let cursor = 0
       const workers = Array.from(
-        { length: Math.min(CONCURRENCY, parsed.length) },
+        { length: Math.min(3, entries.length) },
         async () => {
-          while (cursor < parsed.length) {
-            const idx = cursor++
-            const { attachment, file } = parsed[idx]
+          while (cursor < entries.length) {
+            let { image, file } = entries[cursor++]
+            if (!pending.has(image.id)) continue
             try {
-              const r = await uploadAttachment(file, attachmentTabId ?? null)
-              const uri = buildFileUri(r.path)
-              setAttachments((prev) =>
-                prev.map((a) =>
-                  a.id === attachment.id ? { ...a, uri, uploading: false } : a
-                )
-              )
+              if (!image.data) {
+                const read = await readImageFile(file)
+                if (!pending.has(image.id)) continue
+                file = read.file
+                image = {
+                  ...image,
+                  data: read.data,
+                  uploading: !showNativePaperclip,
+                }
+                update(image)
+              }
+              if (!showNativePaperclip) {
+                const { path } = await uploadAttachment(file, attachmentTabId)
+                update({ ...image, uri: buildFileUri(path), uploading: false })
+              }
             } catch (error) {
-              setAttachments((prev) =>
-                prev.filter((a) => a.id !== attachment.id)
-              )
-              if (isEmptyAttachmentError(error)) {
-                console.warn(
-                  `[${logLabel}] skipping empty image attachment: ${attachment.name}`
-                )
-                continue
-              }
-              const appError = extractAppCommandError(error)
-              if (appError?.i18n_key === UPLOAD_I18N_KEY_QUOTA_EXCEEDED) {
-                quotaRejected.push(attachment.name)
-                continue
-              }
-              failed.push({ name: attachment.name, reason: error })
+              if (!pending.has(image.id)) continue
+              update({ ...image, uploading: false, failedFile: file })
+              const key = !image.data
+                ? "attachReadFailed"
+                : extractAppCommandError(error)?.i18n_key ===
+                    UPLOAD_I18N_KEY_QUOTA_EXCEEDED
+                  ? "attachUploadQuotaExceeded"
+                  : "attachUploadFailed"
+              toast.error(tAttach(key, { names: image.name }))
+            } finally {
+              pending.delete(image.id)
             }
           }
         }
       )
       await Promise.all(workers)
-
-      if (quotaRejected.length > 0) {
-        toast.error(
-          tAttach("attachUploadQuotaExceeded", {
-            names: quotaRejected.join(", "),
-          })
-        )
-      }
-      if (failed.length > 0) {
-        for (const f of failed) {
-          console.error(
-            `[${logLabel}] image upload failed (${f.name}):`,
-            f.reason
-          )
-        }
-        toast.error(
-          tAttach("attachUploadFailed", {
-            names: failed.map((r) => r.name).join(", "),
-          })
-        )
-      }
     },
-    [attachmentTabId, logLabel, showNativePaperclip, tAttach]
+    [attachmentTabId, showNativePaperclip, tAttach]
+  )
+
+  const retryImage = useCallback(
+    async (attachment: ImageInputAttachment) => {
+      const { failedFile, ...rest } = attachment
+      if (disabled || !failedFile || pendingImages.current.has(attachment.id))
+        return
+      const image = { ...rest, uploading: true }
+      setAttachments((prev) => prev.map((a) => (a.id === image.id ? image : a)))
+      await processImages([{ image, file: failedFile }])
+    },
+    [disabled, processImages]
+  )
+
+  const appendImageAttachments = useCallback(
+    async (files: File[]) => {
+      // HTTP sends only the upload uri (stripUploadedImagePayloads), then
+      // prompt_hydration re-inlines the bytes. Desktop-local sends them as is.
+      const entries: { image: ImageInputAttachment; file: File }[] = []
+      for (const file of files) {
+        const name = file.name || `image-${Date.now()}-${entries.length + 1}`
+        if (!showNativePaperclip && file.size > UPLOAD_MAX_BYTES) {
+          toast.error(
+            tAttach("attachUploadTooLarge", {
+              limit: Math.round(UPLOAD_MAX_BYTES / (1024 * 1024)),
+              names: name,
+            })
+          )
+          continue
+        }
+        if (file.size === 0) {
+          toast.error(tAttach("attachReadFailed", { names: name }))
+          continue
+        }
+        entries.push({
+          image: {
+            id: `image:${randomUUID()}`,
+            type: "image",
+            data: "",
+            uri: null,
+            name,
+            mimeType: file.type.startsWith("image/")
+              ? file.type
+              : (mimeTypeFromPath(file.name) ?? "image/png"),
+            uploading: true,
+          },
+          file,
+        })
+      }
+      if (!entries.length) return
+      // Reserve each slot up front so a slow photo neither holds up the
+      // other thumbnails nor changes their order in the outgoing prompt.
+      setAttachments((prev) => [...prev, ...entries.map(({ image }) => image)])
+      await processImages(entries)
+    },
+    [processImages, showNativePaperclip, tAttach]
   )
 
   // Paths on the workspace host. @ mentions bypass this classifier entirely.
@@ -1330,26 +1338,47 @@ export function useComposerAttachments({
     }
   }, [appendPaths, beginIntake, defaultPath, disabled, logLabel])
 
+  const closePickerRef = useRef<(() => void) | null>(null)
+  useEffect(() => () => closePickerRef.current?.(), [])
+
   const handleUploadLocalFiles = useCallback(async () => {
     if (disabled) return
-    // Open a hidden <input type="file"> to grab File objects (browsers and
-    // Tauri webviews both produce blob-style File objects from this control,
-    // never raw OS paths), then upload each one — `uploadAttachment` picks
-    // the right transport (direct fetch in web mode, IPC-proxied multipart
-    // in remote-desktop mode).
+    // Keep the picker connected while the native sheet is open, even after
+    // the "+" menu unmounts. A new pick also clears any abandoned picker
+    // on browsers that do not dispatch a cancel event.
+    closePickerRef.current?.()
     const input = document.createElement("input")
     input.type = "file"
     input.multiple = true
-    input.onchange = async () => {
-      const all = input.files ? Array.from(input.files) : []
-      // Route through the shared classifier so images become thumbnail
-      // attachments (uploaded, then re-inlined server-side) instead of
-      // degrading to plain ResourceLinks; non-images keep the existing
-      // upload → ResourceLink path via `appendFilesAsResources`.
-      await appendFilesFromInput(all)
+    input.hidden = true
+    const close = () => {
+      input.onchange = null
+      input.oncancel = null
+      input.remove()
+      closePickerRef.current = null
     }
-    input.click()
-  }, [disabled, appendFilesFromInput])
+    input.oncancel = close
+    input.onchange = () => {
+      const files = Array.from(input.files ?? [])
+      close()
+      void appendFilesFromInput(files).catch((error) => {
+        console.error(`[${logLabel}] file selection failed:`, error)
+        toast.error(
+          tAttach("attachReadFailed", {
+            names: files.map((f) => f.name).join(", "),
+          })
+        )
+      })
+    }
+    closePickerRef.current = close
+    document.body.append(input)
+    try {
+      input.click()
+    } catch (error) {
+      close()
+      throw error
+    }
+  }, [disabled, appendFilesFromInput, logLabel, tAttach])
 
   const handleServerFilesSelected = useCallback(
     (paths: string[]) => {
@@ -1383,6 +1412,7 @@ export function useComposerAttachments({
       const images = restored.filter(
         (a): a is ImageInputAttachment => a.type === "image"
       )
+      if (!append) pendingImages.current.clear()
       setAttachments(append ? (current) => [...current, ...images] : images)
       const resources = restored.filter(
         (a): a is ResourceInputAttachment => a.type === "resource"
@@ -1437,10 +1467,12 @@ export function useComposerAttachments({
   )
 
   const removeAttachment = useCallback((id: string) => {
+    pendingImages.current.delete(id)
     setAttachments((prev) => prev.filter((item) => item.id !== id))
   }, [])
 
   const clearAttachments = useCallback(() => {
+    pendingImages.current.clear()
     setAttachments([])
     embeddedPayloadsRef.current.clear()
   }, [])
@@ -1455,7 +1487,10 @@ export function useComposerAttachments({
   )
 
   const hasUploadingImage = useMemo(
-    () => attachments.some((a) => a.type === "image" && a.uploading),
+    () =>
+      attachments.some(
+        (a) => a.type === "image" && (a.uploading || a.failedFile)
+      ),
     [attachments]
   )
 
@@ -1465,9 +1500,11 @@ export function useComposerAttachments({
   // `embedded_context: true` still receives the bytes it accepts.
   const imagePromptBlocks = useCallback(
     (): PromptInputBlock[] =>
-      imageAttachments.map((attachment) =>
-        imageAttachmentToPromptBlock(attachment, promptCapabilities)
-      ),
+      // Some task editors inspect blocks before checking the send gate.
+      // Never serialize a pending placeholder or the File held for retry.
+      imageAttachments
+        .filter((a) => !a.uploading && !a.failedFile)
+        .map((a) => imageAttachmentToPromptBlock(a, promptCapabilities)),
     [imageAttachments, promptCapabilities]
   )
 
@@ -1547,6 +1584,7 @@ export function useComposerAttachments({
     setServerFilePickerOpen,
     hydrateFromBlocks,
     removeAttachment,
+    retryImage,
     clearAttachments,
     imagePromptBlocks,
     appendTextSnapshotAttachment,

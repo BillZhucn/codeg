@@ -488,7 +488,7 @@ export function PersonalAgentComposer({
     )
       return
     if (attach.hasUploadingImage || attach.intakePending) {
-      toast.message(t("waitForUpload"))
+      toast.message(tInput("attachUploadInProgress"))
       return
     }
     // The stored draft is what goes: should the box be gone when it lands,
@@ -780,6 +780,7 @@ export function PersonalAgentComposer({
                 <ComposerImageThumbnails
                   attachments={attach.imageAttachments}
                   onRemove={attach.removeAttachment}
+                  onRetry={attach.retryImage}
                   disabled={locked}
                 />
               </div>

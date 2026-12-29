@@ -3338,6 +3338,7 @@ export function MessageInput({
                       <ComposerImageThumbnails
                         attachments={imageAttachments}
                         onRemove={attach.removeAttachment}
+                        onRetry={attach.retryImage}
                         disabled={sendPending}
                       />
                     }
