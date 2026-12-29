@@ -189,6 +189,90 @@ async fn seed_codex_session(
     id
 }
 
+/// AGY watches are persisted independently of the main DB and must be
+/// re-armed by full reads (including the search-index side effect).
+#[cfg(not(unix))]
+#[tokio::test]
+async fn agy_child_only_updates_are_discovered_without_rewriting_idle_parents() {
+    use crate::parsers::antigravity as agy;
+    use sea_orm::{DbBackend, Statement};
+
+    let _serial = SYNC_TESTS_SERIAL.lock().await;
+    let db = fresh_in_memory_db().await;
+    let conn = &db.conn;
+    let home = tempfile::tempdir().unwrap();
+    let sessions = home.path().join(agy::CLI_SUBDIR).join(agy::SESSIONS_DIR_NAME);
+    std::fs::create_dir_all(&sessions).unwrap();
+    let parent = "agy-usage-parent";
+    let child = "agy-usage-worker";
+    agy::write_test_billed_swarm_pair(&sessions, parent, child);
+    agent_setting_service::ensure_defaults(conn, &[agent_setting_service::AgentDefaultInput {
+        agent_type: AgentType::Antigravity,
+        registry_id: "antigravity".into(),
+        default_sort_order: 0,
+    }]).await.unwrap();
+    let env = serde_json::json!({"GEMINI_HOME": home.path()});
+    agent_setting::Entity::update_many()
+        .col_expr(agent_setting::Column::EnvJson, Expr::value(env.to_string()))
+        .exec(conn).await.unwrap();
+    let folder = seed_folder(&db, "/tmp/tu-agy-worker").await;
+    let id = seed_conversation(&db, folder, AgentType::Antigravity).await;
+    conversation_service::bind_external_id(conn, id, parent, &[]).await.unwrap();
+    let updated = conversation_service::get_by_id(conn, id).await.unwrap().updated_at;
+    let emitter = EventEmitter::Noop;
+    let sync = |mode| token_usage_sync_core(conn, &emitter, mode);
+    let stale = || async { token_usage_status_core(conn).await.unwrap().stale_conversations };
+    let changes = || async {
+        conn.query_one_raw(Statement::from_string(
+            DbBackend::Sqlite, "SELECT total_changes() AS n".to_owned(),
+        )).await.unwrap().unwrap().try_get::<i64>("", "n").unwrap()
+    };
+
+    let first = sync(TokenUsageSyncMode::Background).await.unwrap();
+    assert_eq!((first.synced, first.tokens_written), (1, 950));
+    assert_eq!(usage_service::watched_children(conn).await.unwrap().len(), 1);
+    let before = changes().await;
+    assert_eq!(stale().await, 0);
+    assert_eq!(sync(TokenUsageSyncMode::Background).await.unwrap().skipped, 1);
+    assert_eq!(changes().await, before);
+
+    // These replies have no cost, so detecting the change must not add the
+    // worker's previous charge a second time.
+    let append = || agy::append_test_round(
+        &sessions, child, Utc::now(), "continue", agy::TestRoundEnd::Reply("done"),
+    );
+    append();
+    assert_eq!(stale().await, 1);
+    assert_eq!(changes().await, before);
+    let grown = sync(TokenUsageSyncMode::Background).await.unwrap();
+    assert_eq!((grown.synced, grown.tokens_written), (1, 950));
+    assert_eq!(stale().await, 0);
+    assert_eq!(conversation_service::get_by_id(conn, id).await.unwrap().updated_at, updated);
+    assert_eq!(sync(TokenUsageSyncMode::Full).await.unwrap().tokens_written, 950);
+    append();
+    assert_eq!(stale().await, 1);
+    let index = Index("Delegating.", AtomicBool::new(false));
+    let indexed = token_usage_sync_core_with(
+        conn, &emitter, TokenUsageSyncMode::Incremental, Some(&index),
+    ).await.unwrap();
+    assert!(index.1.load(Ordering::Relaxed));
+    assert_eq!(indexed.tokens_written, 950);
+    assert_eq!(stale().await, 0);
+
+    // An import must discard replay state, but losing a billed child must
+    // still fail closed in both the projection and the manual rebuild.
+    let saved = token_usage_turn::Entity::find().all(conn).await.unwrap();
+    std::fs::remove_file(sessions.join(format!("{child}.db"))).unwrap();
+    assert_eq!(stale().await, 1);
+    usage_service::invalidate_imported_source(conn, id).await.unwrap();
+    assert_eq!(stale().await, 1, "do not double-count an already stale parent");
+    for mode in [TokenUsageSyncMode::Background, TokenUsageSyncMode::Full] {
+        let r = sync(mode).await.unwrap();
+        assert_eq!((r.failed, r.synced), (1, 0));
+        assert_eq!(token_usage_turn::Entity::find().all(conn).await.unwrap(), saved);
+    }
+}
+
 /// A worker can continue after its parent stopped. Neither the parent log
 /// nor its database row is touched between the first and second sync.
 #[tokio::test]

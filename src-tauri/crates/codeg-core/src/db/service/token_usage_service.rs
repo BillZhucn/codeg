@@ -124,6 +124,17 @@ pub(crate) fn accounting_revision(agent_type: &str) -> i32 {
 }
 
 impl SyncCandidate {
+    /// Only these parsers write dependency watches. Keep old AGY single-frame
+    /// snapshots valid until the parent actually needs a parse.
+    pub(crate) fn worker_agent(&self) -> Option<crate::models::AgentType> {
+        match self.agent_type.as_str() {
+            "codex" => Some(crate::models::AgentType::Codex),
+            #[cfg(not(unix))]
+            "antigravity" => Some(crate::models::AgentType::Antigravity),
+            _ => None,
+        }
+    }
+
     pub fn revision(&self) -> i32 {
         accounting_revision(&self.agent_type)
     }
@@ -586,7 +597,7 @@ pub async fn invalidate_imported_source(
 
 /// Discard cached usage state and mark the conversation stale when its
 /// `external_id` moves to a different session in place (fork, branch edit or
-/// switch, or rebind). Checkpoints and Codex `watch` blocks are bound to the
+/// switch, or rebind). Checkpoints and `watch` blocks are bound to the
 /// previous `external_id` and must not carry over to the new session.
 pub async fn clear_checkpoint_for_rebind(
     conn: &impl sea_orm::ConnectionTrait,
@@ -669,9 +680,15 @@ pub async fn settle_lost_source(
     if result.rows_affected == 0 {
         return Err(DbError::Conflict("usage source invalidated during sync".into()));
     }
-    checkpoint_store::Prepared::default()
-        .save(&txn, candidate.id, candidate.revision())
-        .await?;
+    // AGY ownership evidence must outlive a temporarily missing parent.
+    // A later re-import may find the parent before all its workers return.
+    if cfg!(not(unix)) && candidate.agent_type == "antigravity" {
+        checkpoint_store::invalidate(&txn, candidate.id).await?;
+    } else {
+        checkpoint_store::Prepared::default()
+            .save(&txn, candidate.id, candidate.revision())
+            .await?;
+    }
     txn.commit().await?;
     Ok(())
 }
@@ -690,7 +707,7 @@ pub struct SyncCounts {
     pub stale_conversations: u64,
     /// Status may discover additional stale parents through a growing child.
     /// Reuse this pass to exclude parents already counted as stale.
-    pub(crate) current_codex: std::collections::HashSet<i32>,
+    pub(crate) current_parents: HashMap<i32, crate::models::AgentType>,
     pub fact_rows: u64,
     pub last_synced_at: Option<DateTime<Utc>>,
 }
@@ -700,15 +717,15 @@ pub async fn sync_counts(conn: &DatabaseConnection) -> Result<SyncCounts, DbErro
     let total = candidates.len() as u64;
     let mut stale = 0;
     let mut synced = 0;
-    let mut current_codex = std::collections::HashSet::new();
+    let mut current_parents = HashMap::new();
     for row in candidates {
         if row.synced_source_updated_at.is_some() {
             synced += 1;
         }
         if row.is_stale() {
             stale += 1;
-        } else if row.agent_type == "codex" {
-            current_codex.insert(row.id);
+        } else if let Some(agent) = row.worker_agent() {
+            current_parents.insert(row.id, agent);
         }
     }
 
@@ -724,7 +741,7 @@ pub async fn sync_counts(conn: &DatabaseConnection) -> Result<SyncCounts, DbErro
         total_conversations: total,
         synced_conversations: synced,
         stale_conversations: stale,
-        current_codex,
+        current_parents,
         fact_rows,
         last_synced_at,
     })

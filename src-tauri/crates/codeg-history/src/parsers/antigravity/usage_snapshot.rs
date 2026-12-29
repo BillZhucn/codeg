@@ -1,6 +1,7 @@
 //! A usage-only projection of a stable AGY SQLite snapshot. An in-place
 //! update can change ANY earlier step, so we validate the entire dependency
-//! set and never resume at a particular row number.
+//! set for a direct hit. On a miss usage_steps proves which blocks can
+//! still be replayed inside the primary SQLite read transaction.
 //!
 //! Only compiled where strict SQLite header validation is available. Paths,
 //! messages, card payloads and uploaded data are never serialized. The outer
@@ -49,13 +50,13 @@ struct Turn {
     usage: Option<TurnUsage>,
 }
 
-fn valid_id(id: &str) -> bool {
+pub(super) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-fn valid_model(model: Option<&str>) -> bool {
+pub(super) fn valid_model(model: Option<&str>) -> bool {
     model.is_none_or(|name| {
         name.len() <= 160
             && name.bytes().all(|b| {
@@ -149,11 +150,70 @@ pub(super) fn save(
     (bytes.len() <= MAX_BYTES).then_some(bytes)
 }
 
+// Keep the changing summary out of the sealed turn blocks. Child stamps
+// are already available in the independently bound watch.
+type Frames = std::collections::BTreeMap<String, Vec<u8>>;
+
+pub(super) fn upgrade(id: &str, raw: &[u8]) -> Option<Vec<u8>> {
+    let snapshot: Snapshot = serde_json::from_slice(raw).ok()?;
+    if snapshot.children.is_empty() {
+        return None;
+    }
+    let watch = serde_json::to_vec(&snapshot.children).ok()?;
+    let mut frames = Frames::new();
+    let block = crate::parsers::usage_blocks::pack_block(id, "watch", &watch)?;
+    frames.insert("watch".into(), block);
+    split(id, raw, &mut frames)?;
+    crate::parsers::usage_blocks::encode(&frames)
+}
+
+pub(super) fn split(id: &str, raw: &[u8], blocks: &mut Frames) -> Option<()> {
+    use crate::parsers::usage_blocks::pack_block;
+    let mut snapshot: Snapshot = serde_json::from_slice(raw).ok()?;
+    let turns = std::mem::take(&mut snapshot.turns);
+    let watched = !snapshot.children.is_empty();
+    snapshot.children.clear();
+    let header = serde_json::to_vec(&(snapshot, turns.len(), watched)).ok()?;
+    for (i, chunk) in turns.chunks(64).enumerate() {
+        let key = format!("agy:t{i}");
+        let data = serde_json::to_vec(chunk).ok()?;
+        blocks.insert(key.clone(), pack_block(id, &key, &data)?);
+    }
+    blocks.insert("agy:summary".into(), pack_block(id, "agy:summary", &header)?);
+    Some(())
+}
+
+pub(super) fn join(id: &str, blocks: &Frames) -> Option<Vec<u8>> {
+    let unpack = |key: &str| crate::parsers::usage_blocks::unpack_block(id, key, blocks.get(key)?);
+    let (mut snapshot, count, watched): (Snapshot, usize, bool) =
+        serde_json::from_slice(&unpack("agy:summary")?).ok()?;
+    if count > MAX_TURNS || watched != blocks.contains_key("watch") {
+        return None;
+    }
+    if watched {
+        snapshot.children = serde_json::from_slice(&unpack("watch")?).ok()?;
+    }
+    let mut size = 0;
+    for i in 0..count.div_ceil(64) {
+        let data = unpack(&format!("agy:t{i}"))?;
+        size += data.len();
+        if size > MAX_BYTES {
+            return None;
+        }
+        let chunk: Vec<Turn> = serde_json::from_slice(&data).ok()?;
+        snapshot.turns.extend(chunk);
+    }
+    if snapshot.turns.len() != count {
+        return None;
+    }
+    serde_json::to_vec(&snapshot).ok()
+}
+
 /// Keep ownership evidence separate from the cached totals. A changed
 /// sibling invalidates the totals but cannot excuse a missing billed child.
 #[derive(Default)]
 pub(super) struct Previous {
-    owned: std::collections::HashSet<String>,
+    pub(super) owned: std::collections::HashSet<String>,
 }
 
 fn unavailable() -> super::ParseError {

@@ -53,6 +53,16 @@
 mod failure;
 #[cfg(not(unix))]
 mod usage_snapshot;
+#[cfg(not(unix))]
+mod usage_children;
+#[cfg(not(unix))]
+mod usage_resume;
+#[cfg(not(unix))]
+mod usage_steps;
+#[cfg(not(unix))]
+mod usage_projection;
+#[cfg(not(unix))]
+pub use usage_resume::changed_usage_children;
 
 pub use failure::{matches_echoed_chunk, ModelCallRetry, TransientFailure};
 
@@ -65,6 +75,8 @@ use base64::Engine as _;
 use chrono::{DateTime, TimeZone, Utc};
 use prost::Message as _;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
+#[cfg(not(unix))]
+use rusqlite::Result as QueryResult;
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
@@ -4217,7 +4229,7 @@ impl AntigravityParser {
     pub fn attach_subagent_stats(&self, parent_id: &str, parsed: &mut SessionParse) {
         #[cfg(not(unix))]
         {
-            let _ = self.attach_subagent_stats_tracked_win(parent_id, parsed);
+            let _ = self.attach_subagent_stats_tracked_win(parent_id, parsed, None, None);
         }
         #[cfg(unix)]
         self.attach_subagent_stats_unix(parent_id, parsed);
@@ -4317,6 +4329,8 @@ impl AntigravityParser {
         &self,
         parent_id: &str,
         parsed: &mut SessionParse,
+        mut cache: Option<&mut usage_children::Cache>,
+        previous: Option<&usage_snapshot::Previous>,
     ) -> (Vec<AgySubagentDep>, bool) {
         let mut complete = true;
         let mut deps: Vec<AgySubagentDep> = Vec::new();
@@ -4356,9 +4370,46 @@ impl AntigravityParser {
             };
             let fp_before = super::sqlite_ro::strict_header_fingerprint(&db_path);
             let need_card = ancestors.len() == 1 && card_launches.contains_key(&child_id);
-            let (child_opt, read_ok) = self.child_trajectory(&child_id, &db_path, need_card);
+            let digest = fp_before.verified().and_then(|fp| fp.usage_digest(&db_path));
+            let hit = cache.as_deref_mut().and_then(|cache| {
+                cache.load(parent_id, &child_id, digest?)
+            });
+            let reused = hit.is_some();
+            let (child_opt, read_ok) = match hit {
+                Some(child) => (Some(child), true),
+                None if previous.is_some() && digest.is_none() => {
+                    // In particular, two unverifiable WAL states are not
+                    // evidence that a prior in-memory child is still current.
+                    let (child, ok) = read_child_trajectory_checked(&child_id, &db_path, need_card);
+                    (child.map(Arc::new), ok)
+                }
+                None => self.child_trajectory(&child_id, &db_path, need_card),
+            };
             complete &= read_ok;
-            let fp_after = super::sqlite_ro::strict_header_fingerprint(&db_path);
+            // A persisted hit did not open SQLite. observe() revalidates
+            // this stamp with all other dependencies before publishing.
+            let fp_after = if reused {
+                fp_before.clone()
+            } else {
+                super::sqlite_ro::strict_header_fingerprint(&db_path)
+            };
+            if previous.is_some() && fp_before != fp_after {
+                complete = false;
+            }
+            if previous.is_some_and(|prior| prior.owned.contains(&child_id))
+                && child_opt.as_ref().and_then(|child| child.parent.as_ref()).is_none()
+            {
+                // A missing owner header cannot revoke a previously proven
+                // link. An explicit new owner is still resolved below.
+                complete = false;
+            }
+            if !reused && read_ok && fp_before == fp_after {
+                if let (Some(cache), Some(stamp), Some(child)) =
+                    (cache.as_deref_mut(), digest, child_opt.as_deref())
+                {
+                    cache.record(parent_id, &child_id, stamp, child);
+                }
+            }
             let dep_state = if read_ok
                 && fp_before == fp_after
                 && matches!(fp_after, super::detail_cache::DependencyState::Verified(_))
@@ -4413,6 +4464,15 @@ impl AntigravityParser {
             if !ancestors.iter().any(|a| a == declared_parent) {
                 continue;
             }
+            // A newly launched empty DB is a dependency, not evidence
+            // of spend. Losing all steps of a known worker is different:
+            // keep the previous facts during a multi-transaction restore.
+            if child.empty_source {
+                if previous.is_some_and(|prior| prior.owned.contains(&child_id)) {
+                    complete = false;
+                }
+                continue;
+            }
             seen.insert(child_id.clone());
 
             for (at, rid, usage) in &child.rounds {
@@ -4462,6 +4522,10 @@ impl AntigravityParser {
             super::sqlite_ro::header_fingerprint(db_path),
         );
         let cache = CACHE.get_or_init(Default::default);
+        if stamp.2.is_none() {
+            let (child, ok) = read_child_trajectory_checked(child_id, db_path, need_card);
+            return (child.map(Arc::new), ok);
+        }
         if let Ok(guard) = cache.lock() {
             if let Some((cached_stamp, hit)) = guard.get(db_path) {
                 if *cached_stamp == stamp && (!need_card || hit.card_stats.is_some()) {
@@ -4520,6 +4584,8 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
 }
 
 struct AntigravityChild {
+    #[cfg(not(unix))]
+    empty_source: bool,
     parent: Option<String>,
     /// Post-cutoff billed rounds: `(created_or_completed_at, trimmed_non_empty_response_id, usage)`.
     rounds: Vec<(Option<DateTime<Utc>>, Option<String>, TurnUsage)>,
@@ -4586,6 +4652,8 @@ fn read_child_trajectory_checked(
                 });
 
                 AntigravityChild {
+                    #[cfg(not(unix))]
+                    empty_source: read.steps.is_empty(),
                     parent,
                     rounds,
                     spawned,
@@ -4800,7 +4868,7 @@ impl AgentParser for AntigravityParser {
                 fallback: self.fallback.clone(),
             },
         );
-        self.read_detail(conversation_id, DetailMode::Chat, None, copy)
+        self.read_detail(conversation_id, DetailMode::Chat, None, copy, #[cfg(not(unix))] None)
             .map(|(detail, _)| detail)
     }
 
@@ -4809,7 +4877,7 @@ impl AgentParser for AntigravityParser {
         conversation_id: &str,
         checkpoint: Option<&[u8]>,
     ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
-        self.read_detail(conversation_id, DetailMode::Projection, checkpoint, &ConversationDetail::clone)
+        self.read_detail(conversation_id, DetailMode::Projection, checkpoint, &ConversationDetail::clone, #[cfg(not(unix))] None)
     }
 }
 
@@ -4839,12 +4907,23 @@ impl AgentParser for StrictUsageParser {
     fn get_usage_full(
         &self,
         id: &str,
-        _previous: Option<&[u8]>,
+        previous: Option<&[u8]>,
         billing_times: &mut HashMap<String, DateTime<Utc>>,
     ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
-        self.0.read_detail(
-            id, DetailMode::StrictUsage(billing_times), None, &ConversationDetail::clone,
-        )
+        let mode = DetailMode::StrictUsage(billing_times);
+        #[cfg(not(unix))]
+        { usage_resume::read(&self.0, id, previous, mode) }
+        #[cfg(unix)]
+        { self.0.read_detail(id, mode, previous, &ConversationDetail::clone) }
+    }
+
+    #[cfg(not(unix))]
+    fn get_stored_usage(
+        &self,
+        id: &str,
+        checkpoint: Option<&[u8]>,
+    ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
+        usage_resume::read(&self.0, id, checkpoint, DetailMode::Projection)
     }
 
     fn get_usage_conversation(
@@ -4867,6 +4946,7 @@ impl AntigravityParser {
         mode: DetailMode<'_>,
         checkpoint: Option<&[u8]>,
         copy: &dyn Fn(&ConversationDetail) -> ConversationDetail,
+        #[cfg(not(unix))] mut replay: Option<&mut usage_resume::Replay>,
     ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
         let usage_only = matches!(mode, DetailMode::Projection);
         let strict = !matches!(mode, DetailMode::Chat);
@@ -4895,6 +4975,10 @@ impl AntigravityParser {
         #[cfg(not(unix))]
         let mut previous = usage_snapshot::Previous::default();
         #[cfg(not(unix))]
+        if let Some(state) = &replay {
+            state.seed(&mut previous);
+        }
+        #[cfg(not(unix))]
         if let Some(bytes) = checkpoint {
             if let Some(detail) = previous.restore(
                 self, conversation_id, &db_path, primary_before.verified(), bytes,
@@ -4903,7 +4987,7 @@ impl AntigravityParser {
             }
         }
         #[cfg(not(unix))]
-        if let super::detail_cache::DependencyState::Verified(ref fp_live) = primary_before {
+        if let Some(fp_live) = primary_before.verified().filter(|_| replay.is_none()) {
             if usage_only {
                 let cached = agy_usage_cache()
                     .lock()
@@ -4981,6 +5065,12 @@ impl AntigravityParser {
                     &db_path,
                     probe_trajectory_steps,
                     |conn| {
+                        #[cfg(not(unix))]
+                        if let (Some(state), Some(fp)) = (replay.as_deref_mut(), primary_before.verified()) {
+                            if usage_only {
+                                return state.main.read(conn, conversation_id, &db_path, fp, &mut tx_query_failed);
+                            }
+                        }
                         let steps = match try_read_steps_tracked(conn, &db_path, &mut tx_query_failed) {
                             Ok(s) => s,
                             Err(_) => {
@@ -5021,6 +5111,10 @@ impl AntigravityParser {
             )));
         }
 
+        #[cfg(not(unix))]
+        if replay.is_some() && primary_before != primary_after {
+            return Err(ParseError::Io(std::io::Error::other("antigravity source changed during sync")));
+        }
         let (mut read, gen_models, trajectory_meta) = outcome.value.unwrap_or_default();
         if usage_only {
             // Only image-only prompts need a readable image to establish a
@@ -5046,8 +5140,17 @@ impl AntigravityParser {
             .as_ref()
             .and_then(|meta| meta.parent_for(conversation_id));
         let mut charges = ChargeTimes::default();
+        let response_key: fn(&ModelUsageStats) -> Option<String> = non_empty_response_id;
+        #[cfg(not(unix))]
+        let response_key = if usage_only && replay.is_some() && primary_before.is_verified() {
+            // The resumable reader normalizes fresh rows before mixing them
+            // with previously sanitized rows. Do not hash their IDs twice.
+            usage_steps::response_key
+        } else {
+            response_key
+        };
         let mut parsed = project_detail_steps(
-            &read.steps, Some(&read.idx), parent.as_deref(), usage_only, &mut charges,
+            &read.steps, Some(&read.idx), parent.as_deref(), usage_only, &mut charges, response_key,
         );
         parsed.watermark = read.watermark;
         parsed.parent_conversation_id = parent;
@@ -5085,12 +5188,19 @@ impl AntigravityParser {
         let complete = self.attach_subagent_stats_unix(conversation_id, &mut parsed);
         #[cfg(not(unix))]
         let (subagent_deps, complete) =
-            self.attach_subagent_stats_tracked_win(conversation_id, &mut parsed);
+            self.attach_subagent_stats_tracked_win(
+                conversation_id, &mut parsed,
+                replay.as_deref_mut().filter(|_| usage_only).map(|r| &mut r.children),
+                strict.then_some(&previous),
+            );
         // Chat can display a partial transcript. The dashboard must not
         // overwrite existing facts with totals missing a busy child's work.
         #[cfg(not(unix))]
-        if usage_only {
+        if strict {
             previous.check(&subagent_deps)?;
+            if let Some(state) = replay {
+                state.observe(self, &db_path, &primary_after, &subagent_deps)?;
+            }
         }
         if strict && !complete {
             return Err(ParseError::Io(std::io::Error::other(
@@ -6799,7 +6909,7 @@ pub fn project_steps_in(
     step_idx: Option<&[i64]>,
     parent: Option<&str>,
 ) -> SessionParse {
-    project_detail_steps(steps, step_idx, parent, false, &mut ChargeTimes::default())
+    project_detail_steps(steps, step_idx, parent, false, &mut ChargeTimes::default(), non_empty_response_id)
 }
 
 /// Keep one set of billing, timing, fork and empty-turn rules. For usage,
@@ -6811,6 +6921,7 @@ fn project_detail_steps(
     parent: Option<&str>,
     usage_only: bool,
     charges: &mut ChargeTimes,
+    response_key: fn(&ModelUsageStats) -> Option<String>,
 ) -> SessionParse {
     let step_idx = step_idx.filter(|idx| idx.len() == steps.len());
     let display_text = |s: &str| {
@@ -7030,7 +7141,7 @@ fn project_detail_steps(
             // What the failing call itself cost, should the step report it.
             if let Some(usage) = step.metadata.as_ref().and_then(|m| m.model_usage.as_ref()) {
                 if is_nonzero_usage(usage) {
-                    if let Some(rid) = non_empty_response_id(usage) {
+                    if let Some(rid) = response_key(usage) {
                         parsed.seen_response_ids.insert(rid);
                     }
                 }
@@ -7149,7 +7260,7 @@ fn project_detail_steps(
 
         if let Some(usage) = step.metadata.as_ref().and_then(|m| m.model_usage.as_ref()) {
             if is_nonzero_usage(usage) {
-                if let Some(rid) = non_empty_response_id(usage) {
+                if let Some(rid) = response_key(usage) {
                     parsed.seen_response_ids.insert(rid);
                 }
             }
@@ -7576,7 +7687,10 @@ fn is_nonzero_usage(usage: &ModelUsageStats) -> bool {
 
 fn non_empty_response_id(usage: &ModelUsageStats) -> Option<String> {
     let rid = usage.response_id.trim();
-    (!rid.is_empty()).then(|| rid.to_string())
+    // Persist only an opaque deduplication key. Parent and descendant
+    // charges always pass through this same conversion before folding.
+    use sha2::{Digest, Sha256};
+    (!rid.is_empty()).then(|| format!("{:x}", Sha256::digest(rid.as_bytes())))
 }
 
 /// Collect child conversation ids launched by `step` (`invoke_subagent` or
@@ -12507,6 +12621,107 @@ mod tests {
         let (fresh, _) = parser.get_usage_conversation(PARENT, Some(&saved)).unwrap();
         assert_eq!(total_input_output(&fresh), (17, 6));
         assert_same_usage(fresh, parser.get_conversation(PARENT).unwrap());
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn stored_usage_replays_billing_and_rechecks_only_changed_children() {
+        use crate::parsers::usage_blocks;
+        let dir = tempfile::tempdir().unwrap();
+        let path = |id: &str| dir.path().join(format!("{id}.db"));
+        let parser = AntigravityParser::with_base_dir(dir.path().to_owned());
+        let strict = AntigravityParser::with_base_dir(dir.path().to_owned()).with_strict_usage();
+        let bill = |cost, rid| billed_planner(5, "private reply", (cost, 1, 0, 0), rid, vec![]);
+        let call = swarm_call("sw", "add");
+        write_steps(dir.path(), PARENT, &[
+            user_step(1, "private prompt"), waiting_step(2), bill(10, "private-response"),
+            swarm_step(6, STEP_STATUS_DONE, &call, &["one", "two"]),
+        ]);
+        for (id, cost) in [("one", 20), ("two", 30)] {
+            write_steps(dir.path(), id, &[bill(cost, id)]);
+            write_parent_reference(dir.path(), id, PARENT);
+        }
+        let blocks = |bytes: &[u8]| -> BTreeMap<_, _> {
+            usage_blocks::split(bytes).unwrap().1.into_iter().collect()
+        };
+        // A v3 hit can register the graph without decoding the source again.
+        let (_, legacy) = parser.get_stored_usage(PARENT, None).unwrap();
+        let (_, promoted) = strict.get_stored_usage(PARENT, legacy.as_deref()).unwrap();
+        assert!(blocks(&promoted.unwrap()).contains_key("watch"));
+
+        let (first, saved) = strict.get_stored_usage(PARENT, None).unwrap();
+        assert_eq!(total_input_output(&first), (60, 3));
+        let saved = saved.unwrap();
+        let prior = blocks(&saved);
+        assert_eq!(prior.keys().filter(|k| k.starts_with("c:")).count(), 2);
+        assert!(prior.contains_key("agy:s1:0"));
+        for (key, frame) in &prior {
+            let raw = usage_blocks::unpack_block(PARENT, key, frame).unwrap();
+            assert!(!String::from_utf8_lossy(&raw).contains("private"));
+        }
+        let (_, hit) = strict.get_stored_usage(PARENT, Some(&saved)).unwrap();
+        assert_eq!(hit.as_ref(), Some(&saved));
+
+        // A charge already in the parent cannot be added twice. Another
+        // charge on the same child must still reach this idle parent.
+        append_test_steps(dir.path(), "one", &[bill(42, "private-response"), bill(7, "more")]);
+        let (grown, next) = strict.get_stored_usage(PARENT, Some(&saved)).unwrap();
+        assert_eq!(total_input_output(&grown), (67, 4));
+        let next = next.unwrap();
+        let after = blocks(&next);
+        assert_eq!(after["agy:s1:0"], prior["agy:s1:0"]);
+        assert_eq!(prior.iter().filter(|(k, v)| k.starts_with("c:") && after.get(*k) == Some(*v)).count(), 1);
+        assert_same_usage(grown, strict.get_stored_usage(PARENT, None).unwrap().0);
+        Connection::open(path("one")).unwrap()
+            .execute("DELETE FROM steps", []).unwrap();
+        assert!(strict.get_stored_usage(PARENT, Some(&next)).is_err());
+        append_test_steps(dir.path(), "one", &[bill(20, "one")]);
+        Connection::open(path("two")).unwrap()
+            .execute("DELETE FROM trajectory_metadata_blob", []).unwrap();
+        assert!(strict.get_stored_usage(PARENT, Some(&next)).is_err());
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn stored_primary_rechecks_sealed_rows_on_rewrites_and_matches_cold_projection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{PARENT}.db"));
+        let bill = |at, cost| billed_planner(at, "answer", (cost, 1, 2, 0), "r", vec![]);
+        let mut steps: Vec<_> = (0..80).flat_map(|i| [
+            user_step(2 * i + 1, "go"), bill(2 * i + 2, 5),
+        ]).collect();
+        steps[0].user_input = Some(UserInput {
+            media: vec![UserMedia {
+                mime_type: "image/png".into(),
+                data: b"inline bytes must not be persisted".to_vec(),
+                uri: "private path".into(),
+            }],
+            ..Default::default()
+        });
+        write_steps(dir.path(), PARENT, &steps);
+        let parser = AntigravityParser::with_base_dir(dir.path().to_owned()).with_strict_usage();
+        let (_, previous) = parser.get_stored_usage(PARENT, None).unwrap();
+        let previous = previous.unwrap();
+        append_test_steps(dir.path(), PARENT, &[user_step(161, "next"), bill(162, 11)]);
+        let (appended, next) = parser.get_stored_usage(PARENT, Some(&previous)).unwrap();
+        assert_eq!(total_input_output(&appended), (411, 81));
+        let next = next.unwrap();
+        let blocks = |data: &[u8]| -> BTreeMap<_,_> {
+            crate::parsers::usage_blocks::split(data).unwrap().1.into_iter().collect()
+        };
+        assert_eq!(blocks(&previous)["agy:s1:0"], blocks(&next)["agy:s1:0"]);
+        let raw = crate::parsers::usage_blocks::unpack_block(
+            PARENT, "agy:s1:0", &blocks(&next)["agy:s1:0"],
+        ).unwrap();
+        assert!(!String::from_utf8_lossy(&raw).contains("inline bytes"));
+        assert_same_usage(appended, parser.get_stored_usage(PARENT, None).unwrap().0);
+        let writer = Connection::open(&path).unwrap();
+        writer.execute("UPDATE steps SET step_payload=?1 WHERE idx=1", [bill(2, 9).encode_to_vec()]).unwrap();
+        let (changed, current) = parser.get_stored_usage(PARENT, Some(&next)).unwrap();
+        assert_eq!(total_input_output(&changed), (415, 81));
+        assert_same_usage(changed, parser.get_stored_usage(PARENT, None).unwrap().0);
+        writer.execute("UPDATE steps SET step_payload=x'80' WHERE idx=8", []).unwrap();
+        assert!(parser.get_stored_usage(PARENT, current.as_deref()).is_err());
     }
 
     #[test]

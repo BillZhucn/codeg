@@ -69,7 +69,7 @@ struct Watch {
 pub async fn watched_children(
     conn: &DatabaseConnection,
 ) -> Result<Vec<(i32, String, Vec<u8>)>, DbError> {
-    let rows = Watch::find_by_statement(Statement::from_string(
+    let rows = Watch::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Sqlite,
         "WITH watches AS (
              SELECT conversation_id, data FROM token_usage_checkpoint_block
@@ -84,8 +84,9 @@ pub async fn watched_children(
          )
          SELECT w.conversation_id, c.external_id, w.data
          FROM watches w JOIN conversation c ON c.id = w.conversation_id
-         WHERE c.agent_type = 'codex' AND c.deleted_at IS NULL AND c.external_id IS NOT NULL"
-            .to_owned(),
+         WHERE (c.agent_type = 'codex' OR (? AND c.agent_type = 'antigravity'))
+           AND c.deleted_at IS NULL AND c.external_id IS NOT NULL",
+        [Value::from(cfg!(not(unix)))],
     ))
     .all(conn)
     .await?;
@@ -116,7 +117,7 @@ pub(super) async fn drop_all(
 }
 
 /// An explicit re-import must not resume old replay state. Retain only the
-/// watch bound to the original Codex session so an absent worker is still
+/// watch bound to the original session so an absent worker is still
 /// detectable. The caller has already marked the source stale in this txn.
 pub(super) async fn invalidate(txn: &DatabaseTransaction, id: i32) -> Result<(), DbError> {
     let previous = ImportWatch::find_by_statement(Statement::from_sql_and_values(
@@ -126,10 +127,11 @@ pub(super) async fn invalidate(txn: &DatabaseTransaction, id: i32) -> Result<(),
          JOIN conversation c ON c.id = h.conversation_id
          LEFT JOIN token_usage_checkpoint_block b
            ON b.conversation_id = h.conversation_id AND b.block_key = 'watch'
-         WHERE h.conversation_id = ? AND c.agent_type = 'codex'
+         WHERE h.conversation_id = ?
+           AND (c.agent_type = 'codex' OR (? AND c.agent_type = 'antigravity'))
            AND (b.block_key IS NOT NULL OR
                 (length(h.data) = 40 AND substr(h.data, 1, 8) = x'6367756201000001'))",
-        [id.into()],
+        [Value::from(id), Value::from(cfg!(not(unix)))],
     ))
     .one(txn)
     .await?;
@@ -365,6 +367,26 @@ mod tests {
         conversation::Entity::delete_by_id(id).exec(conn).await.unwrap();
         assert_eq!(service::prune_orphaned_facts(conn).await.unwrap(), 1);
         assert!(keys(conn).await.is_empty());
+    }
+
+    #[cfg(not(unix))]
+    #[tokio::test]
+    async fn missing_agy_parent_keeps_only_child_ownership_evidence() {
+        let db = fresh_in_memory_db().await;
+        let conn = &db.conn;
+        let folder = seed_folder(&db, "/tmp/tu-agy-lost").await;
+        let id = seed_conversation(&db, folder, AgentType::Antigravity).await;
+        conversation_service::bind_external_id(conn, id, "agy-parent", &[]).await.unwrap();
+        let updated = conversation_service::get_by_id(conn, id).await.unwrap().updated_at;
+        let watch = usage_blocks::watch_only(vec![0x27]).unwrap();
+        service::commit_usage(conn, id, updated, &[], 0, Some(watch.clone()), None)
+            .await.unwrap();
+        let candidate = service::list_sync_candidates(conn).await.unwrap().remove(0);
+        service::settle_lost_source(conn, &candidate).await.unwrap();
+        assert_eq!(load_checkpoint(conn, id).await.unwrap(), Some(watch));
+        assert!(!service::list_sync_candidates(conn).await.unwrap()[0].is_stale());
+        service::clear_checkpoint_for_rebind(conn, id).await.unwrap();
+        assert!(watched_children(conn).await.unwrap().is_empty());
     }
 
     #[tokio::test]

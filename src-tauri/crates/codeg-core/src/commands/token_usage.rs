@@ -1016,29 +1016,57 @@ struct WorkerCheck {
 
 /// A stale parent will be parsed anyway. Excluding it from the probe prevents
 /// counting one parent twice when both it and its workers changed.
-async fn check_codex_workers(
+async fn check_workers(
     conn: &sea_orm::DatabaseConnection,
     batch: &UsageBatch,
-    current: &HashSet<i32>,
+    current: &HashMap<i32, crate::models::AgentType>,
     keep_watches: bool,
 ) -> Result<WorkerCheck, AppCommandError> {
     let mut check = WorkerCheck::default();
     if current.is_empty() && !keep_watches {
         return Ok(check);
     }
-    let mut watches = usage_service::watched_children(conn).await?;
-    if keep_watches {
-        for (id, _, data) in &mut watches {
-            let prior = if current.contains(id) {
-                data.clone()
-            } else {
-                std::mem::take(data)
-            };
-            check.previous.insert(*id, prior);
+    // A single indexed query covers both parsers. Only fetch an agent's
+    // environment when a current parent actually has a watch to probe.
+    let mut codex = Vec::new();
+    #[cfg(not(unix))]
+    let mut agy = Vec::new();
+    for (id, external, data) in usage_service::watched_children(conn).await? {
+        let Some(agent) = current.get(&id) else {
+            if keep_watches {
+                check.previous.insert(id, data);
+            }
+            continue;
+        };
+        if keep_watches {
+            check.previous.insert(id, data.clone());
+        }
+        #[cfg(not(unix))]
+        if matches!(agent, crate::models::AgentType::Antigravity) {
+            agy.push((id, external, data));
+            continue;
+        }
+        if matches!(agent, crate::models::AgentType::Codex) {
+            codex.push((id, external, data));
         }
     }
-    watches.retain(|(id, _, _)| current.contains(id));
-    if watches.is_empty() {
+    #[cfg(not(unix))]
+    if !agy.is_empty() {
+        let env = crate::db::service::agent_setting_service::load_agent_env(
+            conn,
+            crate::models::AgentType::Antigravity,
+        )
+        .await;
+        check.changed = tokio::task::spawn_blocking(move || {
+            crate::parsers::antigravity::changed_usage_children(&env, &agy)
+        })
+        .await
+        .map_err(|error| {
+            AppCommandError::task_execution_failed("Failed to inspect Antigravity worker metadata")
+                .with_detail(error.to_string())
+        })?;
+    }
+    if codex.is_empty() {
         return Ok(check);
     }
 
@@ -1048,14 +1076,14 @@ async fn check_codex_workers(
     )
     .await;
     let batch = batch.clone();
-    let result = tokio::task::spawn_blocking(move || batch.changed_children(&env, &watches))
+    let result = tokio::task::spawn_blocking(move || batch.changed_children(&env, &codex))
         .await
         .map_err(|error| {
             AppCommandError::task_execution_failed("Failed to inspect Codex worker metadata")
                 .with_detail(error.to_string())
         })?;
     match result {
-        Ok(ids) => check.changed = ids,
+        Ok(ids) => check.changed.extend(ids),
         Err(error) => {
             // An unavailable inventory is not evidence of missing workers.
             // Keep prior facts and watches, and still sync unrelated agents.
@@ -1083,8 +1111,8 @@ pub async fn token_usage_status_core(
         stale_conversations: if schema.as_deref() != Some(FACT_SCHEMA_VERSION) {
             counts.total_conversations
         } else {
-            let workers = check_codex_workers(
-                conn, &UsageBatch::default(), &counts.current_codex, false,
+            let workers = check_workers(
+                conn, &UsageBatch::default(), &counts.current_parents, false,
             ).await?;
             counts.stale_conversations + workers.changed.len() as u64
         },
@@ -1210,11 +1238,11 @@ pub async fn token_usage_sync_core_with(
     let batch = UsageBatch::default();
     let project = mode != TokenUsageSyncMode::Full && also.is_none();
     let current = candidates.iter()
-        .filter(|c| c.agent_type == "codex" && !should_reparse(c, mode))
-        .map(|c| c.id)
+        .filter(|c| !should_reparse(c, mode))
+        .filter_map(|c| c.worker_agent().map(|agent| (c.id, agent)))
         .collect();
-    let keep_watches = !project && candidates.iter().any(|c| c.agent_type == "codex");
-    let mut workers = check_codex_workers(conn, &batch, &current, keep_watches).await?;
+    let keep_watches = !project && candidates.iter().any(|c| c.worker_agent().is_some());
+    let mut workers = check_workers(conn, &batch, &current, keep_watches).await?;
     let stale: Vec<_> = candidates
         .into_iter()
         .filter(|c| should_reparse(c, mode) || workers.changed.contains(&c.id))

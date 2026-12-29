@@ -1,5 +1,8 @@
 //! Read-only SQLite snapshot helpers and SQLite-aware cache fingerprints.
 
+#[cfg(not(unix))]
+pub(crate) mod agy_tail;
+
 use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -210,6 +213,10 @@ where
 /// on dormant 0-byte WAL databases.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SqliteHeaderFingerprint {
+    // Keep file identity in the in-process key as well as the disk digest.
+    // A replacement can preserve length, modification time and SQLite counters.
+    #[cfg(not(unix))]
+    db_created: Option<SystemTime>,
     db_mtime: Option<SystemTime>,
     db_size: u64,
     db_change_tokens: Option<([u8; 4], [u8; 4])>,
@@ -225,14 +232,17 @@ impl SqliteHeaderFingerprint {
     pub(super) fn usage_digest(&self, path: &Path) -> Option<[u8; 32]> {
         let meta = std::fs::metadata(path).ok()?;
         let modified = self.db_mtime?;
-        if !meta.is_file() || meta.len() != self.db_size || meta.modified().ok()? != modified {
+        let created = self.db_created?;
+        if !meta.is_file() || meta.len() != self.db_size
+            || meta.modified().ok()? != modified || meta.created().ok()? != created
+        {
             return None;
         }
         let (counter, valid_for) = self.db_change_tokens?;
         let nanos = |t: SystemTime| t.duration_since(SystemTime::UNIX_EPOCH).ok().map(|d| d.as_nanos());
         let mut digest = Sha256::new();
         digest.update(Sha256::digest(path.as_os_str().as_encoded_bytes()));
-        digest.update(nanos(meta.created().ok()?)?.to_le_bytes());
+        digest.update(nanos(created)?.to_le_bytes());
         digest.update(nanos(modified)?.to_le_bytes());
         digest.update(self.db_size.to_le_bytes());
         digest.update(counter);
@@ -401,6 +411,8 @@ pub(super) fn header_fingerprint(db_path: &Path) -> Option<SqliteHeaderFingerpri
     let wal = fingerprint_wal(db_path)?;
 
     Some(SqliteHeaderFingerprint {
+        #[cfg(not(unix))]
+        db_created: db_meta.created().ok(),
         db_mtime: db_meta.modified().ok(),
         db_size,
         db_change_tokens,
@@ -456,6 +468,7 @@ pub(super) fn strict_header_fingerprint(
             return match super::detail_cache::hook_path_metadata(&wal) {
                 Err(err) if err.kind() == ErrorKind::NotFound => {
                     DependencyState::Verified(SqliteHeaderFingerprint {
+                        db_created: db_meta.created().ok(),
                         db_mtime: db_meta.modified().ok(),
                         db_size: 0,
                         db_change_tokens: None,
@@ -464,6 +477,7 @@ pub(super) fn strict_header_fingerprint(
                 }
                 Ok(wm) if wm.file_type().is_file() && wm.len() == 0 => {
                     DependencyState::Verified(SqliteHeaderFingerprint {
+                        db_created: db_meta.created().ok(),
                         db_mtime: db_meta.modified().ok(),
                         db_size: 0,
                         db_change_tokens: None,
@@ -494,6 +508,7 @@ pub(super) fn strict_header_fingerprint(
             return DependencyState::Unverifiable;
         };
         DependencyState::Verified(SqliteHeaderFingerprint {
+            db_created: db_meta.created().ok(),
             db_mtime: db_meta.modified().ok(),
             db_size,
             db_change_tokens: Some((change_counter, version_valid_for)),
@@ -784,6 +799,21 @@ mod tests {
             .unwrap();
         assert_eq!(recovered_orig, 200);
         assert_eq!(recovered_dirty, 0);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn a_snapshot_cannot_bind_to_a_replacement_with_a_different_creation_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY)").unwrap();
+        let live = header_fingerprint(&path).unwrap();
+        assert!(live.usage_digest(&path).is_some());
+        let mut different_file = live.clone();
+        different_file.db_created = Some(std::time::SystemTime::UNIX_EPOCH);
+        assert_ne!(different_file, live);
+        assert!(different_file.usage_digest(&path).is_none());
     }
 
     #[test]

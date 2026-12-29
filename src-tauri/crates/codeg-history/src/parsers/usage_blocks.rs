@@ -23,7 +23,7 @@ pub fn is_watch_manifest(bytes: &[u8]) -> bool {
     bytes.len() == HEADER && bytes.starts_with(WATCHED)
 }
 
-fn encode(parts: &BTreeMap<String, Vec<u8>>) -> Option<Vec<u8>> {
+pub(super) fn encode(parts: &BTreeMap<String, Vec<u8>>) -> Option<Vec<u8>> {
     if parts.is_empty() || parts.len() > MAX_COUNT {
         return None;
     }
