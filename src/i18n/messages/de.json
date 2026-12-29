@@ -8453,6 +8453,7 @@
     "apiListEstimateHint": "Öffentliche API-Basislistenpreise von models.dev, inklusive Cache-Lesen und -Schreiben, ohne Aufschläge für lange Kontexte oder Reasoning. Abo-Tarife rechnen anders ab."
   },
   "Forge": {
+    "backToList": "Zurück zur Liste",
     "resizePanel": "Ziehen, um die Breite anzupassen · Doppelklick für automatische Breite",
     "title": "Repository-Panel",
     "pickFolder": "Projektordner wählen",

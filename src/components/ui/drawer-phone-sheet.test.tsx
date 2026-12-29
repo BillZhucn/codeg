@@ -35,10 +35,7 @@ describe("drawer on the phone", () => {
     render(
       <MobileUiProvider>
         <Drawer open swipeDirection="right">
-          <DrawerContent
-            className={SIDE_PANEL_CONTENT_CLASS}
-            expandLabels={{ expand: "Expand", restore: "Restore" }}
-          >
+          <DrawerContent className={SIDE_PANEL_CONTENT_CLASS}>
             <DrawerTitle>Panel</DrawerTitle>
           </DrawerContent>
         </Drawer>
@@ -50,7 +47,6 @@ describe("drawer on the phone", () => {
     expect(el).toHaveClass("w-auto", "sm:max-w-2xl", "rounded-t-2xl")
     expect(el.className).not.toContain("--side-panel-width")
     expect(el.querySelector("[data-slot=drawer-resize-handle]")).toBeNull()
-    expect(el.querySelector("[aria-label=Expand]")).toBeNull()
   })
 
   it("shows a side drawer as a tall modal sheet dragged by its grabber", async () => {

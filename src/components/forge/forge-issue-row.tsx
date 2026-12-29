@@ -416,6 +416,7 @@ export function ForgeIssueRowItem({
   row,
   link,
   compact = false,
+  current = false,
   selection,
   checks,
   checksLoading = false,
@@ -433,6 +434,8 @@ export function ForgeIssueRowItem({
   onOpenChecks?: () => void
   /** Phone width: fewer labels, since the title has to stay readable. */
   compact?: boolean
+  /** This row is open in the adjacent detail pane. */
+  current?: boolean
   /** The row's tick box, when it has one (issues only). */
   selection?: RowSelection
   /** Opens the right-side detail panel on this item. */
@@ -461,6 +464,7 @@ export function ForgeIssueRowItem({
     <div
       className={cn(
         "group group/row flex min-w-0 items-start gap-3 px-4 py-2.5 transition-colors hover:bg-muted/40",
+        current && "border-s-2 border-s-primary bg-muted/70 ps-3.5",
         selection?.checked && "bg-primary/5 hover:bg-primary/10"
       )}
     >
@@ -543,6 +547,7 @@ export function ForgeIssueRowItem({
           <button
             type="button"
             onClick={onOpenDetail}
+            aria-current={current || undefined}
             title={row.title}
             className="truncate text-start text-sm font-medium hover:underline"
           >

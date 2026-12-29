@@ -8453,6 +8453,7 @@
     "apiListEstimateHint": "來自 models.dev 的公開 API 基礎標價，含快取讀寫，不含長上下文和推理加價。訂閱方案的計費方式不同。"
   },
   "Forge": {
+    "backToList": "返回列表",
     "resizePanel": "拖曳調整面板寬度 · 按兩下恢復自動寬度",
     "title": "儲存庫面板",
     "pickFolder": "選擇專案資料夾",

@@ -42,6 +42,8 @@ vi.mock("@/lib/api", () => ({
   forgeChangeDetail: vi.fn(() => new Promise(() => {})),
   forgeChangeFiles: vi.fn(() => new Promise(() => {})),
   forgeChangeReviews: vi.fn(() => new Promise(() => {})),
+  forgeMergeOptions: vi.fn(() => new Promise(() => {})),
+  forgeCheckSummaries: vi.fn(() => new Promise(() => {})),
   forgeIdentity: vi.fn(() => new Promise(() => {})),
   forgeCreateComment: vi.fn(),
   forgeSetItemState: vi.fn(),
@@ -72,6 +74,7 @@ vi.mock("@/components/ai-elements/message", () => ({
 
 import {
   folderForgeRemote,
+  forgeCheckSummaries,
   forgeListIssues,
   forgeListLabels,
   forgeSettingsGet,
@@ -163,6 +166,69 @@ beforeEach(() => {
 })
 
 describe("ForgePage embedded in the aux panel", () => {
+  it.each([false, true])(
+    "keeps detail, back and focus inside the sidebar (PR: %s)",
+    async (isPr) => {
+      const user = userEvent.setup()
+      const embed = embedOf({ tab: isPr ? "prs" : "issues" })
+      vi.mocked(forgeListIssues).mockResolvedValue(
+        listOf([issue(42, "Read here", isPr)])
+      )
+      const { container } = render(<Host embed={embed} />)
+      const row = await screen.findByRole("button", { name: "Read here" })
+      await user.click(row)
+      const panel = screen.getByRole("region", { name: "Read here" })
+      expect(container).toContainElement(panel)
+      expect(document.querySelector("[data-slot=drawer-popup]")).toBeNull()
+      expect(screen.queryByRole("button", { name: "Expand panel" })).toBeNull()
+      expect(row.closest("[inert]")).not.toBeNull()
+      const back = screen.getByRole("button", { name: "Back to list" })
+      expect(back).toHaveFocus()
+      const draft = screen.getByRole("textbox", { name: "Leave a comment…" })
+      await user.type(draft, "still here{Escape}")
+      fireEvent.keyDown(document.body, { key: "Escape" })
+      expect(draft).toHaveValue("still here")
+      await user.click(back)
+      expect(panel).not.toBeInTheDocument()
+      expect(row).toHaveFocus()
+      expect(embed.onOpenFullPage).not.toHaveBeenCalled()
+      expect(forgeListIssues).toHaveBeenCalledTimes(1)
+    }
+  )
+
+  it("opens a checks mark locally, then returns to the list on Escape", async () => {
+    const user = userEvent.setup()
+    vi.mocked(forgeListIssues).mockResolvedValue(
+      listOf([issue(42, "Build", true)])
+    )
+    vi.mocked(forgeCheckSummaries).mockResolvedValueOnce({
+      available: true,
+      items: [
+        {
+          number: 42,
+          verdict: "failure",
+          counts: { passing: 2, failing: 1, pending: 0, neutral: 0, total: 3 },
+          awaiting_approval: 0,
+        },
+      ],
+    })
+    const { container } = render(<Host embed={embedOf({ tab: "prs" })} />)
+    const checks = await screen.findByRole("button", {
+      name: "1 failing · 2 passing",
+    })
+    await user.click(checks)
+    const tab = screen.getByRole("tab", { name: /^Checks/ })
+    expect(container).toContainElement(tab)
+    expect(tab).toHaveAttribute("aria-selected", "true")
+    await user.keyboard("{Escape}")
+    expect(checks).toHaveFocus()
+    await user.click(screen.getByRole("button", { name: "Build" }))
+    expect(screen.getByRole("tab", { name: "Conversation" })).toHaveAttribute(
+      "aria-selected",
+      "true"
+    )
+  })
+
   it("lists the host's folder and tab, with no picker and no switcher", async () => {
     vi.mocked(forgeListIssues).mockResolvedValue(
       listOf([issue(9, "Bump the toolchain", true)])

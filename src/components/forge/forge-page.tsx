@@ -3,6 +3,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -10,6 +11,7 @@ import {
   type ReactNode,
 } from "react"
 import { useTranslations } from "next-intl"
+import type { ImperativePanelGroupHandle } from "react-resizable-panels"
 import {
   Check,
   CircleDot,
@@ -56,6 +58,11 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover"
 import { ScrollArea } from "@/components/ui/scroll-area"
+import {
+  ResizableHandle,
+  ResizablePanel,
+  ResizablePanelGroup,
+} from "@/components/ui/resizable"
 import {
   Select,
   SelectContent,
@@ -717,7 +724,8 @@ export function ForgePage({
   newIssueInChrome?: boolean
 } = {}) {
   const embedded = embed != null
-  const endless = useMobileUi() && !embedded
+  const phone = useMobileUi()
+  const endless = phone && !embedded
   const t = useTranslations("Forge")
   // Root-scoped translator: backend errors carry FULL dotted keys
   // (`Forge.errors.noAccount`), which the namespaced `t` above cannot resolve.
@@ -812,6 +820,32 @@ export function ForgePage({
   const { setRoute } = useWorkbenchRoute()
   /** The item the right-side detail panel is open on, or `null` for closed. */
   const [detailRow, setDetailRow] = useState<ForgeIssueRow | null>(null)
+  const [expanded, setExpanded] = useState(false)
+  const splitRef = useRef<ImperativePanelGroupHandle>(null)
+  // The resize library hit-tests even hidden handles at the window origin.
+  // Only register ours when the container query leaves both panes on screen.
+  const [listVisible, setListVisible] = useState(false)
+  const watchList = useCallback((node: HTMLDivElement | null) => {
+    if (node == null) return
+    const observer = new ResizeObserver(([entry]) => {
+      setListVisible(entry.contentRect.width > 0)
+    })
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [])
+  const returnFocus = useRef<HTMLElement | null>(null)
+  const openDetail = (row: ForgeIssueRow) => {
+    if (!phone && document.activeElement instanceof HTMLElement) {
+      returnFocus.current = document.activeElement
+    }
+    setDetailRow(row)
+  }
+  useLayoutEffect(() => {
+    if (detailRow == null) {
+      returnFocus.current?.focus({ preventScroll: true })
+      returnFocus.current = null
+    }
+  }, [detailRow])
   /** "Open the panel on its Checks tab" — a row's CI mark was clicked. A fresh
    *  nonce per click, so clicking the item already on show still switches. */
   const [checksTabRequest, setChecksTabRequest] = useState<{
@@ -908,6 +942,7 @@ export function ForgePage({
     setCounts({})
     setStartRow(null)
     setDetailRow(null)
+    setExpanded(false)
     setChecks(null)
     setChecksPending(null)
     // The selection names issues by number in THIS repository — kept across
@@ -2103,8 +2138,18 @@ export function ForgePage({
     )
   })()
 
-  return (
-    <div className="flex h-full min-h-0 flex-col">
+  // Keep the same list DOM (including the scroll viewport and filters) while
+  // reading an item. Only the repository page has room for a split view.
+  const reading = detail != null && !phone
+  const listSurface = (
+    <div
+      ref={embedded || phone ? undefined : watchList}
+      className={cn(
+        "flex h-full min-h-0 min-w-0 flex-col",
+        embedded && reading && "invisible absolute inset-0 pointer-events-none"
+      )}
+      inert={embedded && reading}
+    >
       {embed != null ? (
         <EmbeddedHeader
           remote={remote}
@@ -2419,7 +2464,8 @@ export function ForgePage({
                     key={`${row.is_pr ? "pr" : "issue"}-${row.number}`}
                     row={row}
                     link={linkFor(row)}
-                    compact={isMobile || embedded}
+                    compact={isMobile || embedded || reading}
+                    current={reading && !embedded && row === detail}
                     selection={selectionFor(row, index)}
                     checks={
                       row.is_pr && checks?.scope === listScope
@@ -2431,9 +2477,9 @@ export function ForgePage({
                       checksPending?.scope === listScope &&
                       checksPending.numbers.has(row.number)
                     }
-                    onOpenDetail={() => setDetailRow(row)}
+                    onOpenDetail={() => openDetail(row)}
                     onOpenChecks={() => {
-                      setDetailRow(row)
+                      openDetail(row)
                       checksTabNonceRef.current += 1
                       setChecksTabRequest({
                         number: row.number,
@@ -2494,7 +2540,7 @@ export function ForgePage({
             list={list}
             pageSize={pageSize}
             busy={pending}
-            compact={isMobile}
+            compact={isMobile || reading}
             onPage={setPage}
             onPageSize={(size) => {
               // The remembered size is the one the user chose, not the one a
@@ -2507,36 +2553,86 @@ export function ForgePage({
           <FooterPlaceholder />
         )
       ) : null}
+    </div>
+  )
 
-      {/* Before the trigger dialog in the tree, so the dialog's portal lands
-          after the panel's and covers it: "Start" from inside the panel leaves
-          the panel open behind the dialog, and comes back to a footer that now
-          carries the new task's chip. (The drawer survives the dialog on its
-          own — see the Radix-layer shield in `drawer.tsx`.) */}
-      <ForgeMarkdownProvider folderId={effectiveFolderId} remote={remote}>
-        <ForgeIssueDetailSheet
-          row={detail}
-          link={detail != null ? linkFor(detail) : null}
-          // The panel's comment thread needs one coordinate the row does not
-          // carry: which folder's remote the item belongs to. Same value the
-          // list was fetched with, so a folder switch (which closes the panel —
-          // see the reset effect above) cannot leave the two disagreeing.
-          folderId={effectiveFolderId}
-          // CNB's issue list carries no description; the panel reads the item
-          // itself when it opens. Every other forge ships the body with the row.
-          issueBodyOnDemand={remote?.provider === "cnb"}
-          onOpenChange={(open) => {
-            if (!open) setDetailRow(null)
-          }}
-          onStart={() => {
-            if (detail != null) setStartRow(detail)
-          }}
-          onRowUpdated={adoptRow}
-          onCommentPosted={countComment}
-          tabRequest={checksTabRequest}
-          onChecksChanged={(number) => void fetchChecks([number])}
-        />
-      </ForgeMarkdownProvider>
+  const detailSurface = (
+    <ForgeMarkdownProvider folderId={effectiveFolderId} remote={remote}>
+      <ForgeIssueDetailSheet
+        inline={
+          phone
+            ? undefined
+            : embedded
+              ? "sidebar"
+              : {
+                  expanded,
+                  toggle: () => setExpanded((value) => !value),
+                }
+        }
+        row={detail}
+        link={detail != null ? linkFor(detail) : null}
+        // The panel's comment thread needs one coordinate the row does not
+        // carry: which folder's remote the item belongs to. Same value the
+        // list was fetched with, so a folder switch (which closes the panel —
+        // see the reset effect above) cannot leave the two disagreeing.
+        folderId={effectiveFolderId}
+        // CNB's issue list carries no description; the panel reads the item
+        // itself when it opens. Every other forge ships the body with the row.
+        issueBodyOnDemand={remote?.provider === "cnb"}
+        onOpenChange={(open) => {
+          if (!open) {
+            setExpanded(false)
+            setDetailRow(null)
+          }
+        }}
+        onStart={() => {
+          if (detail != null) setStartRow(detail)
+        }}
+        onRowUpdated={adoptRow}
+        onCommentPosted={countComment}
+        tabRequest={checksTabRequest}
+        onChecksChanged={(number) => void fetchChecks([number])}
+      />
+    </ForgeMarkdownProvider>
+  )
+
+  return (
+    <div className="relative flex h-full min-h-0 min-w-0 flex-col overflow-hidden @container/forge">
+      {embedded || phone ? (
+        <>
+          {listSurface}
+          {detailSurface}
+        </>
+      ) : (
+        <ResizablePanelGroup ref={splitRef} direction="horizontal">
+          <ResizablePanel
+            order={1}
+            defaultSize={44}
+            minSize={34}
+            className={cn(
+              reading && (expanded ? "hidden" : "@max-5xl/forge:hidden")
+            )}
+          >
+            {listSurface}
+          </ResizablePanel>
+          {reading && !expanded && listVisible ? (
+            <ResizableHandle
+              title={t("resizePanel")}
+              aria-label={t("resizePanel")}
+              className="@max-5xl/forge:hidden"
+              onDoubleClick={() => splitRef.current?.setLayout([44, 56])}
+            />
+          ) : null}
+          <ResizablePanel
+            order={2}
+            minSize={40}
+            defaultSize={56}
+            className={cn(!reading && "hidden")}
+          >
+            {detailSurface}
+          </ResizablePanel>
+        </ResizablePanelGroup>
+      )}
 
       {readable != null && effectiveFolderId != null ? (
         <ForgeNewIssueDialog

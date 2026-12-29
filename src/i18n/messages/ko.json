@@ -8453,6 +8453,7 @@
     "apiListEstimateHint": "models.dev의 공개 API 기본 정가이며 캐시 읽기/쓰기를 포함하고 긴 컨텍스트 및 추론 할증은 포함하지 않습니다. 구독 요금과는 다릅니다."
   },
   "Forge": {
+    "backToList": "목록으로 돌아가기",
     "resizePanel": "드래그하여 패널 너비 조절 · 두 번 클릭하여 자동 너비로 복원",
     "title": "리포지토리 패널",
     "pickFolder": "프로젝트 폴더 선택",

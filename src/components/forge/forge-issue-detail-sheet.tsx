@@ -14,6 +14,7 @@ import { useTranslations } from "next-intl"
 import { Virtualizer, type VirtualizerHandle } from "virtua"
 import { toast } from "sonner"
 import {
+  ArrowLeft,
   Check,
   ChevronDown,
   ChevronRight,
@@ -29,7 +30,9 @@ import {
   Link2,
   ListTodo,
   LoaderCircle,
+  Maximize2,
   MessageSquare,
+  Minimize2,
   RefreshCw,
   RotateCcw,
   Send,
@@ -461,7 +464,7 @@ function CommentThread({
     timeline.length === 0
 
   return (
-    <section className="flex min-w-0 flex-col gap-4 border-t border-border px-5 py-4 @5xl/discussion:border-s @5xl/discussion:border-t-0">
+    <section className="flex min-w-0 flex-col gap-4 border-t border-border px-5 py-4 @max-md/detail:px-3 @5xl/discussion:border-s @5xl/discussion:border-t-0">
       <div className="flex items-center gap-2">
         <h3 className="text-sm font-semibold">{t("comments")}</h3>
         {empty ? (
@@ -1624,7 +1627,7 @@ function ChecksPanel({
   const approval = detail?.workflow_approval ?? null
   const held = (approval?.runs.length ?? 0) > 0
   return (
-    <div className="flex flex-col gap-3 px-5 py-4">
+    <div className="flex flex-col gap-3 px-5 py-4 @max-md/detail:px-3">
       {/* One line above the list, and the reload at the end of it. The verdict
           and the tallies were two rows saying one sentence — "can this land",
           answered by mergeability and then by CI — which spent a second line to
@@ -2242,7 +2245,10 @@ function ChangedFiles({
   }, [unmatchedByPath])
 
   return (
-    <div ref={containerRef} className="flex flex-col gap-2 px-5 py-4">
+    <div
+      ref={containerRef}
+      className="flex flex-col gap-2 px-5 py-4 @max-md/detail:px-3"
+    >
       {/* The size line and the two controls share the row the section heading
           used to have — the tab above says "Files changed" now. */}
       <div className="flex min-w-0 items-center gap-2">
@@ -3293,7 +3299,12 @@ function Conversation({
           gutter, the text where a comment's text is. The avatar is NAMED here
           and not on a comment: a comment's own header says who wrote it, and
           nothing else in this pane says who opened the item. */}
-        <div className={cn(RAIL, "min-w-0 self-start px-5 py-4")}>
+        <div
+          className={cn(
+            RAIL,
+            "min-w-0 self-start px-5 py-4 @max-md/detail:px-3"
+          )}
+        >
           <RailAvatar
             name={row.author}
             src={row.author_avatar}
@@ -3354,16 +3365,115 @@ function Conversation({
   )
 }
 
+type InlineDetail = "sidebar" | { expanded: boolean; toggle: () => void }
+
+/** Desktop details stay in their owning surface. No body portal, window-wide
+ *  Escape handler, or native browser occlusion while reading in the sidebar. */
+function DetailFrame({
+  inline,
+  title,
+  url,
+  onOpenChange,
+  children,
+}: {
+  inline?: InlineDetail
+  title: string
+  url: string
+  onOpenChange: (open: boolean) => void
+  children: ReactNode
+}) {
+  const t = useTranslations()
+  const backRef = useRef<HTMLButtonElement>(null)
+  useLayoutEffect(() => {
+    backRef.current?.focus({ preventScroll: true })
+  }, [])
+  if (!inline) {
+    return (
+      <Drawer open onOpenChange={onOpenChange} swipeDirection="right">
+        <DrawerContent className={SIDE_PANEL_CONTENT_CLASS}>
+          {children}
+        </DrawerContent>
+      </Drawer>
+    )
+  }
+  const sidebar = inline === "sidebar"
+  const expandLabel =
+    !sidebar && inline.expanded
+      ? t("Folder.askConversations.restoreDrawer")
+      : t("Folder.askConversations.expandDrawer")
+  return (
+    <section
+      aria-label={title}
+      data-slot="forge-detail"
+      className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden text-foreground select-text @container/detail"
+      onKeyDown={(event) => {
+        // Portalled menus bubble through React even outside this section.
+        if (
+          event.key !== "Escape" ||
+          event.defaultPrevented ||
+          event.nativeEvent.isComposing ||
+          !event.currentTarget.contains(event.target as Node) ||
+          (event.target instanceof HTMLElement &&
+            event.target.closest("input,textarea,[contenteditable=true]"))
+        )
+          return
+        event.preventDefault()
+        event.stopPropagation()
+        onOpenChange(false)
+      }}
+    >
+      <div className="flex h-10 shrink-0 items-center justify-between border-b border-border/60 px-2">
+        <Button
+          ref={backRef}
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="gap-1.5 px-2 text-xs text-muted-foreground"
+          onClick={() => onOpenChange(false)}
+        >
+          <ArrowLeft aria-hidden className="size-3.5 rtl:rotate-180" />
+          {t("Forge.backToList")}
+        </Button>
+        {sidebar ? (
+          <BrowserLink
+            href={url}
+            title={t("Forge.openItem")}
+            aria-label={t("Forge.openItem")}
+            className="inline-flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+          >
+            <ExternalLink className="size-4" aria-hidden />
+          </BrowserLink>
+        ) : (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            className="@max-5xl/forge:hidden"
+            title={expandLabel}
+            aria-label={expandLabel}
+            onClick={inline.toggle}
+          >
+            {inline.expanded ? (
+              <Minimize2 aria-hidden />
+            ) : (
+              <Maximize2 aria-hidden />
+            )}
+          </Button>
+        )}
+      </div>
+      {children}
+    </section>
+  )
+}
+
 /**
- * Right-side detail panel for one issue / pull request.
+ * Detail view for one issue / pull request.
  *
  * It replaces what the row's title used to do — leave the app for the forge's
  * own web page — because everything a triage pass needs is already in the list
  * payload: the body rides along with every row (see `ForgeIssueRow::body`), so
  * the panel draws instantly, and the list underneath keeps its filters, its
- * page and its scroll position. The panel is the same drawer the task board
- * uses, at the same width, for the same reason those all share
- * `SIDE_PANEL_CONTENT_CLASS`: they stack on one another.
+ * page and its scroll position. Only the phone uses a drawer.
  *
  * The discussion is the one thing that does cost a request (see
  * [`CommentThread`]) — it is not in the list payload and could not be, because
@@ -3382,6 +3492,7 @@ function Conversation({
  * `forge_set_item_state_core`.
  */
 export function ForgeIssueDetailSheet({
+  inline,
   row,
   link,
   folderId,
@@ -3393,6 +3504,7 @@ export function ForgeIssueDetailSheet({
   tabRequest = null,
   onChecksChanged,
 }: {
+  inline?: InlineDetail
   /** The item on show, or `null` when the panel is closed. Held by the page so
    *  a list refresh re-renders the panel with the item's fresh copy. */
   row: ForgeIssueRow | null
@@ -3765,33 +3877,32 @@ export function ForgeIssueDetailSheet({
    *  button would be offering a request that cannot succeed. */
   const stateAction: ForgeStateAction | null =
     row.state === "merged" ? null : row.state === "open" ? "close" : "reopen"
+  const Title = inline ? "h2" : DrawerTitle
+  const Description = inline ? "p" : DrawerDescription
 
   return (
-    <Drawer open onOpenChange={onOpenChange} swipeDirection="right">
-      <DrawerContent
-        className={SIDE_PANEL_CONTENT_CLASS}
-        resizeLabel={t("resizePanel")}
-        expandLabels={{
-          expand: tRoot("Folder.askConversations.expandDrawer"),
-          restore: tRoot("Folder.askConversations.restoreDrawer"),
-        }}
+    <>
+      <DetailFrame
+        inline={inline}
+        title={row.title}
+        url={row.html_url}
+        onOpenChange={onOpenChange}
       >
         <DrawerHeader
           className={cn(
-            "max-h-[32dvh] shrink-0 gap-0 overflow-y-auto px-5 pt-4 [scrollbar-color:var(--border)_transparent] [scrollbar-width:thin]",
+            "max-h-[32dvh] shrink-0 gap-0 overflow-y-auto px-5 pt-4 [scrollbar-color:var(--border)_transparent] [scrollbar-width:thin] @max-md/detail:px-3 @max-md/detail:pt-2.5",
             change != null ? "pb-2.5" : "border-b border-border pb-4"
           )}
         >
-          {/* Clear the close and expand controls. Align with the avatar rail. */}
-          <div className="flex items-start gap-2.5 pr-8 sm:group-data-[swipe-axis=x]/drawer-popup:pr-16">
+          <div className={cn("flex items-start gap-2.5", !inline && "pr-8")}>
             <Icon
               className={cn("size-6 shrink-0 p-0.5", glyphClass)}
               aria-hidden
             />
             <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-              <DrawerTitle className="min-w-0 break-words text-base font-semibold leading-6">
+              <Title className="min-w-0 break-words text-base font-semibold leading-6 @max-md/detail:text-sm @max-md/detail:leading-5">
                 {row.title}
-              </DrawerTitle>
+              </Title>
               {/* The row's own meta line, with the state spelled out: the list
                   can lean on a column of glyphs to carry the state, a single
                   item on its own cannot. */}
@@ -3836,14 +3947,14 @@ export function ForgeIssueDetailSheet({
                 detail.detail != null ? (
                   <BranchPair detail={detail.detail} />
                 ) : detail.loading ? (
-                  <Skeleton aria-hidden className="h-5 w-48" />
+                  <Skeleton aria-hidden className="h-5 w-48 max-w-full" />
                 ) : null
               ) : null}
             </div>
           </div>
-          <DrawerDescription className="sr-only">
+          <Description className="sr-only">
             {t("detailDescription")}
-          </DrawerDescription>
+          </Description>
         </DrawerHeader>
 
         {change != null ? (
@@ -3858,7 +3969,7 @@ export function ForgeIssueDetailSheet({
                 bottom rule — matching extension detail and desktop drawer
                 surfaces instead of trapping a full-width pill capsule between
                 two horizontal borders. */}
-            <div className="shrink-0 border-b border-border px-5">
+            <div className="shrink-0 border-b border-border px-5 @max-md/detail:px-3">
               <TabsList
                 variant="line"
                 aria-label={t("detailTabs")}
@@ -3993,21 +4104,32 @@ export function ForgeIssueDetailSheet({
             and gets the filled treatment a column of rows could not afford.
             `flex-wrap` because four controls do not fit a phone-width panel on
             one line, and a footer that clipped one of them would hide it. */}
-        <div className="flex shrink-0 flex-wrap items-center gap-2 border-t border-border px-5 py-3">
+        <div
+          className={cn(
+            "flex shrink-0 flex-wrap items-center gap-2 border-t border-border px-5 py-3 @max-md/detail:gap-1 @max-md/detail:px-2 @max-md/detail:py-2",
+            inline === "sidebar" &&
+              stateAction == null &&
+              !startable &&
+              link == null &&
+              "hidden"
+          )}
+        >
           {/* A real anchor wearing the pill, not a button that calls `openUrl`:
               `href` is what gives it "copy link address", the status-bar
               preview and a screen reader that says "link". `BrowserLink` is
               what keeps the click working in the desktop webview. */}
-          <BrowserLink
-            href={row.html_url}
-            className={cn(
-              ROW_ACTION,
-              "inline-flex items-center text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-            )}
-          >
-            <ExternalLink className={ROW_ACTION_GLYPH} aria-hidden />
-            {t("openItem")}
-          </BrowserLink>
+          {inline !== "sidebar" && (
+            <BrowserLink
+              href={row.html_url}
+              className={cn(
+                ROW_ACTION,
+                "inline-flex items-center text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              )}
+            >
+              <ExternalLink className={ROW_ACTION_GLYPH} aria-hidden />
+              {t("openItem")}
+            </BrowserLink>
+          )}
 
           {/* The one control here that writes to somebody else's repository —
               and unlike the composer, it takes a single click with nothing
@@ -4053,7 +4175,7 @@ export function ForgeIssueDetailSheet({
             </Button>
           ) : null}
 
-          <div className="ms-auto flex items-center gap-1.5">
+          <div className="ms-auto flex items-center gap-1.5 empty:hidden">
             {link == null ? (
               startable ? (
                 <Button
@@ -4114,7 +4236,7 @@ export function ForgeIssueDetailSheet({
             )}
           </div>
         </div>
-      </DrawerContent>
+      </DetailFrame>
 
       {/* Outside `DrawerContent`, so its portal lands after the panel's and
           covers it — the same stacking the trigger dialog relies on. */}
@@ -4251,6 +4373,6 @@ export function ForgeIssueDetailSheet({
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-    </Drawer>
+    </>
   )
 }

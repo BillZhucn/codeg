@@ -369,29 +369,6 @@ beforeEach(() => {
 })
 
 describe("ForgeIssueDetailSheet", () => {
-  it.each([false, true])(
-    "expands and restores without losing the draft (PR: %s)",
-    async (is_pr) => {
-      const user = userEvent.setup()
-      mount(row({ is_pr }))
-      const editor = screen.getByPlaceholderText("Leave a comment…")
-      await user.type(editor, "keep this")
-      const panel = editor.closest<HTMLElement>("[data-slot='drawer-popup']")!
-      const width = panel.style.getPropertyValue("--side-panel-width")
-      expect(width).not.toBe("")
-      await user.click(screen.getByRole("button", { name: "Expand panel" }))
-      expect(panel).toHaveClass("sm:max-w-none")
-      expect(panel.querySelector("[data-slot=drawer-resize-handle]")).toBeNull()
-      await user.click(
-        screen.getByRole("button", { name: "Restore panel width" })
-      )
-      expect(panel.style.getPropertyValue("--side-panel-width")).toBe(width)
-      expect(screen.getByPlaceholderText("Leave a comment…")).toBe(editor)
-      expect(editor).toHaveValue("keep this")
-      expect(forgeListComments).toHaveBeenCalledTimes(1)
-    }
-  )
-
   /** `null` is the closed state — the page clears the row to close. */
   it("renders nothing without an item", () => {
     mount(null)

@@ -1541,6 +1541,28 @@ describe("ForgePage loading coordination", () => {
  * goes when the rows it belongs to do.
  */
 describe("ForgePage detail panel", () => {
+  it("keeps the list and draft mounted when expanding inside the repository page", async () => {
+    vi.mocked(forgeListIssues).mockResolvedValue(
+      listOf([issue(1, "Read here")])
+    )
+    const { container } = mount()
+    const user = await openDetail("Read here")
+    const editor = screen.getByRole("textbox", { name: "Leave a comment…" })
+    await user.type(editor, "keep this")
+    expect(container).toContainElement(editor)
+    expect(document.querySelector("[data-slot=drawer-popup]")).toBeNull()
+    const list = screen.getByRole("button", { name: "Read here" })
+    expect(list).toHaveAttribute("aria-current", "true")
+    await user.click(screen.getByRole("button", { name: "Expand panel" }))
+    expect(list.closest(".hidden")).not.toBeNull()
+    await user.click(
+      screen.getByRole("button", { name: "Restore panel width" })
+    )
+    expect(list.closest(".hidden")).toBeNull()
+    expect(screen.getByPlaceholderText("Leave a comment…")).toBe(editor)
+    expect(editor).toHaveValue("keep this")
+  })
+
   function withBody(number: number, title: string, body: string | null) {
     return { ...issue(number, title), body }
   }
@@ -1561,7 +1583,7 @@ describe("ForgePage detail panel", () => {
     mount()
     await openDetail("second row")
 
-    const panel = screen.getByRole("dialog")
+    const panel = screen.getByRole("region")
     expect(within(panel).getByTestId("markdown")).toHaveTextContent("## Second")
     // The panel names the item it opened on, not the one above it.
     expect(within(panel).getByText("· #2")).toBeInTheDocument()
@@ -1603,15 +1625,12 @@ describe("ForgePage detail panel", () => {
     )
     mount()
     await openDetail("row from codeg")
-    expect(screen.getByRole("dialog")).toBeInTheDocument()
+    expect(screen.getByRole("region")).toBeInTheDocument()
 
     // The folder changes out from under the page — the FALLBACK path the page
     // documents (the folder on screen leaves the workspace, so `effectiveFolderId`
     // drops to the first one left). Driven through the store rather than
-    // through the picker because it is the same effect either way, and because
-    // a press that lands in the same tick the drawer opened in gets swallowed
-    // while the drawer is still settling its focus management — nothing a
-    // person can hit, and not what this test is about.
+    // through the picker to exercise the fallback without a manual selection.
     await act(async () => {
       useAppWorkspaceStore.setState({
         folders: [
@@ -1619,7 +1638,7 @@ describe("ForgePage detail panel", () => {
         ] as never,
       })
     })
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    await waitFor(() => expect(screen.queryByRole("region")).toBeNull())
   })
 
   /** The end of that same road: the LAST project folder goes, so there is no
@@ -1633,12 +1652,12 @@ describe("ForgePage detail panel", () => {
     )
     mount()
     await openDetail("row from codeg")
-    expect(screen.getByRole("dialog")).toBeInTheDocument()
+    expect(screen.getByRole("region")).toBeInTheDocument()
 
     await act(async () => {
       useAppWorkspaceStore.setState({ folders: [] as never })
     })
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    await waitFor(() => expect(screen.queryByRole("region")).toBeNull())
     // The rows go with it, so nothing of the old repository is left on screen.
     expect(
       screen.queryByRole("button", { name: "row from codeg" })
@@ -1681,7 +1700,7 @@ describe("ForgePage detail panel", () => {
     )
     mount()
     await openDetail("a row")
-    const panel = screen.getByRole("dialog")
+    const panel = screen.getByRole("region")
     expect(
       await within(panel).findByRole("button", { name: "Running" })
     ).toBeInTheDocument()
@@ -1799,7 +1818,7 @@ describe("ForgePage detail panel", () => {
     mount()
     const user = await openDetail("second row")
 
-    const panel = screen.getByRole("dialog")
+    const panel = screen.getByRole("region")
     await user.click(within(panel).getByRole("button", { name: "Start" }))
 
     // The trigger dialog opens on #2 — the panel's item, not the first row,
@@ -1859,7 +1878,7 @@ describe("ForgePage writes", () => {
     // Straight into the panel on what was just filed: the number and the link
     // the forge assigned are only visible there. Found by its title: the
     // new-issue dialog is a dialog too until the answer closes it.
-    const panel = await screen.findByRole("dialog", { name: "Login times out" })
+    const panel = await screen.findByRole("region", { name: "Login times out" })
     expect(within(panel).getByText("· #123")).toBeInTheDocument()
     // And into the list behind it, at the top, from the row the CREATE
     // answered with. This is the whole point: re-reading here would ask an
@@ -1910,13 +1929,12 @@ describe("ForgePage writes", () => {
     const before = vi.mocked(forgeListIssues).mock.calls.length
     await user.click(screen.getByRole("button", { name: "Create issue" }))
 
-    // The panel opens on it — nothing filed ever goes unseen — so the list is
-    // only readable again once that is out of the way (a modal takes the rest
-    // of the tree out of the accessibility tree with it). Found by its title:
-    // the new-issue dialog is a dialog too until the answer closes it.
-    const panel = await screen.findByRole("dialog", { name: "Login times out" })
+    // The new issue opens in the detail pane beside the PR list.
+    const panel = await screen.findByRole("region", { name: "Login times out" })
     expect(within(panel).getByText("· #123")).toBeInTheDocument()
-    await user.click(within(panel).getByRole("button", { name: "Close" }))
+    await user.click(
+      within(panel).getByRole("button", { name: "Back to list" })
+    )
 
     // A new ISSUE is not a row of the pull-request list, and placing it there
     // would be showing it somewhere it will never be found again.
@@ -1953,7 +1971,7 @@ describe("ForgePage writes", () => {
     // it, so adopting the answer into only `detailRow` would leave a
     // just-closed issue reading "Open" for as long as its stale row sat there.
     await waitFor(() => {
-      const panel = screen.getByRole("dialog")
+      const panel = screen.getByRole("region")
       expect(within(panel).getByText("Closed")).toBeInTheDocument()
     })
     // The row behind it says the same thing, from the same answer.
@@ -2007,7 +2025,7 @@ describe("ForgePage write orderings", () => {
     )
     await waitFor(() =>
       expect(
-        within(screen.getByRole("dialog")).getByText("Closed")
+        within(screen.getByRole("region")).getByText("Closed")
       ).toBeInTheDocument()
     )
 
@@ -2023,7 +2041,7 @@ describe("ForgePage write orderings", () => {
 
     // …except the one row the write knows better than it does.
     expect(
-      within(screen.getByRole("dialog")).getByText("Closed")
+      within(screen.getByRole("region")).getByText("Closed")
     ).toBeInTheDocument()
     expect(screen.getByRole("img", { name: "Closed" })).toBeInTheDocument()
     // And the page is not left dimmed over a load nothing is loading: the
@@ -2074,7 +2092,7 @@ describe("ForgePage write orderings", () => {
     )
     await waitFor(() =>
       expect(
-        within(screen.getByRole("dialog")).getByText("Closed")
+        within(screen.getByRole("region")).getByText("Closed")
       ).toBeInTheDocument()
     )
 
@@ -2090,7 +2108,7 @@ describe("ForgePage write orderings", () => {
       })
     })
 
-    const panel = screen.getByRole("dialog")
+    const panel = screen.getByRole("region")
     // The close survives the late comment…
     expect(within(panel).getByText("Closed")).toBeInTheDocument()
     // …and the comment is still counted onto it.
@@ -2176,7 +2194,7 @@ describe("ForgePage writes across a view change", () => {
     expect(document.querySelector("[aria-busy='true']")).toBeNull()
     // And the comment was still counted onto the item it was written on.
     expect(
-      within(screen.getByRole("dialog")).getByText("5 comments")
+      within(screen.getByRole("region")).getByText("5 comments")
     ).toBeInTheDocument()
   })
 })
@@ -2208,11 +2226,9 @@ describe("ForgePage writes from a panel with no row", () => {
     mount()
     await user.click(await screen.findByRole("button", { name: "a row" }))
     await screen.findByPlaceholderText("Leave a comment…")
-    // Base UI moves focus into the panel a frame after it opens, from wherever
-    // it is by then — keys typed into the search box before that would land in
-    // the panel instead.
+    // Opening detail moves focus to its back button, then search can take it.
     await waitFor(() =>
-      expect(screen.getByRole("dialog")).toContainElement(
+      expect(screen.getByRole("region")).toContainElement(
         document.activeElement as HTMLElement
       )
     )
@@ -2279,7 +2295,7 @@ describe("ForgePage writes from a panel with no row", () => {
     await post("one")
     await post("two")
 
-    const panel = screen.getByRole("dialog")
+    const panel = screen.getByRole("region")
     expect(within(panel).getByText("6 comments")).toBeInTheDocument()
 
     // The stale response lands, still counting four. Reconciliation owes it
@@ -2291,7 +2307,7 @@ describe("ForgePage writes from a panel with no row", () => {
       expect(screen.getByRole("button", { name: "a row" })).toBeInTheDocument()
     )
     expect(
-      within(screen.getByRole("dialog")).getByText("6 comments")
+      within(screen.getByRole("region")).getByText("6 comments")
     ).toBeInTheDocument()
   })
 })

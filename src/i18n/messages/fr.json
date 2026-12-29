@@ -8453,6 +8453,7 @@
     "apiListEstimateHint": "Tarifs de base publics API issus de models.dev, lectures et écritures de cache comprises, hors majorations pour contexte long ou raisonnement. Les abonnements facturent autrement."
   },
   "Forge": {
+    "backToList": "Retour à la liste",
     "resizePanel": "Faire glisser pour redimensionner le panneau · Double-cliquer pour rétablir la largeur automatique",
     "title": "Panneau du dépôt",
     "pickFolder": "Choisir un dossier de projet",
