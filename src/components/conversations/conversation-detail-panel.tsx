@@ -58,7 +58,10 @@ import {
   useAgentFallback,
 } from "@/hooks/use-agent-availability"
 import { useActiveFolder } from "@/contexts/active-folder-context"
-import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import {
+  useAppWorkspaceStore,
+  watchConversationCreation,
+} from "@/stores/app-workspace-store"
 import { FolderTabsEmptyState } from "@/components/conversations/folder-tabs-empty-state"
 import { useTabActions, useTabStore } from "@/contexts/tab-context"
 import {
@@ -2339,6 +2342,7 @@ export const ConversationTabView = memo(function ConversationTabView({
           // The send's folderId defaults to the active folder; a chat send
           // overrides it with the backend-created hidden chat folder.
           let sendFolderId = folderId
+          const reconcile = watchConversationCreation()
           if (chatSend) {
             const res = await createChatConversation(
               selectedAgent,
@@ -2346,6 +2350,7 @@ export const ConversationTabView = memo(function ConversationTabView({
               chatExistingDir
             )
             newConversationId = res.conversationId
+            void reconcile(newConversationId)
             sendFolderId = res.folderId
             dbConvIdRef.current = newConversationId
             handOverDraftMode()
@@ -2356,7 +2361,6 @@ export const ConversationTabView = memo(function ConversationTabView({
             setDbConversationId(effectiveConversationId, newConversationId)
             if (!mountedRef.current) {
               setPendingCleanup(effectiveConversationId, true)
-              refreshConversations()
               return
             }
             // Seed allFolders with the hidden chat folder so the tab's new
@@ -2380,6 +2384,7 @@ export const ConversationTabView = memo(function ConversationTabView({
               selectedAgent,
               title
             )
+            void reconcile(newConversationId)
             dbConvIdRef.current = newConversationId
             handOverDraftMode()
             // Set external ID on the stable virtual session (no migration needed —
@@ -2393,7 +2398,6 @@ export const ConversationTabView = memo(function ConversationTabView({
               // Component unmounted while creating — mark for deferred cleanup
               // so the background turn_complete handler can clean up later.
               setPendingCleanup(effectiveConversationId, true)
-              refreshConversations()
               return
             }
             setCreatedConversationId(newConversationId)
@@ -2406,7 +2410,6 @@ export const ConversationTabView = memo(function ConversationTabView({
             )
           }
           clearMessageInputDraft(buildNewConversationDraftStorageKey(tabId))
-          refreshConversations()
 
           // Now that the row exists, kick off the actual prompt with the
           // conversation_id pinned so the backend adopts our row instead of
@@ -2484,7 +2487,6 @@ export const ConversationTabView = memo(function ConversationTabView({
       hasPersistedConversation,
       lifecycleSend,
       pinTab,
-      refreshConversations,
       selectedAgent,
       setDbConversationId,
       setExternalId,

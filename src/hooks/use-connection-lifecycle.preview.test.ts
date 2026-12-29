@@ -14,6 +14,11 @@ const acpActions = vi.hoisted(() => ({
   touchActivity: vi.fn(),
 }))
 
+const readyForDraft = vi.hoisted(() => vi.fn(() => false))
+vi.mock("@/hooks/use-acp-agents", () => ({
+  isAgentReadyForDraftLaunch: readyForDraft,
+}))
+
 vi.mock("next-intl", () => ({
   useTranslations: () => (key: string) => key,
 }))
@@ -74,6 +79,7 @@ import {
 describe("useConnectionLifecycle preview tab immediate connect", () => {
   beforeEach(() => {
     vi.useFakeTimers()
+    readyForDraft.mockReturnValue(false)
     connState.status = null
     connState.connect = vi.fn(() => Promise.resolve())
     connState.disconnect.mockClear()
@@ -84,6 +90,118 @@ describe("useConnectionLifecycle preview tab immediate connect", () => {
 
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it.each([
+    ["file-ask-new-1", "codex"],
+    ["ask-drawer-new-2", "claude_code"],
+    ["canvas-draft-3", "antigravity"],
+  ] as const)(
+    "starts one committed draft on %s and retains it on bind",
+    async (contextKey, agentType) => {
+      readyForDraft.mockReturnValue(true)
+      const initialProps: { isActive: boolean; conversationId?: number } = {
+        isActive: true,
+      }
+      const view = renderHook(
+        (props: typeof initialProps) =>
+          useConnectionLifecycle({
+            contextKey,
+            agentType,
+            workingDir: "/repo",
+            ...props,
+          }),
+        { wrapper: StrictMode, initialProps }
+      )
+      await act(async () => {})
+      expect(connState.connect).toHaveBeenCalledExactlyOnceWith(
+        agentType,
+        "/repo",
+        undefined,
+        undefined
+      )
+      view.rerender({ isActive: true, conversationId: 42 })
+      await act(async () => {})
+      expect(connState.connect).toHaveBeenCalledOnce()
+      view.unmount()
+    }
+  )
+
+  it("does not start an ask removed or hidden before launch and takes the latest committed target", async () => {
+    readyForDraft.mockReturnValue(true)
+    const view = renderHook(
+      (props: { isActive: boolean; workingDir: string }) =>
+        useConnectionLifecycle({
+          contextKey: "file-ask-new-1",
+          agentType: "codex",
+          ...props,
+        }),
+      { initialProps: { isActive: true, workingDir: "/old" } }
+    )
+    view.rerender({ isActive: false, workingDir: "/old" })
+    await act(async () => {})
+    expect(connState.connect).not.toHaveBeenCalled()
+    view.rerender({ isActive: true, workingDir: "" })
+    await act(async () => {})
+    expect(connState.connect).not.toHaveBeenCalled()
+    view.rerender({ isActive: true, workingDir: "/changed" })
+    view.rerender({ isActive: true, workingDir: "/new" })
+    await act(async () => {})
+    expect(connState.connect).toHaveBeenCalledExactlyOnceWith(
+      "codex",
+      "/new",
+      undefined,
+      undefined
+    )
+    view.rerender({ isActive: true, workingDir: "/cancelled" })
+    view.unmount()
+    await act(async () => {})
+    expect(connState.connect).toHaveBeenCalledOnce()
+  })
+
+  it("never launches a blank session if the committed target binds before the scheduled start", async () => {
+    readyForDraft.mockReturnValue(true)
+    const view = renderHook(
+      (target: { conversationId?: number; sessionId?: string }) =>
+        useConnectionLifecycle({
+          contextKey: "file-ask-new-x",
+          isActive: true,
+          agentType: "codex",
+          workingDir: "/repo",
+          ...target,
+        }),
+      { initialProps: {} }
+    )
+    view.rerender({ conversationId: 42, sessionId: "sid" })
+    await act(async () => {})
+    expect(connState.connect).toHaveBeenCalledExactlyOnceWith(
+      "codex",
+      "/repo",
+      "sid",
+      42
+    )
+    view.unmount()
+  })
+
+  it("keeps the historical session on the ordinary resume path", () => {
+    readyForDraft.mockReturnValue(true)
+    const view = renderHook(() =>
+      useConnectionLifecycle({
+        contextKey: "ask-drawer-42",
+        agentType: "codex",
+        workingDir: "/repo",
+        sessionId: "session-42",
+        conversationId: 42,
+        isActive: true,
+      })
+    )
+    expect(connState.connect).toHaveBeenCalledExactlyOnceWith(
+      "codex",
+      "/repo",
+      "session-42",
+      42
+    )
+    view.unmount()
   })
 
   it("claims a project launch after picker readiness and retries on user focus after an early failure", async () => {

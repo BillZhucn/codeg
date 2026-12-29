@@ -179,6 +179,8 @@ const api = vi.hoisted(() => ({
   createChatConversation: vi.fn(),
   createConversation: vi.fn(),
   createChatDir: vi.fn(),
+  listConversationSummaries: vi.fn(async () => []),
+  listAllConversations: vi.fn(async () => []),
   openSettingsWindow: vi.fn().mockResolvedValue(undefined),
 }))
 vi.mock("@/lib/api", () => api)
@@ -489,6 +491,8 @@ describe("a draft card whose connection still belongs to the previous agent", ()
 
   it("still sends once the connection is the picked agent's", async () => {
     api.createConversation.mockResolvedValue(42)
+    api.listConversationSummaries.mockClear()
+    api.listAllConversations.mockClear()
     lifecycle.conn = connection("codex", "connected")
     renderDraftCard()
 
@@ -498,6 +502,11 @@ describe("a draft card whose connection still belongs to the previous agent", ()
     })
 
     expect(api.createConversation).toHaveBeenCalledWith(7, "codex", "hello")
+    expect(api.listConversationSummaries).toHaveBeenCalledExactlyOnceWith(
+      [42],
+      { fallbackToDetail: false }
+    )
+    expect(api.listAllConversations).not.toHaveBeenCalled()
     expect(lifecycle.handleSend).toHaveBeenCalledTimes(1)
   })
 

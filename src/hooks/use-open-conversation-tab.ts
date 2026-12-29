@@ -1,11 +1,12 @@
 "use client"
 
 import { useCallback } from "react"
+import { useTranslations } from "next-intl"
 import { toast } from "sonner"
 
 import { useOptionalWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { useOptionalWorkspaceActions } from "@/contexts/workspace-context"
-import { getFolderConversation } from "@/lib/api"
+import { listConversationSummaries } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
 import { formatConversationTitle } from "@/lib/conversation-title"
 import type { DbConversationSummary } from "@/lib/types"
@@ -23,6 +24,7 @@ export interface UseOpenConversationTabResult {
 }
 
 export function useOpenConversationTab(): UseOpenConversationTabResult {
+  const t = useTranslations("Mobile.conversation")
   const route = useOptionalWorkbenchRoute()
   const activateConversationPane =
     useOptionalWorkspaceActions()?.activateConversationPane ?? null
@@ -68,20 +70,20 @@ export function useOpenConversationTab(): UseOpenConversationTabResult {
           await openConversationSummary(summary)
           return true
         }
-        const detail = await getFolderConversation(conversationId, {
-          tailTurns: 1,
-        })
-        useDelegatedConversationStatusStore
-          .getState()
-          .observeSummary(detail.summary)
-        await openConversationSummary(detail.summary)
+        const [found] = await listConversationSummaries([conversationId])
+        if (!found) {
+          toast.error(t("notFound"))
+          return false
+        }
+        useDelegatedConversationStatusStore.getState().observeSummary(found)
+        await openConversationSummary(found)
         return true
       } catch (err) {
         toast.error(toErrorMessage(err))
         return false
       }
     },
-    [route, openConversationSummary]
+    [route, openConversationSummary, t]
   )
 
   return { canOpenTab, openConversationSummary, openConversationById }

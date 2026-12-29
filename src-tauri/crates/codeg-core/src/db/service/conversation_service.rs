@@ -2646,6 +2646,18 @@ pub async fn list_by_ids(
     Ok(rows.into_iter().map(conv_to_summary).collect())
 }
 
+/// The same live sidebar summaries as `get_by_id`, without reading transcripts.
+/// Deleted and missing rows are omitted. Callers match by id, not by position.
+#[codeg_macros::boxed_async]
+pub async fn list_summaries_by_ids(
+    conn: &DatabaseConnection,
+    ids: &[i32],
+) -> Result<Vec<DbConversationSummary>, DbError> {
+    let mut rows = list_by_ids(conn, ids).await?;
+    fill_summary_extras(conn, &mut rows).await?;
+    Ok(rows)
+}
+
 /// Recheck visibility on every page, including for ids supplied directly over
 /// HTTP. Search does not need the sidebar's child counts, tags or approvals.
 #[codeg_macros::boxed_async]
@@ -3872,6 +3884,29 @@ mod tests {
         assert_eq!(children.len(), 1);
         assert_eq!(children[0].id, child);
         assert_eq!(children[0].child_count, 0, "leaf child has no children");
+    }
+
+    #[tokio::test]
+    async fn batch_summaries_match_single_reads_and_omit_deleted_and_unknown_rows() {
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/codeg-summary-batch").await;
+        let (parent, child) = seed_parent_with_child(&db.conn, folder).await;
+        let rows = list_summaries_by_ids(&db.conn, &[child, parent, child, -1])
+            .await
+            .expect("summaries");
+        assert_eq!(rows.len(), 2);
+        for id in [parent, child] {
+            let one = get_by_id(&db.conn, id).await.expect("single");
+            let row = rows.iter().find(|row| row.id == id).expect("batch row");
+            assert_eq!(serde_json::to_value(row).unwrap(), serde_json::to_value(one).unwrap());
+        }
+        soft_delete(&db.conn, child).await.expect("delete");
+        let remaining = list_summaries_by_ids(&db.conn, &[parent, child])
+            .await
+            .expect("live summaries");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, parent);
+        assert_eq!(remaining[0].child_count, 0);
     }
 
     #[tokio::test]

@@ -13,7 +13,7 @@ import {
 } from "vitest"
 
 const h = vi.hoisted(() => ({
-  getFolderConversation: vi.fn(),
+  listConversationSummaries: vi.fn(),
   openTab: vi.fn(),
   addFolderToWorkspaceById: vi.fn(),
   call: vi.fn(),
@@ -21,8 +21,8 @@ const h = vi.hoisted(() => ({
 }))
 
 vi.mock("@/lib/api", () => ({
-  getFolderConversation: (...args: unknown[]) =>
-    h.getFolderConversation(...args),
+  listConversationSummaries: (...args: unknown[]) =>
+    h.listConversationSummaries(...args),
 }))
 vi.mock("@/lib/transport", () => ({
   // A browser: where the deep link lands follows the UI pick (mobile-ui).
@@ -82,11 +82,10 @@ function workspaceReady() {
 }
 
 beforeEach(() => {
-  h.getFolderConversation.mockReset()
-  h.getFolderConversation.mockImplementation(async (id: number) => {
-    if (id === SUMMARY.id) return { summary: SUMMARY, turns: [] }
-    throw new Error(`Conversation not found: ${id}`)
-  })
+  h.listConversationSummaries.mockReset()
+  h.listConversationSummaries.mockImplementation(async ([id]: number[]) =>
+    id === SUMMARY.id ? [SUMMARY] : []
+  )
   h.openTab.mockReset()
   h.addFolderToWorkspaceById.mockReset()
   h.addFolderToWorkspaceById.mockImplementation(async (id: number) => {
@@ -123,7 +122,7 @@ describe("openConversationFromShell", () => {
 
     await openConversationFromShell(42)
 
-    expect(h.getFolderConversation).toHaveBeenCalledWith(42, { tailTurns: 1 })
+    expect(h.listConversationSummaries).toHaveBeenCalledWith([42])
     expect(h.openTab).toHaveBeenCalledWith(3, 42, "claude_code", true)
     expect(h.addFolderToWorkspaceById).not.toHaveBeenCalled()
     expect(assign).not.toHaveBeenCalled()
@@ -149,7 +148,9 @@ describe("openConversationFromShell", () => {
     window.history.replaceState({}, "", "/")
 
     const done = openConversationFromShell(42)
-    await vi.waitFor(() => expect(h.getFolderConversation).toHaveBeenCalled())
+    await vi.waitFor(() =>
+      expect(h.listConversationSummaries).toHaveBeenCalled()
+    )
     // Give the opener every chance to act too early.
     await new Promise((resolve) => setTimeout(resolve, 20))
     expect(h.openTab).not.toHaveBeenCalled()
@@ -229,7 +230,7 @@ describe("openConversationFromShell", () => {
 
     // The home page is about to load /mobile in full: nothing is opened or
     // loaded here, the tap waits for the next document.
-    expect(h.getFolderConversation).not.toHaveBeenCalled()
+    expect(h.listConversationSummaries).not.toHaveBeenCalled()
     expect(h.openTab).not.toHaveBeenCalled()
     expect(assign).not.toHaveBeenCalled()
     expect(takeCarriedConversation()).toBe(42)
@@ -255,10 +256,10 @@ describe("openConversationFromShell", () => {
 
   it("opens taps in the order they came", async () => {
     workspaceReady()
-    h.getFolderConversation.mockImplementation(async (id: number) => {
+    h.listConversationSummaries.mockImplementation(async ([id]: number[]) => {
       // The first lookup is the slow one.
       if (id === 1) await new Promise((resolve) => setTimeout(resolve, 20))
-      return { summary: { ...SUMMARY, id }, turns: [] }
+      return [{ ...SUMMARY, id }]
     })
 
     await Promise.all([

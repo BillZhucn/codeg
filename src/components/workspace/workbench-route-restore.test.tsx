@@ -39,7 +39,7 @@ vi.mock("@/lib/api", () => ({
   listOpenedTabs: (...args: unknown[]) => h.listOpenedTabs(...args),
   saveOpenedTabs: (...args: unknown[]) => h.saveOpenedTabs(...args),
   // The tab titles' reads: never answered here.
-  getFolderConversation: vi.fn(() => new Promise(() => {})),
+  listConversationSummaries: vi.fn(() => new Promise(() => {})),
 }))
 vi.mock("@/lib/platform", () => ({
   subscribe: () => Promise.resolve(() => {}),

@@ -1878,6 +1878,14 @@ impl AgentParser for ClaudeParser {
     }
 
     fn get_conversation(&self, conversation_id: &str) -> Result<ConversationDetail, ParseError> {
+        self.get_conversation_with_copy(conversation_id, &ConversationDetail::clone)
+    }
+
+    fn get_conversation_with_copy(
+        &self,
+        conversation_id: &str,
+        copy: &dyn Fn(&ConversationDetail) -> ConversationDetail,
+    ) -> Result<ConversationDetail, ParseError> {
         // Find the conversation file by searching all directories
         if !self.base_dir.exists() {
             return Err(ParseError::ConversationNotFound(
@@ -1901,7 +1909,7 @@ impl AgentParser for ClaudeParser {
                 // uuid. Follow that chain so reopen shows post-clear turns.
                 let (resolved_id, resolved_path) =
                     follow_clear_rollover_chain(&file_path, conversation_id);
-                return self.parse_conversation_detail(&resolved_path, &resolved_id);
+                return self.parse_detail_with_copy(&resolved_path, &resolved_id, copy);
             }
         }
 
@@ -3334,11 +3342,23 @@ fn validate_claude_cache_meta(primary_path: &Path, meta: &ClaudeCacheMeta) -> bo
 }
 
 impl ClaudeParser {
+    // Usage reconstruction also falls back here and always needs every turn.
     fn parse_conversation_detail(
         &self,
         path: &Path,
         conversation_id: &str,
     ) -> Result<ConversationDetail, ParseError> {
+        self.parse_detail_with_copy(path, conversation_id, &ConversationDetail::clone)
+    }
+
+    fn parse_detail_with_copy(
+        &self,
+        path: &Path,
+        conversation_id: &str,
+        copy: &dyn Fn(&ConversationDetail) -> ConversationDetail,
+    ) -> Result<ConversationDetail, ParseError> {
+        #[cfg(unix)]
+        let _ = copy;
         #[cfg(not(unix))]
         let cache_key = detail_cache::DetailCacheKey {
             agent_type: AgentType::ClaudeCode,
@@ -3352,7 +3372,7 @@ impl ClaudeParser {
             if detail_cache::fast_meta_matches_token(path, &entry.primary_token)
                 && validate_claude_cache_meta(path, &entry.metadata)
             {
-                return Ok(entry.detail.clone());
+                return Ok(copy(&entry.detail));
             }
             detail_cache::global_detail_cache_remove(&cache_key);
         }
@@ -3517,6 +3537,8 @@ impl ClaudeParser {
         let _ = primary_token;
 
         #[cfg(not(unix))]
+        let mut detail = detail;
+        #[cfg(not(unix))]
         if let (Some(primary_token), Some(subagent_paths)) = (primary_token, subagent_paths) {
             let est = detail_cache::estimate_detail_bytes(&detail);
             let mut dep_list: Vec<_> = subagent_deps.into_iter().collect();
@@ -3547,7 +3569,7 @@ impl ClaudeParser {
                         cache_key,
                         detail_cache::DetailCacheEntry {
                             primary_token,
-                            detail: detail.clone(),
+                            detail: super::take_for_cache(&mut detail, copy),
                             metadata: meta,
                         },
                         est,
@@ -11985,11 +12007,18 @@ mod tests {
         .unwrap();
 
         let parser = ClaudeParser::with_base_dir(dir.path().to_path_buf());
-        let first = parser.get_conversation(session_id).expect("first parse");
-        assert_eq!(first.turns.len(), 2);
+        let first = parser
+            .get_conversation_with_copy(session_id, &crate::parsers::copy_without_turns)
+            .expect("projected first parse");
+        assert!(first.turns.is_empty());
+        assert_eq!(first.transcript_watermark, Some(transcript.metadata().unwrap().len()));
 
         // 1) Warm hit performs zero primary parser opens.
         let _guard = detail_cache::test_hooks::install();
+        let projected = parser
+            .get_conversation_with_copy(session_id, &crate::parsers::copy_without_turns)
+            .expect("projected cache hit");
+        assert!(projected.turns.is_empty());
         let warm = parser.get_conversation(session_id).expect("warm hit");
         assert_eq!(warm.turns.len(), 2);
         assert_eq!(

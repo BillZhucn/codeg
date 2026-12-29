@@ -1,19 +1,14 @@
 //! Turn-window slicing for conversation detail responses.
 //!
-//! The parsers always parse a session transcript in full (local parsing is
-//! fast); what hurts web / remote-workspace mode is *transferring* every turn
-//! of a long conversation on each detail fetch. These helpers slice the fully
-//! parsed + fully post-processed turn list down to a requested window right
-//! before serialization, plus compute the window metadata the frontend's
-//! consistency protocol needs (offset/total, assistant count before the
-//! window, a structural prefix fingerprint, and the max timestamp of the
-//! uncovered prefix).
+//! Cold reads still resolve the native transcript and its dependencies.
+//! A validated full snapshot can supply a window without duplicating the
+//! assistant payloads of unrelated rounds. Keep the structural prefix for
+//! counts, timestamps and fingerprints, then slice after post-processing.
 //!
 //! Invariant shared with `get_folder_conversation_core`: every existing
 //! post-processing pass (delegation-meta injection, auto-title, in-flight id
-//! stamping) runs on the FULL turn list first; slicing is strictly a
-//! serialization concern, so a windowed response is byte-identical to the
-//! corresponding region of the full response.
+//! stamping) sees every turn and the values it consumes. A windowed response
+//! must be byte-identical to the corresponding region of the full response.
 //!
 //! The message navigator needs one thing a window can't give it: an index of
 //! EVERY user message, including the ones above the loaded window. Its
@@ -24,7 +19,7 @@ use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
 
-use crate::models::{ContentBlock, MessageTurn, TurnRole};
+use crate::models::{ContentBlock, ConversationDetail, MessageTurn, TurnRole};
 
 /// Server-side clamp for `tailTurns` / page `limit`.
 pub const MAX_WINDOW_TURNS: usize = 500;
@@ -35,6 +30,108 @@ pub const MAX_WINDOW_TURNS: usize = 500;
 /// into a full-transcript transfer; when the cap is hit the boundary may fall
 /// mid-round and the frontend renders a partial round.
 pub const ROUND_ALIGN_CAP: usize = 200;
+
+/// Which assistant payloads a display request can consume. This projection
+/// runs on a validated parser snapshot, BEFORE internal routing frames are
+/// stripped. The exact boundaries are still resolved on the sanitized turns.
+#[derive(Clone, Copy)]
+pub(super) enum DisplayWindow {
+    Detail(TurnWindowReq),
+    Page { before: usize, limit: usize },
+    Outline { before: usize },
+}
+
+impl DisplayWindow {
+    fn payload_range(self, turns: &[MessageTurn]) -> std::ops::Range<usize> {
+        // Sanitization can remove user turns, never other roles. Walk at
+        // most limit + alignment *non-user* rows back from the raw end.
+        // A sanitized page can only end later, or at the end of the file
+        // if a rewind shortened it. Its last possible row precedes the
+        // (before + 1)th non-user row. No assumption about stable ordinals.
+        let (before, limit) = match self {
+            Self::Detail(TurnWindowReq::FromIndex(n)) => return n.min(turns.len())..turns.len(),
+            Self::Detail(TurnWindowReq::Tail(limit)) => (turns.len(), limit),
+            Self::Page { before, limit } => (before.min(turns.len()), limit),
+            Self::Outline { before } => (before.min(turns.len()), 0),
+        };
+        let non_user = |(_, turn): &(usize, &MessageTurn)| !matches!(turn.role, TurnRole::User);
+        let start = if matches!(self, Self::Outline { .. }) {
+            0
+        } else {
+            let budget = limit.clamp(1, MAX_WINDOW_TURNS) + ROUND_ALIGN_CAP;
+            turns[..before]
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(non_user)
+                .nth(budget - 1)
+                .map_or(0, |(index, _)| index)
+        };
+        let end = if before == turns.len() {
+            before
+        } else {
+            turns.iter().enumerate().filter(non_user)
+                .nth(before).map_or(turns.len(), |(i, _)| i)
+        };
+        start..end
+    }
+
+    /// Keep all prompts for sanitation and live-send correlation, all system
+    /// turns for error counts, and all ids/times for seams and collisions.
+    /// A delegation's result can lie outside its call's page. Preserve its
+    /// preview for the DB join, without cloning images or nested agent stats.
+    pub(super) fn copy(self, source: &ConversationDetail) -> ConversationDetail {
+        let turns = &source.turns;
+        let range = self.payload_range(turns);
+        let outline = matches!(self, Self::Outline { .. });
+        if !outline && range == (0..turns.len()) {
+            return source.clone();
+        }
+        let calls: HashSet<&str> = turns[range.clone()].iter()
+            .flat_map(|turn| &turn.blocks)
+            .filter_map(|block| match block {
+                ContentBlock::ToolUse { tool_use_id: Some(id), .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let turns = turns.iter().enumerate().map(|(i, turn)| {
+            if !matches!(turn.role, TurnRole::Assistant) || (!outline && range.contains(&i)) {
+                return turn.clone();
+            }
+            let mut blocks = Vec::new();
+            if !calls.is_empty() || (outline && range.contains(&i)) {
+                for block in &turn.blocks {
+                    match block {
+                        ContentBlock::ToolUse { .. } if outline && range.contains(&i) => {
+                            blocks.push(block.clone());
+                        }
+                        ContentBlock::ToolResult {
+                            tool_use_id: Some(id), output_preview: Some(output), is_error, ..
+                        } if (outline && range.contains(&i)) || calls.contains(id.as_str()) => {
+                            blocks.push(ContentBlock::ToolResult {
+                                tool_use_id: Some(id.clone()), output_preview: Some(output.clone()),
+                                is_error: *is_error, agent_stats: None, images: Vec::new(), exit_code: None,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            MessageTurn {
+                id: turn.id.clone(), role: turn.role.clone(), timestamp: turn.timestamp, blocks,
+                usage: None, duration_ms: None, model: None, completed_at: None,
+                agent_message_id: None, send_id: None, extension_appended: Vec::new(),
+            }
+        }).collect();
+        ConversationDetail {
+            summary: source.summary.clone(),
+            turns,
+            session_stats: source.session_stats.clone(),
+            transcript_watermark: source.transcript_watermark,
+            synthetic_timestamp_turn_ids: source.synthetic_timestamp_turn_ids.clone(),
+        }
+    }
+}
 
 /// FNV-1a 64-bit offset basis / prime (public-domain constants).
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -103,12 +200,15 @@ fn fnv1a_extend(mut hash: u64, bytes: &[u8]) -> u64 {
 /// Mirrored bit-for-bit by the TypeScript implementation (BigInt); a shared
 /// test vector pins the two.
 pub fn prefix_fingerprint(turns: &[MessageTurn]) -> String {
-    let mut hash = FNV_OFFSET;
+    format!("{:016x}", extend_prefix(FNV_OFFSET, turns))
+}
+
+fn extend_prefix(mut hash: u64, turns: &[MessageTurn]) -> u64 {
     for turn in turns {
         hash = fnv1a_extend(hash, &[role_tag(&turn.role)]);
         hash = fnv1a_extend(hash, &turn.timestamp.timestamp_millis().to_le_bytes());
     }
-    format!("{hash:016x}")
+    hash
 }
 
 /// Walk `start` backward until the window begins at a `User` turn (or index
@@ -154,6 +254,20 @@ pub fn resolve_page_bounds(
 
 /// Compute the response metadata for a window starting at `offset`.
 pub fn window_meta(turns: &[MessageTurn], offset: usize) -> WindowMeta {
+    let end = offset.min(turns.len());
+    let hash = extend_prefix(FNV_OFFSET, &turns[..end]);
+    window_meta_with_hash(turns, offset, hash)
+}
+
+/// Chain only the new page onto the prefix. The old seam needs a hash,
+/// not another count and timestamp scan back to the first turn.
+pub(super) fn page_meta(turns: &[MessageTurn], start: usize, end: usize) -> (WindowMeta, String) {
+    let hash = extend_prefix(FNV_OFFSET, &turns[..start]);
+    let seam = extend_prefix(hash, &turns[start..end]);
+    (window_meta_with_hash(turns, start, hash), format!("{seam:016x}"))
+}
+
+fn window_meta_with_hash(turns: &[MessageTurn], offset: usize, hash: u64) -> WindowMeta {
     let prefix = &turns[..offset.min(turns.len())];
     WindowMeta {
         offset,
@@ -166,7 +280,7 @@ pub fn window_meta(turns: &[MessageTurn], offset: usize) -> WindowMeta {
             .iter()
             .filter(|t| matches!(t.role, TurnRole::User))
             .count(),
-        prefix_hash: prefix_fingerprint(prefix),
+        prefix_hash: format!("{hash:016x}"),
         uncovered_prefix_max_ts: prefix.iter().map(|t| t.timestamp).max(),
     }
 }
@@ -305,6 +419,89 @@ mod tests {
 
     use TurnRole::{Assistant as A, User as U};
 
+    fn transcript(turns: Vec<MessageTurn>) -> ConversationDetail {
+        ConversationDetail {
+            summary: crate::models::ConversationSummary {
+                id: "long".into(),
+                agent_type: crate::models::AgentType::Codex,
+                folder_path: None,
+                folder_name: None,
+                title: None,
+                started_at: Utc.timestamp_opt(0, 0).unwrap(),
+                ended_at: None,
+                message_count: turns.len() as u32,
+                model: None,
+                git_branch: None,
+                parent_id: None,
+                parent_tool_use_id: None,
+                delegation_call_id: None,
+                external_session_kind: None,
+            },
+            turns,
+            session_stats: None,
+            transcript_watermark: Some(42),
+            synthetic_timestamp_turn_ids: vec!["turn-0".into()],
+        }
+    }
+
+    #[test]
+    fn page_copy_preserves_coordinates_with_removed_prompts_and_rewinds() {
+        let source = transcript((0..1000).map(|i| {
+            let mut row = turn(if i % 7 == 0 { U } else { A }, i);
+            row.blocks.push(ContentBlock::Text { text: format!("message {i}") });
+            row
+        }).collect());
+        let visible = |t: &MessageTurn| {
+            !matches!(t.role, U) || t.timestamp.timestamp() % 3 == 0
+        };
+        let mut all = source.turns.clone();
+        all.retain(visible);
+        for (before, limit) in [(0, 0), (1, 1), (480, 120), (900, 19), (1010, 600)] {
+            let view = DisplayWindow::Page { before, limit };
+            let mut projected = view.copy(&source);
+            projected.turns.retain(visible);
+            let (start, end) = resolve_page_bounds(&all, before, limit);
+            let (meta, seam) = page_meta(&projected.turns, start, end);
+            assert_eq!(meta.prefix_hash, prefix_fingerprint(&all[..start]));
+            assert_eq!(seam, prefix_fingerprint(&all[..end]));
+            assert_eq!(meta.total, all.len());
+            assert_eq!(
+                serde_json::to_value(&projected.turns[start..end]).unwrap(),
+                serde_json::to_value(&all[start..end]).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn long_tail_copies_only_bounded_payloads_and_keeps_cross_page_results() {
+        let mut turns: Vec<_> = (0..4096).map(|i| {
+            let mut row = turn(A, i);
+            row.blocks.push(ContentBlock::Text { text: "x".repeat(1024) });
+            row
+        }).collect();
+        turns[4095].blocks.push(ContentBlock::ToolUse {
+            tool_use_id: Some("other-page".into()), tool_name: "resume_delegation".into(),
+            input_preview: None, status: None, meta: None,
+        });
+        turns[0].blocks.push(ContentBlock::ToolResult {
+            tool_use_id: Some("other-page".into()), output_preview: Some("refused".into()),
+            is_error: true, agent_stats: None, images: Vec::new(), exit_code: None,
+        });
+        let source = transcript(turns);
+        for (req, copied) in [(TurnWindowReq::Tail(120), 320), (TurnWindowReq::FromIndex(4000), 96)] {
+            let subset = DisplayWindow::Detail(req).copy(&source);
+            assert_eq!(subset.transcript_watermark, Some(42));
+            assert_eq!(subset.synthetic_timestamp_turn_ids, source.synthetic_timestamp_turn_ids);
+            assert!(matches!(&subset.turns[0].blocks[..], [ContentBlock::ToolResult { .. }]));
+            assert_eq!(subset.turns.iter().flat_map(|t| &t.blocks)
+                .filter(|b| matches!(b, ContentBlock::Text { .. })).count(), copied);
+            let offset = resolve_window_offset(&source.turns, req);
+            assert_eq!(prefix_fingerprint(&source.turns), prefix_fingerprint(&subset.turns));
+            assert_eq!(serde_json::to_value(&source.turns[offset..]).unwrap(),
+                       serde_json::to_value(&subset.turns[offset..]).unwrap());
+        }
+    }
+
     #[test]
     fn tail_window_aligns_back_to_user_turn() {
         let turns = sample(&[U, A, A, U, A, A]);
@@ -428,6 +625,8 @@ mod tests {
     #[test]
     fn nav_outline_matches_the_shared_vector() {
         let (full, expected) = nav_outline_vector();
+        let copy = DisplayWindow::Outline { before: full.len() }.copy(&transcript(full.clone()));
+        assert_eq!(serde_json::to_value(nav_outline_turns(&copy.turns)).unwrap(), expected);
         let outline = serde_json::to_value(nav_outline_turns(&full)).expect("outline serializes");
         assert_eq!(outline, expected);
     }

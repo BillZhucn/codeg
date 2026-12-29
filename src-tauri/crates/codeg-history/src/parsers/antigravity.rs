@@ -4783,7 +4783,16 @@ impl AgentParser for AntigravityParser {
     }
 
     fn get_conversation(&self, conversation_id: &str) -> Result<ConversationDetail, ParseError> {
-        self.read_detail(conversation_id, DetailMode::Chat, None).map(|(detail, _)| detail)
+        self.get_conversation_with_copy(conversation_id, &ConversationDetail::clone)
+    }
+
+    fn get_conversation_with_copy(
+        &self,
+        conversation_id: &str,
+        copy: &dyn Fn(&ConversationDetail) -> ConversationDetail,
+    ) -> Result<ConversationDetail, ParseError> {
+        self.read_detail(conversation_id, DetailMode::Chat, None, copy)
+            .map(|(detail, _)| detail)
     }
 
     fn get_usage_conversation(
@@ -4791,7 +4800,7 @@ impl AgentParser for AntigravityParser {
         conversation_id: &str,
         checkpoint: Option<&[u8]>,
     ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
-        self.read_detail(conversation_id, DetailMode::Projection, checkpoint)
+        self.read_detail(conversation_id, DetailMode::Projection, checkpoint, &ConversationDetail::clone)
     }
 }
 
@@ -4813,7 +4822,9 @@ impl AgentParser for StrictUsageParser {
     }
 
     fn get_conversation(&self, id: &str) -> Result<ConversationDetail, ParseError> {
-        self.0.read_detail(id, DetailMode::StrictUsage, None).map(|(detail, _)| detail)
+        self.0
+            .read_detail(id, DetailMode::StrictUsage, None, &ConversationDetail::clone)
+            .map(|(detail, _)| detail)
     }
 
     fn get_usage_conversation(
@@ -4835,11 +4846,12 @@ impl AntigravityParser {
         conversation_id: &str,
         mode: DetailMode,
         checkpoint: Option<&[u8]>,
+        copy: &dyn Fn(&ConversationDetail) -> ConversationDetail,
     ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
         let usage_only = mode == DetailMode::Projection;
         let strict = mode != DetailMode::Chat;
         #[cfg(unix)]
-        let _ = checkpoint;
+        let _ = (checkpoint, copy);
         let db_path = crate::parsers::is_safe_subagent_id(conversation_id)
             .then(|| self.resolve_db(conversation_id))
             .flatten();
@@ -4900,7 +4912,7 @@ impl AntigravityParser {
                         let saved = usage_snapshot::save(&db_path, &detail, meta);
                         return Ok((detail, saved));
                     }
-                    let mut detail = entry.detail.clone();
+                    let mut detail = copy(&entry.detail);
                     let base_has_cwd = meta.base_has_cwd;
                     let base_title = meta.base_title.clone();
                     let cwd_summary_db = self.summary_db_path();
@@ -5154,7 +5166,7 @@ impl AntigravityParser {
                             cache_key,
                             super::detail_cache::DetailCacheEntry {
                                 primary_token: dummy_tok,
-                                detail: detail.clone(),
+                                detail: super::take_for_cache(&mut detail, copy),
                                 metadata: meta,
                             },
                             est,
@@ -13807,7 +13819,10 @@ mod tests {
             .unwrap();
 
         let parser = AntigravityParser::with_base_dir(sessions_dir);
-        let first = parser.get_conversation(id).unwrap();
+        let first = parser
+            .get_conversation_with_copy(id, &crate::parsers::copy_without_turns)
+            .unwrap();
+        assert!(first.turns.is_empty());
         assert_eq!(first.summary.title.as_deref(), Some("First Title"));
 
         sconn
@@ -13819,13 +13834,27 @@ mod tests {
         drop(sconn);
 
         let _guard = super::super::detail_cache::test_hooks::install();
+        let projected = parser
+            .get_conversation_with_copy(id, &crate::parsers::copy_without_turns)
+            .unwrap();
+        assert!(projected.turns.is_empty());
+        assert_eq!(projected.summary.title.as_deref(), Some("Updated Title"));
         let second = parser.get_conversation(id).unwrap();
+        assert_eq!(second.turns.len(), 1);
         assert_eq!(second.summary.title.as_deref(), Some("Updated Title"));
         assert_eq!(
             super::super::detail_cache::test_hooks::snapshot_counters()
                 .primary_sqlite_open_attempts,
             0
         );
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute("DELETE FROM steps", []).unwrap();
+        drop(conn);
+        let changed = parser.get_conversation(id).unwrap();
+        assert!(changed.turns.is_empty());
+        assert!(super::super::detail_cache::test_hooks::snapshot_counters()
+            .primary_sqlite_open_attempts > 0);
     }
 
     #[cfg(not(unix))]

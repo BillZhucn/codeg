@@ -44,6 +44,22 @@ pub async fn list_all_conversations(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ListConversationSummariesParams {
+    pub conversation_ids: Vec<i32>,
+}
+
+pub async fn list_conversation_summaries(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<ListConversationSummariesParams>,
+) -> Result<Json<Vec<DbConversationSummary>>, AppCommandError> {
+    Ok(Json(
+        conv_commands::list_conversation_summaries_core(&state.db.conn, &params.conversation_ids)
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ListChildConversationsParams {
     pub parent_conversation_id: i32,
 }

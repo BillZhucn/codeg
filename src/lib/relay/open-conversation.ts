@@ -103,14 +103,11 @@ async function findConversation(
   conversationId: number
 ): Promise<DbConversationSummary | null> {
   try {
-    const { getFolderConversation } = await import("@/lib/api")
-    // Only the summary is read; one turn is the smallest window there is.
-    const detail = await getFolderConversation(conversationId, {
-      tailTurns: 1,
-    })
-    return detail.summary
+    const { listConversationSummaries } = await import("@/lib/api")
+    const [summary] = await listConversationSummaries([conversationId])
+    return summary ?? null
   } catch {
-    // Deleted or unknown: the backend answers both with an error.
+    // A failed lookup should not open a tab with a guessed folder.
     return null
   }
 }

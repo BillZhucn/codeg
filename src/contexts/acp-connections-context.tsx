@@ -20,6 +20,7 @@ import {
   type ReactNode,
 } from "react"
 import { useTranslations } from "next-intl"
+import { readyDraftAgent } from "@/hooks/use-acp-agents"
 import { subscribe, getEventStream, onTransportReconnect } from "@/lib/platform"
 import { listActivePetSessions } from "@/lib/pet/api"
 import type { PetSessionsPayload } from "@/lib/pet/types"
@@ -9490,10 +9491,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           return
         }
 
-        // Preflight: read agent status and block if the SDK / binary is
-        // not installed. The session page must never trigger a download
-        // or install — if the agent is not ready, prompt the user to
-        // install it from Agent Settings instead.
+        // The draft picker just checked the shared agent list. Reuse only a
+        // positive answer for a new key: the backend checks enabled + installed
+        // again in acp_connect before spawn. Keep the separate check on every
+        // resume / handover (it may attach or retire an owner without spawning).
         //
         // Every failure below is published with `publishConnectError` — a
         // notification with the settings / retry actions, and the error state
@@ -9501,7 +9502,15 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         // "alerted" error so the catch-all at the bottom doesn't publish a
         // second, vaguer copy of it.
         try {
-          configuredAgent = await acpGetAgentStatus(agentType)
+          const ready =
+            attempt === 1 &&
+            workingDir &&
+            sessionId == null &&
+            conversationId == null &&
+            !storeRef.current.connections.has(contextKey)
+              ? readyDraftAgent(agentType)
+              : undefined
+          configuredAgent = ready ?? (await acpGetAgentStatus(agentType))
         } catch (error) {
           const reason = t("unableReadAgentConfig", {
             message: normalizeErrorMessage(error),

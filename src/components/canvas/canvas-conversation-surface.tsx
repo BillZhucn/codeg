@@ -94,7 +94,10 @@ import type {
 } from "@/lib/types"
 import { cn, copyTextToClipboard, randomUUID } from "@/lib/utils"
 import { userPromptHistory } from "@/lib/composer-history"
-import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import {
+  useAppWorkspaceStore,
+  watchConversationCreation,
+} from "@/stores/app-workspace-store"
 import {
   getTimelineTurns,
   useConversationRuntimeActions,
@@ -170,7 +173,11 @@ interface CanvasConversationSurfaceProps {
   createDraftConversation?: (
     agentType: AgentType,
     title: string | undefined
-  ) => Promise<{ conversationId: number; folderId: number }>
+  ) => Promise<{
+    conversationId: number
+    folderId: number
+    parentConversationId?: number
+  }>
   /**
    * A message to send on its own as soon as the connection is ready — the
    * first message of an ask written before this surface existed. Sent once;
@@ -297,9 +304,6 @@ export function CanvasConversationSurface({
     setSyncState,
     syncTurnMetadata,
   } = useConversationRuntimeActions()
-  const refreshConversations = useAppWorkspaceStore(
-    (s) => s.refreshConversations
-  )
   const upsertFolder = useAppWorkspaceStore((s) => s.upsertFolder)
 
   // Fixed at mount, like the tab view's: a draft streams under a virtual id and
@@ -1189,6 +1193,8 @@ export function CanvasConversationSurface({
           )
           let newId: number
           let sendFolderId: number
+          let parentId: number | undefined
+          const reconcile = watchConversationCreation()
           if (draftTarget.kind === "chat") {
             const res = await createChatConversation(
               agentType,
@@ -1207,6 +1213,7 @@ export function CanvasConversationSurface({
             )
             newId = created.conversationId
             sendFolderId = created.folderId
+            parentId = created.parentConversationId
           } else {
             newId = await createConversation(
               draftTarget.folderId,
@@ -1237,7 +1244,7 @@ export function CanvasConversationSurface({
           setExternalId(effectiveConversationId, connSessionId ?? null)
           setDbConversationId(effectiveConversationId, newId)
           setCreatedConversationId(newId)
-          refreshConversations()
+          void reconcile(newId, parentId)
           onConversationCreated?.(newId, sendFolderId)
           await lifecycleSend(draft, selectedModeIdArg, {
             folderId: sendFolderId,
@@ -1289,7 +1296,6 @@ export function CanvasConversationSurface({
       mqGetQueueLength,
       mqRequeueFront,
       onConversationCreated,
-      refreshConversations,
       removeOptimisticTurn,
       setDbConversationId,
       setExternalId,

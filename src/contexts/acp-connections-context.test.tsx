@@ -1,5 +1,11 @@
 import { useEffect, useRef } from "react"
-import { act, cleanup, render, waitFor } from "@testing-library/react"
+import {
+  act,
+  cleanup,
+  render,
+  renderHook,
+  waitFor,
+} from "@testing-library/react"
 import { useTranslations } from "next-intl"
 import {
   afterEach,
@@ -35,6 +41,7 @@ import {
 import { DelegationProvider } from "@/contexts/delegation-context"
 import { TaskProvider } from "@/contexts/task-context"
 import { useConnectionLifecycle } from "@/hooks/use-connection-lifecycle"
+import { useAcpAgents } from "@/hooks/use-acp-agents"
 import { parsePermissionToolCall } from "@/lib/permission-request"
 import { subscribe } from "@/lib/platform"
 import { saveConfigPreference } from "@/lib/selector-prefs-storage"
@@ -84,6 +91,7 @@ const h = vi.hoisted(() => {
     actions: null as unknown as ReturnType<typeof useAcpActions> | null,
     store: null as unknown as ReturnType<typeof useConnectionStore> | null,
     // api spies
+    acpListAgents: vi.fn(),
     acpGetAgentStatus: vi.fn(),
     acpFindConnectionForConversation: vi.fn(),
     acpConnect: vi.fn(),
@@ -217,6 +225,7 @@ vi.mock("@/lib/snapshot-denormalize", () => ({
 }))
 
 vi.mock("@/lib/api", () => ({
+  acpListAgents: h.acpListAgents,
   acpGetAgentStatus: h.acpGetAgentStatus,
   acpFindConnectionForConversation: h.acpFindConnectionForConversation,
   acpConnect: h.acpConnect,
@@ -276,6 +285,7 @@ beforeEach(() => {
   h.store = null
   h.eventStreamValue = h.stream
   h.buildDelegationSeedEnvelopes.mockClear()
+  h.acpListAgents.mockReset()
   h.acpGetAgentStatus.mockReset()
   h.acpFindConnectionForConversation.mockReset()
   h.acpConnect.mockReset()
@@ -425,6 +435,102 @@ function snapshotBase() {
     lastErrorLevel: "error",
   }
 }
+
+describe("AcpConnectionsProvider draft startup", () => {
+  it.each(["codex", "claude_code", "antigravity"] as const)(
+    "uses one registry scan and zero extra status requests on a fresh %s draft",
+    async (agentType) => {
+      h.acpListAgents.mockResolvedValue([
+        {
+          agent_type: agentType,
+          name: agentType,
+          enabled: true,
+          available: true,
+          installed_version: "1.0.0",
+          is_acp_adapter: agentType !== "antigravity",
+        },
+      ])
+      const picker = renderHook(() => useAcpAgents())
+      await waitFor(() => expect(picker.result.current.fresh).toBe(true))
+      await mountProvider()
+      await act(async () => {
+        await h.actions!.connect("draft", agentType, "/proj")
+      })
+      expect(h.acpListAgents).toHaveBeenCalledOnce()
+      expect(h.acpGetAgentStatus).not.toHaveBeenCalled()
+      expect(h.acpFindConnectionForConversation).not.toHaveBeenCalled()
+      expect(h.acpConnect).toHaveBeenCalledExactlyOnceWith(
+        agentType,
+        "/proj",
+        undefined,
+        undefined,
+        {},
+        null
+      )
+
+      // A resume needs the live check even if all picker data is present.
+      h.acpGetAgentStatus.mockResolvedValueOnce({
+        agent_type: agentType,
+        enabled: false,
+        available: true,
+        installed_version: "1.0.0",
+        is_acp_adapter: false,
+      })
+      await act(async () => {
+        await expect(
+          h.actions!.connect("existing", agentType, "/proj", "sid", 42)
+        ).rejects.toBeTruthy()
+      })
+      expect(h.acpGetAgentStatus).toHaveBeenCalledExactlyOnceWith(agentType)
+      expect(h.acpConnect).toHaveBeenCalledOnce()
+      picker.unmount()
+    }
+  )
+
+  it("honours a rejected backend launch even if the picker saw an installed adapter", async () => {
+    h.acpListAgents.mockResolvedValue([
+      {
+        agent_type: "codex",
+        name: "Codex",
+        enabled: true,
+        available: true,
+        installed_version: "1",
+        is_acp_adapter: true,
+      },
+    ])
+    const picker = renderHook(() => useAcpAgents())
+    await waitFor(() => expect(picker.result.current.fresh).toBe(true))
+    await mountProvider()
+    h.acpConnect.mockRejectedValueOnce(new Error("Codex is not installed"))
+    await act(async () => {
+      await expect(
+        h.actions!.connect("draft", "codex", "/repo")
+      ).rejects.toBeTruthy()
+    })
+    expect(h.acpGetAgentStatus).not.toHaveBeenCalled()
+    expect(h.acpConnect).toHaveBeenCalledOnce()
+    expect(h.store!.getConnection("draft")).toBeUndefined()
+    expect(h.store!.getConnectError("draft")?.title).toBe(
+      "blocked.adapterMissing"
+    )
+    // Retrying after a failed launch must always re-check current settings.
+    h.acpGetAgentStatus.mockResolvedValueOnce({
+      agent_type: "codex",
+      enabled: false,
+      available: true,
+      installed_version: "1",
+      is_acp_adapter: true,
+    })
+    await act(async () => {
+      await expect(
+        h.actions!.connect("draft", "codex", "/repo")
+      ).rejects.toBeTruthy()
+    })
+    expect(h.acpGetAgentStatus).toHaveBeenCalledExactlyOnceWith("codex")
+    expect(h.acpConnect).toHaveBeenCalledOnce()
+    picker.unmount()
+  })
+})
 
 describe("AcpConnectionsProvider cross-client viewer lifecycle", () => {
   it("attaches as a viewer (no spawn) when a live connection is discovered", async () => {

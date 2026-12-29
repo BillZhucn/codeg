@@ -1,3 +1,5 @@
+/// <reference lib="es2021.weakref" />
+
 import { create } from "zustand"
 import type {
   CancelledTurnReports,
@@ -1371,6 +1373,77 @@ export function buildStreamingTurnsFromLiveMessage(
   conversationId: number,
   liveMessage: LiveMessage
 ): BuiltStreamingTurns {
+  const key = `${conversationId}:${liveMessage.id}`
+  const previous = lastStreamingBuilds.get(key)
+  const source = previous?.source?.deref()
+  const updated =
+    previous && source
+      ? updateStreamingProse(previous.built, source, liveMessage)
+      : null
+  const built =
+    updated ??
+    keepUnchangedStreamingTurns(
+      previous?.built,
+      buildStreamingTurns(conversationId, liveMessage)
+    )
+  lastStreamingBuilds.delete(key)
+  lastStreamingBuilds.set(key, {
+    built,
+    source: typeof WeakRef === "function" ? new WeakRef(liveMessage) : null,
+  })
+  if (lastStreamingBuilds.size > LAST_STREAMING_BUILDS) {
+    lastStreamingBuilds.delete(lastStreamingBuilds.keys().next().value!)
+  }
+  return built
+}
+
+/**
+ * The ACP reducer replaces the last main-thread text/thinking block as its
+ * tokens arrive, sharing the other immutable blocks. Check every reference:
+ * a tool report, a moved plan or a snapshot can change an earlier round too.
+ * Only replace prose that maps directly to the last rendered block. In
+ * particular, interleaved sub-agent text may have joined two pieces of prose.
+ */
+function updateStreamingProse(
+  built: BuiltStreamingTurns,
+  source: LiveMessage,
+  next: LiveMessage
+): BuiltStreamingTurns | null {
+  if (source.startedAt !== next.startedAt) return null
+  if (source.content === next.content) return built
+  const last = next.content.length - 1
+  if (last < 0 || next.content.length !== source.content.length) return null
+  const before = source.content[last]
+  const after = next.content[last]
+  if (
+    (before.type !== "text" && before.type !== "thinking") ||
+    after.type !== before.type ||
+    before.parentToolUseId ||
+    after.parentToolUseId ||
+    (before.type === "text" && (!before.text || !after.text))
+  ) {
+    return null
+  }
+  const tail = built.turns[built.turns.length - 1]
+  if (tail?.role !== "assistant") return null
+  const block = tail.blocks[tail.blocks.length - 1]
+  if (block?.type !== before.type || block.text !== before.text) return null
+  for (let i = 0; i < last; i++) {
+    if (source.content[i] !== next.content[i]) return null
+  }
+  if (after.text === before.text) return built
+
+  const blocks = tail.blocks.slice()
+  blocks[blocks.length - 1] = { type: after.type, text: after.text }
+  const turns = built.turns.slice()
+  turns[turns.length - 1] = { ...tail, blocks }
+  return { turns, inProgressToolCallIds: built.inProgressToolCallIds }
+}
+
+function buildStreamingTurns(
+  conversationId: number,
+  liveMessage: LiveMessage
+): BuiltStreamingTurns {
   // Consolidate codex collab capsules first (spawn execution + per-wait result,
   // close folded in) so live matches the history reconstruction. No-op when the
   // message has no collab tool calls. See collab-collapse.ts.
@@ -1924,23 +1997,17 @@ export function buildStreamingTurnsFromLiveMessage(
       timestamp: group.timestamp ?? timestamp,
     }))
 
-  return keepUnchangedStreamingTurns(`${conversationId}:${liveMessage.id}`, {
-    turns,
-    inProgressToolCallIds,
-  })
+  return { turns, inProgressToolCallIds }
 }
 
 /**
- * The last build of each live message (`<conversation>:<message id>`), so the
- * next one can hand back what did not change. A live message is rebuilt into
- * turns on every batch, yet nearly all of a long reply reads as it did the
- * batch before — only the round being written moves. Kept, its turns keep
- * their objects, and everything downstream that caches by identity (the turn
- * adapter, the merged reply, the activity model, the per-turn file changes)
- * keeps its work: a batch then costs what it changed, not the whole reply. A
- * few at a time — the messages streaming now.
+ * Keep stable turn identities across batches. The source is only a hint:
+ * never retain the raw tool inputs or output chunks for the fast path.
  */
-const lastStreamingBuilds = new Map<string, BuiltStreamingTurns>()
+const lastStreamingBuilds = new Map<
+  string,
+  { built: BuiltStreamingTurns; source: WeakRef<LiveMessage> | null }
+>()
 const LAST_STREAMING_BUILDS = 8
 
 /** Retain only the message the runtime session is still streaming. */
@@ -1957,11 +2024,12 @@ function releaseInactiveStreamingBuilds(
   }
 }
 
-/** Whether two values built from the same live content read the same: equal
- *  primitives, or plain objects and arrays of such, field by field. */
-function sameBuiltValue(a: unknown, b: unknown): boolean {
-  if (a === b) return true
+/** Compare complete JSON values, including opaque tool metadata. Decline
+ * reuse for deeply nested payloads rather than risk overflowing the stack. */
+function sameBuiltValue(a: unknown, b: unknown, depth = 0): boolean {
+  if (Object.is(a, b)) return true
   if (
+    depth >= 32 ||
     typeof a !== "object" ||
     typeof b !== "object" ||
     a === null ||
@@ -1974,7 +2042,7 @@ function sameBuiltValue(a: unknown, b: unknown): boolean {
       return false
     }
     for (let i = 0; i < a.length; i++) {
-      if (!sameBuiltValue(a[i], b[i])) return false
+      if (!sameBuiltValue(a[i], b[i], depth + 1)) return false
     }
     return true
   }
@@ -1983,9 +2051,55 @@ function sameBuiltValue(a: unknown, b: unknown): boolean {
   const keys = Object.keys(left)
   if (keys.length !== Object.keys(right).length) return false
   for (const key of keys) {
-    if (!(key in right) || !sameBuiltValue(left[key], right[key])) return false
+    if (
+      !Object.prototype.hasOwnProperty.call(right, key) ||
+      !sameBuiltValue(left[key], right[key], depth + 1)
+    ) {
+      return false
+    }
   }
   return true
+}
+
+/**
+ * A refresh decodes even unchanged history into fresh objects. Keep the
+ * original turns for the adapter and row caches, but always take the new
+ * detail metadata. A matching window only aligns the comparison: even an
+ * identical turn id and timestamp say nothing about a late tool result.
+ */
+function reuseHistoryTurns(
+  previous: DbConversationDetail | null,
+  next: DbConversationDetail
+): DbConversationDetail {
+  if (
+    !isWindowedDetail(previous) ||
+    !isWindowedDetail(next) ||
+    previous.turns === next.turns ||
+    previous.summary.id !== next.summary.id ||
+    previous.summary.external_id !== next.summary.external_id ||
+    previous.summary.agent_type !== next.summary.agent_type ||
+    previous.turns_offset !== next.turns_offset ||
+    previous.prefix_hash !== next.prefix_hash
+  ) {
+    return next
+  }
+
+  // At most one shallow copy. An unchanged refresh can reuse the array too.
+  const old = previous.turns
+  const fresh = next.turns
+  const base = old.length === fresh.length ? old : fresh
+  let turns = base
+  const overlap = Math.min(old.length, fresh.length)
+  for (let i = 0; i < overlap; i++) {
+    const before = old[i]
+    const after = fresh[i]
+    const turn =
+      before.id === after.id && sameBuiltValue(before, after) ? before : after
+    if (turn === turns[i]) continue
+    if (turns === base) turns = base.slice()
+    turns[i] = turn
+  }
+  return turns === fresh ? next : { ...next, turns }
 }
 
 function sameBuiltTurn(a: MessageTurn, b: MessageTurn): boolean {
@@ -1998,10 +2112,9 @@ function sameBuiltTurn(a: MessageTurn, b: MessageTurn): boolean {
 }
 
 function keepUnchangedStreamingTurns(
-  key: string,
+  previous: BuiltStreamingTurns | undefined,
   built: BuiltStreamingTurns
 ): BuiltStreamingTurns {
-  const previous = lastStreamingBuilds.get(key)
   let kept = built
   if (previous) {
     const previousById = new Map(previous.turns.map((turn) => [turn.id, turn]))
@@ -2030,11 +2143,6 @@ function keepUnchangedStreamingTurns(
       turns: unchanged ? previous.turns : turns,
       inProgressToolCallIds: sameIds ? before : now,
     }
-  }
-  lastStreamingBuilds.delete(key)
-  lastStreamingBuilds.set(key, kept)
-  if (lastStreamingBuilds.size > LAST_STREAMING_BUILDS) {
-    lastStreamingBuilds.delete(lastStreamingBuilds.keys().next().value!)
   }
   return kept
 }
@@ -3211,7 +3319,7 @@ function reducer(
 
       const nextSession: ConversationRuntimeSession = {
         ...current,
-        detail: action.detail,
+        detail: reuseHistoryTurns(current.detail, action.detail),
         detailLoading: false,
         detailError: null,
         // This response re-parsed the transcript, so any out-of-turn content

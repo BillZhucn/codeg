@@ -3547,6 +3547,14 @@ impl AgentParser for CodexParser {
     }
 
     fn get_conversation(&self, conversation_id: &str) -> Result<ConversationDetail, ParseError> {
+        self.get_conversation_with_copy(conversation_id, &ConversationDetail::clone)
+    }
+
+    fn get_conversation_with_copy(
+        &self,
+        conversation_id: &str,
+        copy: &dyn Fn(&ConversationDetail) -> ConversationDetail,
+    ) -> Result<ConversationDetail, ParseError> {
         if self.usage_batch.is_some() {
             let snapshot = self.usage_snapshot()?;
             let path = snapshot.path_for_thread(conversation_id)
@@ -3597,7 +3605,7 @@ impl AgentParser for CodexParser {
                             &entry.primary_token,
                         ) && validate_codex_lineage_meta_fast(&entry.metadata)
                         {
-                            let mut detail = entry.detail.clone();
+                            let mut detail = copy(&entry.detail);
                             if self.search_batch.is_none() {
                                 if let Some(title) = self.load_thread_name_index().get(conversation_id) {
                                     detail.summary.title = Some(title.clone());
@@ -3657,12 +3665,13 @@ impl AgentParser for CodexParser {
         }
 
         let active_snapshot = walk_snapshot.complete.then_some(walk_snapshot);
+        let parsed = self.parse_records_with_copy(
+            &path, conversation_id, active_snapshot, None, None, copy,
+        )?;
         #[cfg(unix)]
-        let (mut detail, deferred_phase_b) =
-            self.parse_conversation_detail_with_snapshot(&path, conversation_id, active_snapshot)?;
+        let (mut detail, deferred_phase_b) = parsed;
         #[cfg(not(unix))]
-        let mut detail =
-            self.parse_conversation_detail_with_snapshot(&path, conversation_id, active_snapshot)?;
+        let mut detail = parsed;
 
         if self.search_batch.is_none() {
             if let Some(title) = self.load_thread_name_index().get(conversation_id) {
@@ -6613,11 +6622,8 @@ impl CodexParser {
         let active_snapshot = walk_snapshot.complete.then_some(&walk_snapshot);
         #[cfg(unix)]
         {
-            let (mut detail, deferred_phase_b) = self.parse_conversation_detail_with_snapshot(
-                path,
-                conversation_id,
-                active_snapshot,
-            )?;
+            let (mut detail, deferred_phase_b) =
+                self.parse_records(path, conversation_id, active_snapshot, None, None)?;
             if let Some(phase_b) = deferred_phase_b {
                 self.finish_deferred_phase_b(&mut detail, phase_b);
             }
@@ -6625,30 +6631,37 @@ impl CodexParser {
         }
         #[cfg(not(unix))]
         {
-            self.parse_conversation_detail_with_snapshot(path, conversation_id, active_snapshot)
+            self.parse_records(path, conversation_id, active_snapshot, None, None)
         }
     }
 
-    fn parse_conversation_detail_with_snapshot(
+    fn parse_records(
         &self,
         path: &Path,
         conversation_id: &str,
         active_snapshot: Option<&RolloutSnapshot>,
+        stream: Option<&mut usage::Records>,
+        workers: Option<&mut worker_cache::Workers>,
     ) -> Result<CodexDetailParseOut, ParseError> {
-        self.parse_records(path, conversation_id, active_snapshot, None, None)
+        self.parse_records_with_copy(
+            path, conversation_id, active_snapshot, stream, workers, &ConversationDetail::clone,
+        )
     }
 
     // Accounting and display must agree on every turn boundary, including
     // promotions at EOF, compaction handoffs and cross-thread attribution.
     // A projected stream is never published to the display cache.
-    fn parse_records(
+    fn parse_records_with_copy(
         &self,
         path: &Path,
         conversation_id: &str,
         active_snapshot: Option<&RolloutSnapshot>,
         mut stream: Option<&mut usage::Records>,
         workers: Option<&mut worker_cache::Workers>,
+        copy: &dyn Fn(&ConversationDetail) -> ConversationDetail,
     ) -> Result<CodexDetailParseOut, ParseError> {
+        #[cfg(unix)]
+        let _ = copy;
         let usage_only = stream.is_some();
         let accounting = active_snapshot.filter(|s| s.accounting);
         #[cfg(not(unix))]
@@ -6667,7 +6680,7 @@ impl CodexParser {
                 if detail_cache::fast_meta_matches_token(path, &entry.primary_token)
                     && validate_codex_lineage_meta(snap, &entry.metadata)
                 {
-                    return Ok(entry.detail.clone());
+                    return Ok(copy(&entry.detail));
                 }
                 detail_cache::global_detail_cache_remove(&cache_key);
             }
@@ -9414,6 +9427,8 @@ impl CodexParser {
         };
 
         #[cfg(not(unix))]
+        let mut detail = detail;
+        #[cfg(not(unix))]
         if accounting.is_none() && attr_tracker.deps_complete && !deps_unresolved {
             if let Some(primary_token) = primary_token {
                 let consulted_attribution_children = attr_tracker.consulted_children;
@@ -9477,7 +9492,7 @@ impl CodexParser {
                             cache_key,
                             detail_cache::DetailCacheEntry {
                                 primary_token,
-                                detail: detail.clone(),
+                                detail: super::take_for_cache(&mut detail, copy),
                                 metadata: meta,
                             },
                             est,
@@ -24838,7 +24853,11 @@ MEMORY.md:1-2|note=[ctx]
         std::fs::write(&rollout, &rollout_body).unwrap();
 
         let parser = CodexParser::with_base_dir(sessions);
-        let first = parser.get_conversation(tid).expect("first parse");
+        let projected = parser
+            .get_conversation_with_copy(tid, &crate::parsers::copy_without_turns)
+            .expect("projected first parse");
+        assert!(projected.turns.is_empty());
+        let first = parser.get_conversation(tid).expect("full cached parse");
         let first_json = serde_json::to_string(&first.turns).unwrap();
         assert!(
             first_json.contains("@@ -301,"),
@@ -24847,6 +24866,10 @@ MEMORY.md:1-2|note=[ctx]
 
         // Warm hit does 0 primary opens, 0 patch opens, and 0 fingerprint opens.
         let _guard = detail_cache::test_hooks::install();
+        let projected = parser
+            .get_conversation_with_copy(tid, &crate::parsers::copy_without_turns)
+            .expect("projected cache hit");
+        assert!(projected.turns.is_empty());
         let warm = parser.get_conversation(tid).expect("warm hit");
         assert!(serde_json::to_string(&warm.turns).unwrap().contains("@@ -301,"));
         let c_warm = detail_cache::test_hooks::snapshot_counters();

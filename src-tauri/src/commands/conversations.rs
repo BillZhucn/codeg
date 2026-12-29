@@ -138,6 +138,29 @@ pub async fn list_all_conversations(
     .await
 }
 
+/// A bounded lookup for tabs and links. This uses the same rows and metadata
+/// as get_by_id and never opens a transcript or refreshes the title index.
+pub async fn list_conversation_summaries_core(
+    conn: &sea_orm::DatabaseConnection,
+    conversation_ids: &[i32],
+) -> Result<Vec<DbConversationSummary>, AppCommandError> {
+    if conversation_ids.len() > 500 {
+        return Err(AppCommandError::invalid_input("At most 500 conversation ids per request"));
+    }
+    conversation_service::list_summaries_by_ids(conn, conversation_ids)
+        .await
+        .map_err(AppCommandError::from)
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn list_conversation_summaries(
+    db: tauri::State<'_, AppDatabase>,
+    conversation_ids: Vec<i32>,
+) -> Result<Vec<DbConversationSummary>, AppCommandError> {
+    list_conversation_summaries_core(&db.conn, &conversation_ids).await
+}
+
 pub async fn list_child_conversations_core(
     conn: &sea_orm::DatabaseConnection,
     parent_conversation_id: i32,
@@ -1682,7 +1705,18 @@ pub async fn get_folder_conversation_with_live_core(
     conversation_id: i32,
     window: Option<crate::commands::turn_window::TurnWindowReq>,
 ) -> Result<DbConversationDetail, AppCommandError> {
-    let (mut detail, parsed_title) = get_folder_conversation_core(conn, conversation_id).await?;
+    let (mut detail, parsed_title) = match window {
+        Some(req) => {
+            let view = crate::commands::turn_window::DisplayWindow::Detail(req);
+            get_folder_conversation_for_window(
+                conn,
+                conversation_id,
+                Box::new(move |source| view.copy(source)),
+            )
+            .await?
+        }
+        None => get_folder_conversation_core(conn, conversation_id).await?,
+    };
 
     // Per-turn auto-title backfill. The parse `get_folder_conversation_core`
     // just did already produced the session-file title; adopt it (and broadcast
@@ -1765,9 +1799,8 @@ pub async fn get_folder_conversation_with_live_core(
 }
 
 /// One page of older history for the reverse-infinite-scroll path. Light
-/// variant of the detail fetch: full parse + delegation-meta injection (both
-/// happen inside `get_folder_conversation_core`), then a pure slice — no
-/// auto-title refresh, no live correlation, no sidebar events.
+/// variant of the detail fetch. Keep the delegation metadata and skip
+/// auto-title refresh, live correlation and sidebar events.
 pub async fn get_folder_conversation_turns_core(
     conn: &sea_orm::DatabaseConnection,
     conversation_id: i32,
@@ -1775,21 +1808,32 @@ pub async fn get_folder_conversation_turns_core(
     limit: usize,
 ) -> Result<ConversationTurnsPage, AppCommandError> {
     use crate::commands::turn_window;
-    let (detail, _parsed_title) = get_folder_conversation_core(conn, conversation_id).await?;
+    let view = turn_window::DisplayWindow::Page {
+        before: before_index,
+        limit,
+    };
+    let (detail, _) = get_folder_conversation_for_window(
+        conn,
+        conversation_id,
+        Box::new(move |source| view.copy(source)),
+    )
+    .await?;
     let mut turns = detail.turns;
-    // Same pairing as the detail fetch, so a page shows the same markers.
-    crate::acp::prompt_admission::pair_prompt_rewrites(conn, conversation_id, &mut turns).await;
     let (start, end) = turn_window::resolve_page_bounds(&turns, before_index, limit);
-    let meta = turn_window::window_meta(&turns, start);
-    let seam = turn_window::window_meta(&turns, before_index.min(turns.len()));
+    let (meta, seam) = turn_window::page_meta(&turns, start, end);
+    // Move the page instead of duplicating tool payloads and attachments.
+    // Rewrite pairing is per send id and cannot affect range or seam.
+    let mut page: Vec<_> = turns.drain(start..end).collect();
+    drop(turns);
+    crate::acp::prompt_admission::pair_prompt_rewrites(conn, conversation_id, &mut page).await;
     Ok(ConversationTurnsPage {
-        turns: turns[start..end].to_vec(),
+        turns: page,
         turns_offset: meta.offset,
         turns_total: meta.total,
         assistant_turns_before_offset: meta.assistant_before,
         user_turns_before_offset: meta.user_before,
         prefix_hash: meta.prefix_hash,
-        prefix_hash_before_index: seam.prefix_hash,
+        prefix_hash_before_index: seam,
         uncovered_prefix_max_ts: meta.uncovered_prefix_max_ts,
     })
 }
@@ -1806,7 +1850,15 @@ pub async fn get_folder_conversation_outline_core(
     before_index: usize,
 ) -> Result<ConversationOutline, AppCommandError> {
     use crate::commands::turn_window;
-    let (detail, _parsed_title) = get_folder_conversation_core(conn, conversation_id).await?;
+    let view = turn_window::DisplayWindow::Outline {
+        before: before_index,
+    };
+    let (detail, _) = get_folder_conversation_for_window(
+        conn,
+        conversation_id,
+        Box::new(move |source| view.copy(source)),
+    )
+    .await?;
     let turns = detail.turns;
     let end = before_index.min(turns.len());
     Ok(ConversationOutline {

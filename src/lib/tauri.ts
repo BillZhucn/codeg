@@ -559,6 +559,12 @@ export async function listAllConversations(params?: {
   })
 }
 
+export async function listConversationSummaries(
+  conversationIds: number[]
+): Promise<DbConversationSummary[]> {
+  return invoke("list_conversation_summaries", { conversationIds })
+}
+
 export async function listChildConversations(
   parentConversationId: number
 ): Promise<DbConversationSummary[]> {

@@ -171,6 +171,10 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             post(handlers::conversations::list_all_conversations),
         )
         .route(
+            "/list_conversation_summaries",
+            post(handlers::conversations::list_conversation_summaries),
+        )
+        .route(
             "/list_child_conversations",
             post(handlers::conversations::list_child_conversations),
         )

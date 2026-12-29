@@ -13,6 +13,7 @@ import {
   unauthorizedSource,
 } from "./transport/web-auth"
 import type { CallOptions } from "./transport/types"
+import { extractAppCommandError, toErrorMessage } from "./app-error"
 import { notifyWebUnauthorized } from "./transport/web-connection-store"
 import { isRelayEmbedded } from "./relay/embedded"
 import { shellUpload, type ShellUploadRequest } from "./relay/shell-upload"
@@ -2677,6 +2678,64 @@ export async function listAllConversations(params?: {
     status: params?.status ?? null,
     includeChildren: params?.include_children ?? null,
   })
+}
+
+/** Sidebar rows by id, without opening the agent's history. Missing rows are
+ * omitted. Keep all batches on the initiating backend, even on a server swap. */
+export async function listConversationSummaries(
+  conversationIds: number[],
+  options?: { fallbackToDetail?: boolean }
+): Promise<DbConversationSummary[]> {
+  if (!conversationIds.length) return []
+  const transport = getTransport()
+  const ids = [...new Set(conversationIds)]
+  const rows: DbConversationSummary[] = []
+  for (let start = 0; start < ids.length; start += 500) {
+    const batch = ids.slice(start, start + 500)
+    try {
+      const found = await transport.call<DbConversationSummary[]>(
+        "list_conversation_summaries",
+        { conversationIds: batch }
+      )
+      rows.push(...found)
+    } catch (error) {
+      // A newer desktop may be connected to an older server. Only fall
+      // back for a missing command, never fan out on auth/network errors.
+      const failure = extractAppCommandError(error)
+      const unavailable =
+        failure?.code === "not_implemented" ||
+        /^(?:Remote returned )?HTTP (?:404|405|501)\b|^Command list_conversation_summaries not found$/i.test(
+          failure?.message ?? toErrorMessage(error)
+        )
+      if (!unavailable || options?.fallbackToDetail === false) {
+        throw error
+      }
+      for (const conversationId of batch) {
+        try {
+          const detail = await transport.call<DbConversationDetail>(
+            "get_folder_conversation",
+            { conversationId, tailTurns: 1 }
+          )
+          rows.push(detail.summary)
+        } catch (itemError) {
+          // A missing or damaged child on an older server must not prevent
+          // restoration of the other tabs. Propagate transport failures.
+          const code = extractAppCommandError(itemError)?.code
+          if (code === "not_found") continue
+          if (
+            batch.length === 1 ||
+            !code ||
+            code === "network_error" ||
+            code === "permission_denied" ||
+            code === "authentication_failed"
+          ) {
+            throw itemError
+          }
+        }
+      }
+    }
+  }
+  return rows
 }
 
 export async function listChildConversations(

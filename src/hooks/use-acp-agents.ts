@@ -7,7 +7,7 @@ import { setCustomAgentDisplay } from "@/lib/custom-agents"
 import { onTransportReconnect, subscribe } from "@/lib/platform"
 import { refreshOnFocus } from "@/lib/refresh-on-focus"
 import type { UnsubscribeFn } from "@/lib/transport/types"
-import type { AcpAgentInfo, AgentType } from "@/lib/types"
+import type { AcpAgentInfo, AcpAgentStatus, AgentType } from "@/lib/types"
 
 const ACP_AGENTS_UPDATED_EVENT = "app://acp-agents-updated"
 
@@ -204,20 +204,35 @@ export function useAcpAgents(): UseAcpAgentsResult {
   return { agents, fresh, refresh }
 }
 
-/** An early start must never probe a provisional or missing install. The ACP
- * connect path still performs its authoritative preflight. */
-export function isAgentReadyForDraftLaunch(agent: AgentType): boolean {
+/** Only a positive, settled registry result can stand in for the draft's
+ * separate status read. Never trust a list kept after a failed refresh.
+ * Both desktop and server verify settings and the launch target at spawn. */
+export function readyDraftAgent(agent: AgentType): AcpAgentStatus | undefined {
+  if (
+    (agent !== "codex" && agent !== "claude_code" && agent !== "antigravity") ||
+    latestRequestId !== latestSuccessId
+  ) {
+    return undefined
+  }
   const { fresh, agents } = useAcpAgentsStore.getState()
-  return (
-    fresh &&
-    agents.some(
-      (a) =>
-        a.agent_type === agent &&
-        a.enabled &&
-        a.available &&
-        a.installed_version
-    )
+  if (!fresh) return undefined
+  const ready = agents.find(
+    (a) =>
+      a.agent_type === agent && a.enabled && a.available && a.installed_version
   )
+  if (!ready) return undefined
+  // A pending launch needs only the status, never the settings payload.
+  return {
+    agent_type: agent,
+    enabled: true,
+    available: true,
+    installed_version: ready.installed_version,
+    is_acp_adapter: ready.is_acp_adapter,
+  }
+}
+
+export function isAgentReadyForDraftLaunch(agent: AgentType): boolean {
+  return readyDraftAgent(agent) != null
 }
 
 /** Test-only: reset the shared store + module race/refcount state to a clean

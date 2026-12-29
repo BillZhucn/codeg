@@ -12,7 +12,7 @@ import { useConversationUncheckedStore } from "@/stores/conversation-unchecked-s
 import { useSessionFileTabsStore } from "@/stores/session-file-tabs-store"
 import { registerBackendScopedStoreReset } from "@/stores/backend-scoped-store-reset"
 import {
-  getFolderConversation,
+  listConversationSummaries,
   listOpenedTabs,
   saveOpenedTabs,
 } from "@/lib/api"
@@ -3161,44 +3161,43 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
       set({ childSummaries: prunedChild })
       recomputeTabs()
     }
-    // Seed the open child tabs that aren't cached or already being fetched.
-    for (const id of openChildIds) {
-      if (get().childSummaries.has(id)) continue
-      if (childSummaryInFlight.has(id)) continue
-      childSummaryInFlight.add(id)
-      const epoch = seedEpoch
-      // Only the SUMMARY is used below, so ask for the smallest window the
-      // backend accepts instead of the legacy full detail. Without a window the
-      // response carries every turn of the child session — for a long child
-      // that is megabytes of transcript transferred and re-parsed purely to
-      // read `detail.summary`. `tailTurns: 1` is the smallest window the
-      // backend accepts (it still widens back to the last user turn). The
-      // summary describes the whole transcript whatever the window, and it is
-      // all the tab label and status read.
-      void getFolderConversation(id, { tailTurns: 1 })
-        .then((detail) => {
-          if (seedEpoch !== epoch) return
+    // Restore labels and status in one pass. Even a one-turn detail request
+    // would open the whole transcript on a parser cache miss.
+    const ids = [...openChildIds].filter(
+      (id) => !get().childSummaries.has(id) && !childSummaryInFlight.has(id)
+    )
+    if (!ids.length) return
+    for (const id of ids) childSummaryInFlight.add(id)
+    const epoch = seedEpoch
+    void listConversationSummaries(ids)
+      // Preserve any live upserts received during a failed request. Missing
+      // rows remain eligible for the next reconciliation, without polling.
+      .catch((): DbConversationSummary[] => [])
+      .then((rows) => {
+        if (seedEpoch !== epoch) return
+        const found = new Map(rows.map((row) => [row.id, row]))
+        const open = new Set(get().rawTabs.map((tab) => tab.conversationId))
+        let next: Map<number, DbConversationSummary> | undefined
+        for (const id of ids) {
           const buffered = childSeedBuffer.get(id)
-          if (buffered?.deleted) return
-          if (!get().rawTabs.some((tb) => tb.conversationId === id)) return
-          let summary = buffered?.summary ?? detail.summary
-          if (buffered?.status != null) {
-            summary = { ...summary, status: buffered.status }
-          }
-          const nextChild = new Map(get().childSummaries)
-          nextChild.set(id, summary)
-          set({ childSummaries: nextChild })
-          recomputeTabs()
-        })
-        .catch(() => {
-          // Leave unseeded (e.g. deleted) — a later pass or live event retries.
-        })
-        .finally(() => {
-          if (seedEpoch !== epoch) return
           childSummaryInFlight.delete(id)
           childSeedBuffer.delete(id)
-        })
-    }
+          if (buffered?.deleted || !open.has(id)) continue
+          const summary = buffered?.summary ?? found.get(id)
+          if (!summary) continue
+          next ??= new Map(get().childSummaries)
+          next.set(
+            id,
+            buffered?.status != null
+              ? { ...summary, status: buffered.status }
+              : summary
+          )
+        }
+        if (next) {
+          set({ childSummaries: next })
+          recomputeTabs()
+        }
+      })
   },
 
   handleChildConversationChange: (change) => {
@@ -3700,7 +3699,8 @@ export function resetTabStore() {
   lastGroupBlob = null
   childSummaryInFlight.clear()
   childSeedBuffer.clear()
-  seedEpoch = 0
+  // Don't let a lookup started on the previous backend seed a reused id.
+  seedEpoch += 1
   previewReplacedCallbacks.clear()
   correctionRan = false
   recoveryRan = false

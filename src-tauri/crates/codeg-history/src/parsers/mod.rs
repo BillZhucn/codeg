@@ -419,6 +419,18 @@ pub trait AgentParser {
     fn list_conversations(&self) -> Result<Vec<ConversationSummary>, ParseError>;
     fn get_conversation(&self, conversation_id: &str) -> Result<ConversationDetail, ParseError>;
 
+    /// A display reader may avoid copying payloads outside its window. Only
+    /// readers that would otherwise clone a full cached transcript invoke
+    /// `copy`. It sees raw, unsanitized turns and must preserve everything
+    /// needed for post-processing. Callers must also accept a full result.
+    fn get_conversation_with_copy(
+        &self,
+        conversation_id: &str,
+        _copy: &dyn Fn(&ConversationDetail) -> ConversationDetail,
+    ) -> Result<ConversationDetail, ParseError> {
+        self.get_conversation(conversation_id)
+    }
+
     /// A projection used only for accounting. Implementations may omit display
     /// payloads, never turn identity, timing, model, or usage. The private
     /// checkpoint must contain no transcript text and is always disposable.
@@ -483,6 +495,59 @@ pub trait AgentParser {
     /// store the agent writes itself answer.
     fn own_record_contains(&self, _conversation_id: &str, _needle: &str) -> Option<bool> {
         None
+    }
+}
+
+/// Keep the complete parse in the existing bounded cache. Only the caller
+/// gets the display copy, even when this read populated the cache. The old
+/// deep clone implicitly dropped spare capacity in the growing buffers.
+#[cfg(not(unix))]
+fn take_for_cache(
+    detail: &mut ConversationDetail,
+    copy: &dyn Fn(&ConversationDetail) -> ConversationDetail,
+) -> ConversationDetail {
+    let display = copy(detail);
+    let mut full = std::mem::replace(detail, display);
+    full.turns.shrink_to_fit();
+    for turn in &mut full.turns {
+        turn.blocks.shrink_to_fit();
+        for block in &mut turn.blocks {
+            match block {
+                ContentBlock::Text { text } | ContentBlock::Thinking { text } => text.shrink_to_fit(),
+                ContentBlock::Image { data, .. } => data.shrink_to_fit(),
+                ContentBlock::ImageGeneration { image: Some(image), .. } => image.data.shrink_to_fit(),
+                ContentBlock::ToolUse { input_preview: Some(input), .. } => input.shrink_to_fit(),
+                ContentBlock::ToolResult { output_preview, images, agent_stats, .. } => {
+                    if let Some(output) = output_preview {
+                        output.shrink_to_fit();
+                    }
+                    images.shrink_to_fit();
+                    for image in images {
+                        image.data.shrink_to_fit();
+                    }
+                    if let Some(stats) = agent_stats {
+                        stats.tool_calls.shrink_to_fit();
+                        stats.timeline.shrink_to_fit();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    full
+}
+
+/// Deliberately leave out all turns so a subsequent full read will detect a
+/// projected result being stored in place of the complete transcript.
+#[cfg(all(test, not(unix)))]
+fn copy_without_turns(detail: &ConversationDetail) -> ConversationDetail {
+    assert!(!detail.turns.is_empty());
+    ConversationDetail {
+        summary: detail.summary.clone(),
+        turns: Vec::new(),
+        session_stats: detail.session_stats.clone(),
+        transcript_watermark: detail.transcript_watermark,
+        synthetic_timestamp_turn_ids: detail.synthetic_timestamp_turn_ids.clone(),
     }
 }
 
@@ -653,6 +718,16 @@ impl AgentParser for RouteSanitized {
 
     fn get_conversation(&self, conversation_id: &str) -> Result<ConversationDetail, ParseError> {
         self.0.get_conversation(conversation_id).map(sanitize_detail)
+    }
+
+    fn get_conversation_with_copy(
+        &self,
+        conversation_id: &str,
+        copy: &dyn Fn(&ConversationDetail) -> ConversationDetail,
+    ) -> Result<ConversationDetail, ParseError> {
+        self.0
+            .get_conversation_with_copy(conversation_id, copy)
+            .map(sanitize_detail)
     }
 
     fn get_usage_conversation(
@@ -2598,6 +2673,11 @@ mod route_sanitizer_tests {
         std::fs::write(projects.join("-repo").join("s-1.jsonl"), format!("{line}\n")).unwrap();
         let claude = super::sanitized(super::claude::ClaudeParser::with_base_dir(projects));
         assert_eq!(claude.own_record_contains("s-1", "pa-abc123"), Some(true));
+        let copied = claude.get_conversation_with_copy("s-1", &ConversationDetail::clone).unwrap();
+        assert!(matches!(
+            copied.turns[0].blocks.first(),
+            Some(ContentBlock::Text { text }) if text == "go on"
+        ));
         assert_eq!(claude.own_record_contains("s-1", "pa-other"), Some(false));
         assert_eq!(claude.own_record_contains("s-missing", "pa-abc123"), None);
         // Codex: every rollout of the thread, a revert's new file included.

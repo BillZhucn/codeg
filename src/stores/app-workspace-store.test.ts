@@ -10,6 +10,7 @@ import {
 import {
   resetAppWorkspaceStore,
   useAppWorkspaceStore,
+  watchConversationCreation,
 } from "./app-workspace-store"
 import {
   uncheckedStorageKey,
@@ -24,6 +25,7 @@ vi.mock("@/lib/api", () => ({
   listAllFolderDetails: vi.fn(async () => []),
   listFolderGroups: vi.fn(async () => []),
   listAllConversations: vi.fn(async () => []),
+  listConversationSummaries: vi.fn(async () => []),
   openFolder: vi.fn(),
   openFolderById: vi.fn(),
   openWorktreeFolder: vi.fn(),
@@ -39,6 +41,7 @@ const {
   getFolder,
   getGitHead,
   listAllConversations,
+  listConversationSummaries,
   listAllFolderDetails,
   listOpenFolderDetails,
   listFolderGroups: readFolderGroups,
@@ -46,6 +49,7 @@ const {
 const mockGetFolder = vi.mocked(getFolder)
 const mockGetGitHead = vi.mocked(getGitHead)
 const mockListAllConversations = vi.mocked(listAllConversations)
+const mockSummaries = vi.mocked(listConversationSummaries)
 const mockListAllFolders = vi.mocked(listAllFolderDetails)
 const mockListOpenFolders = vi.mocked(listOpenFolderDetails)
 const mockListFolderGroups = vi.mocked(readFolderGroups)
@@ -77,6 +81,104 @@ function makeSummary(
 
 beforeEach(() => {
   resetAppWorkspaceStore()
+})
+
+describe("draft creation reconciles only missing summaries", () => {
+  beforeEach(() => {
+    mockListAllConversations.mockClear()
+    mockSummaries.mockClear()
+  })
+
+  it("needs no reads after regular, chat and ask events arrive", async () => {
+    const store = useAppWorkspaceStore.getState()
+    const regular = watchConversationCreation()
+    store.applyConversationUpsert(makeSummary({ id: 1, agent_type: "codex" }))
+    await regular(1)
+    const chat = watchConversationCreation()
+    store.applyConversationUpsert(makeSummary({ id: 2, kind: "chat" }))
+    await chat(2)
+    const ask = watchConversationCreation()
+    store.applyConversationUpsert(
+      makeSummary({
+        id: 3,
+        parent_id: 1,
+        kind: "ask",
+        agent_type: "antigravity",
+      })
+    )
+    store.applyConversationUpsert(makeSummary({ id: 1, child_count: 1 }))
+    await ask(3, 1)
+    expect(mockSummaries).not.toHaveBeenCalled()
+    expect(mockListAllConversations).not.toHaveBeenCalled()
+    expect(
+      useAppWorkspaceStore.getState().conversations.map((c) => c.id)
+    ).toEqual([2, 1])
+  })
+
+  it("repairs missed ask and parent events in a single unordered batch", async () => {
+    const store = useAppWorkspaceStore.getState()
+    store.applyConversationUpsert(makeSummary({ id: 1 }))
+    const repair = watchConversationCreation()
+    mockSummaries.mockResolvedValueOnce([
+      makeSummary({ id: 2, kind: "ask", parent_id: 1 }),
+      makeSummary({ id: 1, child_count: 1 }),
+    ])
+    await repair(2, 1)
+    expect(mockSummaries).toHaveBeenCalledExactlyOnceWith([1, 2], {
+      fallbackToDetail: false,
+    })
+    expect(mockListAllConversations).not.toHaveBeenCalled()
+    const state = useAppWorkspaceStore.getState()
+    expect(state.parentByConversationId.get(2)).toBe(1)
+    expect(state.conversations).toMatchObject([{ id: 1, child_count: 1 }])
+  })
+
+  it("preserves a newer root and deletion while repairing missed events", async () => {
+    const store = useAppWorkspaceStore.getState()
+    mockSummaries.mockResolvedValueOnce([makeSummary({ id: 1 })])
+    const first = watchConversationCreation()(1)
+    store.applyConversationUpsert(makeSummary({ id: 1, title: "newer" }))
+    mockSummaries.mockResolvedValueOnce([makeSummary({ id: 2 })])
+    const second = watchConversationCreation()(2)
+    store.applyConversationRemove(2)
+    await Promise.all([first, second])
+    expect(useAppWorkspaceStore.getState().conversations).toMatchObject([
+      { id: 1, title: "newer" },
+    ])
+  })
+
+  it("keeps new rows and updated child counts through a stale reconnect snapshot", async () => {
+    const store = useAppWorkspaceStore.getState()
+    store.applyConversationUpsert(makeSummary({ id: 1 }))
+    mockListAllConversations.mockResolvedValueOnce([makeSummary({ id: 1 })])
+    const pending = store.refreshConversations()
+    const root = watchConversationCreation()
+    store.applyConversationUpsert(makeSummary({ id: 2 }))
+    const ask = watchConversationCreation()
+    store.applyConversationUpsert(
+      makeSummary({ id: 3, kind: "ask", parent_id: 1 })
+    )
+    store.applyConversationUpsert(makeSummary({ id: 1, child_count: 1 }))
+    await Promise.all([root(2), ask(3, 1), pending])
+    expect(useAppWorkspaceStore.getState().conversations).toMatchObject([
+      { id: 2 },
+      { id: 1, child_count: 1 },
+    ])
+    expect(mockSummaries).not.toHaveBeenCalled()
+  })
+
+  it("falls back to a snapshot on older servers and ignores backend changes", async () => {
+    mockSummaries.mockRejectedValueOnce(new Error("unsupported"))
+    mockListAllConversations.mockResolvedValueOnce([makeSummary({ id: 1 })])
+    await watchConversationCreation()(1)
+    expect(mockListAllConversations).toHaveBeenCalledTimes(1)
+    expect(useAppWorkspaceStore.getState().conversations[0]?.id).toBe(1)
+    mockSummaries.mockResolvedValueOnce([makeSummary({ id: 2 })])
+    const pending = watchConversationCreation()(2)
+    resetAppWorkspaceStore()
+    await pending
+    expect(useAppWorkspaceStore.getState().conversations).toEqual([])
+  })
 })
 
 describe("applyConversationUpsert — rows the sidebar doesn't list", () => {

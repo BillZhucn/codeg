@@ -16,6 +16,7 @@ import {
   getFolder as apiGetFolder,
   getGitHead,
   listAllConversations,
+  listConversationSummaries,
   listAllFolderDetails,
   listFolderGroups,
   listOpenFolderDetails,
@@ -304,6 +305,76 @@ const resolvedNonChildIds = new Set<number>()
 let unknownMetadataEpoch = 0
 let unknownMetadataFlushScheduled = false
 let unknownMetadataFetchInFlight = false
+
+// Only allocated for an in-flight snapshot. A draft can be created while
+// that older response is on the wire, including during reconnect.
+let createdDuringRefresh: Set<number> | null = null
+
+/**
+ * Start just before creating a draft's row. Both transports publish the row
+ * before acknowledging the create, but delivery can lag or be interrupted.
+ * Check the returned parent too: an ask inside another ask belongs to its
+ * main conversation. Never put the repair on the prompt's critical path.
+ */
+export function watchConversationCreation() {
+  const epoch = unknownMetadataEpoch
+  let before: DbConversationSummary[] | undefined =
+    useAppWorkspaceStore.getState().conversations
+  return async (id: number, parentId?: number) => {
+    const previous =
+      parentId == null ? undefined : before?.find((c) => c.id === parentId)
+    before = undefined // Do not retain the old workspace through a long first turn.
+    if (epoch !== unknownMetadataEpoch || deletedIds.has(id)) return
+    const state = useAppWorkspaceStore.getState()
+    const ids: number[] = []
+    if (parentId != null && !deletedIds.has(parentId)) {
+      const current = state.conversations.find((row) => row.id === parentId)
+      if (!current || current.child_count <= (previous?.child_count ?? 0)) {
+        ids.push(parentId)
+      } else {
+        createdDuringRefresh?.add(parentId)
+      }
+    }
+    if (
+      !state.parentByConversationId.has(id) &&
+      !state.conversations.some((row) => row.id === id)
+    ) {
+      ids.push(id)
+    }
+    createdDuringRefresh?.add(id)
+    if (!ids.length) return
+
+    const seq = parentMutationSeq
+    try {
+      const rows = await listConversationSummaries(ids, {
+        fallbackToDetail: false,
+      })
+      if (epoch !== unknownMetadataEpoch) return
+      // Parent first, even if the response is unordered. A delayed event,
+      // move, delete or status patch that landed during the read wins.
+      for (const key of ids) {
+        const row = rows.find((c) => c.id === key)
+        const live = useAppWorkspaceStore.getState()
+        if (
+          !row ||
+          deletedIds.has(key) ||
+          live.wasParentMutatedSince(key, seq) ||
+          live.conversations.find((c) => c.id === key) !==
+            state.conversations.find((c) => c.id === key)
+        ) {
+          continue
+        }
+        createdDuringRefresh?.add(key)
+        live.applyConversationUpsert(row)
+      }
+    } catch {
+      // Older servers may not support the targeted summary request.
+      if (epoch === unknownMetadataEpoch && !deletedIds.has(id)) {
+        await useAppWorkspaceStore.getState().refreshConversations()
+      }
+    }
+  }
+}
 
 function needsConversationMetadata(
   id: number,
@@ -761,11 +832,27 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
     },
 
     refreshConversations: async () => {
+      const created = new Set<number>()
+      createdDuringRefresh = created
       set({ conversationsLoading: true })
       const seqAtRequest = parentMutationSeq
       const uncheckedSeqAtRequest = getUncheckedStatusMutationSeq()
       try {
-        const rawList = await listAllConversations()
+        let rawList = await listAllConversations()
+        if (createdDuringRefresh !== created) return
+        if (created.size > 0) {
+          const held = new Map(
+            get()
+              .conversations.filter((c) => created.has(c.id))
+              .map((c) => [c.id, c])
+          )
+          rawList = rawList.map((row) => {
+            const newer = held.get(row.id)
+            held.delete(row.id)
+            return newer ?? row
+          })
+          rawList.unshift(...held.values())
+        }
         const prevParents = get().parentByConversationId
         let nextParents = prevParents
         const liveRootIds = new Set<number>()
@@ -857,9 +944,14 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
           })
         }
       } catch (err) {
-        set({ conversationsError: toErrorMessage(err) })
+        if (createdDuringRefresh === created) {
+          set({ conversationsError: toErrorMessage(err) })
+        }
       } finally {
-        set({ conversationsLoading: false, conversationsHydrated: true })
+        if (createdDuringRefresh === created) {
+          createdDuringRefresh = null
+          set({ conversationsLoading: false, conversationsHydrated: true })
+        }
       }
     },
 
@@ -1666,7 +1758,7 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
  * lifetime and is never reset.
  */
 export function resetAppWorkspaceStore() {
-  // NOTE: this clears state only; `fetchFolders` / `refreshConversations` have no
+  // NOTE: this clears state only; `fetchFolders` has no
   // backend epoch, so a pre-reset in-flight fetch could re-commit stale data. Moot
   // today (the backend-identity guard never fires); a real in-place backend switch
   // would need per-store fetch epochs. See `RemoteConnectionGate`.
@@ -1675,6 +1767,7 @@ export function resetAppWorkspaceStore() {
   queuedReconcileStatusIds.clear()
   resolvedNonChildIds.clear()
   unknownMetadataEpoch += 1
+  createdDuringRefresh = null
   unknownMetadataFlushScheduled = false
   unknownMetadataFetchInFlight = false
   parentLinkSeq.clear()

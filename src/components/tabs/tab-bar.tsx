@@ -37,6 +37,10 @@ import { TabStripFrame, TabStripTools } from "@/components/tabs/tab-strip-frame"
 import { STRIP_ICON_BTN } from "./strip-icon-button"
 import { TabItem, type TabMoveTarget } from "./tab-item"
 
+// Every TabItem receives this list. With one group there is never a move
+// target, even as the selection and per-tab status change.
+const NO_MOVE_TARGETS: TabMoveTarget[] = []
+
 interface TabBarProps {
   /** Split-group strip: render only this group's tabs, highlight the GROUP's
    *  selected tab, and target new tabs/reorders at the group. Omitted = the
@@ -130,7 +134,7 @@ export function TabBar({ groupId, maximizeControl = false }: TabBarProps) {
   const isSplit = orderedLeaves.length > 1
   const canSplitMove = groupTabs.length >= 2
   const moveTargets = useMemo<TabMoveTarget[]>(() => {
-    if (!isSplit) return []
+    if (!isSplit) return NO_MOVE_TARGETS
     return orderedLeaves
       .map((leafId, index) => ({
         groupId: leafId,

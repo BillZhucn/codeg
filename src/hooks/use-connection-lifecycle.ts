@@ -1,10 +1,17 @@
 "use client"
 
-import { useCallback, useEffect, useRef, useState } from "react"
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react"
 import { useTranslations } from "next-intl"
 import { useAcpActions } from "@/contexts/acp-connections-context"
 import { useTaskContext } from "@/contexts/task-context"
 import { useConnection, type UseConnectionReturn } from "@/hooks/use-connection"
+import { isAgentReadyForDraftLaunch } from "@/hooks/use-acp-agents"
 import { extractAppCommandError } from "@/lib/app-error"
 import { notify } from "@/lib/notify"
 import {
@@ -274,9 +281,7 @@ export function useConnectionLifecycle({
   } | null>(null)
 
   // Refs for auto-connect effect, which intentionally avoids volatile
-  // dependencies to prevent reconnect loops. Synced via useEffect —
-  // effects run in declaration order, so these are current before
-  // the auto-connect effect reads them.
+  // dependencies to prevent reconnect loops.
   const statusRef = useRef(status)
   useEffect(() => {
     statusRef.current = status
@@ -307,22 +312,18 @@ export function useConnectionLifecycle({
       delegatedChildren,
     }
   }, [backgroundOutstanding, asyncTasks, remoteControl, delegatedChildren])
+  // A draft can start before passive effects. Publish the committed identity
+  // and callback together, including a session id that arrived before launch.
   const contextKeyRef = useRef(contextKey)
-  useEffect(() => {
-    contextKeyRef.current = contextKey
-  }, [contextKey])
   const connConnectRef = useRef(connConnect)
-  useEffect(() => {
-    connConnectRef.current = connConnect
-  }, [connConnect])
   const sessionIdRef = useRef(sessionId)
-  useEffect(() => {
-    sessionIdRef.current = sessionId
-  }, [sessionId])
   const conversationIdRef = useRef(conversationId)
-  useEffect(() => {
+  useLayoutEffect(() => {
+    contextKeyRef.current = contextKey
+    connConnectRef.current = connConnect
+    sessionIdRef.current = sessionId
     conversationIdRef.current = conversationId
-  }, [conversationId])
+  }, [contextKey, connConnect, sessionId, conversationId])
   const modeIdRef = useRef<string | null>(modes?.current_mode_id ?? null)
   useEffect(() => {
     modeIdRef.current = modes?.current_mode_id ?? null
@@ -434,6 +435,41 @@ export function useConnectionLifecycle({
     }
   }, [isActive, contextKey, setActiveKey, touchActivity])
 
+  // A mounted draft (including a canvas card, docked ask or ask drawer) now
+  // has a confirmed key and cwd. Start at commit instead of waiting for the
+  // passive effects of the surrounding workspace. The microtask keeps the
+  // launch out of layout and cancels a discarded commit / Strict Mode replay.
+  // Project drafts started by the tab click still take the handoff below.
+  const startsOnCommit = useRef(false)
+  useLayoutEffect(() => {
+    if (
+      !isActive ||
+      !workingDir ||
+      hasLoadError ||
+      isPreviewTab ||
+      status != null ||
+      sessionId != null ||
+      conversationId != null ||
+      hasUnclaimedDraftConnection(contextKey) ||
+      !isAgentReadyForDraftLaunch(agentType)
+    ) {
+      return
+    }
+    startsOnCommit.current = true
+    let cancelled = false
+    queueMicrotask(() => {
+      if (cancelled) return
+      runAutoConnect(agentType, workingDir, () => cancelled)
+    })
+    return () => {
+      cancelled = true
+      startsOnCommit.current = false
+    }
+    // Same activation boundary as the passive effect. In particular, a
+    // status change or the first send binding a row must not start another.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isActive, hasLoadError, workingDir, agentType])
+
   // Auto-connect when tab becomes active and workingDir is available.
   // Depends on isActive + workingDir + agentType so that connections wait
   // for folder info to load (workingDir transitions from undefined →
@@ -446,6 +482,7 @@ export function useConnectionLifecycle({
   useEffect(() => {
     clearPreviewDebounceTimer()
     if (!isActive || hasLoadError) return
+    if (startsOnCommit.current) return
     if (!workingDir) return
     let cancelled = false
     if (

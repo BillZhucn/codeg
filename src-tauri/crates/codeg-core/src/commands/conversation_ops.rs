@@ -509,12 +509,29 @@ pub async fn get_folder_conversation_with_text(
     text: CodexText,
 ) -> Result<(DbConversationDetail, Option<String>), AppCommandError> {
     let summary = conversation_service::get_by_id(conn, conversation_id).await?;
-    let (detail, title, _) = read_conversation(conn, summary, ReadPurpose::Display(text)).await?;
+    let (detail, title, _) = read_conversation(conn, summary, ReadPurpose::Display(text, None)).await?;
+    Ok((detail, title))
+}
+
+/// A response-local copy of a validated, shared transcript. The copy must
+/// preserve every turn's identity and all inputs to the post-processing
+/// passes. Only the caller that will slice it may use the reduced result.
+type DisplayCopy = Box<dyn Fn(&ConversationDetail) -> ConversationDetail + Send>;
+
+#[codeg_macros::boxed_async]
+pub async fn get_folder_conversation_for_window(
+    conn: &sea_orm::DatabaseConnection,
+    conversation_id: i32,
+    copy: DisplayCopy,
+) -> Result<(DbConversationDetail, Option<String>), AppCommandError> {
+    let summary = conversation_service::get_by_id(conn, conversation_id).await?;
+    let purpose = ReadPurpose::Display(CodexText::Display, Some(copy));
+    let (detail, title, _) = read_conversation(conn, summary, purpose).await?;
     Ok((detail, title))
 }
 
 enum ReadPurpose {
-    Display(CodexText),
+    Display(CodexText, Option<DisplayCopy>),
     Search(SearchBatch),
     Usage(UsageBatch, UsageRead),
 }
@@ -604,22 +621,29 @@ async fn read_conversation(
         // the default directory codeg's own environment names.
         let agent_env = agent_setting_service::load_agent_env(conn, at).await;
         tokio::task::spawn_blocking(move || -> Result<_, AppCommandError> {
-            let (parser, read) = match purpose {
-                ReadPurpose::Display(text) => (
+            let (parser, read, copy) = match purpose {
+                ReadPurpose::Display(text, copy) => (
                     crate::parsers::build_agent_parser_with_text(at, &agent_env, text),
                     None,
+                    copy,
                 ),
                 ReadPurpose::Search(batch) => (
                     crate::parsers::build_search_parser(at, &agent_env, batch),
+                    None,
                     None,
                 ),
                 ReadPurpose::Usage(batch, read) => (
                     crate::parsers::build_usage_parser(at, &agent_env, batch),
                     Some(read),
+                    None,
                 ),
             };
             let result = match read {
-                None => parser.get_conversation(&eid).map(|d| (d, None)),
+                None => match copy {
+                    Some(copy) => parser.get_conversation_with_copy(&eid, &*copy),
+                    None => parser.get_conversation(&eid),
+                }
+                .map(|d| (d, None)),
                 // Search indexing and manual rebuilds need original messages
                 // and the dependency watch that keeps their facts current.
                 Some(UsageRead::Full(old)) => parser.get_usage_full(&eid, old.as_deref()),

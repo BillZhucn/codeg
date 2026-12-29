@@ -38,7 +38,7 @@ import {
 
 const listOpenedTabsMock = vi.fn()
 const saveOpenedTabsMock = vi.fn()
-const getFolderConversationMock = vi.fn()
+const listConversationSummariesMock = vi.fn()
 const setActiveFolderIdMock = vi.fn()
 const activateConversationPaneMock = vi.fn()
 const connectMock = vi.fn(async () => {})
@@ -68,8 +68,8 @@ vi.mock("next-intl", () => {
 vi.mock("@/lib/api", () => ({
   listOpenedTabs: (...args: unknown[]) => listOpenedTabsMock(...args),
   saveOpenedTabs: (...args: unknown[]) => saveOpenedTabsMock(...args),
-  getFolderConversation: (...args: unknown[]) =>
-    getFolderConversationMock(...args),
+  listConversationSummaries: (...args: unknown[]) =>
+    listConversationSummariesMock(...args),
 }))
 
 vi.mock("@/lib/platform", () => ({
@@ -278,8 +278,8 @@ describe("TabProvider tab state transitions", () => {
     // mockReset (not just clearAllMocks) also drains any leftover
     // mockReturnValueOnce queue from a prior test so it can't leak a stale
     // (e.g. never-resolving) promise into the next test's first fetch.
-    getFolderConversationMock.mockReset()
-    getFolderConversationMock.mockReturnValue(new Promise(() => {}))
+    listConversationSummariesMock.mockReset()
+    listConversationSummariesMock.mockReturnValue(new Promise(() => {}))
     tabsChangedHandler = null
     conversationChangedHandler = null
     subscribeMock.mockImplementation((event: string, handler: unknown) => {
@@ -824,8 +824,8 @@ describe("TabProvider cross-client sync", () => {
     // mockReset (not just clearAllMocks) also drains any leftover
     // mockReturnValueOnce queue from a prior test so it can't leak a stale
     // (e.g. never-resolving) promise into the next test's first fetch.
-    getFolderConversationMock.mockReset()
-    getFolderConversationMock.mockReturnValue(new Promise(() => {}))
+    listConversationSummariesMock.mockReset()
+    listConversationSummariesMock.mockReturnValue(new Promise(() => {}))
     tabsChangedHandler = null
     conversationChangedHandler = null
     subscribeMock.mockImplementation((event: string, handler: unknown) => {
@@ -1665,8 +1665,8 @@ describe("TabProvider sub-session tabs", () => {
     // mockReset (not just clearAllMocks) also drains any leftover
     // mockReturnValueOnce queue from a prior test so it can't leak a stale
     // (e.g. never-resolving) promise into the next test's first fetch.
-    getFolderConversationMock.mockReset()
-    getFolderConversationMock.mockReturnValue(new Promise(() => {}))
+    listConversationSummariesMock.mockReset()
+    listConversationSummariesMock.mockReturnValue(new Promise(() => {}))
     tabsChangedHandler = null
     conversationChangedHandler = null
     subscribeMock.mockImplementation((event: string, handler: unknown) => {
@@ -1709,11 +1709,7 @@ describe("TabProvider sub-session tabs", () => {
     // Sub-session id 99 is absent from the root conversations list (1,2,3), so a
     // tab for it can ONLY get its title/status from the seed fetch + the live
     // conversation channel — the exact gap this fix closes.
-    getFolderConversationMock.mockResolvedValue({
-      summary: subSummary(),
-      turns: [],
-      session_stats: null,
-    })
+    listConversationSummariesMock.mockResolvedValue([subSummary()])
     renderTabs()
     await act(async () => {}) // flush mount: subscribe() captures the handler
     // Open WITHOUT a seed title — mirrors handleSelect opening a sidebar child.
@@ -1748,7 +1744,7 @@ describe("TabProvider sub-session tabs", () => {
       latestContext?.openTab(1, 1, "codex", true)
     })
     await act(async () => {})
-    expect(getFolderConversationMock).not.toHaveBeenCalled()
+    expect(listConversationSummariesMock).not.toHaveBeenCalled()
     expect(
       latestContext?.tabs.find((tab) => tab.conversationId === 1)?.title
     ).toBe("First")
@@ -1757,7 +1753,7 @@ describe("TabProvider sub-session tabs", () => {
   it("applies a status event that arrives while the seed fetch is still in flight (no lost event)", async () => {
     // Hold the seed fetch open so an event can land mid-flight.
     let resolveFetch: (detail: unknown) => void = () => {}
-    getFolderConversationMock.mockReturnValue(
+    listConversationSummariesMock.mockReturnValue(
       new Promise((res) => {
         resolveFetch = res
       })
@@ -1778,11 +1774,7 @@ describe("TabProvider sub-session tabs", () => {
       })
     })
     await act(async () => {
-      resolveFetch({
-        summary: subSummary({ status: "in_progress" }),
-        turns: [],
-        session_stats: null,
-      })
+      resolveFetch([subSummary({ status: "in_progress" })])
     })
     const subTab = latestContext?.tabs.find((tab) => tab.conversationId === 99)
     expect(subTab?.title).toBe("Review the auth module")
@@ -1791,7 +1783,7 @@ describe("TabProvider sub-session tabs", () => {
 
   it("merges an upsert then a status that both land during the seed window (upsert title + later status)", async () => {
     let resolveFetch: (detail: unknown) => void = () => {}
-    getFolderConversationMock.mockReturnValue(
+    listConversationSummariesMock.mockReturnValue(
       new Promise((res) => {
         resolveFetch = res
       })
@@ -1818,11 +1810,7 @@ describe("TabProvider sub-session tabs", () => {
     // The fetched snapshot carries the OLD title; the merge must prefer the
     // upsert's summary and the later status.
     await act(async () => {
-      resolveFetch({
-        summary: subSummary({ title: "OLD", status: "pending" }),
-        turns: [],
-        session_stats: null,
-      })
+      resolveFetch([subSummary({ title: "OLD", status: "pending" })])
     })
     const subTab = latestContext?.tabs.find((tab) => tab.conversationId === 99)
     expect(subTab?.title).toBe("Renamed by AI") // upsert summary won over the fetch
@@ -1831,7 +1819,7 @@ describe("TabProvider sub-session tabs", () => {
 
   it("keeps a delete terminal across a late status during the seed window (no resurrection)", async () => {
     let resolveFetch: (detail: unknown) => void = () => {}
-    getFolderConversationMock.mockReturnValue(
+    listConversationSummariesMock.mockReturnValue(
       new Promise((res) => {
         resolveFetch = res
       })
@@ -1851,11 +1839,7 @@ describe("TabProvider sub-session tabs", () => {
       })
     })
     await act(async () => {
-      resolveFetch({
-        summary: subSummary(),
-        turns: [],
-        session_stats: null,
-      })
+      resolveFetch([subSummary()])
     })
     // A child deleted mid-fetch must not be committed by the seed despite a later
     // status — the tab stays unresolved ("Untitled"), with no status.
@@ -1873,20 +1857,14 @@ describe("TabProvider sub-session tabs", () => {
         conversationsLoading: false,
       })
     })
-    getFolderConversationMock.mockResolvedValue({
-      summary: subSummary(),
-      turns: [],
-      session_stats: null,
-    })
+    listConversationSummariesMock.mockResolvedValue([subSummary()])
     renderTabs()
     await act(async () => {})
     act(() => {
       latestContext?.openTab(1, 99, "codex", true)
     })
     await act(async () => {})
-    // Only the summary is consumed, so the seed asks for the smallest window
-    // rather than transferring the child's full transcript.
-    expect(getFolderConversationMock).toHaveBeenCalledWith(99, { tailTurns: 1 })
+    expect(listConversationSummariesMock).toHaveBeenCalledWith([99])
     expect(
       latestContext?.tabs.find((tab) => tab.conversationId === 99)?.title
     ).toBe("Review the auth module")
@@ -1902,7 +1880,7 @@ describe("TabProvider sub-session tabs", () => {
       latestContext?.openTab(1, 99, "codex", true)
     })
     await act(async () => {})
-    expect(getFolderConversationMock).not.toHaveBeenCalled()
+    expect(listConversationSummariesMock).not.toHaveBeenCalled()
   })
 
   it("discards a stale in-flight seed on reconnect and reseeds the open child tab", async () => {
@@ -1915,7 +1893,7 @@ describe("TabProvider sub-session tabs", () => {
     })
     let resolveStale: (detail: unknown) => void = () => {}
     let resolveFresh: (detail: unknown) => void = () => {}
-    getFolderConversationMock
+    listConversationSummariesMock
       .mockReturnValueOnce(
         new Promise((res) => {
           resolveStale = res
@@ -1938,42 +1916,30 @@ describe("TabProvider sub-session tabs", () => {
     await act(async () => {}) // reconcile reruns under a new epoch → seed #2 in flight
     // The pre-reconnect (stale) response must be ignored…
     await act(async () => {
-      resolveStale({
-        summary: subSummary({ title: "STALE" }),
-        turns: [],
-        session_stats: null,
-      })
+      resolveStale([subSummary({ title: "STALE" })])
     })
     expect(
       latestContext?.tabs.find((tab) => tab.conversationId === 99)?.title
     ).toBe("untitledConversation")
     // …and the fresh reseed response applied.
     await act(async () => {
-      resolveFresh({
-        summary: subSummary({ title: "FRESH" }),
-        turns: [],
-        session_stats: null,
-      })
+      resolveFresh([subSummary({ title: "FRESH" })])
     })
     expect(
       latestContext?.tabs.find((tab) => tab.conversationId === 99)?.title
     ).toBe("FRESH")
-    expect(getFolderConversationMock).toHaveBeenCalledTimes(2)
+    expect(listConversationSummariesMock).toHaveBeenCalledTimes(2)
   })
 
   it("prunes a child tab's cached summary when the tab closes (so a reopen refetches)", async () => {
-    getFolderConversationMock.mockResolvedValue({
-      summary: subSummary(),
-      turns: [],
-      session_stats: null,
-    })
+    listConversationSummariesMock.mockResolvedValue([subSummary()])
     renderTabs()
     await act(async () => {})
     act(() => {
       latestContext?.openTab(1, 99, "codex", true)
     })
     await act(async () => {})
-    expect(getFolderConversationMock).toHaveBeenCalledTimes(1)
+    expect(listConversationSummariesMock).toHaveBeenCalledTimes(1)
     const tabId = latestContext?.tabs.find(
       (tab) => tab.conversationId === 99
     )?.id
@@ -1986,7 +1952,7 @@ describe("TabProvider sub-session tabs", () => {
       latestContext?.openTab(1, 99, "codex", true)
     })
     await act(async () => {})
-    expect(getFolderConversationMock).toHaveBeenCalledTimes(2)
+    expect(listConversationSummariesMock).toHaveBeenCalledTimes(2)
   })
 })
 
@@ -2000,8 +1966,8 @@ describe("TabProvider tab groups", () => {
       version: 2,
       tabs: [],
     })
-    getFolderConversationMock.mockReset()
-    getFolderConversationMock.mockReturnValue(new Promise(() => {}))
+    listConversationSummariesMock.mockReset()
+    listConversationSummariesMock.mockReturnValue(new Promise(() => {}))
     tabsChangedHandler = null
     conversationChangedHandler = null
     subscribeMock.mockImplementation((event: string, handler: unknown) => {
@@ -3000,8 +2966,8 @@ describe("Folder-tabs preference hydration", () => {
       version: 1,
       tabs: [],
     })
-    getFolderConversationMock.mockReset()
-    getFolderConversationMock.mockReturnValue(new Promise(() => {}))
+    listConversationSummariesMock.mockReset()
+    listConversationSummariesMock.mockReturnValue(new Promise(() => {}))
     subscribeMock.mockImplementation(() => Promise.resolve(() => {}))
     onTransportReconnectMock.mockReturnValue(() => {})
   })
@@ -3152,8 +3118,8 @@ describe("TabProvider: a conversation moved to another project", () => {
       (items: OpenedTab[], expected: number) =>
         Promise.resolve({ accepted: true, version: expected + 1, tabs: items })
     )
-    getFolderConversationMock.mockReset()
-    getFolderConversationMock.mockReturnValue(new Promise(() => {}))
+    listConversationSummariesMock.mockReset()
+    listConversationSummariesMock.mockReturnValue(new Promise(() => {}))
     tabsChangedHandler = null
     subscribeMock.mockImplementation((event: string, handler: unknown) => {
       if (event === TABS_CHANGED_EVENT)

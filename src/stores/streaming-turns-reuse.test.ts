@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 
 import type {
   LiveContentBlock,
@@ -41,7 +41,7 @@ afterEach(() => {
   resetConversationRuntimeStore()
 })
 
-describe("buildStreamingTurnsFromLiveMessage — rebuilt on every batch", () => {
+describe("buildStreamingTurnsFromLiveMessage — successive batches", () => {
   // Three rounds: words and a finished call each, then the round being written.
   const settled: LiveContentBlock[] = [
     { type: "text", text: "Running the first suite." },
@@ -106,6 +106,124 @@ describe("buildStreamingTurnsFromLiveMessage — rebuilt on every batch", () => 
     const other = buildStreamingTurnsFromLiveMessage(2, message(content))
     expect(other.turns[0]).not.toBe(first.turns[0])
     expect(other.turns[0]!.id).not.toBe(first.turns[0]!.id)
+  })
+
+  it.each(["text", "thinking"] as const)(
+    "updates just the last %s block without revisiting tools",
+    (type) => {
+      let visits = 0
+      const call = bash("running", "in_progress", "partial")
+      if (call.type !== "tool_call") throw new Error("expected a tool call")
+      const info = call.info
+      const tool: LiveContentBlock = {
+        type: "tool_call",
+        get info() {
+          visits++
+          return info
+        },
+      }
+      const start = type === "thinking" ? "" : "first"
+      const prefix = [...settled, tool]
+      const first = buildStreamingTurnsFromLiveMessage(
+        1,
+        message([...prefix, { type, text: start }])
+      )
+      expect(visits).toBeGreaterThan(0)
+      visits = 0
+      const second = buildStreamingTurnsFromLiveMessage(
+        1,
+        message([...prefix, { type, text: start + "more" }])
+      )
+      expect(visits).toBe(0)
+      expect(second.turns[0]).toBe(first.turns[0])
+      expect(second.inProgressToolCallIds).toBe(first.inProgressToolCallIds)
+      expect([...second.inProgressToolCallIds]).toEqual(["running"])
+      const original = first.turns[first.turns.length - 1].blocks
+      const updated = second.turns[second.turns.length - 1].blocks
+      expect(original[original.length - 1]).toEqual({ type, text: start })
+      expect(updated[updated.length - 1]).toEqual({
+        type,
+        text: start + "more",
+      })
+    }
+  )
+
+  it("rebuilds a tool update in the same batch as a prose delta", () => {
+    const before = buildStreamingTurnsFromLiveMessage(
+      1,
+      message([
+        bash("t", "in_progress", "running"),
+        { type: "text", text: "Answer" },
+      ])
+    )
+    const after = buildStreamingTurnsFromLiveMessage(
+      1,
+      message([
+        bash("t", "completed", "done"),
+        { type: "text", text: "Answer." },
+      ])
+    )
+    expect(before.turns).toHaveLength(1)
+    expect(after.turns).toHaveLength(2)
+    expect(after.turns[0].blocks[1]).toMatchObject({
+      type: "tool_result",
+      output_preview: "done",
+    })
+    expect(after.inProgressToolCallIds.size).toBe(0)
+  })
+
+  it("preserves the start of prose joined across a subagent interruption", () => {
+    const prefix: LiveContentBlock[] = [
+      { type: "text", text: "Hello " },
+      { type: "thinking", parentToolUseId: "child", text: "private" },
+    ]
+    for (const text of ["wo", "world"]) {
+      const { turns } = buildStreamingTurnsFromLiveMessage(
+        1,
+        message([...prefix, { type: "text", text }])
+      )
+      expect(turns[0].blocks).toEqual([{ type: "text", text: "Hello " + text }])
+    }
+  })
+
+  it("rebuilds with stable earlier turns when WeakRef is unavailable", () => {
+    vi.stubGlobal("WeakRef", undefined)
+    try {
+      const first = buildStreamingTurnsFromLiveMessage(
+        1,
+        message([...settled, { type: "text", text: "old" }])
+      )
+      const next = buildStreamingTurnsFromLiveMessage(
+        1,
+        message([...settled, { type: "text", text: "new" }])
+      )
+      expect(next.turns[0]).toBe(first.turns[0])
+      expect(next.turns[2].blocks).toEqual([{ type: "text", text: "new" }])
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("matches a fresh build after steering, snapshot rewrites and empty text", () => {
+    const steer: LiveContentBlock = {
+      type: "steering",
+      id: "steer",
+      text: "new task",
+      createdAt: "2026-01-01T00:00:00Z",
+    }
+    const frames: LiveMessage[] = [
+      message([...settled, steer, { type: "text", text: "new" }]),
+      message([...settled, steer, { type: "text", text: "new reply" }]),
+      message([...settled, steer, { type: "text", text: "" }]),
+      message([...settled, steer, { type: "thinking", text: "" }]),
+      message([{ type: "text", text: "after compaction" }]),
+      { ...message([{ type: "text", text: "replacement" }]), startedAt: 100 },
+    ]
+    for (const frame of frames) {
+      const actual = buildStreamingTurnsFromLiveMessage(1, frame)
+      resetConversationRuntimeStore()
+      expect(actual).toEqual(buildStreamingTurnsFromLiveMessage(1, frame))
+    }
   })
 })
 

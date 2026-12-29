@@ -114,6 +114,30 @@ describe("useAcpAgents — shared subscription", () => {
     expect(isAgentReadyForDraftLaunch("codex")).toBe(false)
   })
 
+  it("falls back to an authoritative check during and after a failed settings reload", async () => {
+    const installed = { ...makeAgent("codex", 0), installed_version: "1" }
+    mockAcpListAgents.mockResolvedValue([
+      installed,
+      { ...makeAgent("gemini", 2), installed_version: "1" },
+    ])
+    const view = renderHook(() => useAcpAgents())
+    await waitFor(() => expect(view.result.current.fresh).toBe(true))
+    expect(isAgentReadyForDraftLaunch("codex")).toBe(true)
+    expect(isAgentReadyForDraftLaunch("gemini")).toBe(false)
+
+    mockAcpListAgents.mockRejectedValueOnce(new Error("offline"))
+    await act(async () => {
+      const pending = view.result.current.refresh()
+      expect(isAgentReadyForDraftLaunch("codex")).toBe(false)
+      await pending
+    })
+    expect(isAgentReadyForDraftLaunch("codex")).toBe(false)
+    expect(view.result.current.agents).toContain(installed)
+    await act(async () => view.result.current.refresh())
+    expect(isAgentReadyForDraftLaunch("codex")).toBe(true)
+    view.unmount()
+  })
+
   it("shares one fetch across N mounted consumers and coalesces focus reloads", async () => {
     mockAcpListAgents.mockResolvedValue([makeAgent("claude_code", 0)])
 

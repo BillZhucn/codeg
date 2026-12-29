@@ -26,6 +26,7 @@ const h = vi.hoisted(() => ({
   activateFilePane: vi.fn(),
   openConversations: vi.fn(),
   tabs: [] as TabItemData[],
+  moves: vi.fn(),
   groupOf: {} as Record<string, string>,
   visibleLayout: { type: "group", id: "g-main" } as unknown,
   groupLayout: { type: "group", id: "g-main" } as unknown,
@@ -171,16 +172,21 @@ vi.mock("./tab-item", () => ({
     onToggleTile: () => void
     isSplit: boolean
     moveTargets: { groupId: string }[]
-  }) => (
-    <div
-      data-tab-id={tab.id}
-      data-split={String(isSplit)}
-      data-move-targets={moveTargets.map((target) => target.groupId).join(",")}
-    >
-      {tab.title}
-      <button onClick={onToggleTile}>Tile</button>
-    </div>
-  ),
+  }) => {
+    h.moves(tab.id, moveTargets)
+    return (
+      <div
+        data-tab-id={tab.id}
+        data-split={String(isSplit)}
+        data-move-targets={moveTargets
+          .map((target) => target.groupId)
+          .join(",")}
+      >
+        {tab.title}
+        <button onClick={onToggleTile}>Tile</button>
+      </div>
+    )
+  },
 }))
 
 import { TabBar } from "./tab-bar"
@@ -229,7 +235,23 @@ beforeEach(() => {
   h.groupLayout = { type: "group", id: "g-main" }
   h.toggleGroupTile.mockClear()
   h.tabs = [conversationTab("conv-1")]
+  h.moves.mockClear()
   h.toggleConversationMaximized.mockClear()
+})
+
+it("keeps the same move targets for idle tabs when another tab changes", () => {
+  h.tabs.push(conversationTab("conv-2"))
+  const strip = renderStrip()
+  const original = h.moves.mock.calls.find(([id]) => id === "conv-2")![1]
+  expect(original).toEqual([])
+  h.moves.mockClear()
+  h.tabs = [{ ...h.tabs[0], title: "Updated" }, h.tabs[1]]
+  strip.rerender(
+    <NextIntlClientProvider locale="en" messages={enMessages}>
+      <TabBar />
+    </NextIntlClientProvider>
+  )
+  expect(h.moves.mock.calls.find(([id]) => id === "conv-2")![1]).toBe(original)
 })
 
 describe("TabBar — maximize/restore", () => {

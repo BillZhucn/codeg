@@ -30,7 +30,7 @@ vi.mock("next-intl", () => {
 vi.mock("@/lib/api", () => ({
   listOpenedTabs: (...args: unknown[]) => listOpenedTabsMock(...args),
   saveOpenedTabs: (...args: unknown[]) => saveOpenedTabsMock(...args),
-  getFolderConversation: () => new Promise(() => {}),
+  listConversationSummaries: () => new Promise(() => {}),
 }))
 
 vi.mock("@/lib/platform", () => ({

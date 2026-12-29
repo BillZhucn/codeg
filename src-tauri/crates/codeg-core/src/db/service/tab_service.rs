@@ -3,6 +3,7 @@ use sea_orm::{
     ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, ConnectionTrait, DatabaseConnection,
     EntityTrait, QueryFilter, QueryOrder, Set, TransactionTrait,
 };
+use std::collections::HashMap;
 use std::sync::OnceLock;
 use tokio::sync::Mutex;
 
@@ -40,10 +41,6 @@ pub struct CasOutcome {
     pub tabs: Vec<OpenedTab>,
 }
 
-fn parse_agent_type(s: &str) -> Option<AgentType> {
-    serde_json::from_value(serde_json::Value::String(s.to_string())).ok()
-}
-
 /// Read the current tab-set version (0 when never written).
 pub async fn get_tabs_version<C: ConnectionTrait>(conn: &C) -> Result<i64, DbError> {
     let raw = app_metadata_service::get_value_conn(conn, OPENED_TABS_VERSION_KEY).await?;
@@ -53,13 +50,14 @@ pub async fn get_tabs_version<C: ConnectionTrait>(conn: &C) -> Result<i64, DbErr
 pub async fn list_all_tabs<C: ConnectionTrait>(conn: &C) -> Result<Vec<OpenedTab>, DbError> {
     let rows = opened_tab::Entity::find()
         .order_by_asc(opened_tab::Column::Position)
+        .order_by_asc(opened_tab::Column::Id)
         .all(conn)
         .await?;
 
     Ok(rows
         .into_iter()
         .filter_map(|r| {
-            let agent_type = parse_agent_type(&r.agent_type)?;
+            let agent_type = AgentType::from_wire(&r.agent_type)?;
             Some(OpenedTab {
                 id: r.id,
                 folder_id: r.folder_id,
@@ -86,7 +84,7 @@ pub async fn snapshot_tabs(conn: &DatabaseConnection) -> Result<(Vec<OpenedTab>,
     Ok((tabs, version))
 }
 
-/// Replace all tabs with the given list (full replacement).
+/// Apply a complete snapshot with row-level changes.
 ///
 /// Draft tabs (`conversation_id == None`) are **never persisted** — a draft is a
 /// device-local working surface (volatile id, provisional agent, live ACP
@@ -100,44 +98,101 @@ pub async fn save_all_tabs<C: ConnectionTrait>(
     conn: &C,
     items: Vec<OpenedTab>,
 ) -> Result<(), DbError> {
-    opened_tab::Entity::delete_many().exec(conn).await?;
+    reconcile_tabs(conn, items).await.map(drop)
+}
 
-    let now = Utc::now();
-    let mut active_seen = false;
-
-    for item in items {
-        // Skip drafts — never persist a conversation-less tab.
-        if item.conversation_id.is_none() {
+/// Move the single snapshot read to the start of the transaction. The input
+/// carries client-side placeholder ids. Match by the same (agent, conversation)
+/// identity as the clients and return the database ids, including new inserts.
+async fn reconcile_tabs<C: ConnectionTrait>(
+    conn: &C,
+    mut items: Vec<OpenedTab>,
+) -> Result<Vec<OpenedTab>, DbError> {
+    let mut existing = HashMap::new();
+    let mut removed = Vec::new();
+    for row in opened_tab::Entity::find().all(conn).await? {
+        let Some(agent) = AgentType::from_wire(&row.agent_type) else {
+            removed.push(row.id);
             continue;
+        };
+        // Keep track of obsolete duplicates as well as legacy draft rows.
+        if let Some(extra) = existing.insert((agent, row.conversation_id), row) {
+            removed.push(extra.id);
         }
-
-        let agent_str = serde_json::to_value(item.agent_type)
-            .ok()
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .unwrap_or_default();
-
-        let is_active = if item.is_active && !active_seen {
-            active_seen = true;
-            true
-        } else {
-            false
-        };
-
-        let active = opened_tab::ActiveModel {
-            id: NotSet,
-            folder_id: Set(item.folder_id),
-            conversation_id: Set(item.conversation_id),
-            agent_type: Set(agent_str),
-            position: Set(item.position),
-            is_active: Set(is_active),
-            is_pinned: Set(item.is_pinned),
-            created_at: Set(now),
-            updated_at: Set(now),
-        };
-        active.insert(conn).await?;
     }
 
-    Ok(())
+    // Pick the first non-draft active tab in *request* order before sorting.
+    let now = Utc::now();
+    let mut active_seen = false;
+    items.retain_mut(|item| {
+        if item.conversation_id.is_none() {
+            return false;
+        }
+        item.is_active &= !active_seen;
+        active_seen |= item.is_active;
+        true
+    });
+    items.sort_by_key(|item| item.position);
+
+    let mut previous = None;
+    for item in &mut items {
+        let key = (item.agent_type, item.conversation_id);
+        let stored = existing.remove(&key).filter(|row| {
+            // Equal positions are legal. Preserve request order under the
+            // row-id tie breaker even when a client reverses tied rows.
+            if previous.is_some_and(|(pos, id)| pos == item.position && id > row.id) {
+                removed.push(row.id);
+                return false;
+            }
+            true
+        });
+        if let Some(row) = stored {
+            item.id = row.id;
+            if row.folder_id != item.folder_id
+                || row.position != item.position
+                || row.is_active != item.is_active
+                || row.is_pinned != item.is_pinned
+            {
+                let mut changes: opened_tab::ActiveModel = row.into();
+                changes.folder_id.set_ne(item.folder_id);
+                changes.position.set_ne(item.position);
+                changes.is_active.set_ne(item.is_active);
+                changes.is_pinned.set_ne(item.is_pinned);
+                changes.updated_at = Set(now);
+                opened_tab::Entity::update_many()
+                    .set(changes)
+                    .filter(opened_tab::Column::Id.eq(item.id))
+                    .exec(conn)
+                    .await?;
+            }
+        } else {
+            let active = opened_tab::ActiveModel {
+                id: NotSet,
+                folder_id: Set(item.folder_id),
+                conversation_id: Set(item.conversation_id),
+                agent_type: Set(item.agent_type.as_wire().into_owned()),
+                position: Set(item.position),
+                is_active: Set(item.is_active),
+                is_pinned: Set(item.is_pinned),
+                created_at: Set(now),
+                updated_at: Set(now),
+            };
+            item.id = opened_tab::Entity::insert(active)
+                .exec(conn)
+                .await?
+                .last_insert_id;
+        }
+        previous = Some((item.position, item.id));
+    }
+
+    removed.extend(existing.into_values().map(|row| row.id));
+    for ids in removed.chunks(500) {
+        opened_tab::Entity::delete_many()
+            .filter(opened_tab::Column::Id.is_in(ids.iter().copied()))
+            .exec(conn)
+            .await?;
+    }
+    Ok(items)
 }
 
 /// Compare-and-set save: only writes when `expected_version` matches the stored
@@ -165,10 +220,9 @@ pub async fn save_all_tabs_cas(
         });
     }
 
-    save_all_tabs(&txn, items).await?;
+    let tabs = reconcile_tabs(&txn, items).await?;
     let next = current + 1;
     app_metadata_service::upsert_value(&txn, OPENED_TABS_VERSION_KEY, &next.to_string()).await?;
-    let tabs = list_all_tabs(&txn).await?;
     txn.commit().await?;
 
     Ok(CasOutcome {
@@ -345,4 +399,144 @@ pub async fn retarget_conversation_tabs_and_bump(
     conversation_ids: &[i32],
 ) -> Result<TabInvalidation, DbError> {
     mutate_tabs_and_bump(conn, TabMutation::RetargetConversations(conversation_ids)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::test_helpers::{fresh_in_memory_db, seed_conversation, seed_folder};
+    use crate::db::AppDatabase;
+
+    async fn tabs(db: &AppDatabase, count: i32) -> Vec<OpenedTab> {
+        let folder_id = seed_folder(db, "/tmp/codeg-tab-diff").await;
+        let mut items = Vec::new();
+        for position in 0..count {
+            let agent_type = match position % 3 {
+                0 => AgentType::Codex,
+                1 => AgentType::ClaudeCode,
+                _ => AgentType::Antigravity,
+            };
+            items.push(OpenedTab {
+                id: 0,
+                folder_id,
+                conversation_id: Some(seed_conversation(db, folder_id, agent_type).await),
+                agent_type,
+                position,
+                is_active: position == 0,
+                is_pinned: false,
+            });
+        }
+        items
+    }
+
+    async fn take_writes(conn: &DatabaseConnection) -> u64 {
+        conn.execute_unprepared("DELETE FROM tab_writes")
+            .await
+            .unwrap()
+            .rows_affected()
+    }
+
+    #[tokio::test]
+    async fn focus_change_only_writes_two_tab_rows() {
+        let db = fresh_in_memory_db().await;
+        let conn = &db.conn;
+        let mut items = tabs(&db, 137).await;
+        save_all_tabs(conn, items.clone()).await.unwrap();
+        conn.execute_unprepared("CREATE TABLE tab_writes (changed_id INTEGER)")
+            .await
+            .unwrap();
+        for (event, source) in [("DELETE", "OLD"), ("INSERT", "NEW"), ("UPDATE", "NEW")] {
+            conn.execute_unprepared(&format!(
+                "CREATE TRIGGER record_tab_{event} AFTER {event} ON opened_tab \
+                 BEGIN INSERT INTO tab_writes VALUES ({source}.id); END"
+            ))
+            .await
+            .unwrap();
+        }
+
+        // Reproduce the old replacement on the same in-memory DB. Count
+        // changed rows, excluding the mandatory version write in app_metadata.
+        items[0].is_active = false;
+        items[1].is_active = true;
+        opened_tab::Entity::delete_many().exec(conn).await.unwrap();
+        save_all_tabs(conn, items.clone()).await.unwrap();
+        assert_eq!(take_writes(conn).await, 274);
+
+        let mut expected = list_all_tabs(conn).await.unwrap();
+        items[1].is_active = false;
+        items[2].is_active = true;
+        expected[1].is_active = false;
+        expected[2].is_active = true;
+        let saved = save_all_tabs_cas(conn, items.clone(), 0).await.unwrap();
+        assert!(saved.accepted);
+        assert_eq!(take_writes(conn).await, 2);
+        assert_eq!(serde_json::json!(saved.tabs), serde_json::json!(expected));
+        assert_eq!(
+            serde_json::json!(list_all_tabs(conn).await.unwrap()),
+            serde_json::json!(expected)
+        );
+
+        let replay = save_all_tabs_cas(conn, items, 1).await.unwrap();
+        assert!(replay.accepted);
+        assert_eq!(replay.version, 2);
+        let stale = save_all_tabs_cas(conn, Vec::new(), 1).await.unwrap();
+        assert!(!stale.accepted);
+        assert_eq!(stale.version, 2);
+        assert_eq!(serde_json::json!(stale.tabs), serde_json::json!(expected));
+        assert_eq!(take_writes(conn).await, 0);
+    }
+
+    #[tokio::test]
+    async fn edits_preserve_request_order_for_ties_and_first_active_non_draft() {
+        let db = fresh_in_memory_db().await;
+        let conn = &db.conn;
+        let mut items = tabs(&db, 4).await;
+        let mut added = items.pop().unwrap();
+        added.is_active = true;
+        let first = save_all_tabs_cas(conn, items, 0).await.unwrap();
+        let mut a = first.tabs[0].clone();
+        let mut b = first.tabs[1].clone();
+        let mut draft = a.clone();
+        draft.conversation_id = None;
+        a.position = 8;
+        b.position = 8;
+        b.is_active = true;
+        b.is_pinned = true;
+        b.folder_id = seed_folder(&db, "/tmp/codeg-tab-moved").await;
+        let saved = save_all_tabs_cas(conn, vec![draft, b.clone(), a.clone(), added.clone()], 1)
+            .await
+            .unwrap();
+        assert_eq!(saved.tabs.len(), 3);
+        assert_eq!(saved.tabs[0].conversation_id, added.conversation_id);
+        assert!(!saved.tabs[0].is_active);
+        assert_eq!(saved.tabs[1].conversation_id, b.conversation_id);
+        assert_eq!(saved.tabs[1].id, b.id);
+        assert_eq!(saved.tabs[1].folder_id, b.folder_id);
+        assert!(saved.tabs[1].is_pinned && saved.tabs[1].is_active);
+        assert_eq!(saved.tabs[2].conversation_id, a.conversation_id);
+        assert!(!saved.tabs[2].is_active);
+        assert_eq!(
+            serde_json::json!(list_all_tabs(conn).await.unwrap()),
+            serde_json::json!(saved.tabs)
+        );
+
+        // Abort the second change to test rollback after a successful first
+        // update, independently of connection-specific SQLite FK settings.
+        conn.execute_unprepared(
+            "CREATE TRIGGER reject_folder BEFORE UPDATE OF folder_id ON opened_tab \
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END",
+        )
+        .await
+        .unwrap();
+        let mut invalid = saved.tabs.clone();
+        invalid[0].is_pinned = true;
+        invalid[1].folder_id = -1;
+        assert!(save_all_tabs_cas(conn, invalid, 2).await.is_err());
+        let (actual, version) = snapshot_tabs(conn).await.unwrap();
+        assert_eq!(version, 2);
+        assert_eq!(serde_json::json!(actual), serde_json::json!(saved.tabs));
+        let cleared = save_all_tabs_cas(conn, Vec::new(), 2).await.unwrap();
+        assert!(cleared.tabs.is_empty());
+        assert!(list_all_tabs(conn).await.unwrap().is_empty());
+    }
 }

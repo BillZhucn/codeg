@@ -151,6 +151,7 @@ mod group_02 {
         crate::commands::conversations::get_antigravity_swarm_board,
         crate::commands::conversations::get_antigravity_teamwork_board,
         crate::commands::conversations::list_all_conversations,
+        crate::commands::conversations::list_conversation_summaries,
         crate::commands::conversations::list_child_conversations,
         crate::commands::conversation_search::search_conversation_contents,
         crate::commands::conversation_search::batch::search_conversation_page,
