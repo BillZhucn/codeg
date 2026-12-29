@@ -9,7 +9,7 @@ import { ChevronRightIcon } from "lucide-react"
 import { acquireNativeSurfaceOcclusionFor } from "@/lib/browser/native-surface-occlusion"
 import { attachRef } from "@/lib/attach-ref"
 
-const LONG_PRESS_OPEN_DELAY_MS = 700
+export const LONG_PRESS_OPEN_DELAY_MS = 700
 
 interface ContextMenuLazyState {
   dir: React.ComponentProps<typeof ContextMenuPrimitive.Root>["dir"]

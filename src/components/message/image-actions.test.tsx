@@ -1,7 +1,8 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { NextIntlClientProvider } from "next-intl"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
+import { MobileUiProvider } from "@/contexts/mobile-ui-context"
 import enMessages from "@/i18n/messages/en.json"
 import { ClipboardImageUnsupportedError } from "@/lib/copy-image"
 
@@ -39,7 +40,7 @@ const IMAGE = {
   uri: null,
 }
 
-function renderActions() {
+function renderActions(wrapper?: typeof MobileUiProvider) {
   return render(
     // The outer handlers stand in for the conversation panel's own context
     // menu, which wraps the whole transcript.
@@ -54,7 +55,8 @@ function renderActions() {
           </button>
         </ImageActions>
       </div>
-    </NextIntlClientProvider>
+    </NextIntlClientProvider>,
+    { wrapper }
   )
 }
 
@@ -99,17 +101,24 @@ describe("ImageActions", () => {
     expect(mocks.ancestorContextMenu).not.toHaveBeenCalled()
   })
 
-  it("keeps a touch long-press from arming the conversation menu too", () => {
-    renderActions()
+  it("opens only the thumbnail menu on a phone long press", () => {
+    renderActions(MobileUiProvider)
     // jsdom's fireEvent.pointerDown drops `pointerType`, so pin it by hand.
     const event = new MouseEvent("pointerdown", {
       bubbles: true,
       cancelable: true,
     })
     Object.defineProperty(event, "pointerType", { value: "touch" })
-    fireEvent(trigger(), event)
-
-    expect(mocks.ancestorPointerDown).not.toHaveBeenCalled()
+    vi.useFakeTimers()
+    try {
+      fireEvent(trigger(), event)
+      act(() => void vi.advanceTimersByTime(800))
+      expect(item("Copy image")).toBeInTheDocument()
+      expect(item("Download image")).toBeInTheDocument()
+      expect(mocks.ancestorPointerDown).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it("copies the image and reports success", async () => {

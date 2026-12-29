@@ -15,6 +15,7 @@ import { useMobileUi } from "@/contexts/mobile-ui-context"
 import { useHistoryBackDismiss } from "@/hooks/use-history-back-dismiss"
 import { usePictureZoom } from "@/hooks/use-picture-zoom"
 import { cn } from "@/lib/utils"
+import { LONG_PRESS_OPEN_DELAY_MS } from "./context-menu"
 
 interface ImagePreviewDialogProps {
   src: string
@@ -31,9 +32,8 @@ interface ImagePreviewDialogProps {
   onCopy?: () => void
   copyLabel?: string
   /**
-   * Wrap the image element — used to hang a right-click menu off it, so the
-   * blown-up picture offers the same actions as its thumbnail did. A render
-   * prop keeps this ui/ component free of message-specific imports.
+   * Wrap the desktop image in its right-click menu. The phone preview
+   * offers the same actions in its toolbar without a long-press menu.
    */
   renderImage?: (image: ReactNode) => ReactNode
 }
@@ -128,12 +128,13 @@ function PicturePreview({
   )
   const lastTapRef = useRef(-Infinity)
   const sawClickRef = useRef(false)
-  const menuOpenAtPressRef = useRef(false)
+  const ignoreClickRef = useRef(false)
+  const touchStartRef = useRef<number | null>(null)
   const closeTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined)
   useEffect(() => {
     lastTapRef.current = -Infinity
     sawClickRef.current = false
-    menuOpenAtPressRef.current = false
+    ignoreClickRef.current = false
     clearTimeout(closeTimerRef.current)
     return () => clearTimeout(closeTimerRef.current)
   }, [src])
@@ -145,15 +146,14 @@ function PicturePreview({
     ) !== null
 
   const onClick = (event: MouseEvent<HTMLDivElement>) => {
-    const forMenu =
+    const ignoreClick =
       pressedOverlayRef.current ||
-      menuOpenAtPressRef.current ||
-      // The click that ends the long press which opened the menu.
+      ignoreClickRef.current ||
       event.currentTarget.style.pointerEvents === "none" ||
       hasOpenContextMenu()
     pressedOverlayRef.current = false
-    menuOpenAtPressRef.current = false
-    if (forMenu || wasDragged()) return
+    ignoreClickRef.current = false
+    if (ignoreClick || wasDragged()) return
     // Ignore the trailing click of a double-click on a thumbnail that just
     // opened this preview so it does not immediately dismiss it.
     if (!sawClickRef.current && event.detail >= 2) return
@@ -190,8 +190,33 @@ function PicturePreview({
       src={src}
       alt={alt}
       // A drag moves a zoomed picture; the browser's own would carry it off.
-      draggable={zoomed ? false : undefined}
+      draggable={mobileUi || zoomed ? false : undefined}
+      onPointerDown={(event) => {
+        if (!mobileUi || event.pointerType === "mouse") return
+        // Zoom already saw the press in capture. Don't arm the conversation
+        // menu through the portal now that the image has no menu of its own.
+        event.stopPropagation()
+        touchStartRef.current = performance.now()
+      }}
+      onPointerUp={() => {
+        const start = touchStartRef.current
+        touchStartRef.current = null
+        // A click on release after a hold is not a tap to dismiss.
+        if (
+          start !== null &&
+          performance.now() - start >= LONG_PRESS_OPEN_DELAY_MS
+        ) {
+          ignoreClickRef.current = true
+        }
+      }}
+      onContextMenu={(event) => {
+        if (!mobileUi) return
+        event.preventDefault()
+        event.stopPropagation()
+        ignoreClickRef.current = true
+      }}
       style={{
+        WebkitTouchCallout: mobileUi ? "none" : undefined,
         transform:
           zoomed || view.eased
             ? `translate(${view.x}px, ${view.y}px) scale(${view.scale})`
@@ -224,7 +249,7 @@ function PicturePreview({
       {...frameProps}
       onPointerDownCapture={(event) => {
         pressedOverlayRef.current = false
-        menuOpenAtPressRef.current = hasOpenContextMenu()
+        ignoreClickRef.current = hasOpenContextMenu()
         // Perhaps the second tap, or a drag: its own click decides.
         clearTimeout(closeTimerRef.current)
         frameProps.onPointerDownCapture(event)
@@ -280,7 +305,7 @@ function PicturePreview({
           <X className="h-5 w-5" />
         </button>
       </div>
-      {image && (renderImage ? renderImage(image) : image)}
+      {image && !mobileUi && renderImage ? renderImage(image) : image}
     </DialogPrimitive.Content>
   )
 }

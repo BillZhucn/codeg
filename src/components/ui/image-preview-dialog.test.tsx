@@ -11,6 +11,7 @@ import {
 } from "./context-menu"
 import { ImagePreviewDialog } from "./image-preview-dialog"
 
+const onCopy = vi.fn()
 const onDownload = vi.fn()
 
 /** jsdom has none, and drops what sets a pointer event apart. */
@@ -40,6 +41,7 @@ function Preview() {
       alt="Shot"
       open={open}
       onOpenChange={setOpen}
+      onCopy={onCopy}
       onDownload={onDownload}
       renderImage={(image) => (
         <ContextMenu>
@@ -68,6 +70,7 @@ const picture = () => screen.getByAltText("Shot")
 
 describe("ImagePreviewDialog", () => {
   beforeEach(() => {
+    onCopy.mockClear()
     onDownload.mockClear()
     window.history.replaceState(null, "")
     vi.useFakeTimers()
@@ -179,8 +182,38 @@ describe("ImagePreviewDialog", () => {
     expect(screen.queryByRole("dialog")).toBeNull()
   })
 
-  it("closes with its button, and stays open on a download", () => {
+  it("keeps the phone preview open without a menu on long press", () => {
+    const onPointerDown = vi.fn()
+    const onContextMenu = vi.fn()
+    render(
+      <MobileUiProvider>
+        <div onPointerDown={onPointerDown} onContextMenu={onContextMenu}>
+          <Preview />
+        </div>
+      </MobileUiProvider>
+    )
+    fireEvent.pointerDown(picture())
+    act(() => void vi.advanceTimersByTime(800))
+    expect(screen.queryByRole("menu")).toBeNull()
+    expect(onPointerDown).not.toHaveBeenCalled()
+    fireEvent.pointerUp(picture())
+    fireEvent.click(picture())
+    act(() => void vi.runAllTimers())
+    expect(screen.getByRole("dialog")).toBeInTheDocument()
+
+    // A browser contextmenu must not open the conversation menu either.
+    expect(fireEvent.contextMenu(picture())).toBe(false)
+    expect(onContextMenu).not.toHaveBeenCalled()
+    expect(screen.queryByRole("menu")).toBeNull()
+    tapPicture()
+    act(() => void vi.runAllTimers())
+    expect(screen.queryByRole("dialog")).toBeNull()
+  })
+
+  it("closes with its button, and stays open on copy and download", () => {
     renderPhone()
+    fireEvent.click(screen.getByRole("button", { name: "Copy image" }))
+    expect(onCopy).toHaveBeenCalledOnce()
     fireEvent.click(screen.getByRole("button", { name: "Download" }))
     expect(onDownload).toHaveBeenCalledOnce()
     expect(screen.getByRole("dialog")).toBeInTheDocument()
@@ -188,12 +221,12 @@ describe("ImagePreviewDialog", () => {
     expect(screen.queryByRole("dialog")).toBeNull()
   })
 
-  it("stays open on the clicks that open and put away the picture's menu", () => {
-    renderPhone()
+  it("keeps the desktop right-click menu and dismisses it separately", () => {
+    render(<Preview />)
     const overlay = document.querySelector(".fixed.inset-0.bg-black\\/80")!
     fireEvent.contextMenu(picture())
     expect(screen.getByRole("menu")).toBeInTheDocument()
-    // The long press let go.
+    // Releasing the press leaves the preview open.
     fireEvent.click(picture())
     act(() => void vi.runAllTimers())
     expect(picture()).toBeInTheDocument()
@@ -203,9 +236,9 @@ describe("ImagePreviewDialog", () => {
     fireEvent.click(picture())
     act(() => void vi.runAllTimers())
     expect(screen.getByRole("dialog")).toBeInTheDocument()
-    // The next tap is the preview's again.
-    fireEvent.pointerDown(picture())
-    fireEvent.click(picture())
+    // The next click beside the picture closes the desktop preview.
+    fireEvent.pointerDown(screen.getByRole("dialog"))
+    fireEvent.click(screen.getByRole("dialog"))
     act(() => void vi.runAllTimers())
     expect(screen.queryByRole("dialog")).toBeNull()
   })
