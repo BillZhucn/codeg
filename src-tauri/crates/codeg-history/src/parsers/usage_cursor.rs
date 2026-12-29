@@ -50,7 +50,12 @@ pub(super) fn unpack(id: &str, bytes: &[u8]) -> Option<Vec<u8>> {
     if Sha256::new().chain_update(id).chain_update(compressed).finalize()[..] != *digest {
         return None;
     }
-    zstd::bulk::decompress(compressed, MAX_RAW).ok()
+    // pack() always emits a single bulk frame with a known content size.
+    // Verify the limit before reserving space, including on 32-bit targets.
+    let size = zstd::zstd_safe::get_frame_content_size(compressed).ok()??;
+    let size = usize::try_from(size).ok().filter(|n| (1..=MAX_RAW).contains(n))?;
+    let raw = zstd::bulk::decompress(compressed, size).ok()?;
+    (raw.len() == size).then_some(raw)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -285,6 +290,15 @@ mod tests {
     }
 
     #[test]
+    fn refuses_oversized_output_even_with_a_valid_digest() {
+        let compressed = zstd::bulk::compress(&vec![0; MAX_RAW + 1], 1).unwrap();
+        let mut frame = Sha256::new().chain_update("id").chain_update(&compressed).finalize().to_vec();
+        frame.extend_from_slice(&compressed);
+        assert!(frame.len() < MAX_STORED);
+        assert!(unpack("id", &frame).is_none());
+    }
+
+    #[test]
     fn checkpoint_coalescing_scales_with_state_but_stays_bounded() {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(b"one\n").unwrap();
@@ -340,7 +354,9 @@ mod tests {
     #[test]
     fn damaged_or_misbound_state_falls_back_to_cold_read() {
         let mut frame = pack("id", b"state", true).unwrap();
-        assert_eq!(unpack("id", &frame).unwrap(), b"state");
+        let raw = unpack("id", &frame).unwrap();
+        assert_eq!(raw, b"state");
+        assert!(raw.capacity() < 1024);
         assert!(unpack("other", &frame).is_none());
         frame[32] ^= 1;
         assert!(unpack("id", &frame).is_none());

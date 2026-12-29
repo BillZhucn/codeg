@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+mod watch_codec;
+
 type Stamp = [u8; 32];
 type Frames = BTreeMap<String, Vec<u8>>;
 
@@ -19,11 +21,6 @@ struct Watch {
 }
 
 impl Watch {
-    fn decode(id: &str, frame: &[u8]) -> Option<Self> {
-        let raw = usage_blocks::unpack_block(id, "watch", frame)?;
-        serde_json::from_slice(&raw).ok()
-    }
-
     fn changed(&self, snapshot: &RolloutSnapshot) -> bool {
         self.children.iter().any(|(id, old)| {
             match snapshot.current_first_max.get(id) {
@@ -237,9 +234,7 @@ impl Workers {
 
     fn finish(mut self) -> Frames {
         if !self.watch.children.is_empty() {
-            if let Some(frame) = serde_json::to_vec(&self.watch).ok()
-                .and_then(|raw| usage_blocks::pack_block(&self.root, "watch", &raw))
-            {
+            if let Some(frame) = self.watch.encode(&self.root) {
                 self.next.insert("watch".into(), frame);
             }
         }
