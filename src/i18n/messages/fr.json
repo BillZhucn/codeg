@@ -14979,6 +14979,25 @@
     "composerReset": "{window} · réinitialisation à {time}",
     "statusBarTitle": "Afficher un résumé dans la barre d’état",
     "statusBarHint": "Affiche les deux fenêtres de limite les plus tendues.",
+    "wake": {
+      "title": "Démarrage automatique du quota Codex",
+      "unavailable": "Indisponible",
+      "hint": "Codeg doit être ouvert pour envoyer une courte requête qui consomme un peu de quota. Les périodes déjà entamées sont ignorées. L’heure de la machine qui exécute Codeg fait foi. L’envoi peut être rattrapé dans les 30 minutes.",
+      "fiveHour": "Limite de 5 heures",
+      "daily": "Chaque jour à",
+      "afterReset": "Après chaque réinitialisation",
+      "weekly": "Après la réinitialisation hebdomadaire",
+      "status": {
+        "ready": "Disponible",
+        "waiting": "Planifié",
+        "checking": "Envoi effectué, vérification…",
+        "confirmed": "Nouvelle période confirmée",
+        "unconfirmed": "Nouvelle période non confirmée",
+        "failed": "Échec de l’envoi",
+        "blocked": "Vérifiez la connexion et les limites prises en charge",
+        "paused": "En pause"
+      }
+    },
     "codexResetTrackerTitle": "Suivre les resets publics de Codex",
     "codexResetTrackerHint": "Statut en lecture seule depuis didcodexreset.com (non officiel). N'envoie jamais d'identifiants.",
     "agyResetTrackerTitle": "Suivre les resets publics d’Antigravity",

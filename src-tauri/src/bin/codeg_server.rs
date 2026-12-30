@@ -786,6 +786,12 @@ async fn async_main(
         ));
     }
 
+    tokio::spawn(codeg_lib::usage_limits::service::run_codex_wake(
+        state.db.conn.clone(),
+        state.emitter.clone(),
+        state.data_dir.clone(),
+    ));
+
     // Automation engine (mirrors lib.rs setup): manual + scheduled fires,
     // event-bus completion, reconcile, boot recovery. One per process.
     if let Some(engine) = codeg_lib::automation::build_engine(

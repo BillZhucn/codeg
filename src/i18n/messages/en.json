@@ -14979,6 +14979,25 @@
     "composerReset": "{window} resets at {time}",
     "statusBarTitle": "Show a summary in the status bar",
     "statusBarHint": "Shows the two tightest limit windows.",
+    "wake": {
+      "title": "Codex quota wake-up",
+      "unavailable": "Not available",
+      "hint": "While running, Codeg sends a short request that uses some quota. It skips windows already in use. Schedules use the Codeg host’s clock. Missed requests run up to 30 minutes late.",
+      "fiveHour": "5-hour limit",
+      "daily": "Daily at",
+      "afterReset": "After every reset",
+      "weekly": "After the weekly reset",
+      "status": {
+        "ready": "Ready",
+        "waiting": "Scheduled",
+        "checking": "Sent, verifying…",
+        "confirmed": "New window confirmed",
+        "unconfirmed": "New window unconfirmed",
+        "failed": "Send failed",
+        "blocked": "Check sign-in and supported limits",
+        "paused": "Paused"
+      }
+    },
     "codexResetTrackerTitle": "Track public Codex resets",
     "codexResetTrackerHint": "Read-only status from didcodexreset.com (unofficial). Never sends credentials or account data.",
     "agyResetTrackerTitle": "Track public Antigravity resets",

@@ -11,16 +11,20 @@ const KEY: &str = "usage_limits_settings";
 pub const INTERVALS: [u32; 4] = [5, 10, 15, 30];
 
 pub async fn load(conn: &DatabaseConnection) -> UsageLimitsSettings {
-    match app_metadata_service::get_value(conn, KEY).await {
-        Ok(Some(raw)) => serde_json::from_str::<UsageLimitsSettings>(&raw)
-            .map(normalize)
-            .unwrap_or_default(),
-        _ => UsageLimitsSettings::default(),
-    }
+    read(conn).await.unwrap_or_default()
+}
+
+pub(super) async fn read(
+    conn: &impl sea_orm::ConnectionTrait,
+) -> Result<UsageLimitsSettings, crate::db::error::DbError> {
+    let raw = app_metadata_service::get_value_conn(conn, KEY).await?;
+    Ok(raw.and_then(|s| serde_json::from_str(&s).ok())
+        .map(normalize)
+        .unwrap_or_default())
 }
 
 pub async fn save(
-    conn: &DatabaseConnection,
+    conn: &impl sea_orm::ConnectionTrait,
     settings: UsageLimitsSettings,
 ) -> Result<UsageLimitsSettings, crate::db::error::DbError> {
     let settings = normalize(settings);

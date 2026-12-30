@@ -1,4 +1,11 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react"
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { NextIntlClientProvider } from "next-intl"
 import { beforeEach, describe, expect, it, vi } from "vitest"
@@ -574,6 +581,185 @@ describe("UsageLimitsPanel", () => {
     )
     expect(screen.queryByTestId("antigravity-card-completed-reset")).toBeNull()
     expect(screen.getByTestId("codex-reset-tracker")).toBeInTheDocument()
+  })
+
+  it("saves independent Codex wake switches, daily time and after-reset mode", async () => {
+    const user = userEvent.setup()
+    const state = snapshot.reports[0].state
+    if (state.kind !== "available") throw new Error("Expected limits")
+    const both: UsageLimitsSnapshot = {
+      ...snapshot,
+      reports: [
+        {
+          ...snapshot.reports[0],
+          codex_wake_status: "ready",
+          state: {
+            ...state,
+            windows: [
+              ...state.windows,
+              {
+                ...state.windows[0],
+                id: "weekly",
+                kind: "weekly",
+                duration_mins: 10080,
+              },
+            ],
+          },
+        },
+      ],
+    }
+    h.snapshot.mockResolvedValue(both)
+    h.refresh.mockResolvedValue(both)
+    h.save.mockImplementation(async (settings) => ({
+      ...both,
+      revision: both.revision + 1,
+      settings,
+    }))
+    render(withIntl(<UsageLimitsPanel />))
+    await user.click(
+      await screen.findByRole("button", { name: "Limit settings" })
+    )
+    const t = en.UsageLimits.wake
+    const dialog = within(await screen.findByRole("dialog"))
+    expect(dialog.getByText(t.hint)).toBeInTheDocument()
+    expect(dialog.getByText(/a•••@example.com/)).toBeInTheDocument()
+    expect(dialog.queryByText(/alice@example.com/)).toBeNull()
+    const five = dialog.getByRole("switch", { name: t.fiveHour })
+    const weekly = dialog.getByRole("switch", { name: t.weekly })
+    expect(five).not.toBeChecked()
+    expect(weekly).not.toBeChecked()
+    expect(dialog.queryByRole("radio")).toBeNull()
+
+    await user.click(five)
+    const daily = dialog.getByLabelText(t.daily, { selector: "input" })
+    expect(daily).toHaveValue("07:00")
+    fireEvent.change(daily, { target: { value: "06:35" } })
+    await user.click(weekly)
+    const rule = {
+      report_id: "codex:1",
+      five_hour: true,
+      weekly: true,
+      daily_at: "06:35",
+    }
+    await waitFor(() =>
+      expect(h.save).toHaveBeenLastCalledWith({
+        ...snapshot.settings,
+        codex_wake: [rule],
+      })
+    )
+    await user.click(dialog.getByRole("radio", { name: t.afterReset }))
+    expect(dialog.queryByLabelText(t.daily, { selector: "input" })).toBeNull()
+    expect(h.save).toHaveBeenLastCalledWith({
+      ...snapshot.settings,
+      codex_wake: [{ ...rule, daily_at: null }],
+    })
+    await user.click(five)
+    expect(h.save).toHaveBeenLastCalledWith({
+      ...snapshot.settings,
+      codex_wake: [{ ...rule, five_hour: false, daily_at: null }],
+    })
+    await user.click(weekly)
+    expect(h.save).toHaveBeenLastCalledWith({
+      ...snapshot.settings,
+      codex_wake: [],
+    })
+  })
+
+  it("prevents unsupported wake-ups and still lets a disconnected account opt out", async () => {
+    const user = userEvent.setup()
+    const rule = {
+      report_id: "codex:2",
+      five_hour: false,
+      weekly: true,
+      daily_at: null,
+    }
+    const disconnected: UsageLimitsSnapshot = {
+      ...snapshot,
+      reports: [{ ...snapshot.reports[0], codex_wake_status: "ready" }],
+      settings: { ...snapshot.settings, codex_wake: [rule] },
+    }
+    h.snapshot.mockResolvedValue(disconnected)
+    h.refresh.mockResolvedValue(disconnected)
+    h.save.mockImplementation(async (settings) => ({
+      ...disconnected,
+      revision: disconnected.revision + 1,
+      settings,
+    }))
+    render(withIntl(<UsageLimitsPanel />))
+    await user.click(
+      await screen.findByRole("button", { name: "Limit settings" })
+    )
+    const t = en.UsageLimits.wake
+    const live = within(
+      await screen.findByRole("group", { name: /a•••@example.com/ })
+    )
+    const missing = within(
+      screen
+        .getByText(t.status.blocked)
+        .closest('[role="group"]') as HTMLElement
+    )
+    expect(live.getByRole("switch", { name: t.weekly })).toBeDisabled()
+    expect(missing.getByRole("switch", { name: t.fiveHour })).toBeDisabled()
+    const weekly = missing.getByRole("switch", { name: t.weekly })
+    expect(weekly).toBeChecked()
+    await user.click(live.getByRole("switch", { name: t.fiveHour }))
+    const next = {
+      report_id: "codex:1",
+      five_hour: true,
+      weekly: false,
+      daily_at: "07:00",
+    }
+    expect(h.save).toHaveBeenLastCalledWith({
+      ...snapshot.settings,
+      codex_wake: [rule, next],
+    })
+    await user.click(weekly)
+    expect(h.save).toHaveBeenLastCalledWith({
+      ...snapshot.settings,
+      codex_wake: [next],
+    })
+  })
+
+  it("allows only weekly wake-up on a weekly-only plan and rolls back a failed save", async () => {
+    const user = userEvent.setup()
+    const state = snapshot.reports[0].state
+    if (state.kind !== "available") throw new Error("Expected limits")
+    const pro: UsageLimitsSnapshot = {
+      ...snapshot,
+      reports: [
+        {
+          ...snapshot.reports[0],
+          plan_label: "Pro",
+          codex_wake_status: "ready",
+          state: {
+            ...state,
+            windows: [
+              {
+                ...state.windows[0],
+                id: "weekly",
+                kind: "weekly",
+                duration_mins: 10080,
+              },
+            ],
+          },
+        },
+      ],
+    }
+    h.snapshot.mockResolvedValue(pro)
+    h.refresh.mockResolvedValue(pro)
+    h.save.mockRejectedValueOnce(new Error("Could not save"))
+    render(withIntl(<UsageLimitsPanel />))
+    await user.click(
+      await screen.findByRole("button", { name: "Limit settings" })
+    )
+    const t = en.UsageLimits.wake
+    const dialog = within(await screen.findByRole("dialog"))
+    expect(dialog.getByText(t.unavailable)).toBeInTheDocument()
+    expect(dialog.getByRole("switch", { name: t.fiveHour })).toBeDisabled()
+    const weekly = dialog.getByRole("switch", { name: t.weekly })
+    await user.click(weekly)
+    await waitFor(() => expect(h.error).toHaveBeenCalledOnce())
+    expect(weekly).not.toBeChecked()
   })
 
   it("hides the Codex public reset tracker when disabled in settings", async () => {

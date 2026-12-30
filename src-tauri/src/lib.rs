@@ -1683,6 +1683,12 @@ mod tauri_app {
                     ));
                 }
 
+                tauri::async_runtime::spawn(crate::usage_limits::service::run_codex_wake(
+                    app.state::<crate::db::AppDatabase>().conn.clone(),
+                    crate::web::event_bridge::EventEmitter::from_app(app.handle()),
+                    effective_data_dir.clone(),
+                ));
+
                 // Automation engine: drives manual + scheduled fires, settles
                 // runs off the event bus, reconciles, and recovers on boot. One
                 // per process; mirrored in `bin/codeg_server.rs`.

@@ -3,9 +3,14 @@
 //! report on their own. Memory only — a restart starts empty and the next look
 //! at the page reads again (plan §7).
 //!
-//! Nothing here polls. The page asks for a refresh while it is on screen, and
-//! each location decides whether it is due; a page nobody looks at sends no
-//! request.
+//! The page asks for reads while visible. Only explicitly enabled Codex
+//! wake rules request Codex reads in the background, through the same gate.
+
+mod plan;
+mod reset;
+mod wake;
+
+pub use wake::run_codex_wake;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -162,6 +167,7 @@ pub(in crate::usage_limits) struct Discovered {
 
 #[derive(Debug)]
 pub(in crate::usage_limits) struct Entry {
+    codex_reads: reset::Reads,
     report: UsageReport,
     /// The credential the figures belong to (plan §5.3); never leaves here.
     fingerprint: Option<String>,
@@ -208,12 +214,14 @@ impl Entry {
             _ => None,
         };
         Self {
+            codex_reads: reset::Reads::default(),
             report: UsageReport {
                 id: found.id,
                 source: found.source,
                 provider_name: found.provider_name,
                 account_label: None,
                 plan_label: None,
+                codex_wake_status: None,
                 agents: found.agents,
                 state: UsageState::NotFetched,
                 checked_at: None,
@@ -243,6 +251,7 @@ impl Entry {
     /// Forget the figures and the login they belonged to — not the gate: a
     /// wait the endpoint imposed outlives a change of login.
     fn forget_figures(&mut self) {
+        self.codex_reads = reset::Reads::default();
         self.report.state = UsageState::NotFetched;
         self.report.succeeded_at = None;
         self.report.live_at = None;
@@ -307,6 +316,7 @@ struct PersistedClaudeEntry {
 
 #[derive(Default)]
 pub(in crate::usage_limits) struct State {
+    wake: wake::Book,
     revision: u64,
     /// Bumped by every settings save: a discovery that began before one
     /// does not publish what it found.
@@ -371,6 +381,7 @@ pub(in crate::usage_limits) fn snapshot_of(state: &mut State) -> UsageLimitsSnap
                 let mut reports = entry.reports();
                 for report in &mut reports {
                     report.next_read_at = next_read_at;
+                    report.codex_wake_status = wake::status(state, entry);
                 }
                 reports
             })
@@ -797,6 +808,13 @@ fn window_freshest_at(entry: &Entry, window_id: &str) -> Option<DateTime<Utc>> {
 fn has_unrefreshed_window_reset(entry: &Entry, now: DateTime<Utc>) -> bool {
     entry.report.state.figures().is_some_and(|figures| {
         figures.windows.iter().any(|window| {
+            if matches!(entry.target, Target::Codex(_)) && reset::IDS.contains(&window.id.as_str()) {
+                // A zero rounded percentage is still a window. A passive
+                // update carrying the old reset cannot consume this read.
+                return window.resets_at.is_some_and(|reset| {
+                    reset <= now && entry.report.succeeded_at.is_none_or(|at| at < reset)
+                });
+            }
             window.used_percent > 0.0
                 && window.resets_at.is_some_and(|reset| {
                     reset <= now
@@ -847,7 +865,7 @@ fn due_with_claude_activity(
         }
         None => entry.report.live_at.is_none(),
     };
-    if full_due || has_unrefreshed_window_reset(entry, now) {
+    if full_due || has_unrefreshed_window_reset(entry, now) || entry.codex_reads.pending(now) {
         return true;
     }
     match freshest_figures_at(entry) {
@@ -884,6 +902,14 @@ fn apply_attempt(
     }
     match attempt.result {
         Ok(mut fetched) => {
+            if matches!(entry.target, Target::Codex(_)) {
+                entry.codex_reads.record(
+                    entry.report.state.figures(),
+                    &fetched.figures,
+                    started.unwrap_or(now),
+                    now,
+                );
+            }
             // A session reported while the read was out: the windows it
             // named are newer than the answer's. Fold those back in — same
             // period only rises, a later period wins — rather than let the
@@ -1647,6 +1673,9 @@ fn spawn_read(
             // Stale: it only ends the read.
             fold(None);
         }
+        if matches!(target, Target::Codex(_)) {
+            wake::CHANGED.notify_one();
+        }
         emit(&emitter);
     });
 }
@@ -2311,10 +2340,12 @@ async fn read(target: &Target) -> ReadOutcome {
 #[codeg_macros::boxed_async]
 pub async fn init(conn: &sea_orm::DatabaseConnection) {
     let settings = settings::load(conn).await;
+    let wake_book = wake::load(conn).await;
     let (claude_cache, raw_cache) = load_claude_cache(conn).await;
     let (usage_history, raw_history) = load_usage_history(conn).await;
     let now = Utc::now();
     let mut state = lock();
+    state.wake = wake_book;
     state.settings = Some(settings);
     state.db_conn = Some(conn.clone());
     let max_until = now + Duration::seconds(super::backoff::CLAUDE_429_MAX_SECS);
@@ -2343,9 +2374,11 @@ pub async fn save_settings(
     data_dir: &Path,
     next: UsageLimitsSettings,
 ) -> Result<UsageLimitsSnapshot, crate::db::error::DbError> {
-    let saved = settings::save(&db.conn, next).await?;
+    let guard = wake::WRITER.lock().await;
+    let (saved, book) = wake::save(&db.conn, next).await?;
     {
         let mut state = lock();
+        state.wake = book;
         state.settings_epoch += 1;
         for entry in state.entries.values_mut() {
             if !saved.enabled || all_off(&entry.report.agents, &saved) {
@@ -2357,6 +2390,8 @@ pub async fn save_settings(
         }
         state.settings = Some(saved);
     }
+    drop(guard);
+    wake::CHANGED.notify_one();
     let snapshot = snapshot(db, data_dir).await;
     emit_event(emitter, UPDATED_EVENT, snapshot.clone());
     Ok(snapshot)
@@ -2532,6 +2567,7 @@ pub async fn observe_codex_quota(binding: &PassiveBinding, status: &Value, emitt
         return;
     }
     observe_quota(binding, windows, balances, emitter);
+    wake::CHANGED.notify_one();
 }
 
 fn observe_quota(
@@ -3860,6 +3896,43 @@ mod tests {
 
         apply_attempt(&mut entry, ok(Some("fp-1"), 12.0), &settings, at(5));
         assert!(!should_refresh_claude_after_turn(&entry, &settings, at(10)));
+    }
+
+    #[test]
+    fn codex_stale_reset_rechecks_even_at_zero_until_two_new_readings_agree() {
+        let settings = UsageLimitsSettings::default();
+        let mut entry = codex_entry();
+        let read = |entry: &mut Entry, now, reset| {
+            let mut attempt = ok(Some("acc"), 0.0);
+            attempt.result.as_mut().unwrap().figures.windows[0].resets_at = reset;
+            entry.gate.started(at(now));
+            apply_attempt(entry, attempt, &settings, at(now));
+        };
+        read(&mut entry, 0, Some(at(100)));
+        entry.passive_window_updates.insert("five_hour".into(), at(103));
+        assert!(due(&entry, &settings, at(105), false));
+        read(&mut entry, 105, Some(at(100)));
+        assert!(!due(&entry, &settings, at(164), false));
+        assert!(due(&entry, &settings, at(165), false));
+        read(&mut entry, 165, None);
+        assert!(due(&entry, &settings, at(225), false));
+        read(&mut entry, 225, Some(at(18_225)));
+        assert!(due(&entry, &settings, at(285), false));
+        read(&mut entry, 285, Some(at(18_226)));
+        assert!(!due(&entry, &settings, at(345), false));
+    }
+
+    #[test]
+    fn codex_reset_rechecks_end_after_thirty_minutes_and_respect_backoff() {
+        let settings = UsageLimitsSettings::default();
+        let mut entry = codex_entry();
+        entry.gate.started(at(5300));
+        apply_attempt(&mut entry, ok(Some("acc"), 99.0), &settings, at(5300));
+        assert!(due(&entry, &settings, at(5360), false));
+        entry.gate.enforce_retry_at(at(5380));
+        assert!(!due(&entry, &settings, at(5370), false));
+        assert!(due(&entry, &settings, at(5380), false));
+        assert!(!due(&entry, &settings, at(5400), false));
     }
 
     #[test]

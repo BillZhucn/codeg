@@ -1,5 +1,6 @@
 "use client"
 
+import { useRef, useState } from "react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
 
@@ -30,6 +31,7 @@ import type {
   UsageLimitsSnapshot,
 } from "@/lib/types"
 import { useUsageLimitsStore } from "@/stores/usage-limits-store"
+import { CodexWakeOptions } from "./codex-wake-options"
 import { useNotApplicableText } from "./not-applicable"
 
 const INTERVALS = [5, 10, 15, 30] as const
@@ -54,12 +56,21 @@ export function UsageLimitsSettingsDialog({
   const t = useTranslations("UsageLimits")
   const offer = useUsageLimitsStore((s) => s.offer)
   const notApplicableText = useNotApplicableText()
-  const settings = snapshot.settings
+  // Each save replaces all settings. Keep fast edits to independent switches
+  // and time fields in order even when the host is slow to reply.
+  const [pending, setPending] = useState<UsageLimitsSettings | null>(null)
+  const writes = useRef(Promise.resolve())
+  const settings = pending ?? snapshot.settings
 
   const save = (next: UsageLimitsSettings) => {
-    usageLimitsSaveSettings(next)
+    setPending(next)
+    writes.current = writes.current
+      .then(() => usageLimitsSaveSettings(next))
       .then(offer)
-      .catch((error) => toast.error(toErrorMessage(error)))
+      .catch((error) => {
+        toast.error(toErrorMessage(error))
+      })
+      .finally(() => setPending((last) => (last === next ? null : last)))
   }
 
   const reportOf = (row: AgentUsageRow) =>
@@ -142,6 +153,11 @@ export function UsageLimitsSettingsDialog({
               aria-label={t("statusBarTitle")}
             />
           </SettingRow>
+          <CodexWakeOptions
+            settings={settings}
+            reports={snapshot.reports}
+            save={save}
+          />
           <SettingRow
             title={t("codexResetTrackerTitle")}
             hint={t("codexResetTrackerHint")}

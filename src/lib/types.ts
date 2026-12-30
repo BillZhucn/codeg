@@ -6031,7 +6031,24 @@ export type UsageState =
   | { kind: "unavailable"; problem: UsageProblem; last: UsageFigures | null }
   | { kind: "not_fetched" }
 
+export interface CodexWakeSettings {
+  report_id: string
+  five_hour: boolean
+  weekly: boolean
+  /** HH:mm on the Codeg host. Null starts each new five-hour window. */
+  daily_at: string | null
+}
+
 export interface UsageReport {
+  codex_wake_status?:
+    | "ready"
+    | "waiting"
+    | "checking"
+    | "confirmed"
+    | "unconfirmed"
+    | "failed"
+    | "blocked"
+    | null
   id: string
   source: UsageSource
   provider_name: string | null
@@ -6100,6 +6117,7 @@ export interface UsageLimitsSettings {
   codex_reset_tracker: boolean
   /** Fetch public Antigravity reset announcements from agyreset.com. */
   agy_reset_tracker: boolean
+  codex_wake?: CodexWakeSettings[]
 }
 
 export type ResetSite = "codex" | "antigravity"

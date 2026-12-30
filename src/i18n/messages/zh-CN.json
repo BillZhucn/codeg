@@ -14979,6 +14979,25 @@
     "composerReset": "{window} · {time} 重置",
     "statusBarTitle": "在状态栏显示摘要",
     "statusBarHint": "显示最紧张的两个额度窗口。",
+    "wake": {
+      "title": "Codex 额度自动唤醒",
+      "unavailable": "暂无此额度",
+      "hint": "Codeg 运行时会发送一条简短请求，消耗少量额度。本轮已使用就跳过。按运行 Codeg 的设备时间触发，错过后仅在 30 分钟内补发。",
+      "fiveHour": "5 小时额度",
+      "daily": "每天定时",
+      "afterReset": "每次重置后",
+      "weekly": "每周额度重置后",
+      "status": {
+        "ready": "可开启",
+        "waiting": "已安排",
+        "checking": "已发送，正在确认",
+        "confirmed": "已确认新周期",
+        "unconfirmed": "未能确认新周期",
+        "failed": "发送失败",
+        "blocked": "请检查登录状态和额度支持情况",
+        "paused": "已暂停"
+      }
+    },
     "codexResetTrackerTitle": "追踪 Codex 公开重置公告",
     "codexResetTrackerHint": "从 didcodexreset.com（非官方）只读获取公开重置信息，不发送任何凭证或账号数据。",
     "agyResetTrackerTitle": "追踪 Antigravity 公开重置公告",

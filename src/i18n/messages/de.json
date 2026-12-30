@@ -14979,6 +14979,25 @@
     "composerReset": "{window} · setzt um {time} zurück",
     "statusBarTitle": "Zusammenfassung in der Statusleiste",
     "statusBarHint": "Zeigt die zwei am stärksten ausgelasteten Limit-Fenster.",
+    "wake": {
+      "title": "Codex-Kontingent automatisch starten",
+      "unavailable": "Nicht verfügbar",
+      "hint": "Codeg muss laufen und sendet eine kurze Anfrage, die etwas Kontingent verbraucht. Bereits genutzte Zeitfenster werden übersprungen. Es gilt die Uhrzeit des Codeg-Hosts. Verpasste Anfragen werden bis zu 30 Minuten lang nachgeholt.",
+      "fiveHour": "5-Stunden-Limit",
+      "daily": "Täglich um",
+      "afterReset": "Nach jeder Zurücksetzung",
+      "weekly": "Nach dem wöchentlichen Zurücksetzen",
+      "status": {
+        "ready": "Bereit",
+        "waiting": "Geplant",
+        "checking": "Gesendet, Prüfung läuft…",
+        "confirmed": "Neues Zeitfenster bestätigt",
+        "unconfirmed": "Neues Zeitfenster unbestätigt",
+        "failed": "Senden fehlgeschlagen",
+        "blocked": "Anmeldung und unterstützte Limits prüfen",
+        "paused": "Pausiert"
+      }
+    },
     "codexResetTrackerTitle": "Öffentliche Codex-Resets verfolgen",
     "codexResetTrackerHint": "Schreibgeschützter Status von didcodexreset.com (inoffiziell). Sendet niemals Zugangsdaten oder Kontodaten.",
     "agyResetTrackerTitle": "Öffentliche Antigravity-Resets verfolgen",

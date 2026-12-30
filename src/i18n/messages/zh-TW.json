@@ -14979,6 +14979,25 @@
     "composerReset": "{window} · {time} 重置",
     "statusBarTitle": "在狀態列顯示摘要",
     "statusBarHint": "顯示最緊張的兩個額度視窗。",
+    "wake": {
+      "title": "Codex 額度自動喚醒",
+      "unavailable": "目前無此額度",
+      "hint": "Codeg 執行時會送出一則簡短請求，消耗少量額度。本期已使用就會略過。依執行 Codeg 的裝置時間觸發，錯過後僅在 30 分鐘內補送。",
+      "fiveHour": "5 小時額度",
+      "daily": "每日定時",
+      "afterReset": "每次重設後",
+      "weekly": "每週額度重設後",
+      "status": {
+        "ready": "可啟用",
+        "waiting": "已排程",
+        "checking": "已送出，正在確認",
+        "confirmed": "已確認新週期",
+        "unconfirmed": "無法確認新週期",
+        "failed": "傳送失敗",
+        "blocked": "請檢查登入狀態與額度支援情形",
+        "paused": "已暫停"
+      }
+    },
     "codexResetTrackerTitle": "追蹤 Codex 公開重設公告",
     "codexResetTrackerHint": "從 didcodexreset.com（非官方）唯讀取得公開重設資訊，不傳送任何憑證或帳號資料。",
     "agyResetTrackerTitle": "追蹤 Antigravity 公開重設公告",

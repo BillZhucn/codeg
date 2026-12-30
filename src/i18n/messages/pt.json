@@ -14979,6 +14979,25 @@
     "composerReset": "{window} · redefine às {time}",
     "statusBarTitle": "Mostrar um resumo na barra de status",
     "statusBarHint": "Mostra as duas janelas de limite mais apertadas.",
+    "wake": {
+      "title": "Início automático da cota do Codex",
+      "unavailable": "Indisponível",
+      "hint": "Com o Codeg em execução, é enviada uma solicitação curta que consome um pouco da cota. Períodos já em uso são ignorados. O horário segue o dispositivo que executa o Codeg e admite até 30 minutos de atraso.",
+      "fiveHour": "Limite de 5 horas",
+      "daily": "Diariamente às",
+      "afterReset": "Após cada redefinição",
+      "weekly": "Após a redefinição semanal",
+      "status": {
+        "ready": "Disponível",
+        "waiting": "Agendado",
+        "checking": "Enviado, verificando…",
+        "confirmed": "Novo período confirmado",
+        "unconfirmed": "Novo período não confirmado",
+        "failed": "Falha no envio",
+        "blocked": "Confira o login e os limites compatíveis",
+        "paused": "Pausado"
+      }
+    },
     "codexResetTrackerTitle": "Acompanhar resets públicos do Codex",
     "codexResetTrackerHint": "Status somente leitura de didcodexreset.com (não oficial). Nunca envia credenciais nem dados da conta.",
     "agyResetTrackerTitle": "Acompanhar resets públicos do Antigravity",

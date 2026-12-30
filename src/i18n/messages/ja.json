@@ -14979,6 +14979,25 @@
     "composerReset": "{window}・{time} にリセット",
     "statusBarTitle": "ステータスバーに概要を表示",
     "statusBarHint": "最も逼迫している 2 つの枠を表示します。",
+    "wake": {
+      "title": "Codex の利用枠を自動で開始",
+      "unavailable": "対象外",
+      "hint": "Codeg の起動中に短いリクエストを送信し、利用枠を少し消費します。使用済みの期間はスキップします。Codeg を実行する端末の時刻を使い、予定時刻を過ぎても 30 分以内なら送信します。",
+      "fiveHour": "5 時間枠",
+      "daily": "毎日指定時刻",
+      "afterReset": "リセットのたびに",
+      "weekly": "週間枠のリセット後",
+      "status": {
+        "ready": "設定可能",
+        "waiting": "予約済み",
+        "checking": "送信済み、確認中…",
+        "confirmed": "新しい期間を確認済み",
+        "unconfirmed": "新しい期間を確認できませんでした",
+        "failed": "送信失敗",
+        "blocked": "ログイン状態と対応する利用枠を確認してください",
+        "paused": "一時停止中"
+      }
+    },
     "codexResetTrackerTitle": "Codex 公開リセットを追跡",
     "codexResetTrackerHint": "didcodexreset.com（非公式）から公開リセット情報を読み取り専用で取得します。認証情報は送信しません。",
     "agyResetTrackerTitle": "Antigravity の公開リセット情報を追跡",

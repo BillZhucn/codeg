@@ -9,6 +9,8 @@
 //! Once the request has gone out, nothing else is tried: a second read would
 //! only spend the same budget twice.
 
+pub(in crate::usage_limits) mod wake;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

@@ -33,6 +33,9 @@ pub struct UsageReport {
     pub account_label: Option<String>,
     /// "Max 5x" / "Plus" / "Coding Plan Lite".
     pub plan_label: Option<String>,
+    /// Scheduling state only. The private login binding never crosses the bridge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_wake_status: Option<CodexWakeStatus>,
     /// The agents that use this credential location.
     pub agents: Vec<AgentType>,
     pub state: UsageState,
@@ -303,9 +306,31 @@ pub struct AgentUsageRow {
     pub status: AgentUsageStatus,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexWakeStatus {
+    Ready,
+    Waiting,
+    Checking,
+    Confirmed,
+    Unconfirmed,
+    Failed,
+    Blocked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexWakeRule {
+    pub report_id: String,
+    pub five_hour: bool,
+    pub weekly: bool,
+    /// Host-local HH:MM. None follows each five-hour reset.
+    pub daily_at: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UsageLimitsSettings {
+    pub codex_wake: Vec<CodexWakeRule>,
     /// Master switch.
     pub enabled: bool,
     /// Auto-refresh interval (5 / 10 / 15 / 30). Claude never goes below 15.
@@ -325,6 +350,7 @@ pub struct UsageLimitsSettings {
 impl Default for UsageLimitsSettings {
     fn default() -> Self {
         Self {
+            codex_wake: Vec::new(),
             enabled: true,
             interval_mins: 10,
             disabled_agents: Vec::new(),

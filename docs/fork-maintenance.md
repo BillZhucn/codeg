@@ -200,6 +200,11 @@ Rust 验证交给 Fork CI。核对三种代理冷读并发时打开主文件的�
 
 ## 8. Fork 定制模块速查表
 
+- **Codex 额度自动唤醒**。在「用量限制」的设置里按账号开启。5 小时可选运行 Codeg 的设备当地时间每天一次（预填 07:00），或每轮重置后一次。每周额度独立选择重置后唤醒。两项默认关闭。仅支持可核实成员身份的文件型 ChatGPT 登录和 Codeg 能确认的官方 Codex CLI。更换账号后旧规则不会授权新账号，需先关闭再开启。
+  - 运行中的桌面端和服务端按账号实际额度安排，公开公告不会直接触发消息。睡眠或退出后最多补最近 30 分钟内的触发。到点先读额度，已使用就跳过，两项同时符合只发一次。每条请求用临时只读会话、默认模型和低推理力度发送 `Reply only OK.`，消耗真实额度。CLI 仍可能携带用户全局说明。不能通过它增加额度或兑换重置券。
+  - 主动读取至少间隔 60 秒，服从服务端限流。过期旧时间不算刷新成功，新时间连续两次相差不超过 5 秒才确认，最多复查 30 分钟。明确因额度不足拒绝时至多重试一次，发送结果不明只复查。普通用量显示的复查无需开启唤醒。
+  - `src-tauri/crates/codeg-acp/src/usage_limits/service/{plan,reset,wake}.rs` 负责时间、读数确认、持久化和调度。`sources/codex/wake.rs` 负责隔离发送，`src/components/usage-limits/codex-wake-options.tsx` 负责设置。
+
 - **Computer Use 主动请求与共享范围**。开启电脑操作后启动的智能体可以调用 `computer_request_access` 请求一个窗口或整个应用。请求卡片由用户选择只读、允许操作或拒绝。会话权限随当前连接断开或切换会话而失效。项目权限按已绑定的 Codeg 项目目录 ID 匹配，单独登记的工作树互相隔离。普通聊天和个人助手专用目录没有项目选项。全局授权对同一实例中具备电脑操作工具的会话有效。
   - 一次请求最多等待 5 分钟。支持另设 15 分钟或 1 小时的绝对时限，空闲超时仍生效。每个目标一次保留一份共享，批准新范围会替换旧范围。底栏新建共享沿用全局范围，调整已有共享的读写等级保留原范围和时限。整屏只能手动共享。停止全部共享也会取消待处理请求。
   - `src-tauri/apps/codeg-mcp/src/companion.rs` 和 `src-tauri/crates/codeg-acp/src/acp/delegation/listener.rs` 传递请求和已验证的连接身份。`src-tauri/src/commands/computer/access.rs` 核实用户的选择和当前会话，`src-tauri/crates/codeg-protocol/src/computer/targets.rs` 检查实际读取、操作和剪贴板来源。`src/components/chat/computer-access-card.tsx` 仅接受用户明确选择，独立于工具自动批准设置。
