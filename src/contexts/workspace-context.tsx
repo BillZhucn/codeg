@@ -85,6 +85,8 @@ import {
   discardRetainedMessageQueue,
   surfaceQueueRetainKey,
 } from "@/hooks/use-message-queue"
+import { dropDraftSource, setDraftSource } from "@/stores/draft-sources-store"
+import type { AgentInstanceId } from "@/lib/agent-contract"
 import { toErrorMessage } from "@/lib/app-error"
 import { promptDraftTitleSeed } from "@/lib/prompt-draft"
 import {
@@ -255,6 +257,7 @@ function releaseAskTabSelection(
   openAskTabIds?.delete(tab.id)
   if (tab.ask.contextKey) {
     clearConnectSelection(tab.ask.contextKey)
+    dropDraftSource(tab.ask.contextKey)
   }
   discardRetainedMessageQueue(askTabRetainKey(tab))
 }
@@ -501,6 +504,7 @@ export interface WorkspaceActionsValue {
   openNewAskTab: (args: {
     parentConversationId: number
     agentType: AgentType
+    agentInstance?: AgentInstanceId | null
     folderId: number
     workingDir: string | null
     initialSend: { draft: PromptDraft; modeId: string | null }
@@ -2411,6 +2415,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
     (args: {
       parentConversationId: number
       agentType: AgentType
+      agentInstance?: AgentInstanceId | null
       folderId: number
       workingDir: string | null
       initialSend: { draft: PromptDraft; modeId: string | null }
@@ -2420,6 +2425,8 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       const draftId = randomUUID()
       const tabId = buildFileTabId({ kind: "ask-draft", draftId })
       const contextKey = `file-ask-new-${draftId}`
+      // A docked ask, like the drawer, must start on the picked connection.
+      if (args.agentInstance) setDraftSource(contextKey, args.agentInstance)
       if (args.configValues) {
         setConnectSelection(contextKey, args.agentType, args.configValues)
       }

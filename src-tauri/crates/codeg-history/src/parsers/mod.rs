@@ -6,6 +6,7 @@ mod claude_rewind;
 pub mod cline;
 pub mod codebuddy;
 pub mod codex;
+pub mod codex_agent_message_text;
 pub mod codex_code_mode;
 mod codex_desktop_attachments;
 mod codex_async_questions;
@@ -13,10 +14,13 @@ pub(crate) mod codex_external_link;
 mod codex_file_citations;
 mod codex_heartbeat;
 mod codex_memory_citations;
+pub mod copilot;
 pub mod cursor;
 pub mod deepseek;
 pub(crate) mod detail_cache;
 pub use detail_cache::ByteBoundedLru;
+mod event_version;
+pub use event_version::{versioned_events, EventVersion};
 pub mod gemini;
 pub mod grok;
 pub mod hermes;
@@ -33,6 +37,7 @@ mod tool_turns;
 mod trae_usage;
 pub mod usage_blocks;
 mod usage_cursor;
+pub mod zcode;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -50,7 +55,8 @@ pub struct ExternalSource {
     /// Live source path (a directory, or a single file when `is_file`).
     pub root: PathBuf,
     pub is_file: bool,
-    /// This source's `.db` files are SQLite databases owned by the agent CLI.
+    /// This source's `.db` and `.sqlite` files are SQLite databases owned by the
+    /// agent CLI.
     ///
     /// Backup then snapshots each one with a read-only page copy — never
     /// `VACUUM` (it renumbers implicit rowids, and we cannot audit a
@@ -187,7 +193,7 @@ pub fn external_transcript_sources() -> Vec<ExternalSource> {
         ExternalSource {
             // The default file even when `$OPENCODE_DB` moves the database the
             // history is read from: the archive keys this entry by file name,
-            // and only a `.db` name is snapshotted as SQLite.
+            // and only a database's name is snapshotted as SQLite.
             agent: "opencode",
             root: opencode::resolve_opencode_base_dir().join(opencode::OPENCODE_DB_FILE),
             is_file: true,
@@ -379,11 +385,46 @@ pub fn external_transcript_sources() -> Vec<ExternalSource> {
             include_top: None,
             indexes: &[],
         },
+        ExternalSource {
+            // GitHub Copilot keeps a directory per session under
+            // `<COPILOT_HOME>/session-state/` (default `~/.copilot/...`), its
+            // `events.jsonl` and `workspace.yaml` among them. Never the home
+            // itself, whose `config.json` can hold a login.
+            agent: "copilot",
+            root: copilot::resolve_copilot_sessions_root(),
+            is_file: false,
+            sqlite: false,
+            include_top: None,
+            indexes: &[],
+        },
     ];
     if let Some(home) = dirs::home_dir() {
         sources.push(ExternalSource {
             agent: "openclaw",
             root: home.join(".openclaw").join("agents"),
+            is_file: false,
+            sqlite: false,
+            include_top: None,
+            indexes: &[],
+        });
+    }
+    // ZCode's conversations are in one database, and the texts too long for it in a
+    // folder. Never what is around them: its configuration can hold keys.
+    let var = |name: &str| std::env::var(name).ok();
+    if let Some(root) = zcode::database(var) {
+        sources.push(ExternalSource {
+            agent: "zcode",
+            root,
+            is_file: true,
+            sqlite: true,
+            include_top: None,
+            indexes: &[],
+        });
+    }
+    if let Some(root) = zcode::artifacts(var) {
+        sources.push(ExternalSource {
+            agent: "zcode-artifacts",
+            root,
             is_file: false,
             sqlite: false,
             include_top: None,
@@ -496,6 +537,27 @@ pub trait AgentParser {
     /// store the agent writes itself answer.
     fn own_record_contains(&self, _conversation_id: &str, _needle: &str) -> Option<bool> {
         None
+    }
+
+    /// The conversation as normalized events. Default: `get_conversation`,
+    /// then every turn's blocks through `NativeIds` + `NoHooks` (positional
+    /// within the detail). Parsers override it to use their `UnifiedMessage`
+    /// list and scheme.
+    fn read_events(
+        &self,
+        conversation_id: &str,
+        segment: &str,
+    ) -> Result<Vec<crate::history_events::AgentEvent>, ParseError> {
+        let detail = self.get_conversation(conversation_id)?;
+        let kind = detail.summary.agent_type;
+        Ok(crate::history_events::events_from_turns(
+            kind,
+            segment,
+            conversation_id,
+            &detail.turns,
+            &crate::history_events::NativeIds { kind },
+            &crate::history_events::NoHooks,
+        ))
     }
 }
 
@@ -646,13 +708,14 @@ pub fn build_agent_parser_with_text(
         AgentType::Qoder => Box::new(qoder::QoderParser::for_env(env)),
         AgentType::Antigravity => Box::new(antigravity::AntigravityParser::for_env(env)),
         AgentType::Kiro => Box::new(kiro::KiroParser::for_env(env)),
+        AgentType::Copilot => Box::new(copilot::CopilotParser::for_env(env)),
+        AgentType::ZCode => Box::new(zcode::recorded::ZCodeHistory::for_env(env)),
         // Custom ACP agents have no native store to reverse-engineer; their
         // history is codeg's own ACP transcript. TRAE CLI takes the same route
         // for message history, but AcpNativeParser enriches those turns from
         // the precise token_usage_record rows in TRAE's native rollouts.
         // Command Code's undocumented session tree remains ACP-only.
         AgentType::Custom(_)
-        | AgentType::ZCode
         | AgentType::Trae
         | AgentType::CommandCode
         | AgentType::MiniMaxCode => {
@@ -660,6 +723,29 @@ pub fn build_agent_parser_with_text(
         }
     };
     Box::new(RouteSanitized(inner))
+}
+
+/// [`build_agent_parser`] for the sessions a conversation has left: each is
+/// read from its own record, also when its agent went on from there in another
+/// one ([`carried_on_in`]).
+pub fn build_left_session_parser(agent_type: AgentType, env: &AgentEnv) -> Box<dyn AgentParser> {
+    match agent_type {
+        AgentType::ClaudeCode => {
+            let parser = claude::ClaudeParser::for_env(env).of_own_transcripts();
+            Box::new(RouteSanitized(Box::new(parser)))
+        }
+        _ => build_agent_parser(agent_type, env),
+    }
+}
+
+/// The session [`build_agent_parser`]'s parser reads for `session_id` when its
+/// agent carried that on in another one (a Claude `/clear`); `None` when it
+/// reads `session_id` itself.
+pub fn carried_on_in(agent_type: AgentType, env: &AgentEnv, session_id: &str) -> Option<String> {
+    match agent_type {
+        AgentType::ClaudeCode => claude::clear_rollover(env, session_id),
+        _ => None,
+    }
 }
 
 /// A parser wrapped the way [`build_agent_parser`] wraps every one, for tests
@@ -702,56 +788,8 @@ pub fn sanitized(inner: impl AgentParser + 'static) -> Box<dyn AgentParser> {
 /// fact); this pass is idempotent on top of that.
 struct RouteSanitized(Box<dyn AgentParser>);
 
-impl AgentParser for RouteSanitized {
-    // Raw on purpose: the operation frame this is asked for is exactly what
-    // the sanitizing below removes.
-    fn own_record_contains(&self, conversation_id: &str, needle: &str) -> Option<bool> {
-        self.0.own_record_contains(conversation_id, needle)
-    }
-
-    fn list_conversations(&self) -> Result<Vec<ConversationSummary>, ParseError> {
-        let mut summaries = self.0.list_conversations()?;
-        for summary in &mut summaries {
-            sanitize_summary(summary);
-        }
-        Ok(summaries)
-    }
-
-    fn get_conversation(&self, conversation_id: &str) -> Result<ConversationDetail, ParseError> {
-        self.0.get_conversation(conversation_id).map(sanitize_detail)
-    }
-
-    fn get_conversation_with_copy(
-        &self,
-        conversation_id: &str,
-        copy: &dyn Fn(&ConversationDetail) -> ConversationDetail,
-    ) -> Result<ConversationDetail, ParseError> {
-        self.0
-            .get_conversation_with_copy(conversation_id, copy)
-            .map(sanitize_detail)
-    }
-
-    fn get_usage_conversation(
-        &self,
-        conversation_id: &str,
-        checkpoint: Option<&[u8]>,
-    ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
-        let (detail, packed) = self.0.get_stored_usage(conversation_id, checkpoint)?;
-        Ok((sanitize_detail(detail), packed))
-    }
-
-    fn get_usage_full(
-        &self,
-        id: &str,
-        previous: Option<&[u8]>,
-        billing_times: &mut HashMap<String, DateTime<Utc>>,
-    ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
-        let (detail, packed) = self.0.get_usage_full(id, previous, billing_times)?;
-        Ok((sanitize_detail(detail), packed))
-    }
-}
-
-fn sanitize_detail(mut detail: ConversationDetail) -> ConversationDetail {
+/// `detail` with the frames taken out of its user turns ([`RouteSanitized`]).
+fn without_frames(mut detail: ConversationDetail) -> ConversationDetail {
     let before = detail.turns.len();
     detail.turns.retain_mut(|turn| {
         if !matches!(turn.role, TurnRole::User) {
@@ -800,6 +838,227 @@ fn sanitize_detail(mut detail: ConversationDetail) -> ConversationDetail {
     detail.summary.message_count = detail.summary.message_count.saturating_sub(dropped);
     sanitize_summary(&mut detail.summary);
     detail
+}
+
+impl AgentParser for RouteSanitized {
+    // Raw on purpose: the operation frame this is asked for is exactly what
+    // the sanitizing below removes.
+    fn own_record_contains(&self, conversation_id: &str, needle: &str) -> Option<bool> {
+        self.0.own_record_contains(conversation_id, needle)
+    }
+
+    fn list_conversations(&self) -> Result<Vec<ConversationSummary>, ParseError> {
+        let mut summaries = self.0.list_conversations()?;
+        for summary in &mut summaries {
+            sanitize_summary(summary);
+        }
+        Ok(summaries)
+    }
+
+    fn get_conversation(&self, conversation_id: &str) -> Result<ConversationDetail, ParseError> {
+        self.0.get_conversation(conversation_id).map(without_frames)
+    }
+
+    fn get_conversation_with_copy(
+        &self,
+        conversation_id: &str,
+        copy: &dyn Fn(&ConversationDetail) -> ConversationDetail,
+    ) -> Result<ConversationDetail, ParseError> {
+        self.0
+            .get_conversation_with_copy(conversation_id, copy)
+            .map(without_frames)
+    }
+
+    fn get_usage_conversation(
+        &self,
+        conversation_id: &str,
+        checkpoint: Option<&[u8]>,
+    ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
+        let (detail, packed) = self.0.get_stored_usage(conversation_id, checkpoint)?;
+        Ok((without_frames(detail), packed))
+    }
+
+    fn get_usage_full(
+        &self,
+        id: &str,
+        previous: Option<&[u8]>,
+        billing_times: &mut HashMap<String, DateTime<Utc>>,
+    ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
+        let (detail, packed) = self.0.get_usage_full(id, previous, billing_times)?;
+        Ok((without_frames(detail), packed))
+    }
+
+    /// The same strip as [`Self::get_conversation`], on the text of every
+    /// `user_message` item: a part that held only a frame goes, and a message
+    /// that held only frames goes too. A turn such a message opened is then
+    /// what the dropped user turn leaves in the detail: with nothing else in
+    /// it, it is gone (no empty `turn.started` / `turn.completed`, and the
+    /// turn before keeps its own completion); with items, and right after the
+    /// previous turn ended, it is part of that turn, its completion closing
+    /// both.
+    fn read_events(
+        &self,
+        conversation_id: &str,
+        segment: &str,
+    ) -> Result<Vec<crate::history_events::AgentEvent>, ParseError> {
+        Ok(without_event_frames(self.0.read_events(conversation_id, segment)?))
+    }
+}
+
+fn without_event_frames(
+    events: Vec<crate::history_events::AgentEvent>,
+) -> Vec<crate::history_events::AgentEvent> {
+    use crate::history_events::AgentEvent;
+
+    /// A turn's events, `turn.started` first; whether the message that
+    /// opened it held only frames.
+    struct Turn {
+        events: Vec<AgentEvent>,
+        framed_opener: bool,
+    }
+    enum Piece {
+        Event(Box<AgentEvent>),
+        Turn(Turn),
+    }
+
+    // Strip, and cut the stream into turns.
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut open: Option<Turn> = None;
+    for mut event in events {
+        if matches!(event, AgentEvent::TurnStarted { .. }) {
+            if let Some(turn) = open.take() {
+                pieces.push(Piece::Turn(turn));
+            }
+            open = Some(Turn {
+                events: vec![event],
+                framed_opener: false,
+            });
+            continue;
+        }
+        if let AgentEvent::ItemUpsert { item } = &mut event {
+            if strip_message_frames(&mut item.body) {
+                if let Some(turn) = open.as_mut() {
+                    // Nothing but `turn.started` before it: it opened the turn.
+                    if turn.events.len() == 1 {
+                        turn.framed_opener = true;
+                    }
+                }
+                continue;
+            }
+        }
+        let closes = matches!(event, AgentEvent::TurnCompleted { .. });
+        match open.as_mut() {
+            Some(turn) => turn.events.push(event),
+            None => pieces.push(Piece::Event(Box::new(event))),
+        }
+        if closes {
+            if let Some(turn) = open.take() {
+                pieces.push(Piece::Turn(turn));
+            }
+        }
+    }
+    if let Some(turn) = open.take() {
+        pieces.push(Piece::Turn(turn));
+    }
+
+    let mut kept: Vec<AgentEvent> = Vec::new();
+    for piece in pieces {
+        let turn = match piece {
+            Piece::Event(event) => {
+                kept.push(*event);
+                continue;
+            }
+            Piece::Turn(turn) if !turn.framed_opener => {
+                kept.extend(turn.events);
+                continue;
+            }
+            Piece::Turn(turn) => turn,
+        };
+        let is_bracket = |event: &AgentEvent| {
+            matches!(
+                event,
+                AgentEvent::TurnStarted { .. } | AgentEvent::TurnCompleted { .. }
+            )
+        };
+        // Nothing left in it: the turn goes, and the one before keeps its
+        // completion.
+        if !turn
+            .events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::ItemUpsert { .. }))
+        {
+            kept.extend(turn.events.into_iter().filter(|event| !is_bracket(event)));
+            continue;
+        }
+        let from = match turn.events.first() {
+            Some(AgentEvent::TurnStarted { turn_id, .. }) => turn_id.clone(),
+            _ => {
+                kept.extend(turn.events);
+                continue;
+            }
+        };
+        let completes = matches!(
+            turn.events.last(),
+            Some(AgentEvent::TurnCompleted { .. })
+        );
+        let into = match kept.last() {
+            Some(AgentEvent::TurnCompleted {
+                turn_id, origin, ..
+            }) if completes => Some((turn_id.clone(), *origin)),
+            _ => None,
+        };
+        let Some((into, into_origin)) = into else {
+            kept.extend(turn.events);
+            continue;
+        };
+        // Part of the turn before: its completion now closes both.
+        kept.pop();
+        for mut event in turn.events.into_iter().skip(1) {
+            match &mut event {
+                AgentEvent::ItemUpsert { item } if item.turn_id.as_ref() == Some(&from) => {
+                    item.turn_id = Some(into.clone());
+                }
+                AgentEvent::TurnCompleted {
+                    turn_id, origin, ..
+                } => {
+                    *turn_id = into.clone();
+                    *origin = into_origin;
+                }
+                _ => {}
+            }
+            kept.push(event);
+        }
+    }
+    kept
+}
+
+/// Takes Codeg's internal frames ([`RouteSanitized`]) out of a `user_message`
+/// item's text parts, a part that held only a frame with them; `true` when the
+/// message held frames and nothing else. Any other item is left alone. The
+/// live transcript is shown a message through this too: an agent repeats a
+/// prompt as it was sent, frames included.
+pub fn strip_message_frames(body: &mut codeg_protocol::agent::ItemBody) -> bool {
+    use codeg_protocol::agent::{ItemBody, UserBlock};
+
+    let ItemBody::UserMessage { content, .. } = body else {
+        return false;
+    };
+    let mut held_frames = false;
+    content.retain_mut(|block| {
+        let UserBlock::Text { text } = block else {
+            return true;
+        };
+        let stripped = sanitize_text(text);
+        let degraded = take_degraded_frames(text, &mut None);
+        let held = stripped || degraded;
+        held_frames |= held;
+        !(held && text.trim().is_empty())
+    });
+    held_frames
+        && content.iter().all(|block| match block {
+            UserBlock::Text { text } => text.trim().is_empty(),
+            UserBlock::Image { .. } => false,
+        })
 }
 
 fn sanitize_summary(summary: &mut ConversationSummary) {
@@ -1074,6 +1333,45 @@ pub(crate) fn subagent_transcript_paths_checked(
     walk(&session_path.with_extension("").join("subagents"), 0, &mut out)?;
     out.sort();
     Ok(out)
+}
+
+/// How many threads [`read_all`] reads with.
+const READ_THREADS: usize = 4;
+
+/// `read` of each of `items`, in their order, on a few threads: a session's
+/// sub-agent transcripts are often bigger than its own, and one opening reads
+/// them all.
+pub(crate) fn read_all<T: Sync, R: Send>(items: &[T], read: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |cores| cores.get())
+        .min(READ_THREADS)
+        .min(items.len());
+    if threads <= 1 {
+        return items.iter().map(read).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        loop {
+            let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(item) = items.get(at) else {
+                return done;
+            };
+            done.push((at, read(item)));
+        }
+    };
+    let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| match worker.join() {
+                Ok(done) => done,
+                Err(panic) => std::panic::resume_unwind(panic),
+            })
+            .collect()
+    });
+    done.sort_by_key(|(at, _)| *at);
+    done.into_iter().map(|(_, result)| result).collect()
 }
 
 /// Add `extra` to the assistant turn that was speaking at `at` — the latest one
@@ -1474,15 +1772,17 @@ pub fn truncated_reply_message(
     output_tokens: Option<u64>,
     timestamp: DateTime<Utc>,
 ) -> Option<crate::models::UnifiedMessage> {
+    turn_error_message(id, &truncated_reply_text(output_tokens), timestamp)
+}
+
+/// What that line says. A live driver says it too, so a cut-off reads the same
+/// before and after the conversation is reopened.
+pub fn truncated_reply_text(output_tokens: Option<u64>) -> String {
     let output = output_tokens
         .filter(|output| *output > 0)
         .map(|output| format!(" ({output} output tokens)"))
         .unwrap_or_default();
-    turn_error_message(
-        id,
-        &format!("Response was truncated: the model reached its output token limit{output}."),
-        timestamp,
-    )
+    format!("Response was truncated: the model reached its output token limit{output}.")
 }
 
 /// A failure line ([`turn_error_message`]) as a turn, for a parser that builds
@@ -1517,6 +1817,33 @@ pub(crate) fn turn_error_lines(turns: &[MessageTurn]) -> Vec<(usize, String)> {
             _ => None,
         })
         .collect()
+}
+
+/// The failure items of a `read_events` stream, in order: what each says, and how
+/// the turn holding it ended.
+#[cfg(test)]
+pub(crate) fn error_items(
+    events: &[codeg_protocol::agent::AgentEvent],
+) -> Vec<(String, codeg_protocol::agent::StopReason)> {
+    use codeg_protocol::agent::{AgentEvent, ItemBody};
+
+    let mut open = Vec::new();
+    let mut lines = Vec::new();
+    for event in events {
+        match event {
+            AgentEvent::ItemUpsert { item } => {
+                if let ItemBody::Error { failure } = &item.body {
+                    open.push(failure.message.clone());
+                }
+            }
+            AgentEvent::TurnCompleted { stop_reason, .. } => {
+                lines.extend(open.drain(..).map(|message| (message, *stop_reason)));
+            }
+            _ => {}
+        }
+    }
+    assert!(open.is_empty(), "a failure outside any turn: {open:?}");
+    lines
 }
 
 /// How many of `turns` are somebody's message: all but a failed turn's line
@@ -2715,7 +3042,7 @@ mod route_sanitizer_tests {
             None
         );
         // codeg's own transcript of an agent without a store of its own.
-        let native = super::build_agent_parser(AgentType::ZCode, &AgentEnv::inherited());
+        let native = super::build_agent_parser(AgentType::Trae, &AgentEnv::inherited());
         assert_eq!(native.own_record_contains("s-1", "pa-abc123"), None);
     }
 
@@ -3296,6 +3623,22 @@ mod tests {
     };
     #[cfg(not(unix))]
     use crate::models::ContentBlock;
+
+    #[test]
+    fn everything_is_read_once_and_in_order() {
+        for count in [0, 1, 3, 100] {
+            let items: Vec<usize> = (0..count).collect();
+            let reads = std::sync::atomic::AtomicUsize::new(0);
+            let read = super::read_all(&items, |item| {
+                reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // The first ones take longest.
+                std::thread::sleep(std::time::Duration::from_micros((count - item) as u64));
+                item * 2
+            });
+            assert_eq!(read, items.iter().map(|item| item * 2).collect::<Vec<_>>());
+            assert_eq!(reads.into_inner(), count);
+        }
+    }
 
     #[test]
     fn folded_spend_rides_the_turn_speaking_then_matched_by_time_not_order() {

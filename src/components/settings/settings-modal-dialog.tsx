@@ -27,7 +27,7 @@ import {
   type SettingsModalState,
 } from "@/lib/settings-modal"
 import { cn } from "@/lib/utils"
-import type { AcpAgentSettingsProps } from "./acp-agent-settings"
+import type { AcpAgentSettingsProps } from "./agents/page/agent-settings-page"
 import { SettingsNavigationProvider } from "./remote-access/settings-navigation"
 import { settingsNavItemsFor, showsRemoteAccessNav } from "./settings-shell"
 
@@ -45,7 +45,9 @@ const CollaborationSettings = lazy(() =>
   }))
 )
 const AcpAgentSettings = lazy(() =>
-  import("./acp-agent-settings").then((m) => ({ default: m.AcpAgentSettings }))
+  import("./agents/page/agent-settings-page").then((m) => ({
+    default: m.AcpAgentSettings,
+  }))
 )
 const ModelProviderSettings = lazy(() =>
   import("./model-provider-settings").then((m) => ({
@@ -128,6 +130,7 @@ function renderSettingsPage(
   if (state.href === "/settings/agents") {
     const props: AcpAgentSettingsProps = {
       requestedAgentType: state.agentType,
+      requestedSource: state.source,
       requestedAgentRequestId: state.requestId,
     }
     return (

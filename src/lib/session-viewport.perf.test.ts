@@ -112,7 +112,9 @@ async function observe(chrome: string, code: string) {
           if (!Array.isArray(result)) throw new Error(String(result))
           report.resolve(result)
         } catch (error) {
-          report.reject(error)
+          report.reject(
+            error instanceof Error ? error : new Error(String(error))
+          )
         }
       })
       return

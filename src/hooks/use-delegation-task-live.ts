@@ -2,13 +2,14 @@
 
 /**
  * The live sub-agent behind a `get_delegation_status` row: whether this window
- * holds its connection, and what it is parked on right now.
+ * holds its connection, what it is parked on right now, and until when a usage
+ * limit holds it.
  *
  * A status poll returns a SNAPSHOT — "running, awaiting your decision" at the
  * moment of the check — while the decision itself lives on the sub-agent's own
- * connection. Reading that connection is what lets the row offer the prompt
- * where it says "awaiting approval" (#973), and drop the claim once the prompt
- * is answered instead of repeating a stale poll until the next one.
+ * conversation as its open requests. Reading those is what lets the row offer
+ * the prompt where it says "awaiting approval" (#973), and drop the claim once
+ * the prompt is answered instead of repeating a stale poll until the next one.
  *
  * The task id is resolved through `DelegationProvider`'s workspace-wide
  * bindings, so it is only looked up once the backend has vouched for it
@@ -28,9 +29,13 @@ import {
   type ConnectionState,
 } from "@/contexts/acp-connections-context"
 import { useOptionalDelegation } from "@/contexts/delegation-context"
+import { usePausedUntil } from "@/hooks/use-paused-until"
+import type { AgentRequest } from "@/lib/agent-contract"
 import { blockingPrompts, type BlockingPrompts } from "@/lib/blocking-prompts"
 import type { BadgeStatus, DelegationTaskRow } from "@/lib/delegation-status"
 import type { AgentType } from "@/lib/types"
+import { selectOpenRequests } from "@/stores/conversation-runtime/selectors"
+import { useConversationRuntimeStore } from "@/stores/conversation-runtime/store"
 
 export interface DelegationTaskLive {
   /** The sub-agent's connection — what every answer is routed through. */
@@ -39,26 +44,25 @@ export interface DelegationTaskLive {
   /** What the running sub-agent is parked on right now, if anything. */
   prompts: BlockingPrompts | null
   /** This window KNOWS the sub-agent is not waiting on the user: it holds the
-   *  running sub-agent's state and that has no prompt, or the delegation has
-   *  ended. `false` also when nothing is known — then only the polls speak. */
+   *  running sub-agent, its transcript is loaded and has no open request, or
+   *  the delegation has ended. `false` also when nothing is known — not
+   *  attached, or its transcript not loaded yet — then only the polls
+   *  speak. */
   notWaiting: boolean
+  /** When the running sub-agent, stopped by a usage limit, goes on by
+   *  itself. */
+  pausedUntil: string | null
 }
 
 interface ConnectionLiveSlice {
   attached: boolean
   agentType: AgentType | null
-  pendingPermission: ConnectionState["pendingPermission"]
   pendingComputerAccess?: ConnectionState["pendingComputerAccess"]
-  pendingAskQuestion: ConnectionState["pendingAskQuestion"]
-  pendingPlanApproval: ConnectionState["pendingPlanApproval"]
 }
 
 const DETACHED_SLICE: ConnectionLiveSlice = {
   attached: false,
   agentType: null,
-  pendingPermission: null,
-  pendingAskQuestion: null,
-  pendingPlanApproval: null,
 }
 
 /** Per-hook snapshot getter so streaming text tokens on the child connection do
@@ -80,33 +84,25 @@ function createLiveSliceSnapshot(
       last = DETACHED_SLICE
       return DETACHED_SLICE
     }
-    const pendingPermission = conn.pendingPermission ?? null
     const pendingComputerAccess = conn.pendingComputerAccess
-    const pendingAskQuestion = conn.pendingAskQuestion ?? null
-    const pendingPlanApproval = conn.pendingPlanApproval ?? null
     if (
       last.attached &&
       last.agentType === conn.agentType &&
-      last.pendingPermission === pendingPermission &&
-      last.pendingComputerAccess === pendingComputerAccess &&
-      last.pendingAskQuestion === pendingAskQuestion &&
-      last.pendingPlanApproval === pendingPlanApproval
+      last.pendingComputerAccess === pendingComputerAccess
     ) {
       return last
     }
     last = {
       attached: true,
       agentType: conn.agentType,
-      pendingPermission,
       pendingComputerAccess,
-      pendingAskQuestion,
-      pendingPlanApproval,
     }
     return last
   }
 }
 
 const NO_SUBSCRIPTION = () => () => {}
+const NO_REQUESTS: AgentRequest[] = []
 
 export function useDelegationTaskLive(
   taskId: string | null,
@@ -132,41 +128,45 @@ export function useDelegationTaskLive(
   const slice = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 
   // Only a running delegation asks anything: once it has ended, whatever its
-  // connection still holds in the moments before it is released is moot.
-  // Kept while the pending prompts are the same objects, as the store keeps
-  // them across the connection's other updates: a new value re-renders the
+  // conversation still lists in the moments before it is released is moot.
+  // Kept while the open requests are the same list, as the store keeps it
+  // across the conversation's other updates: a new value re-renders the
   // prompt cards the row hands it to.
   const running = binding?.status === "running"
-  const {
-    pendingPermission,
-    pendingComputerAccess,
-    pendingAskQuestion,
-    pendingPlanApproval,
-  } = slice
+  const childConversationId = binding?.childConversationId ?? null
+  const openRequests = useConversationRuntimeStore((state) =>
+    childConversationId != null
+      ? selectOpenRequests(state, childConversationId)
+      : NO_REQUESTS
+  )
+  // Whether the child's transcript is loaded at all: until its snapshot is
+  // in, "no open request" means "not known yet", not "nothing asked" — a
+  // child attached while parked on a request has it only in the snapshot.
+  const transcriptLoaded = useConversationRuntimeStore(
+    (state) =>
+      childConversationId != null &&
+      state.byConversationId.get(childConversationId)?.transcript != null
+  )
   const prompts = useMemo(
     () =>
       running
-        ? blockingPrompts({
-            pendingPermission,
-            pendingComputerAccess,
-            pendingAskQuestion,
-            pendingPlanApproval,
-          })
+        ? blockingPrompts(
+            openRequests,
+            childConversationId,
+            slice.pendingComputerAccess
+          )
         : null,
-    [
-      running,
-      pendingPermission,
-      pendingComputerAccess,
-      pendingAskQuestion,
-      pendingPlanApproval,
-    ]
+    [running, openRequests, childConversationId, slice.pendingComputerAccess]
   )
+  const pausedUntil = usePausedUntil(running ? childConversationId : null)
   return {
     childConnectionId,
     agentType: slice.agentType ?? binding?.agentType ?? null,
     prompts,
     notWaiting:
-      binding != null && (!running || (slice.attached && prompts == null)),
+      binding != null &&
+      (!running || (slice.attached && transcriptLoaded && prompts == null)),
+    pausedUntil,
   }
 }
 
@@ -177,6 +177,7 @@ interface RowLiveSpec {
   hasBinding: boolean
   bindingRunning: boolean
   childConnectionId: string | null
+  childConversationId: number | null
 }
 
 const EMPTY_BADGE_STATUSES: readonly BadgeStatus[] = []
@@ -217,6 +218,7 @@ export function useDelegationRowsBadgeStatus(
       hasBinding: binding != null,
       bindingRunning: binding?.status === "running",
       childConnectionId: binding?.childConnectionId ?? null,
+      childConversationId: binding?.childConversationId ?? null,
     }
   })
 
@@ -237,6 +239,7 @@ export function useDelegationRowsBadgeStatus(
     (cb: () => void) => {
       if (!store || watchedIds.length === 0) return NO_SUBSCRIPTION()
       const offs = watchedIds.map((id) => store.subscribeKey(id, cb))
+      offs.push(useConversationRuntimeStore.subscribe(cb))
       return () => {
         for (const off of offs) off()
       }
@@ -246,6 +249,7 @@ export function useDelegationRowsBadgeStatus(
 
   const getSnapshot = (): string => {
     if (specs.length === 0) return ""
+    const runtime = useConversationRuntimeStore.getState()
     const out: BadgeStatus[] = new Array(specs.length)
     for (let i = 0; i < specs.length; i++) {
       const spec = specs[i]!
@@ -257,12 +261,19 @@ export function useDelegationRowsBadgeStatus(
           spec.childConnectionId && store
             ? store.getConnection(spec.childConnectionId)
             : undefined
+        const transcript =
+          spec.childConversationId != null
+            ? runtime.byConversationId.get(spec.childConversationId)?.transcript
+            : null
         const pending =
-          spec.bindingRunning && conn ? blockingPrompts(conn) : null
+          spec.bindingRunning &&
+          (conn?.pendingComputerAccess != null ||
+            (transcript?.openRequests.length ?? 0) > 0)
         const notWaiting =
           spec.hasBinding &&
-          (!spec.bindingRunning || (conn != null && pending == null))
-        if (pending != null) {
+          (!spec.bindingRunning ||
+            (conn != null && transcript != null && !pending))
+        if (pending) {
           status = "waiting"
         } else if (notWaiting && status === "waiting") {
           status = "checked"

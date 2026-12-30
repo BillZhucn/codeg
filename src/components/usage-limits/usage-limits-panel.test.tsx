@@ -30,6 +30,7 @@ import {
 } from "@/stores/public-reset-store"
 import { useUsageLimitsStore } from "@/stores/usage-limits-store"
 import { ComposerUsageLimits } from "./composer-usage-limits"
+import { UsageReportIcon } from "./usage-limit-card"
 import { UsageLimitsPanel } from "./usage-limits-panel"
 
 const h = vi.hoisted(() => ({
@@ -822,6 +823,23 @@ describe("UsageLimitsPanel", () => {
       }
       vi.useRealTimers()
     }
+  })
+})
+
+describe("UsageReportIcon", () => {
+  it("shows a provider by its mark, and by a wallet only without one", () => {
+    const wallet = (source: UsageReport["source"]) =>
+      render(
+        withIntl(
+          <UsageReportIcon
+            report={{ ...snapshot.reports[0], source, agents: ["opencode"] }}
+          />
+        )
+      ).container.querySelector(".lucide-wallet")
+    expect(wallet("deep_seek")).toBeNull()
+    expect(wallet("zhipu")).toBeNull()
+    expect(wallet("mini_max")).toBeNull()
+    expect(wallet("open_router")).not.toBeNull()
   })
 })
 

@@ -48,7 +48,6 @@ import { Textarea } from "@/components/ui/textarea"
 import { useProviderModels } from "@/hooks/use-provider-models"
 import {
   acpListAgents,
-  listModelProviders,
   listProviderModels,
   modelFingerprintAgentDetect,
   modelFingerprintAgentProbe,
@@ -63,6 +62,7 @@ import {
   modelFingerprintListAgentModels,
   modelFingerprintProbe,
 } from "@/lib/api"
+import { listModelProviders } from "@/lib/api/model-providers"
 import { toErrorMessage } from "@/lib/app-error"
 import { getAgentLabel } from "@/lib/custom-agents"
 import { subscribe } from "@/lib/platform"

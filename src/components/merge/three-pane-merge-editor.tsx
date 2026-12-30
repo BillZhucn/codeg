@@ -299,6 +299,28 @@ export function ThreePaneMergeEditor({
               options: { isWholeLine: true, className: cssClass },
             })
           }
+        } else if (hunk.type === "conflict" && !isApplied && !isIgnored) {
+          // Both sides only insert here, so there is no line to colour: draw
+          // a rule where the text would go, below the last line at the end
+          const atEnd = resultOffset >= currentLines.length
+          const line = atEnd ? currentLines.length : resultOffset + 1
+          // The end column puts it below the last row of a wrapped line
+          const column = atEnd ? currentLines[line - 1].length + 1 : 1
+          decorations.push({
+            range: {
+              startLineNumber: line,
+              startColumn: column,
+              endLineNumber: line,
+              endColumn: column,
+            },
+            options: {
+              blockClassName: "merge-hunk-conflict-insertion",
+              blockIsAfterEnd: atEnd,
+              // The editor does not scroll past the last line: keep the 2px
+              // rule inside it
+              blockPadding: atEnd ? [2, 0, 0, 0] : null,
+            },
+          })
         }
 
         resultOffset += lineCount
@@ -715,12 +737,16 @@ function ArrowGutter({
   const positioned = useMemo(() => {
     if (!editor) return []
     return items
-      .map(({ hunk, lineNumber }) => {
+      .map(({ hunk, lineNumber }, i) => {
         const pos = editor.getScrolledVisiblePosition({
           lineNumber,
           column: 1,
         })
-        return pos ? { hunk, top: pos.top } : null
+        if (!pos) return null
+        // Lines deleted before and after the last line both point at it: shift
+        // the second arrow by half its height so that each can be clicked
+        const shared = i > 0 && items[i - 1].lineNumber === lineNumber
+        return { hunk, top: pos.top + (shared ? 9 : 0) }
       })
       .filter((item): item is { hunk: MergeHunk; top: number } => item !== null)
     // scrollTick is included to recompute on scroll

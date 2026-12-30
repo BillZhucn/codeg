@@ -1,3 +1,7 @@
+import {
+  parseAgentInstanceId,
+  type AgentInstanceId,
+} from "@/lib/agent-contract"
 import { toolStepKind } from "@/lib/activity/describe-tool-call"
 import { extractJsonField, tryParseJson } from "@/lib/activity/json"
 import type {
@@ -22,10 +26,7 @@ import {
   parseCollabToolInput,
   shortAgentId,
 } from "@/lib/collab-tool"
-import {
-  normalizeToolName,
-  PARENT_TOOL_CALL_META_KEY,
-} from "@/lib/tool-call-normalization"
+import { normalizeToolName } from "@/lib/tool-call-normalization"
 import { fileNameOf, normalizeSlashPath } from "@/lib/file-path-display"
 import type { AgentType, MessageTurn } from "@/lib/types"
 
@@ -48,6 +49,8 @@ export interface AgentSessionSubAgentItem {
   parentToolUseId: string
   agentType: AgentType
   sessionId: string
+  /** The source of the segment that launched this child. */
+  instance?: AgentInstanceId
   subagentType: string | null
   description: string | null
   prompt: string | null
@@ -89,6 +92,20 @@ export const EMPTY_SUB_AGENT_ITEMS: readonly SessionSubAgentItem[] = []
 
 export function subAgentItemKey(item: SessionSubAgentItem): string {
   return item.key
+}
+
+export function childOnSource(
+  item: SessionSubAgentItem,
+  instance?: AgentInstanceId | null
+): SessionSubAgentItem {
+  if (
+    item.kind !== "agentSession" ||
+    !instance ||
+    instance === item.agentType ||
+    parseAgentInstanceId(instance)?.kind !== item.agentType
+  )
+    return item
+  return { ...item, instance, key: instance + ":" + item.key }
 }
 
 function asText(value: unknown): string | null {
@@ -138,6 +155,7 @@ export function sameSubAgentItem(
       a.parentToolUseId === b.parentToolUseId &&
       a.agentType === b.agentType &&
       a.sessionId === b.sessionId &&
+      a.instance === b.instance &&
       a.subagentType === b.subagentType &&
       a.description === b.description &&
       a.prompt === b.prompt &&
@@ -194,7 +212,8 @@ function parseAntigravityWorkflowAgents(
 function parseChildSessionFromMeta(
   meta: Record<string, unknown> | null | undefined,
   statsChildSessionId: string | null | undefined,
-  codexAgentId: string | null
+  codexAgentId: string | null,
+  threadAgentType?: AgentType
 ): { sessionId: string; agentType: AgentType } | null {
   const childOf = (key: string): string | null => {
     const raw = meta?.[key]
@@ -206,7 +225,8 @@ function parseChildSessionFromMeta(
   const grok = childOf("grokSubagentSession")
   if (grok) return { sessionId: grok, agentType: "grok" }
   const statsId = asText(statsChildSessionId)
-  if (statsId) return { sessionId: statsId, agentType: "grok" }
+  if (statsId && threadAgentType)
+    return { sessionId: statsId, agentType: threadAgentType }
   if (codexAgentId && isCodexThreadId(codexAgentId)) {
     return { sessionId: codexAgentId, agentType: "codex" }
   }
@@ -299,7 +319,9 @@ function deriveAgentPartStatus(
       (hasGrokProgress ||
         Boolean(runningBackgroundAgents?.has(part.toolCallId))))
 
-  if (isRunning || liveBg) {
+  if (part.itemStatus === "cancelled")
+    return { status: "cancelled", live: false }
+  if (isRunning || liveBg || part.agentStats?.status === "running") {
     return { status: "running", live: true }
   }
   if (isError) {
@@ -378,7 +400,7 @@ function collectParts(
     }
     if (part.type !== "tool-call" || !part.toolCallId) continue
     // Ignore sub-agent inner tool calls streamed on the parent session.
-    if (typeof part.meta?.[PARENT_TOOL_CALL_META_KEY] === "string") continue
+    if (typeof part.meta?.["codeg.parentToolCallId"] === "string") continue
 
     const norm = normalizeToolName(part.toolName)
 
@@ -412,7 +434,7 @@ function collectParts(
       }
       continue
     }
-    if (norm.toLowerCase() === "run_workflow") {
+    if ((part.nativeName ?? norm).toLowerCase() === "run_workflow") {
       const fields = parseAgentFields(part.input)
       const isRunning =
         part.state === "input-available" || part.state === "input-streaming"
@@ -481,7 +503,8 @@ function collectParts(
       const directChild = parseChildSessionFromMeta(
         part.meta,
         part.agentStats?.child_session_id,
-        fields.codexLaunch || agentType === "codex" ? fields.agentId : null
+        fields.codexLaunch || agentType === "codex" ? fields.agentId : null,
+        agentType
       )
       const { status, live } = deriveAgentPartStatus(
         part,
@@ -695,7 +718,7 @@ export function extractOutlineTurnSubAgents(
 
   for (const block of turn.blocks) {
     if (block.type !== "tool_use" || !block.tool_use_id) continue
-    if (typeof block.meta?.[PARENT_TOOL_CALL_META_KEY] === "string") continue
+    if (typeof block.meta?.["codeg.parentToolCallId"] === "string") continue
 
     const rawName = block.tool_name
     const norm1 = normalizeToolName(rawName)
@@ -773,8 +796,9 @@ export function extractOutlineTurnSubAgents(
       const codexExternal = parseCodexExternalSessionsFromMeta(block.meta)
       const childSession = parseChildSessionFromMeta(
         block.meta,
-        null,
-        fields.codexLaunch || agentType === "codex" ? fields.agentId : null
+        asText(block.meta?.childSessionId),
+        fields.codexLaunch || agentType === "codex" ? fields.agentId : null,
+        agentType
       )
       const status: SubAgentDisplayStatus = fields.codexLaunch
         ? fields.codexState === "completed"
@@ -890,7 +914,7 @@ export function mergeConversationSubAgents(
 
   for (const item of items) {
     if (item.kind === "agentSession") {
-      const sessionKey = `${item.agentType}:${item.sessionId}`
+      const sessionKey = `${item.instance ?? item.agentType}:${item.sessionId}`
       const existing = indexBySessionId.get(sessionKey)
       if (existing !== undefined) {
         const prev = out[existing]
@@ -913,7 +937,8 @@ export function mergeConversationSubAgents(
               : (prev.description ?? item.description),
             prompt: prev.prompt ?? item.prompt,
             status,
-            live: prev.live || item.live,
+            live:
+              item.status === "unknown" ? prev.live || item.live : item.live,
           }
         }
         continue

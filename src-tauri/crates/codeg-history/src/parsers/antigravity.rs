@@ -73,15 +73,18 @@ use std::time::SystemTime;
 
 use base64::Engine as _;
 use chrono::{DateTime, TimeZone, Utc};
+use codeg_protocol::agent::{AgentEvent, Failure, FailureClass, StopReason};
 use prost::Message as _;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 #[cfg(not(unix))]
 use rusqlite::Result as QueryResult;
 use serde::{Deserialize, Serialize};
 
+use super::acp_native::{agent_turn_opener, message_from_turn, KnownTurns};
+use crate::history_events::{self, NativeIds};
 use crate::models::{
     AgentExecutionStats, AgentTimelineEntry, AgentToolCall, AgentType, ContentBlock,
-    ConversationDetail, ConversationSummary, MessageTurn, TurnRole, TurnUsage,
+    ConversationDetail, ConversationSummary, MessageTurn, TurnRole, TurnUsage, UnifiedMessage,
 };
 use crate::parsers::expand_home_prefix;
 use crate::parsers::{
@@ -4879,10 +4882,42 @@ impl AgentParser for AntigravityParser {
     ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
         self.read_detail(conversation_id, DetailMode::Projection, checkpoint, &ConversationDetail::clone, #[cfg(not(unix))] None)
     }
+
+    /// The detail's turns as items ([`turn_events`]). The session is the
+    /// conversation id, which names the trajectory.
+    fn read_events(
+        &self,
+        conversation_id: &str,
+        segment: &str,
+    ) -> Result<Vec<AgentEvent>, ParseError> {
+        self.versioned_events(conversation_id, segment).map(|(events, _)| events)
+    }
+}
+
+impl AntigravityParser {
+    pub(super) fn versioned_events(
+        &self,
+        conversation_id: &str,
+        segment: &str,
+    ) -> Result<(Vec<AgentEvent>, Option<super::EventVersion>), ParseError> {
+        let mut parsed = SessionParse::default();
+        let mut version = None;
+        let (detail, _) = self.read_detail(
+            conversation_id,
+            DetailMode::Events(&mut parsed, &mut version),
+            None,
+            &ConversationDetail::clone,
+            #[cfg(not(unix))]
+            None,
+        )?;
+        Ok((turn_events(conversation_id, segment, detail.turns, &parsed), version))
+    }
 }
 
 enum DetailMode<'a> {
     Chat,
+    // The warm detail cache has no wake markers, error classes or stop origins.
+    Events(&'a mut SessionParse, &'a mut Option<super::EventVersion>),
     // Full reads also feed search. Return overrides separately so the
     // index receives the same timestamps as an independent chat read.
     StrictUsage(&'a mut HashMap<String, DateTime<Utc>>),
@@ -4949,7 +4984,7 @@ impl AntigravityParser {
         #[cfg(not(unix))] mut replay: Option<&mut usage_resume::Replay>,
     ) -> Result<(ConversationDetail, Option<Vec<u8>>), ParseError> {
         let usage_only = matches!(mode, DetailMode::Projection);
-        let strict = !matches!(mode, DetailMode::Chat);
+        let strict = matches!(mode, DetailMode::StrictUsage(_) | DetailMode::Projection);
         #[cfg(unix)]
         let _ = (checkpoint, copy);
         let db_path = crate::parsers::is_safe_subagent_id(conversation_id)
@@ -4987,7 +5022,7 @@ impl AntigravityParser {
             }
         }
         #[cfg(not(unix))]
-        if let Some(fp_live) = primary_before.verified().filter(|_| replay.is_none()) {
+        if let Some(fp_live) = primary_before.verified().filter(|_| replay.is_none() && !matches!(mode, DetailMode::Events(..))) {
             if usage_only {
                 let cached = agy_usage_cache()
                     .lock()
@@ -5270,6 +5305,36 @@ impl AntigravityParser {
             transcript_watermark: parsed.watermark,
             synthetic_timestamp_turn_ids: std::mem::take(&mut parsed.synthetic_timestamp_turn_ids),
         };
+
+        // Hand off the event-only metadata from the same transaction. The
+        // item stream needs neither a full-detail clone nor the title overlay.
+        if let DetailMode::Events(output, version) = mode {
+            #[cfg(unix)]
+            let _ = version;
+            #[cfg(not(unix))]
+            if outcome.tx_completed && !outcome.had_open_or_probe_failure && !tx_query_failed
+                && complete && primary_before == primary_after
+            {
+                if let Some(primary_fp) = primary_after.verified().cloned() {
+                    // Reuse the same SQLite, upload and descendant evidence as
+                    // the detail. The title overlay is absent from the events.
+                    let meta = AgyDetailCacheMeta {
+                        primary_fp, meta_deps, upload_deps, subagents: subagent_deps,
+                        billing_times: Vec::new(), base_has_cwd, base_title: None,
+                    };
+                    let bytes = meta.usage_dependency_bytes() + db_path.as_os_str().len() * 2 + 256;
+                    *version = Some(super::EventVersion::new(bytes, move |env, id| {
+                        let parser = AntigravityParser::for_env(env);
+                        parser.resolve_db(id).as_ref() == Some(&db_path)
+                            && super::sqlite_ro::strict_header_fingerprint(&db_path)
+                                .verified() == Some(&meta.primary_fp)
+                            && validate_agy_detail_cache_meta(&parser, &meta)
+                    }));
+                }
+            }
+            *output = parsed;
+            return Ok((detail, None));
+        }
 
         // Store the pre-summary-overlay detail in Windows `detail_cache` so
         // external `conversation_summaries.db` edits never require invalidation.
@@ -5592,6 +5657,98 @@ fn load_summary_overlay(
         (read_one(cwd_db, true, false).0, None)
     } else {
         (None, None)
+    }
+}
+
+/// Projected turns as items. IDs are [`NativeIds`]: a tool call by the
+/// trajectory's own call id (a compaction by its step, `agy-<idx>-compaction`),
+/// anything else by its turn and position, the turns being keyed by step
+/// position (`agy-<idx>-user`, `agy-<idx>-error`) or counted (`agy-<n>`).
+///
+/// Each wake opens a turn with origin `Agent`, through an event-only marker,
+/// also when the turn it opens drew nothing or only a failure line, or through
+/// the prompt it delivered (a parent's task to a child that had yielded). A round
+/// that ends on a failure line ends `Error` with that failure
+/// ([`agy_failure`]); one a cancelled step ended, `Cancelled`.
+fn turn_events(
+    session: &str,
+    segment: &str,
+    turns: Vec<MessageTurn>,
+    parsed: &SessionParse,
+) -> Vec<AgentEvent> {
+    let mut hooks = KnownTurns {
+        ends: parsed
+            .cancelled_turns
+            .iter()
+            .map(|id| (id.clone(), (StopReason::Cancelled, None)))
+            .collect(),
+        agent_openers: parsed.woken_prompts.clone(),
+        trailing_errors: true,
+        failures: parsed.turn_failures.clone(),
+    };
+    let mut wakes_before: HashMap<&str, Vec<&WakeTurn>> = HashMap::new();
+    let mut trailing_wakes = Vec::new();
+    for wake in &parsed.wakes {
+        match wake.before.as_deref() {
+            Some(before) => wakes_before.entry(before).or_default().push(wake),
+            None => trailing_wakes.push(wake),
+        }
+    }
+    let mut messages = Vec::with_capacity(turns.len() + parsed.wakes.len());
+    let mut open = |messages: &mut Vec<UnifiedMessage>, wake: &WakeTurn| {
+        hooks.agent_openers.insert(wake.opener.clone());
+        messages.push(agent_turn_opener(wake.opener.clone(), wake.at));
+    };
+    for turn in turns {
+        for wake in wakes_before.remove(turn.id.as_str()).unwrap_or_default() {
+            open(&mut messages, wake);
+        }
+        messages.push(message_from_turn(turn));
+    }
+    for wake in trailing_wakes {
+        open(&mut messages, wake);
+    }
+    history_events::events_from_messages(
+        AgentType::Antigravity,
+        segment,
+        session,
+        &messages,
+        &NativeIds {
+            kind: AgentType::Antigravity,
+        },
+        &hooks,
+    )
+}
+
+/// A failure line's failure, classed by its AIR category and, from the raw
+/// executor error, the Google API status it was read off (kept as the native
+/// code). `PERMISSION_DENIED` is a refusal of the request (a location or plan
+/// the service won't serve), not a sign-out: only `UNAUTHENTICATED`, or a
+/// reason naming the credential, is `Auth`. `limit` stays `Other`: a usage
+/// limit names the limit it hit, which the trajectory does not.
+fn agy_failure(line: &TurnFailure, raw: Option<&str>) -> Failure {
+    let status = raw.and_then(failure::api_status);
+    let reason = raw.and_then(failure::error_reason);
+    let class = match line.category {
+        "access" => {
+            let credential = reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("TOKEN") || reason.contains("CREDENTIAL"));
+            if status.as_deref() == Some("UNAUTHENTICATED") || credential {
+                FailureClass::Auth
+            } else {
+                FailureClass::Policy
+            }
+        }
+        "request" => FailureClass::Request,
+        "service" => FailureClass::Overloaded,
+        _ => FailureClass::Other,
+    };
+    Failure {
+        details: line.details.as_deref().map(Box::from),
+        native_code: Some(status.unwrap_or_else(|| line.category.to_string())),
+        retryable: line.transient.is_some(),
+        ..Failure::new(class, line.text.clone())
     }
 }
 
@@ -6573,6 +6730,31 @@ pub struct SessionParse {
     /// User turn ids emitted with a synthetic `Utc::now()` timestamp because
     /// the underlying step carried no usable `metadata.created_at`.
     pub synthetic_timestamp_turn_ids: Vec<String>,
+    /// The failure each failure line in [`Self::turns`] reports, classed
+    /// ([`agy_failure`]), by the line's turn id.
+    pub turn_failures: HashMap<String, Failure>,
+    /// The rounds a cancelled step ended (a Stop, a dismissed question) with
+    /// no reply after it, by the id of each round's last turn.
+    pub cancelled_turns: HashSet<String>,
+    /// Each time the agent was woken into a turn of its own, in order, also
+    /// when the turn drew nothing or failed at once.
+    pub wakes: Vec<WakeTurn>,
+    /// The user turns that are a wake's own opener: a parent's task delivered
+    /// to a child that had yielded. Their turn is the agent's, with no marker.
+    pub woken_prompts: HashSet<String>,
+}
+
+/// A wake: the agent, having yielded, was woken by a message delivered to it
+/// and ran a turn of its own.
+#[derive(Clone, Debug)]
+pub struct WakeTurn {
+    /// The id of the event-only message that opens the turn of items
+    /// (`agy-<idx>-wake`).
+    pub opener: String,
+    pub at: DateTime<Utc>,
+    /// The turn the wake comes before: its round's first, or the next round's
+    /// when its own drew nothing. `None` when no turn comes after it.
+    pub before: Option<String>,
 }
 
 /// One `invoke_subagent` call and the child conversation it created.
@@ -7035,6 +7217,16 @@ fn project_detail_steps(
     let mut usage_launches = Vec::new();
     let mut background_id = None;
     let mut yielded = false;
+    // The round under way (from a prompt or a wake to the next): where its
+    // turns begin in `parsed.turns`, and whether a cancelled step ended it.
+    let mut round_begin = 0_usize;
+    let mut round_cancelled = false;
+    // The marker that opens the round when it is a wake's: a round that drew
+    // nothing is marked cancelled by it.
+    let mut round_wake: Option<String> = None;
+    // Each wake: where in `parsed.turns` its round begins, its opener's id
+    // and clock (see `SessionParse::wakes`).
+    let mut wakes: Vec<(usize, String, DateTime<Utc>)> = Vec::new();
 
     for (idx, step) in steps.iter().enumerate() {
         let ts = step
@@ -7075,6 +7267,23 @@ fn project_detail_steps(
             pending = PendingAssistant::default();
             background_id = wake.map(|msg| format!("agy-bg-{}", msg.id));
             yielded = false;
+            if round_cancelled {
+                note_cancelled_round(&mut parsed, round_begin, round_wake.as_deref());
+            }
+            round_begin = parsed.turns.len();
+            round_cancelled = false;
+            round_wake = None;
+            // A wake that delivers a prompt (a parent's task to a child that
+            // had yielded) is opened by that prompt's own turn, below.
+            if wake.is_some() && step.user_input.is_none() && parent_task.is_none() {
+                let opener = format!("agy-{idx}-wake");
+                wakes.push((
+                    round_begin,
+                    opener.clone(),
+                    ts.or(parsed.last_ts).unwrap_or_default(),
+                ));
+                round_wake = Some(opener);
+            }
         }
         if step.user_input.is_some() || parent_task.is_some() {
             let mut blocks = Vec::new();
@@ -7111,11 +7320,23 @@ fn project_detail_steps(
                 });
             }
             if blocks.is_empty() {
+                if wake.is_some() {
+                    let opener = format!("agy-{idx}-wake");
+                    wakes.push((
+                        round_begin,
+                        opener.clone(),
+                        ts.or(parsed.last_ts).unwrap_or_default(),
+                    ));
+                    round_wake = Some(opener);
+                }
                 continue;
             }
             let id = format!("agy-{idx}-user");
             if ts.is_none() {
                 parsed.synthetic_timestamp_turn_ids.push(id.clone());
+            }
+            if wake.is_some() {
+                parsed.woken_prompts.insert(id.clone());
             }
             parsed.turns.push(MessageTurn {
                 send_id: None,
@@ -7132,6 +7353,12 @@ fn project_detail_steps(
             });
             parsed.message_count = parsed.message_count.saturating_add(1);
             continue;
+        }
+
+        // A cancelled step (a Stop, a dismissed question) ends the round,
+        // unless the model is seen going on after it.
+        if step.status == STEP_STATUS_CANCELED {
+            round_cancelled = true;
         }
 
         // A failure that ended the turn closes the round as its failure line
@@ -7174,9 +7401,17 @@ fn project_detail_steps(
             if let Some(line) = crate::parsers::turn_error_message_with_details(
                 format!("agy-{idx}-error"),
                 &failure.text,
-                failure.details,
+                failure.details.clone(),
                 ts.unwrap_or_else(Utc::now),
             ) {
+                let raw = step
+                    .error_message
+                    .as_ref()
+                    .and_then(|message| message.error.as_ref())
+                    .and_then(ErrorDetails::raw_error);
+                parsed
+                    .turn_failures
+                    .insert(line.id.clone(), agy_failure(&failure, raw));
                 parsed.turns.push(MessageTurn {
                     send_id: None,
                     extension_appended: Vec::new(),
@@ -7316,6 +7551,11 @@ fn project_detail_steps(
         if let Some(planner) = step.planner_response.as_ref() {
             pending.last_step_idx = db_idx.or(pending.last_step_idx);
             yielded = step.final_answer();
+            if step.status != STEP_STATUS_CANCELED
+                && (!planner.response.trim().is_empty() || !planner.tool_calls.is_empty())
+            {
+                round_cancelled = false;
+            }
             if !planner.thinking.trim().is_empty() {
                 pending.blocks.push(ContentBlock::Thinking {
                     text: display_text(&planner.thinking),
@@ -7476,6 +7716,17 @@ fn project_detail_steps(
         );
         parsed.turns.push(turn);
     }
+    if round_cancelled {
+        note_cancelled_round(&mut parsed, round_begin, round_wake.as_deref());
+    }
+    parsed.wakes = wakes
+        .into_iter()
+        .map(|(at, opener, clock)| WakeTurn {
+            opener,
+            at: clock,
+            before: parsed.turns.get(at).map(|turn| turn.id.clone()),
+        })
+        .collect();
 
     if usage_only {
         usage_launches.append(&mut parsed.launched_children);
@@ -7492,6 +7743,23 @@ fn project_detail_steps(
     }
 
     parsed
+}
+
+/// Mark the round whose turns begin at `round_begin` cancelled, by its last
+/// turn ([`SessionParse::cancelled_turns`]); a wake's round that drew nothing,
+/// by the `wake` marker that opens it. Any other round that drew nothing has
+/// nothing to mark.
+fn note_cancelled_round(parsed: &mut SessionParse, round_begin: usize, wake: Option<&str>) {
+    let last = parsed
+        .turns
+        .get(round_begin..)
+        .and_then(<[MessageTurn]>::last)
+        .map(|turn| turn.id.as_str())
+        .or(wake)
+        .map(str::to_string);
+    if let Some(last) = last {
+        parsed.cancelled_turns.insert(last);
+    }
 }
 
 /// The context window Antigravity serves a model with, for the HISTORY gauge.
@@ -10013,6 +10281,18 @@ mod tests {
             panic!("expected closing TurnError");
         };
         assert_eq!(hist_details.as_deref(), Some(details));
+        let events = parser.read_events("s-gen-err", "s0").unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::ItemUpsert { item }
+                if matches!(&item.body, codeg_protocol::agent::ItemBody::Error { failure }
+                    if failure.details.as_deref() == Some(details))
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::TurnCompleted { failure: Some(failure), .. }
+                if failure.details.as_deref() == Some(details)
+        )));
     }
 
     #[test]
@@ -12069,10 +12349,282 @@ mod tests {
                 },
             ])
         );
+        let events = parser.read_events(PARENT, "s0").unwrap();
+        let workflow = events.iter().find_map(|event| {
+            let AgentEvent::ItemUpsert { item } = event else { return None };
+            let codeg_protocol::agent::ItemBody::ToolCall(call) = &item.body else { return None };
+            call.extra.as_ref()?.get(WORKFLOW_SUBAGENTS_META_KEY)
+        });
+        assert_eq!(workflow, wf_meta.get(WORKFLOW_SUBAGENTS_META_KEY));
         let launches = workflow_subagent_launches(dir.path(), PARENT);
         assert_eq!(launches.len(), 1);
         assert_eq!(launches[0].0, "call_workflow");
         assert_eq!(launches[0].1.len(), 2);
+    }
+
+    // --- items (`read_events`) ----------------------------------------------
+
+    fn events_of(steps: &[Step]) -> Vec<AgentEvent> {
+        let parsed = project_steps(steps);
+        turn_events("sess", "seg", parsed.turns.clone(), &parsed)
+    }
+
+    fn turn_ends(events: &[AgentEvent]) -> Vec<(StopReason, Option<Failure>)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::TurnCompleted {
+                    stop_reason,
+                    failure,
+                    ..
+                } => Some((*stop_reason, failure.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn a_tool_round_trip() -> Vec<Step> {
+        let call = ChatToolCall {
+            id: "call-1".into(),
+            name: "run_command".into(),
+            arguments_json: r#"{"command":"ls"}"#.into(),
+        };
+        vec![
+            prompt_step(1_700_000_000, "list the files"),
+            planner(1_700_000_001, "Running it now.", vec![call.clone()]),
+            Step {
+                metadata: Some(StepMetadata {
+                    created_at: ts(1_700_000_002),
+                    tool_call: Some(call),
+                    ..Default::default()
+                }),
+                run_command: Some(RunCommand {
+                    command_line: "ls -la".into(),
+                    combined_output: Some(RunCommandOutput {
+                        full: "a.txt\nb.txt".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ]
+    }
+
+    #[test]
+    fn a_tool_round_trip_is_one_turn_with_the_call_whole() {
+        use codeg_protocol::agent::ItemBody;
+
+        let events = events_of(&a_tool_round_trip());
+        let started = events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::TurnStarted { .. }))
+            .count();
+        assert_eq!(started, 1);
+        assert_eq!(turn_ends(&events), [(StopReason::EndTurn, None)]);
+        let calls: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ItemUpsert { item } => match &item.body {
+                    ItemBody::ToolCall(call) => Some((item.id.as_str(), call)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 1, "the result is the call's, not an item");
+        assert!(calls[0].0.ends_with(":sess:tool:call-1"), "{}", calls[0].0);
+        assert!(calls[0]
+            .1
+            .output
+            .as_deref()
+            .is_some_and(|output| output.contains("a.txt")));
+        // The prompt, the reply and the call.
+        let items = events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::ItemUpsert { .. }))
+            .count();
+        assert_eq!(items, 3);
+    }
+
+    #[test]
+    fn items_are_the_same_on_every_read() {
+        assert_eq!(
+            events_of(&a_tool_round_trip()),
+            events_of(&a_tool_round_trip())
+        );
+    }
+
+    #[test]
+    fn a_round_that_ends_on_a_failure_line_ends_in_its_failure() {
+        let events = events_of(&[
+            prompt_step(1_700_000_000, "hi"),
+            error_step(1_700_000_004, true),
+            prompt_step(1_700_000_010, "again"),
+            reply_step(1_700_000_011, "Hello."),
+        ]);
+        let ends = turn_ends(&events);
+        assert_eq!(ends.len(), 2);
+        assert_eq!(ends[0].0, StopReason::Error);
+        let failure = ends[0].1.as_ref().expect("failure");
+        // A location the service won't serve is a refusal, not a sign-out.
+        assert_eq!(failure.class, FailureClass::Policy);
+        assert_eq!(failure.message, REFUSAL_TEXT);
+        assert_eq!(failure.native_code.as_deref(), Some("PERMISSION_DENIED"));
+        assert_eq!(ends[1], (StopReason::EndTurn, None));
+    }
+
+    /// A prompt that reads as nothing leaves the round with no opener: the
+    /// leading turn still ends in the failure it ended on.
+    #[test]
+    fn a_leading_round_ends_in_its_failure() {
+        let events = events_of(&[prompt_step(1_700_000_000, ""), error_step(1_700_000_004, true)]);
+        let ends = turn_ends(&events);
+        assert_eq!(ends.len(), 1);
+        assert_eq!(ends[0].0, StopReason::Error);
+        assert_eq!(
+            ends[0].1.as_ref().map(|failure| failure.class),
+            Some(FailureClass::Policy)
+        );
+    }
+
+    fn cancelled_reply(at: i64, text: &str) -> Step {
+        Step {
+            status: STEP_STATUS_CANCELED,
+            ..reply_step(at, text)
+        }
+    }
+
+    #[test]
+    fn a_cancelled_step_ends_its_round_unless_the_model_went_on() {
+        let stopped = events_of(&[
+            prompt_step(1_700_000_000, "go"),
+            cancelled_reply(1_700_000_001, "Working on"),
+            prompt_step(1_700_000_010, "again"),
+            reply_step(1_700_000_011, "Done."),
+        ]);
+        assert_eq!(
+            turn_ends(&stopped),
+            [(StopReason::Cancelled, None), (StopReason::EndTurn, None)]
+        );
+
+        let went_on = events_of(&[
+            prompt_step(1_700_000_000, "go"),
+            cancelled_reply(1_700_000_001, "Working on"),
+            reply_step(1_700_000_002, "Picked it up again."),
+        ]);
+        assert_eq!(turn_ends(&went_on), [(StopReason::EndTurn, None)]);
+    }
+
+    #[test]
+    fn a_turn_the_agent_is_woken_into_is_an_agent_turn() {
+        use codeg_protocol::agent::TurnOrigin;
+
+        let events = events_of(&[
+            prompt_step(1_700_000_000, "start the child"),
+            reply_step(1_700_000_001, "Started."),
+            agent_message(1_700_000_002, CHILD, PARENT, "done"),
+            reply_step(1_700_000_003, "The child finished."),
+        ]);
+        let origins: Vec<TurnOrigin> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::TurnStarted { origin, .. } => Some(*origin),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(origins, [TurnOrigin::Prompt, TurnOrigin::Agent]);
+        assert_eq!(turn_ends(&events).len(), 2);
+    }
+
+    fn origins_of(events: &[AgentEvent]) -> Vec<codeg_protocol::agent::TurnOrigin> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::TurnStarted { origin, .. } => Some(*origin),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A wake is a turn of the agent's own also when it fails at once or draws
+    /// nothing before the next prompt.
+    #[test]
+    fn a_wake_opens_its_turn_whatever_the_turn_drew() {
+        use codeg_protocol::agent::TurnOrigin;
+
+        let failed = events_of(&[
+            prompt_step(1_700_000_000, "start the child"),
+            reply_step(1_700_000_001, "Started."),
+            agent_message(1_700_000_002, CHILD, PARENT, "done"),
+            error_step(1_700_000_003, true),
+        ]);
+        assert_eq!(origins_of(&failed), [TurnOrigin::Prompt, TurnOrigin::Agent]);
+        let ends = turn_ends(&failed);
+        assert_eq!(ends[0], (StopReason::EndTurn, None));
+        assert_eq!(ends[1].0, StopReason::Error);
+
+        let empty = events_of(&[
+            prompt_step(1_700_000_000, "start the child"),
+            reply_step(1_700_000_001, "Started."),
+            agent_message(1_700_000_002, CHILD, PARENT, "done"),
+            prompt_step(1_700_000_010, "and now?"),
+            reply_step(1_700_000_011, "All done."),
+        ]);
+        assert_eq!(
+            origins_of(&empty),
+            [TurnOrigin::Prompt, TurnOrigin::Agent, TurnOrigin::Prompt]
+        );
+    }
+
+    /// A wake whose round a cancelled step ended before it drew anything still
+    /// ends cancelled: the marker that opens it carries the cancel.
+    #[test]
+    fn a_wake_cancelled_before_it_drew_anything_ends_cancelled() {
+        use codeg_protocol::agent::TurnOrigin;
+
+        let events = events_of(&[
+            prompt_step(1_700_000_000, "start the child"),
+            reply_step(1_700_000_001, "Started."),
+            agent_message(1_700_000_002, CHILD, PARENT, "done"),
+            cancelled_reply(1_700_000_003, ""),
+        ]);
+        assert_eq!(origins_of(&events), [TurnOrigin::Prompt, TurnOrigin::Agent]);
+        assert_eq!(
+            turn_ends(&events),
+            [(StopReason::EndTurn, None), (StopReason::Cancelled, None)]
+        );
+    }
+
+    /// In a child that had yielded, its parent's next task is both a wake and
+    /// a prompt: it opens one turn, the agent's, with the task as its message.
+    #[test]
+    fn a_task_that_wakes_a_child_opens_one_agent_turn() {
+        use codeg_protocol::agent::{ItemBody, TurnOrigin, UserMessageSource};
+
+        let parsed = project_steps_in(
+            &[
+                agent_message(1_700_000_000, PARENT, CHILD, "do the task"),
+                reply_step(1_700_000_001, "Done."),
+                agent_message(1_700_000_002, PARENT, CHILD, "now this"),
+                reply_step(1_700_000_003, "Also done."),
+            ],
+            None,
+            Some(PARENT),
+        );
+        let events = turn_events("sess", "seg", parsed.turns.clone(), &parsed);
+        assert_eq!(origins_of(&events), [TurnOrigin::Prompt, TurnOrigin::Agent]);
+        let sources: Vec<UserMessageSource> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ItemUpsert { item } => match &item.body {
+                    ItemBody::UserMessage { source, .. } => Some(*source),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sources, [UserMessageSource::Prompt, UserMessageSource::Agent]);
     }
 
     fn user_step(at: i64, query: &str) -> Step {
@@ -12253,7 +12805,7 @@ mod tests {
 
     fn assert_same_usage(fast: ConversationDetail, full: ConversationDetail) {
         let accounting = |detail| {
-            let detail = super::super::sanitize_detail(detail);
+            let detail = super::super::without_frames(detail);
             let turns: Vec<_> = detail
                 .turns
                 .iter()

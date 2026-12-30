@@ -25,15 +25,11 @@ const mockOpenTab = vi.hoisted(() => vi.fn())
 const mockRefreshConversations = vi.hoisted(() => vi.fn())
 const mockUpsertFolder = vi.hoisted(() => vi.fn())
 
-vi.mock("@/lib/portable-handoff-api", () => ({
+vi.mock("@/lib/portable-handoff-api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/portable-handoff-api")>()),
   previewConversationHandoff: (id: number) => mockPreview(id),
   createConversationHandoff: (input: CreateConversationHandoffInput) =>
     mockCreate(input),
-  makeConversationTabId: (
-    folderId: number,
-    agentType: string,
-    conversationId: number
-  ) => `conv-${folderId}-${agentType}-${conversationId}`,
 }))
 
 vi.mock("@/hooks/use-acp-agents", () => ({
@@ -55,13 +51,16 @@ vi.mock("@/hooks/use-acp-agents", () => ({
   }),
 }))
 
-vi.mock("@/components/automations/use-agent-options", () => ({
-  useAgentOptions: () => ({
+const mockAgentOptions = vi.hoisted(() =>
+  vi.fn(() => ({
     current: true,
     snapshot: { config_options: [], modes: [] },
     error: null,
     reload: vi.fn(),
-  }),
+  }))
+)
+vi.mock("@/components/automations/use-agent-options", () => ({
+  useAgentOptions: mockAgentOptions,
 }))
 
 vi.mock("@/components/automations/agent-config-section", () => ({
@@ -229,8 +228,27 @@ describe("PortableHandoffDialog", () => {
         contextMarkdown: "## Original Request\nExact previewed context A",
       })
     )
+    expect(mockAgentOptions).toHaveBeenCalledWith(
+      "codex",
+      null,
+      true,
+      {},
+      [],
+      null,
+      true
+    )
+    expect(mockOpenTab).toHaveBeenCalledWith(
+      7,
+      99,
+      "codex",
+      true,
+      "Refactor auth"
+    )
+    expect(mockSeedQueue).toHaveBeenCalledTimes(1)
+    // Use the production id helper. The agent or folder may change while
+    // the linked conversation owns the same queue and open tab.
     expect(mockSeedQueue).toHaveBeenCalledWith(
-      "conv-7-codex-99",
+      "conv-99",
       "conv:99",
       expect.objectContaining({
         draft: expect.objectContaining({

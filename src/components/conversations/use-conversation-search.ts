@@ -104,6 +104,10 @@ export function useConversationSearch(
             probed += ids.length
             pending.push(...page.pending)
           } else {
+            // The first pass may have shown an indexed preview. A full page
+            // supersedes it even on a miss (for example, after a rewind).
+            // The backend includes retained index hits for unavailable files.
+            for (const id of ids) hits.delete(id)
             read += ids.length
           }
           unavailable += page.unavailable

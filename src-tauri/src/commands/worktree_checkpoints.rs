@@ -20,6 +20,8 @@ use crate::{
 pub struct PreviewWorktreeCheckpointRestoreInput {
     pub conversation_id: i32,
     #[serde(default)]
+    pub item_id: Option<String>,
+    #[serde(default)]
     pub turn_id: Option<String>,
     #[serde(default)]
     pub agent_message_id: Option<String>,
@@ -138,18 +140,26 @@ pub async fn preview_worktree_checkpoint_restore_core(
         ));
     }
 
-    let resolved_user_index = match input.user_index {
-        Some(idx) => Some(idx),
-        None => match crate::commands::conversation_ops::get_folder_conversation_with_text(
-            conn,
-            input.conversation_id,
-            CodexText::Display,
-        )
-        .await
-        {
-            Ok((detail, _)) => resolve_target_user_index(&detail.turns, &input),
-            Err(_) => None,
-        },
+    // A timeline id belongs to the live source. Never fall back to an
+    // ordinal in joined history if the message or connection has changed.
+    let resolved_user_index = if let Some(item) = input.item_id.as_deref() {
+        let found = crate::commands::acp::acp_find_connection_for_conversation_core(
+            manager, conn, input.conversation_id, row.external_id.as_deref(),
+            row.agent_type, false,
+        ).await.ok().flatten().and_then(|info| info.connection_id);
+        match (found, input.text.as_deref()) {
+            (Some(conn_id), Some(text)) if manager.matches_saved_session(&conn_id, &row).await => {
+                manager.edit_user_index(&conn_id, item, text).await.ok()
+            }
+            _ => None,
+        }
+    } else {
+        match crate::commands::conversation_ops::get_folder_conversation_with_text(
+            conn, input.conversation_id, CodexText::Display,
+        ).await {
+            Ok((detail, _)) if !detail.incomplete => resolve_target_user_index(&detail.turns, &input),
+            _ => None,
+        }
     };
 
     let Some(user_index) = resolved_user_index else {
@@ -218,6 +228,7 @@ mod tests {
                 &turns,
                 &PreviewWorktreeCheckpointRestoreInput {
                     conversation_id: 1,
+                    item_id: None,
                     turn_id: None,
                     agent_message_id: Some("u-1".into()),
                     user_index: None,
@@ -231,6 +242,7 @@ mod tests {
                 &turns,
                 &PreviewWorktreeCheckpointRestoreInput {
                     conversation_id: 1,
+                    item_id: None,
                     turn_id: Some("turn-4".into()),
                     agent_message_id: None,
                     user_index: None,
@@ -244,6 +256,7 @@ mod tests {
                 &turns,
                 &PreviewWorktreeCheckpointRestoreInput {
                     conversation_id: 1,
+                    item_id: None,
                     turn_id: None,
                     agent_message_id: None,
                     user_index: None,

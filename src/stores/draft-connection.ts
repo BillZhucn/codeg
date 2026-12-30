@@ -1,8 +1,10 @@
+import type { AgentInstanceId } from "@/lib/agent-contract"
 import type { AgentType } from "@/lib/types"
 
 interface DraftConnection {
   tabId: string
   agentType: AgentType
+  agentInstance?: AgentInstanceId
   workingDir: string
   promise: Promise<void>
 }

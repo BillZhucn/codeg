@@ -75,8 +75,18 @@ mod m20261217_000001_direct_device;
 mod m20261218_000001_conversation_read_state;
 mod m20261220_000001_device_group;
 mod m20261221_000001_native_push;
+mod m20261222_000001_agent_instances;
+mod m20261222_000002_native_cutover;
+mod m20261225_000001_conversation_cut_off;
+mod m20261226_000001_sources;
+mod m20261227_000001_conversation_background_work;
 mod m20261227_000001_token_usage_checkpoint;
 mod m20261228_000001_token_usage_checkpoint_block;
+mod m20261229_000001_agent_switch;
+mod m20261229_000002_turn_failed;
+mod m20261229_000003_sent_prompt;
+mod m20261230_000001_conversation_search;
+mod m20261230_000002_left_route;
 
 /// What some migrations froze of the app's code as it was when they were
 /// written, so what they convert never changes with it. Public so the root
@@ -168,8 +178,18 @@ impl MigratorTrait for Migrator {
             Box::new(m20261218_000001_conversation_read_state::Migration),
             Box::new(m20261220_000001_device_group::Migration),
             Box::new(m20261221_000001_native_push::Migration),
+            Box::new(m20261222_000001_agent_instances::Migration),
+            Box::new(m20261222_000002_native_cutover::Migration),
+            Box::new(m20261225_000001_conversation_cut_off::Migration),
+            Box::new(m20261226_000001_sources::Migration),
+            Box::new(m20261227_000001_conversation_background_work::Migration),
             Box::new(m20261227_000001_token_usage_checkpoint::Migration),
             Box::new(m20261228_000001_token_usage_checkpoint_block::Migration),
+            Box::new(m20261229_000001_agent_switch::Migration),
+            Box::new(m20261229_000002_turn_failed::Migration),
+            Box::new(m20261229_000003_sent_prompt::Migration),
+            Box::new(m20261230_000001_conversation_search::Migration),
+            Box::new(m20261230_000002_left_route::Migration),
         ]
     }
 }
@@ -179,6 +199,50 @@ mod tests {
     use sea_orm_migration::MigratorTrait;
 
     use crate::db::migration::Migrator;
+
+    // A deployed personal database already has the checkpoint migrations,
+    // whose names sort between new upstream migrations. Reproduce this exact
+    // history instead of assuming an upgrade always starts at a prefix.
+    struct Personal060;
+
+    #[async_trait::async_trait]
+    impl MigratorTrait for Personal060 {
+        fn migrations() -> Vec<Box<dyn sea_orm_migration::MigrationTrait>> {
+            Migrator::migrations().into_iter().filter(|migration| {
+                migration.name() <= "m20261221_000001_native_push" || matches!(
+                    migration.name(),
+                    "m20261227_000001_token_usage_checkpoint"
+                    | "m20261228_000001_token_usage_checkpoint_block"
+                )
+            }).collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn upgrading_a_personal_database_keeps_its_checkpoint_blocks() {
+        use sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
+
+        let conn = Database::connect("sqlite::memory:").await.unwrap();
+        Personal060::up(&conn, None).await.expect("personal 0.60.0-3");
+        conn.execute_unprepared(
+            "INSERT INTO token_usage_checkpoint VALUES (41, 2, x'0102');
+             INSERT INTO token_usage_checkpoint_block VALUES (41, 'watch', x'0304')"
+        ).await.unwrap();
+
+        Migrator::up(&conn, None).await.expect("apply upstream changes");
+        Migrator::up(&conn, None).await.expect("second startup");
+        let result = conn.query_one_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "SELECT c.revision, hex(c.data) AS header, hex(b.data) AS watch
+             FROM token_usage_checkpoint c JOIN token_usage_checkpoint_block b
+             ON c.conversation_id = b.conversation_id
+             WHERE c.conversation_id = 41 AND b.block_key = 'watch'".to_owned()
+        )).await.unwrap().expect("the original watch");
+        assert_eq!(result.try_get::<i32>("", "revision").unwrap(), 2);
+        assert_eq!(result.try_get::<String>("", "header").unwrap(), "0102");
+        assert_eq!(result.try_get::<String>("", "watch").unwrap(), "0304");
+        assert!(Migrator::get_pending_migrations_read_only(&conn).await.unwrap().is_empty());
+    }
 
     /// A backup records the last migration here as its schema version, and a
     /// build refuses a backup naming a migration it does not know. A new
@@ -286,8 +350,18 @@ mod tests {
             "m20261218_000001_conversation_read_state",
             "m20261220_000001_device_group",
             "m20261221_000001_native_push",
+            "m20261222_000001_agent_instances",
+            "m20261222_000002_native_cutover",
+            "m20261225_000001_conversation_cut_off",
+            "m20261226_000001_sources",
+            "m20261227_000001_conversation_background_work",
             "m20261227_000001_token_usage_checkpoint",
             "m20261228_000001_token_usage_checkpoint_block",
+            "m20261229_000001_agent_switch",
+            "m20261229_000002_turn_failed",
+            "m20261229_000003_sent_prompt",
+            "m20261230_000001_conversation_search",
+            "m20261230_000002_left_route",
         ];
         assert_eq!(names, released);
     }

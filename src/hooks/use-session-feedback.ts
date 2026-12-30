@@ -59,6 +59,7 @@ import type {
   PromptInputBlock,
   PromptReroute,
 } from "@/lib/types"
+import { randomUUID } from "@/lib/utils"
 
 /** A note resent as an ordinary prompt of its own text: nothing is held for
  *  it (`handle: null`), the way every resend went before extensions. */
@@ -273,12 +274,13 @@ export interface UseSessionFeedback {
   dialogOpen: boolean
   openDialog: () => void
   closeDialog: () => void
-  /** Send a note. Closes the dialog on success / turn-end reroute. */
+  /** Send a note. Closes the dialog on success; one that came after the
+   *  turn's end stays in it. */
   submit: (text: string) => Promise<void>
   /** Composer-facing raw submit: same optimistic note append on success, but
    *  every failure — including the turn-end `NoActiveTurn` race — is
    *  RETHROWN untouched (no toast, no reroute). The composer owns its own
-   *  fallback (enqueue) and draft-preservation policy, which `submit`'s
+   *  fallback and draft-preservation policy, which `submit`'s
    *  dialog-shaped error handling would preempt. `blocks` carries the full
    *  draft when it holds attachments (native wire only; the backend's
    *  `NoActiveTurn` rejection on the pull path reroutes it to the queue
@@ -363,6 +365,14 @@ export function useSessionFeedback({
   const turnGenRef = useRef(0)
   const liveSeqRef = useRef(0)
   const liveSubmittedSeqRef = useRef(new Map<string, number>())
+  // The turn notes are for now: aborted when another one starts, or the view
+  // leaves the connection and hears of none.
+  const turnRef = useRef(new AbortController())
+  const endTurn = useCallback(() => {
+    turnRef.current.abort()
+    turnRef.current = new AbortController()
+  }, [])
+  useEffect(() => endTurn, [connectionId, endTurn])
 
   const isPrompting = connStatus === "prompting"
 
@@ -604,6 +614,7 @@ export function useSessionFeedback({
             // stays here (with its blocks) until resent or dismissed.
             turnGenRef.current += 1
             liveSubmittedSeqRef.current.clear()
+            endTurn()
             const failed = new Set(
               [...settlements.current]
                 .filter(([, settlement]) => settlement.status === "failed")
@@ -623,9 +634,31 @@ export function useSessionFeedback({
           }
         }
       },
-      [connectionId, rememberNote]
+      [connectionId, endTurn, rememberNote]
     )
   )
+
+  // Read the authoritative snapshot once and converge SILENTLY when it reports
+  // the flag off: the next render stops offering "insert into current turn"
+  // and the dialog copy reverts to pull.
+  const recheckChannel = useCallback(() => {
+    const cid = connectionId
+    if (!cid || !nativeSteering || connectionIdRef.current !== cid) return
+    void acpGetSessionSnapshot(cid)
+      .then((snap) => {
+        // Explicit `false` only — an older server omits the field entirely
+        // (undefined), which must not read as a downgrade.
+        if (
+          connectionIdRef.current === cid &&
+          snap &&
+          snap.native_steering_available === false
+        ) {
+          steeringDowngradedRef.current = true
+          setNativeSteering(false)
+        }
+      })
+      .catch(() => {})
+  }, [nativeSteering, connectionId])
 
   // Converge the channel from a submit RESULT. Two signals:
   //
@@ -637,11 +670,11 @@ export function useSessionFeedback({
   // * A `delivered` item is ambiguous: the downgrade round ITSELF returns
   //   delivered (the detached turn consumed the content) while the backend
   //   flag flips false before the reply — indistinguishable from a healthy
-  //   injection by status alone. So after every native-session submit,
-  //   re-read the authoritative snapshot once and converge SILENTLY when it
-  //   reports the flag off: the next render stops offering "insert into
-  //   current turn" and the dialog copy reverts to pull. (No toast — that
-  //   round's note WAS consumed by the agent.)
+  //   injection by status alone. So every native-session submit re-checks the
+  //   channel. (No toast — that round's note WAS consumed by the agent.)
+  //
+  // A submit rejected with "no active turn" re-checks it as well: that is the
+  // answer of an agent that turned out to take no message during a turn, too.
   //
   // Both paths set the latch so a stale pre-downgrade snapshot can never
   // flip the channel back (see `steeringDowngradedRef`).
@@ -660,24 +693,9 @@ export function useSessionFeedback({
         toast.info(t("channelDowngraded"))
         return
       }
-      const cid = connectionId
-      if (!cid) return
-      void acpGetSessionSnapshot(cid)
-        .then((snap) => {
-          // Explicit `false` only — an older server omits the field entirely
-          // (undefined), which must not read as a downgrade.
-          if (
-            connectionIdRef.current === cid &&
-            snap &&
-            snap.native_steering_available === false
-          ) {
-            steeringDowngradedRef.current = true
-            setNativeSteering(false)
-          }
-        })
-        .catch(() => {})
+      recheckChannel()
     },
-    [nativeSteering, connectionId, t]
+    [nativeSteering, connectionId, recheckChannel, t]
   )
 
   const submit = useCallback(
@@ -687,8 +705,8 @@ export function useSessionFeedback({
       // Eligibility can drop while the dialog is open (e.g. the feature is
       // toggled off in another window). Don't send into a disabled / unsupported
       // session — close the dialog instead. NOTE: a merely-ended turn keeps
-      // `enabled`/`toolAvailable` true, so it still flows to the submit below and
-      // gets rerouted via the no-active-turn fallback (draft preserved).
+      // `enabled`/`toolAvailable` true, so it still flows to the submit below,
+      // which finds the turn over.
       if (!enabled || (!toolAvailable && !nativeSteering)) {
         setDialogOpen(false)
         return
@@ -696,7 +714,13 @@ export function useSessionFeedback({
       setSubmitting(true)
       const generation = turnGenRef.current
       try {
-        const item = await submitSessionFeedback(connectionId, text)
+        const item = await submitSessionFeedback(
+          connectionId,
+          text,
+          null,
+          randomUUID(),
+          turnRef.current.signal
+        )
         if (
           connectionIdRef.current === connectionId &&
           generation === turnGenRef.current
@@ -706,6 +730,8 @@ export function useSessionFeedback({
         }
         setDialogOpen(false)
       } catch (err: unknown) {
+        if (isNoActiveTurnRejection(err)) recheckChannel()
+        const held = heldPromptOf(err)
         if (err instanceof PromptDeniedError) {
           // An extension refused the note (or the turn was stopped while it
           // was admitted): nothing was recorded. The dialog stays open with
@@ -718,13 +744,16 @@ export function useSessionFeedback({
               description: err.reason,
             })
           }
-        } else if (isNoActiveTurnRejection(err) && onResendAsPrompt) {
-          // The turn ended between opening the dialog and sending. Fall back to
-          // a normal prompt so the user's intent isn't lost — the prompt the
-          // backend already admitted and holds, when it does.
-          onResendAsPrompt(heldPromptOf(err) ?? plainResend(text))
+        } else if (held && onResendAsPrompt) {
+          // The turn ended between opening the dialog and sending, and the
+          // backend holds the note as a prompt it already admitted.
+          onResendAsPrompt(held)
           setDialogOpen(false)
           toast.info(t("turnEndedResent"))
+        } else if (isNoActiveTurnRejection(err)) {
+          // It was written for the turn that is over: what to do with it now
+          // is the user's to say, so the dialog keeps the text.
+          toast.info(t("turnEnded"))
         } else {
           notify({
             level: "error",
@@ -744,6 +773,7 @@ export function useSessionFeedback({
       toolAvailable,
       nativeSteering,
       onResendAsPrompt,
+      recheckChannel,
       reconcileChannel,
       rememberNote,
       t,
@@ -752,9 +782,8 @@ export function useSessionFeedback({
   )
 
   // Composer-facing raw submit. Unlike `submit` (dialog-shaped: swallows
-  // errors into toasts and reroutes the turn-end race itself), this RETHROWS
-  // everything so the composer can run its own policy — fall back to the
-  // queue on `NoActiveTurn`, keep the draft on real failures. Shared with
+  // errors into toasts and settles the turn-end race itself), this RETHROWS
+  // everything so the composer can run its own policy. Shared with
   // `submit`: the optimistic note append and the channel reconciliation.
   const steer = useCallback(
     async (
@@ -788,7 +817,19 @@ export function useSessionFeedback({
           throw new Error("no active turn for feedback")
         }
       }
-      const item = await submitSessionFeedback(connectionId, text, wireBlocks)
+      let item: FeedbackItem
+      try {
+        item = await submitSessionFeedback(
+          connectionId,
+          text,
+          wireBlocks,
+          randomUUID(),
+          turnRef.current.signal
+        )
+      } catch (err: unknown) {
+        if (isNoActiveTurnRejection(err)) recheckChannel()
+        throw err
+      }
       // A resolution that landed after a connection switch must not touch the
       // new connection's channel state or note list (reconcileChannel guards
       // itself too; the append needs the same protection).
@@ -813,6 +854,7 @@ export function useSessionFeedback({
     },
     [
       connectionId,
+      recheckChannel,
       promptCapabilities,
       promptCapabilitiesKnown,
       uploadContextKey,

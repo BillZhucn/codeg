@@ -1,3 +1,7 @@
+import {
+  addToDraft,
+  addReferenceToDraft,
+} from "@/components/chat/composer/add-to-draft"
 import type { JSONContent } from "@tiptap/core"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -325,6 +329,29 @@ describe("per-draft-tab composer drafts", () => {
 
     expect(loadMessageInputDraftV2(late)).toEqual({ kind: "doc", doc: DOC })
     expect(loadMessageInputDraftV2(dead)).toBeNull()
+  })
+
+  it("preserves a quote and its comment when appending text and a session badge once", () => {
+    const quotes = [{ text: "Original note", comment: "Check this" }]
+    const key = "k-append"
+    saveMessageInputDraftV2(key, DOC, quotes)
+    addToDraft(key, "Follow-up")
+    const reference = {
+      refType: "session" as const,
+      id: "7",
+      label: "Session",
+      uri: "codeg://session/7",
+      meta: null,
+    }
+    addReferenceToDraft(key, reference)
+    addReferenceToDraft(key, reference)
+    const saved = loadMessageInputDraftV2(key)
+    expect(saved).toMatchObject({ kind: "doc", quotes })
+    if (saved?.kind !== "doc") throw new Error("missing document")
+    expect(saved.doc.content).toHaveLength((DOC.content?.length ?? 0) + 2)
+    expect(
+      saved.doc.content?.[saved.doc.content.length - 1]?.content?.[0]
+    ).toMatchObject({ type: "reference", attrs: reference })
   })
 
   it("round-trips detached quotes, preserves them across move, and loads legacy doc-only drafts", () => {

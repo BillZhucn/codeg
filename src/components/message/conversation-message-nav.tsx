@@ -1061,6 +1061,7 @@ const NavNativeSubAgent = memo(function NavNativeSubAgent({
           kind: "agentSession",
           sessionId: item.sessionId,
           agentType: item.agentType,
+          instance: item.instance,
           subagentType: item.subagentType,
           description: item.description,
           live: item.live,

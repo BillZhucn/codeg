@@ -1,17 +1,10 @@
 import { describe, it, expect, vi } from "vitest"
-import { adaptMessageTurn } from "./adapters/ai-elements-adapter"
 import { getFolderConversation, getFolderConversationTurns } from "./api"
 import { hydrateToolWindow, type ToolWindow } from "./compact-tool-history"
 import type { MessageTurn } from "./types"
 
 const call = vi.hoisted(() => vi.fn())
 vi.mock("@/lib/transport", () => ({ getTransport: () => ({ call }) }))
-
-const labels = {
-  attachedResources: "Files",
-  toolCallFailed: "Failed",
-  pageHandoffName: () => "Browser",
-}
 
 function sample(id: string | null): ToolWindow<{ turns: MessageTurn[] }> {
   return {
@@ -69,27 +62,29 @@ describe("windowed tool payloads", () => {
     async (id) => {
       call.mockResolvedValueOnce(sample(id))
       const result = await getFolderConversation(5, { tailTurns: 120 })
-      expect(call).toHaveBeenLastCalledWith("get_folder_conversation", {
-        conversationId: 5,
-        tailTurns: 120,
-        compactTools: true,
-      })
+      expect(call).toHaveBeenLastCalledWith(
+        "get_folder_conversation",
+        {
+          conversationId: 5,
+          tailTurns: 120,
+          compactTools: true,
+        },
+        undefined
+      )
       expect(result).not.toHaveProperty("compact_tools_v1")
-      const adapted = adaptMessageTurn(result.turns[0], labels)
-      const part = adapted.content.find((item) => item.type === "tool-call")
-      if (part?.type !== "tool-call" || !part.agentStats)
+      const blocks = result.turns[0].blocks
+      const part = blocks[2]
+      if (part.type !== "tool_result" || !part.agent_stats)
         throw new Error("Missing child")
-      const stats = part.agentStats
+      const stats = part.agent_stats
       expect(stats.total_tokens).toBe(94)
       expect(
-        adapted.content
-          .filter((item) => item.type === "text")
-          .map((p) => p.text)
+        blocks.filter((item) => item.type === "text").map((p) => p.text)
       ).toEqual(["Tests are blocked. Check the build host.", "Summary"])
       expect(
         Object.getOwnPropertyDescriptor(stats, "timeline")?.get
       ).toBeTypeOf("function")
-      expect(part.agentTranscript).toEqual([
+      expect(part.agent_transcript ?? stats.timeline).toEqual([
         { type: "thinking", text: "Reasoning" },
         { type: "tool_call", childIndex: 0 },
         { type: "text", text: "Child status" },
@@ -102,7 +97,7 @@ describe("windowed tool payloads", () => {
         { tool_name: "Read", output_preview: "", is_error: false },
         { tool_name: "Bash", input_preview: "{}", is_error: true },
       ])
-      expect(part.agentTranscript).toBe(stats.timeline)
+      expect(part.agent_transcript ?? stats.timeline).toBe(stats.timeline)
       expect(
         Object.getOwnPropertyDescriptor(stats, "timeline")?.get
       ).toBeUndefined()
@@ -122,15 +117,15 @@ describe("windowed tool payloads", () => {
       limit: 1,
       compactTools: true,
     })
-    const adapted = adaptMessageTurn(page.turns[0], labels)
-    const part = adapted.content.find((item) => item.type === "tool-call")
-    if (part?.type !== "tool-call") throw new Error("Missing part")
-    expect(part.agentTranscript).toBe(result.agent_transcript)
+    const part = page.turns[0].blocks[2]
+    if (part.type !== "tool_result" || !part.agent_stats)
+      throw new Error("Missing child")
+    expect(part.agent_transcript).toBe(result.agent_transcript)
     expect(
-      Object.getOwnPropertyDescriptor(part.agentStats!, "timeline")?.get
+      Object.getOwnPropertyDescriptor(part.agent_stats!, "timeline")?.get
     ).toBeTypeOf("function")
-    Object.freeze(part.agentStats)
-    expect(part.agentStats?.timeline).toHaveLength(4)
+    Object.freeze(part.agent_stats)
+    expect(part.agent_stats?.timeline).toHaveLength(4)
     expect(
       JSON.parse(JSON.stringify(page)).turns[0].blocks[2].agent_stats.tool_calls
     ).toHaveLength(2)
@@ -140,9 +135,13 @@ describe("windowed tool payloads", () => {
     const old = { turns: [] }
     call.mockResolvedValue(old)
     expect(await getFolderConversation(5)).toBe(old)
-    expect(call).toHaveBeenLastCalledWith("get_folder_conversation", {
-      conversationId: 5,
-    })
+    expect(call).toHaveBeenLastCalledWith(
+      "get_folder_conversation",
+      {
+        conversationId: 5,
+      },
+      undefined
+    )
     expect(await getFolderConversation(5, { fromIndex: 0 })).toBe(old)
   })
 

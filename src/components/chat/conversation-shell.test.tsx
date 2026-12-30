@@ -1,12 +1,15 @@
+import { useSelectionActionDock } from "@/components/message/selection-action-dock-context"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import type { ComponentProps } from "react"
-import { render, screen } from "@testing-library/react"
+import { render, renderHook, screen } from "@testing-library/react"
 import { describe, expect, it, vi } from "vitest"
 
 // The shell's own children are not under test: stand each in with a marker.
 vi.mock("@/components/chat/chat-input", () => ({
-  ChatInput: () => <div data-testid="composer" />,
+  ChatInput: (props: { nextAgent?: string | null }) => (
+    <div data-testid="composer" data-next-agent={String(props.nextAgent)} />
+  ),
 }))
 vi.mock("@/components/chat/chat-width-handles", () => ({
   ChatWidthHandles: () => <div data-testid="width-handles" />,
@@ -28,45 +31,36 @@ vi.mock("@/components/chat/remote-control-strip", () => ({
     />
   ),
 }))
-vi.mock("@/components/chat/permission-dialog", async () => {
+vi.mock("@/components/chat/connection-blocking-prompts", async () => {
   const { useTranscriptRoot } =
     await import("@/components/ai-elements/markdown-local-image")
   return {
-    PermissionDialog: function PermissionDialog(props: {
-      onRejectWithNote?: unknown
+    RequestCard: function RequestCard(props: {
+      request: { request_id: string; type: string; subject?: string }
+      agentType?: string | null
+      queued?: number
     }) {
       const root = useTranscriptRoot()
+      const kind =
+        props.request.type === "approval" && props.request.subject === "plan"
+          ? "plan-approval"
+          : props.request.type === "approval"
+            ? "permission"
+            : props.request.type
       return (
         <div
-          data-testid="permission"
+          data-testid={kind}
+          data-request={props.request.request_id}
+          data-queued={String(props.queued ?? 0)}
+          data-agent={String(props.agentType)}
           data-root={String(root)}
-          data-has-reject-with-note={String(
-            props.onRejectWithNote !== undefined
-          )}
         />
       )
     },
   }
 })
-vi.mock("@/components/chat/question-dialog", () => ({
-  QuestionDialog: () => <div data-testid="question" />,
-}))
-vi.mock("@/components/chat/ask-question-card", () => ({
-  AskQuestionCard: () => null,
-}))
-vi.mock("@/components/chat/plan-approval-card", async () => {
-  const { useTranscriptRoot } =
-    await import("@/components/ai-elements/markdown-local-image")
-  return {
-    PlanApprovalCard: function PlanApprovalCard() {
-      const root = useTranscriptRoot()
-      return <div data-testid="plan-approval" data-root={String(root)} />
-    },
-  }
-})
 
-import { ConversationShell } from "./conversation-shell"
-import { useSelectionActionDock } from "@/components/message/selection-action-dock-context"
+import { ConversationShell, useToolRequestAnswer } from "./conversation-shell"
 
 type ShellProps = ComponentProps<typeof ConversationShell>
 
@@ -76,17 +70,9 @@ function renderShell(extra: Partial<ShellProps> = {}) {
     status: null,
     promptCapabilities: {},
     claudeApiRetry: null,
-    pendingPermission: null,
-    pendingQuestion: null,
-    pendingAskQuestion: null,
-    pendingPlanApproval: null,
     onFocus: noop,
     onSend: noop,
     onCancel: noop,
-    onRespondPermission: noop,
-    onAnswerQuestion: noop,
-    onAnswerAskQuestion: noop,
-    onAnswerPlanApproval: noop,
     ...extra,
   } as unknown as ShellProps
   return render(
@@ -175,44 +161,54 @@ describe("ConversationShell Remote Control strip", () => {
   })
 })
 
+const approval = (id: string, subject = "tool") =>
+  ({
+    request_id: id,
+    response_route: "live",
+    type: "approval",
+    subject,
+    title: "Run command?",
+    options: [],
+  }) as const
+
+const question = (id: string, options: { label: string }[]) =>
+  ({
+    request_id: id,
+    response_route: "live",
+    type: "question",
+    questions: [
+      {
+        id: "q1",
+        question: "Which?",
+        header: "Q",
+        multi_select: false,
+        options,
+      },
+    ],
+  }) as const
+
 describe("ConversationShell cards below the transcript", () => {
-  it("clips the transcript slot when squeezed", () => {
-    renderShell({
-      pendingPermission: { request_id: "p1" } as never,
-    })
-    const transcriptHost = screen.getByTestId("transcript").parentElement!
-    expect(transcriptHost).toHaveClass("overflow-hidden")
-  })
-
-  it("wraps pending cards in a scrollable area and omits it when idle", () => {
-    const { container, rerender } = renderShell()
+  it("keeps the transcript clipped and only mounts the scrollable dock when needed", () => {
+    const { container, unmount } = renderShell()
     expect(container.querySelector("[data-blocking-prompt-scroll]")).toBeNull()
-
-    rerender(
-      <ConversationShell
-        {...({
-          status: null,
-          promptCapabilities: {},
-          claudeApiRetry: null,
-          pendingPermission: { request_id: "p1" },
-          pendingQuestion: null,
-          pendingAskQuestion: null,
-          pendingPlanApproval: null,
-          onFocus: () => {},
-          onSend: () => {},
-          onCancel: () => {},
-          onRespondPermission: () => {},
-          onAnswerQuestion: () => {},
-          onAnswerAskQuestion: () => {},
-          onAnswerPlanApproval: () => {},
-        } as unknown as ShellProps)}
-      >
-        <div data-testid="transcript" />
-      </ConversationShell>
+    unmount()
+    renderShell({ requests: [approval("p1"), question("q1", [])] as never })
+    expect(screen.getByTestId("transcript").parentElement).toHaveClass(
+      "overflow-hidden"
     )
-    const scroller = container.querySelector("[data-blocking-prompt-scroll]")
-    expect(scroller).toHaveClass("min-h-0", "overflow-y-auto")
-    expect(scroller).toContainElement(screen.getByTestId("permission"))
+    const area = screen
+      .getByTestId("permission")
+      .closest("[data-blocking-prompt-scroll]")
+    expect(area).toHaveClass("min-h-0", "overflow-y-auto")
+    for (const kind of ["permission", "question"]) {
+      expect(screen.getByTestId(kind).parentElement).toHaveClass(
+        "mx-auto",
+        "w-full",
+        "chat-content-w",
+        "px-4",
+        "pb-3"
+      )
+    }
   })
 
   it("resolve local images against the conversation's folder", () => {
@@ -220,8 +216,7 @@ describe("ConversationShell cards below the transcript", () => {
     // them: a plan or a permission request names images as a reply does.
     renderShell({
       defaultPath: "/repo",
-      pendingPermission: { request_id: "p1" } as never,
-      pendingPlanApproval: { approval_id: "a1" } as never,
+      requests: [approval("r1"), approval("p1", "plan")] as never,
     })
     expect(screen.getByTestId("permission")).toHaveAttribute(
       "data-root",
@@ -233,43 +228,51 @@ describe("ConversationShell cards below the transcript", () => {
     )
   })
 
-  it("omits permission and question wrappers when neither prompt is pending", () => {
-    const { container } = renderShell()
+  it("are the session's agent's, whichever the next message goes to", () => {
+    renderShell({
+      agentType: "claude_code",
+      nextAgent: "codex",
+      requests: [approval("r1")] as never,
+    })
+    expect(screen.getByTestId("permission")).toHaveAttribute(
+      "data-agent",
+      "claude_code"
+    )
+    expect(screen.getByTestId("composer")).toHaveAttribute(
+      "data-next-agent",
+      "codex"
+    )
+  })
+
+  it("renders nothing without open requests", () => {
+    renderShell({ requests: [] })
     expect(screen.queryByTestId("permission")).toBeNull()
+    expect(screen.queryByTestId("plan-approval")).toBeNull()
     expect(screen.queryByTestId("question")).toBeNull()
-    expect(container.querySelector(".chat-content-w.px-4.pb-3")).toBeNull()
   })
 
-  it("aligns PermissionDialog with the chat content column", () => {
-    const onRejectPermissionWithNote = vi.fn().mockResolvedValue(undefined)
+  it("shows the oldest approval with the rest counted on it", () => {
     renderShell({
-      pendingPermission: { request_id: "p1" } as never,
-      onRejectPermissionWithNote,
+      requests: [approval("r1"), approval("r2"), approval("r3")] as never,
     })
-    const dialog = screen.getByTestId("permission")
-    expect(dialog).toHaveAttribute("data-has-reject-with-note", "true")
-    const wrapper = dialog.parentElement
-    expect(wrapper).toHaveClass(
-      "mx-auto",
-      "w-full",
-      "chat-content-w",
-      "px-4",
-      "pb-3"
-    )
+    const cards = screen.getAllByTestId("permission")
+    expect(cards).toHaveLength(1)
+    expect(cards[0]).toHaveAttribute("data-request", "r1")
+    expect(cards[0]).toHaveAttribute("data-queued", "2")
   })
 
-  it("aligns QuestionDialog with the chat content column", () => {
+  it("keeps a request that outlives its turn listed beside the rest", () => {
     renderShell({
-      pendingQuestion: { tool_call_id: "q1", question: "Continue?" } as never,
+      requests: [
+        { ...approval("bg"), outlives_turn: true },
+        question("q", [{ label: "A" }]),
+      ] as never,
     })
-    const wrapper = screen.getByTestId("question").parentElement
-    expect(wrapper).toHaveClass(
-      "mx-auto",
-      "w-full",
-      "chat-content-w",
-      "px-4",
-      "pb-3"
+    expect(screen.getByTestId("permission")).toHaveAttribute(
+      "data-request",
+      "bg"
     )
+    expect(screen.getByTestId("question")).toHaveAttribute("data-request", "q")
   })
 })
 
@@ -293,17 +296,9 @@ describe("ConversationShell selection dock slot", () => {
       status: null,
       promptCapabilities: {},
       claudeApiRetry: null,
-      pendingPermission: null,
-      pendingQuestion: null,
-      pendingAskQuestion: null,
-      pendingPlanApproval: null,
       onFocus: noop,
       onSend: noop,
       onCancel: noop,
-      onRespondPermission: noop,
-      onAnswerQuestion: noop,
-      onAnswerAskQuestion: noop,
-      onAnswerPlanApproval: noop,
       ...extra,
     } as unknown as ShellProps
     return render(
@@ -335,5 +330,118 @@ describe("ConversationShell selection dock slot", () => {
       "data-has-dock",
       "false"
     )
+  })
+})
+
+describe("tool approval feedback", () => {
+  const decision = {
+    type: "option",
+    option_id: "no",
+    feedback: "Read before writing",
+  } as const
+  const request = {
+    request_id: "r1",
+    response_route: "live",
+    type: "approval",
+    subject: "tool",
+    title: "Write",
+    options: [],
+  } as const
+  function setup(
+    agentType: "codex" | "antigravity" | "claude_code" | "opencode" | "zcode",
+    outcome: string,
+    onSteer?: (text: string) => Promise<void>
+  ) {
+    const respond = vi.fn(async () => outcome)
+    const enqueue = vi.fn()
+    const recover = vi.fn()
+    const hook = renderHook(
+      ({ source }: { source: string }) =>
+        useToolRequestAnswer(
+          respond,
+          {
+            agentType,
+            requestConversationId: 7,
+            connectionId: "conn",
+            source,
+            switching: false,
+            status: onSteer ? "prompting" : "connected",
+            onSteer,
+            steerChannel: "native",
+            onEnqueue: enqueue,
+          },
+          recover
+        ),
+      { initialProps: { source: "a" } }
+    )
+    const answer = () =>
+      hook.result.current({ ...request, options: [] }, decision)
+    return { respond, enqueue, recover, hook, answer }
+  }
+  it.each(["codex", "antigravity"] as const)(
+    "queues a note once after the %s tool decision is applied",
+    async (agent) => {
+      const { answer, respond, enqueue } = setup(agent, "applied")
+      await answer()
+      expect(respond).toHaveBeenCalledTimes(1)
+      expect(enqueue).toHaveBeenCalledExactlyOnceWith(
+        {
+          displayText: decision.feedback,
+          blocks: [{ type: "text", text: decision.feedback }],
+        },
+        null
+      )
+    }
+  )
+  it.each(["already_resolved", "gone"])(
+    "does not resend an answer that was %s",
+    async (outcome) => {
+      const { answer, enqueue } = setup("codex", outcome)
+      await answer()
+      expect(enqueue).not.toHaveBeenCalled()
+    }
+  )
+  it.each(["claude_code", "opencode", "zcode"] as const)(
+    "does not echo feedback already carried by %s",
+    async (agent) => {
+      const { answer, enqueue } = setup(agent, "applied")
+      await answer()
+      expect(enqueue).not.toHaveBeenCalled()
+    }
+  )
+  it("delivers live feedback without also queueing a message", async () => {
+    const steer = vi.fn(async () => {})
+    const { answer, enqueue } = setup("codex", "applied", steer)
+    await answer()
+    expect(steer).toHaveBeenCalledExactlyOnceWith(decision.feedback)
+    expect(enqueue).not.toHaveBeenCalled()
+  })
+  it("queues a note if the turn finished before the feedback arrived", async () => {
+    const { answer, enqueue, recover } = setup(
+      "antigravity",
+      "applied",
+      async () => {
+        throw new Error("no active turn")
+      }
+    )
+    await answer()
+    expect(enqueue).toHaveBeenCalledTimes(1)
+    expect(recover).not.toHaveBeenCalled()
+  })
+  it("recovers the text without replaying a possibly delivered note", async () => {
+    const { answer, enqueue, recover } = setup("codex", "applied", async () => {
+      throw new Error("timeout")
+    })
+    await answer()
+    expect(enqueue).not.toHaveBeenCalled()
+    expect(recover).toHaveBeenCalledWith(decision.feedback)
+  })
+  it("keeps a note out of the next source while a decision is in flight", async () => {
+    const { hook, answer, enqueue, recover } = setup("codex", "applied")
+    const pending = answer()
+    hook.rerender({ source: "b" })
+    await pending
+    expect(enqueue).not.toHaveBeenCalled()
+    expect(recover).toHaveBeenCalledWith(decision.feedback)
   })
 })

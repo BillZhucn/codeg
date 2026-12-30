@@ -18,6 +18,7 @@ import type {
   AntigravityTeamworkBoard,
   DbConversationSummary,
 } from "@/lib/types"
+import { transcriptFromSnapshot } from "@/stores/conversation-runtime/transcript"
 import { useConversationRuntimeStore } from "@/stores/conversation-runtime-store"
 import { Drawer, DrawerContent, DrawerTitle } from "@/components/ui/drawer"
 import { SessionViewerHost, useSessionViewerHost } from "./session-viewer-host"
@@ -86,16 +87,19 @@ vi.mock("./subagent-session-dialog", () => ({
   SubagentSessionDialog: ({
     open,
     sessionId,
+    instance,
     live,
   }: {
     open: boolean
     sessionId: string
+    instance?: string
     live: boolean
   }) =>
     open ? (
       <div
         data-testid="agent-session-viewer"
         data-session-id={sessionId}
+        data-instance={instance}
         data-live={String(live)}
       />
     ) : null,
@@ -296,6 +300,7 @@ describe("SessionViewerHost", () => {
               kind: "agentSession",
               sessionId: "sess-7",
               agentType: "grok",
+              instance: "grok@work",
               live: true,
             })
           }
@@ -319,6 +324,7 @@ describe("SessionViewerHost", () => {
 
     const viewer = screen.getByTestId("agent-session-viewer")
     expect(viewer).toHaveAttribute("data-session-id", "sess-7")
+    expect(viewer).toHaveAttribute("data-instance", "grok@work")
     expect(viewer).toHaveAttribute("data-live", "true")
   })
 
@@ -1209,7 +1215,7 @@ describe("SessionViewerHost", () => {
     }
   })
 
-  it("ignores stale detail.in_flight_user_turn_id after COMPLETE_TURN promotes localTurns for a conversation:// target", () => {
+  it("ignores stale detail.in_flight_user_turn_id when the transcript reports completion for a conversation:// target", () => {
     const TARGET_EXT_ID = "77777777-7777-4777-8777-777777777777"
     const TARGET_CONV_ID = 4242
 
@@ -1238,16 +1244,25 @@ describe("SessionViewerHost", () => {
       useConversationRuntimeStore
         .getState()
         .actions.setExternalId(TARGET_CONV_ID, TARGET_EXT_ID)
-      useConversationRuntimeStore.getState().actions.setLiveMessage(
-        TARGET_CONV_ID,
-        {
-          id: "live-1",
-          role: "assistant",
-          content: [{ type: "text", text: "Streaming..." }],
-          startedAt: Date.now(),
-        },
-        true
-      )
+      const snapshot = (ended: boolean) =>
+        transcriptFromSnapshot(
+          {
+            seq: ended ? 2 : 1,
+            turns: [
+              {
+                turn_id: "t1",
+                attempt: 1,
+                stop_reason: ended ? "end_turn" : undefined,
+              },
+            ],
+            items: [],
+            session: {},
+          },
+          "conn-target"
+        )
+      useConversationRuntimeStore
+        .getState()
+        .actions.setTranscript(TARGET_CONV_ID, snapshot(false))
       // Simulate a mid-turn persisted detail snapshot carrying in_flight_user_turn_id.
       const prevSession = useConversationRuntimeStore
         .getState()
@@ -1307,12 +1322,12 @@ describe("SessionViewerHost", () => {
         "true"
       )
 
-      // COMPLETE_TURN drains liveMessage into localTurns while preserving detail
+      // The settled transcript supersedes the old detail
       // (including its stale in_flight_user_turn_id: "u1").
       act(() => {
         useConversationRuntimeStore
           .getState()
-          .actions.completeTurn(TARGET_CONV_ID)
+          .actions.setTranscript(TARGET_CONV_ID, snapshot(true))
       })
 
       expect(

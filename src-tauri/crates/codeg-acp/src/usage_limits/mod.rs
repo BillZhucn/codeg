@@ -1,11 +1,15 @@
 //! Subscription and provider usage limits (`.docs/usage-limits-plan.md`):
 //! how much of each account's windows and balances is left, read where the
-//! agents keep their logins, plus what running Claude sessions report.
+//! agents keep their logins, plus what running Claude sessions report — and
+//! the limit evidence per credential that `sources` and readiness decide on
+//! (`evidence`).
 //!
-//! `model`, `sources`, `http`, `backoff` and `passive` reach no database,
-//! Tauri or Axum; `service` ties them to codeg's settings and events.
+//! `model`, `sources`, `http`, `backoff`, `passive` and `evidence` reach no
+//! database, Tauri or Axum; `service` ties them to codeg's settings and
+//! events.
 
 pub mod backoff;
+pub mod evidence;
 pub mod history;
 pub mod http;
 pub mod model;
@@ -18,12 +22,15 @@ pub mod sources;
 
 use serde_json::Value;
 
+pub use evidence::{Allowance, Exhaustion};
 pub use passive::PassiveBinding;
 pub use service::{
-    claude_binding, codex_binding, notify_antigravity_turn_completed, notify_claude_turn_completed,
-    observe_claude, observe_claude_quota, observe_codex_quota, register_claude_session,
-    ClaudeSessionGuard,
-    UPDATED_EVENT,
+    claude_binding, clear_on_success, codex_binding, confirm, has_balance_since, headroom,
+    is_exhausted, longest_reset, note_account, noted_account, observe_claude,
+    observe_claude_quota, record_allowance, record_failure, record_hit, report_of, same_account,
+    tightest_reset, UPDATED_EVENT,
+    notify_antigravity_turn_completed, notify_claude_turn_completed, observe_codex_quota,
+    launch_binding, observe_codex_native, register_claude_session, ClaudeSessionGuard,
 };
 
 /// The `SDKRateLimitInfo` riding on a prompt claude-agent-acp failed with

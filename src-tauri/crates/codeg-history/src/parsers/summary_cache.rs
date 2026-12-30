@@ -96,17 +96,17 @@ struct Fingerprint {
     companions: Vec<Option<FileToken>>,
 }
 
-struct CacheEntry {
+struct CacheEntry<T> {
     fingerprint: Fingerprint,
     /// `None` is only stored when the caller opted into `cache_none` via
     /// [`get_or_parse_sqlite_with_companions`].
-    summary: Option<ConversationSummary>,
+    summary: Option<T>,
 }
 
 /// Nested `AgentType → (path → entry)` so a lookup borrows `&Path` (no
 /// per-lookup `PathBuf` allocation on the hot hit path) while still namespacing
 /// by parser identity.
-type Cache = HashMap<AgentType, HashMap<PathBuf, CacheEntry>>;
+type Cache<T = ConversationSummary> = HashMap<AgentType, HashMap<PathBuf, CacheEntry<T>>>;
 
 fn cache() -> &'static Mutex<Cache> {
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
@@ -266,7 +266,7 @@ pub fn get_or_parse_with_companions<F>(
 where
     F: FnOnce() -> Result<Option<ConversationSummary>, ParseError>,
 {
-    get_or_parse_inner(agent_type, path, companions, false, file_fingerprint, parse)
+    get_or_parse_inner(cache(), agent_type, path, companions, false, file_fingerprint, parse)
 }
 
 /// SQLite-backed variant of [`get_or_parse_with_companions`] that keys on
@@ -285,6 +285,7 @@ where
     F: FnOnce() -> Result<Option<ConversationSummary>, ParseError>,
 {
     get_or_parse_inner(
+        cache(),
         agent_type,
         db_path,
         companions,
@@ -294,17 +295,42 @@ where
     )
 }
 
-fn get_or_parse_inner<F, FP>(
+/// A shared database (ZCode) has one fingerprint for its entire session
+/// list. Cache that list atomically, never a prefix or an individual row.
+pub fn get_or_parse_sqlite_with_companions_batch<F>(
+    agent_type: AgentType,
+    db_path: &Path,
+    companions: &[&Path],
+    parse: F,
+) -> Result<Vec<ConversationSummary>, ParseError>
+where
+    F: FnOnce() -> Result<Vec<ConversationSummary>, ParseError>,
+{
+    static BATCHES: OnceLock<Mutex<Cache<Vec<ConversationSummary>>>> = OnceLock::new();
+    let batches = BATCHES.get_or_init(|| Mutex::new(HashMap::new()));
+    get_or_parse_inner(
+        batches,
+        agent_type,
+        db_path,
+        companions,
+        true,
+        sqlite_fingerprint,
+        || parse().map(Some),
+    ).map(Option::unwrap_or_default)
+}
+
+fn get_or_parse_inner<T: Clone, F, FP>(
+    entries: &Mutex<Cache<T>>,
     agent_type: AgentType,
     path: &Path,
     companions: &[&Path],
     cache_none: bool,
     compute_fp: FP,
     parse: F,
-) -> Result<Option<ConversationSummary>, ParseError>
+) -> Result<Option<T>, ParseError>
 where
     FP: Fn(&Path, &[&Path]) -> Option<Fingerprint>,
-    F: FnOnce() -> Result<Option<ConversationSummary>, ParseError>,
+    F: FnOnce() -> Result<Option<T>, ParseError>,
 {
     // Can't fingerprint (file vanished, permission error, hot journal, …)
     // ⇒ bypass the cache: parse fresh and store nothing.
@@ -314,7 +340,7 @@ where
 
     // Fast path: a live fingerprint match returns the cached summary without
     // reading or parsing the file.
-    if let Ok(map) = cache().lock() {
+    if let Ok(map) = entries.lock() {
         if let Some(entry) = map.get(&agent_type).and_then(|m| m.get(path)) {
             if entry.fingerprint == fp_before && (entry.summary.is_some() || cache_none) {
                 return Ok(entry.summary.clone());
@@ -330,7 +356,7 @@ where
     if (parsed.is_some() || cache_none)
         && compute_fp(path, companions).as_ref() == Some(&fp_before)
     {
-        if let Ok(mut map) = cache().lock() {
+        if let Ok(mut map) = entries.lock() {
             map.entry(agent_type).or_default().insert(
                 path.to_path_buf(),
                 CacheEntry {

@@ -38,7 +38,12 @@ const BUS_CAPACITY: usize = 4096;
 /// token floods can never cause `RecvError::Lagged` on lifecycle writes.
 pub fn is_lifecycle_channel_event(event: &AcpEvent) -> bool {
     match event {
-        AcpEvent::SessionStarted { .. }
+        AcpEvent::AsyncTask { delta } => delta.spawned || delta.state.is_some(),
+        AcpEvent::DelegationChildRunning { running, .. } => !running,
+        AcpEvent::ConnectionReplaced { .. }
+        | AcpEvent::DelegationStarted { .. }
+        | AcpEvent::BackgroundActivity { .. }
+        | AcpEvent::SessionStarted { .. }
         | AcpEvent::TurnComplete { .. }
         | AcpEvent::ConversationLinked { .. }
         | AcpEvent::SessionModes { .. }
@@ -245,7 +250,11 @@ mod tests {
         Arc::new(EventEnvelope {
             seq,
             connection_id: "c1".into(),
-            payload: AcpEvent::ContentDelta { text: "x".into(), parent_tool_use_id: None },
+            payload: AcpEvent::ContentDelta {
+                text: "x".into(),
+                parent_tool_use_id: None,
+                message_id: None,
+            },
         })
     }
 
@@ -289,6 +298,28 @@ mod tests {
         assert_eq!(snap.snapshot_fallback_count, 1);
     }
 
+    #[test]
+    fn lifecycle_ring_keeps_account_handoffs_and_background_work_edges() {
+        let delta = |spawned: bool, state: Option<&str>| AcpEvent::AsyncTask {
+            delta: serde_json::from_value(serde_json::json!({
+                "task_id": "background-1", "spawned": spawned, "state": state,
+            })).unwrap(),
+        };
+        assert!(!is_lifecycle_channel_event(&delta(false, None)));
+        assert!(is_lifecycle_channel_event(&delta(true, None)));
+        assert!(is_lifecycle_channel_event(&delta(false, Some("complete"))));
+        for running in [true, false] {
+            assert_eq!(is_lifecycle_channel_event(&AcpEvent::DelegationChildRunning {
+                child_connection_id: "child".into(),
+                running,
+            }), !running);
+        }
+        assert!(is_lifecycle_channel_event(&AcpEvent::ConnectionReplaced {
+            by_connection_id: "new".into(),
+            instance: "codex@work".parse().unwrap(),
+        }));
+    }
+
     #[tokio::test]
     async fn lifecycle_channel_is_isolated_from_content_delta_floods() {
         let metrics = Arc::new(EventBusMetrics::default());
@@ -312,6 +343,8 @@ mod tests {
             connection_id: "c1".into(),
             payload: AcpEvent::TurnComplete {
                 origin: Default::default(),
+                agents_at_work: false,
+                failure: None,
                 session_id: "s-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),

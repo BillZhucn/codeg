@@ -26,6 +26,7 @@ import { isConversationDeleted } from "@/stores/app-workspace-store"
 import { effectiveTabOf, ownerTabOf, useMobileLayout } from "./mobile-layout"
 import {
   explicitEntrySearch,
+  levelAboveOf,
   mobileHref,
   parseMobileLocation,
   sameMobileLocation,
@@ -40,8 +41,8 @@ import {
  * Each entry this pushes carries its depth — how many screens above the first
  * entry it is — which is what tells "back" whether there is a screen of ours
  * to go back to: an address opened cold (a reload, a link) has depth 0, and
- * going back from it would leave the app, so "back" goes to the tab root in
- * place instead.
+ * going back from it would leave the app, so "back" goes to the level above
+ * (a Settings page's drill-down) or the tab root in place instead.
  */
 
 const DEPTH_KEY = "codegMobileDepth"
@@ -187,8 +188,15 @@ export interface MobileNavigator {
   push: (view: MobileView) => void
   /** Swap the top screen for `view` (`null`: the tab root). */
   replace: (view: MobileView | null) => void
-  /** One screen back — to the tab root when there is no entry of ours. */
+  /** One screen back — when there is no entry of ours, to the level above
+   *  in a Settings page's drill-down, else to the tab root (or the search the
+   *  screen was opened from, and from the search to the list). */
   back: () => void
+  /** Put the search in the place of the conversations' list; side by side,
+   *  the screen beside it stays. */
+  openSearch: () => void
+  /** Put the list back in its place, the screen beside it left as it is. */
+  closeSearch: () => void
   /** Show a tab's root — side by side, with what it showed last beside it.
    *  Tabs do not stack: a switch replaces the entry. */
   switchTab: (tab: MobileTab) => void
@@ -257,6 +265,7 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
   // `prePopStateHandlers` before subscribers read `window.location.search`.
   type UnwindFollowUp =
     | { kind: "push"; view: MobileView }
+    | { kind: "search"; location: MobileLocation }
     | { kind: "replace"; location: MobileLocation }
     | { kind: "back" }
 
@@ -292,7 +301,10 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
     const stack: MobileLocation[] = [loc]
     for (const step of queue) {
       if (step.kind === "push") {
-        loc = { tab: loc.tab, view: step.view }
+        loc = { ...loc, view: step.view }
+        stack.push(loc)
+      } else if (step.kind === "search") {
+        loc = step.location
         stack.push(loc)
       } else if (step.kind === "replace") {
         loc = step.location
@@ -301,7 +313,7 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
         stack.pop()
         loc = stack[stack.length - 1]!
       } else {
-        loc = { tab: loc.tab, view: null }
+        loc = { ...loc, view: null }
         stack[0] = loc
       }
     }
@@ -388,7 +400,7 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
   const push = useCallback(
     (view: MobileView) => {
       const now = effectiveCurrentLocation()
-      const next = { tab: now.tab, view }
+      const next = { ...now, view }
       // The row of what is shown, tapped again: no entry that shows the same,
       // but a file viewer covering that screen gives way to what was tapped.
       if (sameMobileLocation(next, now)) {
@@ -424,7 +436,7 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
 
   const replace = useCallback(
     (view: MobileView | null) => {
-      replaceLocation({ tab: effectiveCurrentLocation().tab, view })
+      replaceLocation({ ...effectiveCurrentLocation(), view })
     },
     [effectiveCurrentLocation, replaceLocation]
   )
@@ -432,6 +444,17 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
   const backImmediate = useCallback(() => {
     blurActiveElement()
     cancelUnwindTimer()
+    const now = currentLocation()
+    if (
+      layout !== "compact" &&
+      now.search &&
+      now.view?.v === "conv" &&
+      isConversationDeleted(now.view.id)
+    ) {
+      // Back to the results without revealing the deleted conversation.
+      replaceImmediate({ ...now, view: null })
+      return
+    }
     const depth = currentDepth()
     pendingBaseReplacesRef.current.delete(depth)
     if (depth > 0) {
@@ -444,8 +467,9 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
     }
     const leftover = leftoverBackDismissEntries()
     const rootLocation: MobileLocation = {
-      tab: currentLocation().tab,
-      view: null,
+      tab: now.tab,
+      view: layout === "wide" ? null : levelAboveOf(now.view),
+      search: now.search && now.view !== null,
     }
     if (leftover === 0) {
       replaceImmediate(rootLocation)
@@ -459,7 +483,7 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
       followUps: [],
     }
     window.history.go(-leftover)
-  }, [cancelUnwindTimer, replaceImmediate])
+  }, [cancelUnwindTimer, layout, replaceImmediate])
 
   const back = useCallback(() => {
     blurActiveElement()
@@ -467,7 +491,7 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
     if (hasInFlightTraversal()) {
       const queue = activeFollowUpQueue()
       const last = queue[queue.length - 1]
-      if (last?.kind === "push") {
+      if (last?.kind === "push" || last?.kind === "search") {
         queue.pop()
       } else {
         queue.push({ kind: "back" })
@@ -491,9 +515,11 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
         return
       }
       const step = queuedFollowUpsRef.current.shift()!
-      if (step.kind === "push") {
+      if (step.kind === "search") {
+        pushEntry(step.location)
+      } else if (step.kind === "push") {
         const now = currentLocation()
-        const next = { tab: now.tab, view: step.view }
+        const next = { ...now, view: step.view }
         if (sameMobileLocation(next, now)) {
           activateConversationPane?.()
           continue
@@ -512,11 +538,15 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
   }, [activateConversationPane, backImmediate, replaceImmediate])
 
   useLayoutEffect(() => {
-    const readSnapshot = () => ({
-      href: mobileHref(currentLocation()),
-      mobileDepth: currentDepth(),
-      dismissDepth: entryBackDismissDepth(),
-    })
+    const readSnapshot = () => {
+      const location = currentLocation()
+      return {
+        href: mobileHref(location),
+        searching: location.search === true,
+        mobileDepth: currentDepth(),
+        dismissDepth: entryBackDismissDepth(),
+      }
+    }
     let snapshot = readSnapshot()
     let lastHandledPopState: Event | null = null
 
@@ -532,9 +562,11 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
           return true
         }
         queuedFollowUpsRef.current.shift()
-        if (nextStep.kind === "push") {
+        if (nextStep.kind === "search") {
+          pushEntry(nextStep.location)
+        } else if (nextStep.kind === "push") {
           const now = currentLocation()
-          const next = { tab: now.tab, view: nextStep.view }
+          const next = { ...now, view: nextStep.view }
           if (sameMobileLocation(next, now)) {
             activateConversationPane?.()
           } else if (now.view?.v === "new" && nextStep.view.v === "new") {
@@ -582,6 +614,17 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
         replaceEntry(pending, depth, false)
       }
 
+      // A search closed beside a result has no words to return to. Settle
+      // its old entry before the subscribers read this pop, after applying
+      // any pending draft binding.
+      const landed = currentLocation()
+      if (landed.search && !prev.searching) {
+        replaceEntry(
+          { ...landed, search: false },
+          depth,
+          entryBackDismissDepth() > 0
+        )
+      }
       const now = readSnapshot()
       snapshot = now
 
@@ -622,7 +665,8 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
             window.history.back()
             return
           }
-          if (currentLocation().view !== null) {
+          const { view, search } = currentLocation()
+          if (view !== null || search) {
             back()
           }
         })
@@ -673,17 +717,74 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
     const onNativeBack = (event: Event) => {
       event.preventDefault()
       blurActiveElement()
+      const { view, search } = effectiveCurrentLocation()
       if (backDismissLayerOpen()) window.history.back()
-      else if (effectiveCurrentLocation().view !== null) back()
+      else if (view !== null || search) back()
     }
     window.addEventListener(NATIVE_BACK_EVENT, onNativeBack)
     return () => window.removeEventListener(NATIVE_BACK_EVENT, onNativeBack)
   }, [back, effectiveCurrentLocation])
+  const searchedFrom = useRef<MobileLocation | null>(null)
+  const openSearch = useCallback(() => {
+    const now = effectiveCurrentLocation()
+    if (now.search) return
+    searchedFrom.current = now
+    const next: MobileLocation = {
+      tab: "conversations",
+      view: now.view,
+      search: true,
+    }
+    if (hasInFlightTraversal()) {
+      activeFollowUpQueue().push({ kind: "search", location: next })
+      return
+    }
+    cancelUnwindTimer()
+    pushEntry(next)
+  }, [
+    activeFollowUpQueue,
+    cancelUnwindTimer,
+    effectiveCurrentLocation,
+    hasInFlightTraversal,
+  ])
+
+  const closeSearch = useCallback(() => {
+    const now = effectiveCurrentLocation()
+    if (!now.search) return
+    const left: MobileLocation = { ...now, search: false }
+    const from = searchedFrom.current
+    const depth = currentDepth()
+    if (
+      hasInFlightTraversal() ||
+      depth === 0 ||
+      (now.view !== null && (!from || !sameMobileLocation(from, left)))
+    ) {
+      replaceLocation(left)
+      return
+    }
+    // The search entry sits over the list, or the conversation beside it.
+    // Reuse the same unwind as a bound draft, so a fast push after close
+    // lands on the right screen and a deleted conversation cannot return.
+    blurActiveElement()
+    cancelUnwindTimer()
+    pendingBaseReplacesRef.current.delete(depth)
+    unwindingRef.current = {
+      location: left,
+      mobileDepth: depth - 1,
+      followUps: [],
+    }
+    window.history.go(-(1 + leftoverBackDismissEntries()))
+  }, [
+    cancelUnwindTimer,
+    effectiveCurrentLocation,
+    hasInFlightTraversal,
+    replaceLocation,
+  ])
+
   const switchTab = useCallback(
     (tab: MobileTab) => {
       const now = effectiveCurrentLocation()
       if (layout === "compact") {
-        if (now.tab === tab && now.view === null) return
+        if (now.tab === tab && now.view === null && !now.search) return
         replaceLocation({ tab, view: null })
         return
       }
@@ -694,19 +795,23 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
         replaceLocation({ tab, view: null })
         return
       }
-      // The tab shown already, its list and what is beside it: stays.
-      if (effectiveTabOf(now, layout) === tab) return
+      // The tab shown already, its list and what is beside it: stays — but
+      // the search gives the list its place back.
+      if (effectiveTabOf(now, layout) === tab) {
+        if (now.search && tab === "conversations") closeSearch()
+        return
+      }
       const last = lastViews.current.get(tab) ?? null
       const view =
         last?.v === "conv" && isConversationDeleted(last.id) ? null : last
       replaceLocation({ tab, view })
     },
-    [effectiveCurrentLocation, layout, replaceLocation]
+    [closeSearch, effectiveCurrentLocation, layout, replaceLocation]
   )
 
   const actions = useMemo(
-    () => ({ push, replace, back, switchTab }),
-    [push, replace, back, switchTab]
+    () => ({ push, replace, back, openSearch, closeSearch, switchTab }),
+    [push, replace, back, openSearch, closeSearch, switchTab]
   )
   const value = useMemo(() => ({ location, ...actions }), [location, actions])
   return (

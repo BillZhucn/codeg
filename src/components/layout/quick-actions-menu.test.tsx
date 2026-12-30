@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => {
     connections,
     openProjectBootWindow: vi.fn(() => Promise.resolve()),
     openPetWindow: vi.fn(() => Promise.resolve()),
+    openWelcomePage: vi.fn(() => Promise.resolve()),
     openLocalWorkspace: vi.fn(() => Promise.resolve()),
     openRemoteWorkspace: vi.fn(() => Promise.resolve()),
     listRemoteWorkspaceConnections: vi.fn(() => Promise.resolve(connections)),
@@ -42,6 +43,10 @@ vi.mock("sonner", () => ({ toast: { error: mocks.toastError } }))
 
 vi.mock("@/lib/api", () => ({
   openProjectBootWindow: mocks.openProjectBootWindow,
+}))
+
+vi.mock("@/lib/api/onboarding", () => ({
+  openWelcomePage: mocks.openWelcomePage,
 }))
 
 vi.mock("@/lib/pet/api", () => ({ openPetWindow: mocks.openPetWindow }))
@@ -201,6 +206,7 @@ describe("Status bar quick actions", () => {
       "Open browser tab",
       "Show pet",
       "Model fingerprint",
+      "Welcome and setup",
     ])
     for (const name of ["Open project", "Open remote workspace"]) {
       const row = screen.getByRole("menuitem", { name })
@@ -390,6 +396,7 @@ describe("Status bar quick actions", () => {
       "—",
       "Open project",
       "Model fingerprint",
+      "Welcome and setup",
     ])
     await openSub("Open project")
     expect(subRows("Open project")).toEqual([
@@ -422,6 +429,7 @@ describe("Status bar quick actions", () => {
       "Open browser tab",
       "Show pet",
       "Model fingerprint",
+      "Welcome and setup",
     ])
     const local = screen.getByRole("menuitem", { name: "Open local workspace" })
     // A plain row: it opens a window, not a submenu.
@@ -514,6 +522,16 @@ describe("Status bar quick actions", () => {
     expect(rows).toEqual(labels)
     expect(labels[labels.length - 1]).toBe("Harness Engineering")
   })
+
+  it.each([true, false])(
+    "leads back to the welcome page (desktop: %s)",
+    async (onDesktop) => {
+      desktop = onDesktop
+      await mountAndOpen()
+      await clickItem("Welcome and setup")
+      expect(mocks.openWelcomePage).toHaveBeenCalledWith({ section: "welcome" })
+    }
+  )
 
   it("keeps Harness reachable off the desktop", async () => {
     desktop = false

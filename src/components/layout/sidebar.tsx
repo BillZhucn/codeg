@@ -121,6 +121,7 @@ import {
 } from "@/components/conversations/sidebar-tag-filter"
 import { SidebarListTools } from "./sidebar-list-tools"
 import { SidebarSectionOrderControl } from "./sidebar-section-order-control"
+import { IslandSeam } from "./island-seam"
 import { IslandTab, IslandTabStrip } from "./island-tab"
 import { cn } from "@/lib/utils"
 import {
@@ -697,6 +698,7 @@ export function Sidebar() {
             <IslandTab className="px-1">{listToolsNode}</IslandTab>
           </IslandTabStrip>
         )}
+        {isMobile ? null : <IslandSeam />}
       </div>
 
       {/* Desktop: everything under the header is the sidebar's island

@@ -1,13 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { createMessageTurnAdapter } from "@/lib/adapters/ai-elements-adapter"
 import { getFolderConversation } from "@/lib/api"
 import type { DbConversationDetail, MessageTurn } from "@/lib/types"
 import {
-  getTimelineTurns,
   resetConversationRuntimeStore,
   useConversationRuntimeStore,
 } from "./conversation-runtime-store"
 
+vi.mock("@/lib/api/history-transcript", () => ({
+  getConversationTranscript: vi.fn(async () => ({ seq: 0, session: {} })),
+}))
 vi.mock("@/lib/api", () => ({ getFolderConversation: vi.fn() }))
 
 const cid = 42
@@ -89,19 +90,8 @@ afterEach(() => {
 
 describe("history refresh", () => {
   it("keeps adapter hits for unchanged rows, including after an edit", async () => {
-    const labels = {
-      attachedResources: "attached",
-      toolCallFailed: "failed",
-      pageHandoffName: () => "",
-    }
-    const adapter = createMessageTurnAdapter()
-    const adapt = () =>
-      adapter.adapt(
-        getTimelineTurns(cid).map((item) => item.turn),
-        labels
-      )
     const first = await refresh(history())
-    const original = adapt()
+    const original = first.turns
     const wire = history()
     wire.transcript_watermark = 12
     const same = await refresh(wire)
@@ -112,7 +102,7 @@ describe("history refresh", () => {
     const edited = history()
     edited.turns[1].blocks = [{ type: "text", text: "edited" }]
     const updated = await refresh(edited)
-    const rendered = adapt()
+    const rendered = updated.turns
     expect(updated).toEqual(edited)
     expect(rendered[0]).toBe(original[0])
     expect(rendered[1]).not.toBe(original[1])
@@ -166,8 +156,6 @@ describe("history refresh", () => {
 
     const compacted = history()
     compacted.prefix_hash = "0123456789abcdee"
-    // A mismatch fetches the new tail before publishing the snapshot.
-    vi.mocked(getFolderConversation).mockResolvedValueOnce(compacted)
     expect((await refresh(compacted)).turns).toBe(compacted.turns)
     const switched = history()
     switched.prefix_hash = compacted.prefix_hash

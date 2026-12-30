@@ -2,10 +2,9 @@
 
 import { useEffect, useMemo, useSyncExternalStore } from "react"
 import type { ComponentProps } from "react"
-import { cjk } from "@streamdown/cjk"
+import { createCjkPlugin } from "@streamdown/cjk"
 import type { Streamdown } from "streamdown"
 import { hasInlineDollarMathCandidate } from "./inline-dollar-math"
-import { cjkPluginWithoutSingleTilde } from "./remark-no-single-tilde"
 
 // Streamdown's `plugins` prop config: `{ code?, mermaid?, math?, cjk? }`.
 type PluginConfig = NonNullable<ComponentProps<typeof Streamdown>["plugins"]>
@@ -288,8 +287,11 @@ export function detectHeavyPlugins(text: string): HeavyPluginNeeds {
   }
 }
 
-const cjkNoSingleTilde = cjkPluginWithoutSingleTilde(cjk)
-const CJK_ONLY: PluginConfig = { cjk: cjkNoSingleTilde }
+// Its strikethrough parser is separate from GFM's, so a single `~` has to be
+// turned off here as well as in `markdownGfm` (lib/markdown-gfm).
+const cjk = createCjkPlugin({ singleTilde: false })
+
+const CJK_ONLY: PluginConfig = { cjk }
 
 /**
  * Returns the Streamdown `plugins` config for `text`, loading the heavy engines
@@ -322,7 +324,7 @@ export function useStreamdownPlugins(
 
   return useMemo(() => {
     if (!needCode && !needMath && !needMermaid) return CJK_ONLY
-    const plugins: PluginConfig = { cjk: cjkNoSingleTilde }
+    const plugins: PluginConfig = { cjk }
     if (needCode && loaded.code) plugins.code = loaded.code
     if (needMath && loaded.math) plugins.math = loaded.math
     if (needMermaid && loaded.mermaid) plugins.mermaid = loaded.mermaid

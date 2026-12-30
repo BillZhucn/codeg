@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 /// A sync reconciles the complete set in a transaction, retaining identical
 /// rows, including duplicates, and deleting or inserting only differences.
 ///
-/// `folder_id` / `agent_type` are intentionally absent: the dashboard reaches
-/// them by joining `conversation`, so folder moves, agent changes and soft
+/// `folder_id` is intentionally absent: the dashboard reaches it, and the agent
+/// of a row that names none, by joining `conversation`, so folder moves and soft
 /// deletes take effect without a re-sync. See the migration for the rationale.
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize)]
 #[sea_orm(table_name = "token_usage_turn")]
@@ -28,6 +28,10 @@ pub struct Model {
     /// Sum of the four counters above.
     pub total_tokens: i64,
     pub duration_ms: i64,
+    /// The agent it ran on, once the conversation has left that agent; `None`:
+    /// the conversation's.
+    #[sea_orm(column_type = "Text", nullable)]
+    pub agent_type: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -82,6 +82,8 @@ test("stripCfgTestItems removes #[cfg(test)] items while keeping #[cfg(windows)]
   const input = [
     '#[cfg(any(test, feature = "test-utils"))]',
     "pub fn shared_helper() -> i32 { 1 }",
+    '#[cfg(any(test, feature = "test-utils"))]',
+    "pub mod testing { use rusqlite::Connection; }",
     "",
     "#[cfg(test)]",
     "#[allow(dead_code)]",
@@ -102,6 +104,7 @@ test("stripCfgTestItems removes #[cfg(test)] items while keeping #[cfg(windows)]
 
   const prod = stripCfgTestItems(input)
   assert.match(prod, /pub fn shared_helper/)
+  assert.doesNotMatch(prod, /use rusqlite::Connection/)
   assert.match(prod, /pub fn windows_prod/)
   assert.doesNotMatch(prod, /mid_file_test_helper/)
   assert.doesNotMatch(prod, /immutable=1/)
@@ -216,7 +219,10 @@ test("flags missing idempotency check in git_credential.rs", () => {
     const content = fs.readFileSync(p, "utf8")
     fs.writeFileSync(
       p,
-      content.replace("read_to_string(&script_path)", "exists_check()"),
+      content.replace(
+        "place_helper(&script_path, &content)?",
+        "exists_check()"
+      ),
       "utf8"
     )
   })

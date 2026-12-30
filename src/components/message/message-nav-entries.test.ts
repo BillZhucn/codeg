@@ -117,6 +117,15 @@ const EARLIER = [
   user("turn-2", "second"),
   reply("turn-3"),
 ]
+
+/** `turns` as the outline of so many transcript turns, one message each. */
+function earlierOf(turns: MessageTurn[]) {
+  return {
+    turns,
+    turnIndexById: new Map(turns.map((turn, index) => [turn.id, index])),
+  }
+}
+
 const LOADED = [user("turn-4", "third"), write("turn-5", "/repo/b.ts")]
 // Thread items: a loader row is not counted; turn-4 renders at index 0.
 const THREAD_INDEX = new Map([["turn-4", 0]])
@@ -124,7 +133,7 @@ const THREAD_INDEX = new Map([["turn-4", 0]])
 describe("buildMessageNavEntries", () => {
   it("lists every message, numbering the earlier ones first", () => {
     const entries = buildMessageNavEntries({
-      earlierTurns: EARLIER,
+      earlier: earlierOf(EARLIER),
       earlierUserCount: 2,
       loadedTurns: LOADED,
       threadIndexByTurnId: THREAD_INDEX,
@@ -141,9 +150,29 @@ describe("buildMessageNavEntries", () => {
     expect(entries[2].files.map((f) => f.path)).toEqual(["/repo/b.ts"])
   })
 
+  // A transcript turn holds a prompt and its reply (or several messages, or
+  // none the outline kept): paging counts those, not the messages.
+  it("pages a message in by its transcript turn", () => {
+    const entries = buildMessageNavEntries({
+      earlier: {
+        turns: EARLIER,
+        turnIndexById: new Map([
+          ["turn-0", 0],
+          ["turn-1", 0],
+          ["turn-2", 3],
+          ["turn-3", 3],
+        ]),
+      },
+      earlierUserCount: 2,
+      loadedTurns: LOADED,
+      threadIndexByTurnId: THREAD_INDEX,
+    })
+    expect(entries.map((e) => e.turnIndex)).toEqual([0, 3, null])
+  })
+
   it("says when each message was sent", () => {
     const entries = buildMessageNavEntries({
-      earlierTurns: null,
+      earlier: null,
       earlierUserCount: 0,
       loadedTurns: [
         user("turn-1", "first"),
@@ -162,7 +191,7 @@ describe("buildMessageNavEntries", () => {
 
   it("numbers the loaded messages on from the unlisted ones above them", () => {
     const entries = buildMessageNavEntries({
-      earlierTurns: null,
+      earlier: null,
       earlierUserCount: 2,
       loadedTurns: LOADED,
       threadIndexByTurnId: THREAD_INDEX,
@@ -176,7 +205,7 @@ describe("buildMessageNavEntries", () => {
     // The window starts mid-round (the backend's round alignment is capped):
     // the prompt is above it, the edit inside it.
     const entries = buildMessageNavEntries({
-      earlierTurns: [user("turn-0", "first"), reply("turn-1")],
+      earlier: earlierOf([user("turn-0", "first"), reply("turn-1")]),
       earlierUserCount: 1,
       loadedTurns: [write("turn-2", "/repo/c.ts"), user("turn-3", "next")],
       threadIndexByTurnId: new Map([["turn-3", 1]]),
@@ -190,7 +219,7 @@ describe("buildMessageNavEntries", () => {
     // A background overlay copy of turn-2 renders in the thread while its
     // persisted twin is still above the window.
     const entries = buildMessageNavEntries({
-      earlierTurns: EARLIER,
+      earlier: earlierOf(EARLIER),
       earlierUserCount: 2,
       loadedTurns: [...LOADED, user("turn-2", "second")],
       threadIndexByTurnId: new Map([
@@ -209,7 +238,7 @@ describe("buildMessageNavEntries", () => {
 
   it("prefers the rendered copy of a message over its outline entry", () => {
     const entries = buildMessageNavEntries({
-      earlierTurns: [user("turn-0", "first")],
+      earlier: earlierOf([user("turn-0", "first")]),
       earlierUserCount: 1,
       loadedTurns: [],
       threadIndexByTurnId: new Map([["turn-0", 4]]),
@@ -221,7 +250,7 @@ describe("buildMessageNavEntries", () => {
 
   it("lists a file the round changed several times once", () => {
     const entries = buildMessageNavEntries({
-      earlierTurns: null,
+      earlier: null,
       earlierUserCount: 0,
       loadedTurns: [
         user("turn-0", "first"),
@@ -248,7 +277,7 @@ describe("buildMessageNavEntries", () => {
   it("lists each loaded message's sub-agents", () => {
     const first = [loaded("tu-1"), loaded("tu-2")]
     const entries = buildMessageNavEntries({
-      earlierTurns: null,
+      earlier: null,
       earlierUserCount: 0,
       loadedTurns: [
         user("turn-0", "first"),
@@ -270,7 +299,7 @@ describe("buildMessageNavEntries", () => {
 
   it("lists the native sub-agents history above the window shows ran", () => {
     const entries = buildMessageNavEntries({
-      earlierTurns: [
+      earlier: earlierOf([
         user("turn-0", "first"),
         delegations("turn-1", [
           { id: "ran", name: "run_workflow", meta: AGY_WF_META },
@@ -290,7 +319,7 @@ describe("buildMessageNavEntries", () => {
             name: "mcp__codeg-mcp__resume_delegation",
           },
         ]),
-      ],
+      ]),
       earlierUserCount: 1,
       loadedTurns: [],
       threadIndexByTurnId: new Map(),
@@ -313,12 +342,12 @@ describe("buildMessageNavEntries", () => {
 
   it("collects a round's native sub-agents across the window start", () => {
     const entries = buildMessageNavEntries({
-      earlierTurns: [
+      earlier: earlierOf([
         user("turn-0", "first"),
         delegations("turn-1", [
           { id: "above", name: "run_workflow", meta: AGY_WF_META },
         ]),
-      ],
+      ]),
       earlierUserCount: 1,
       loadedTurns: [reply("turn-2"), user("turn-3", "next")],
       threadIndexByTurnId: new Map([["turn-3", 1]]),
@@ -340,12 +369,12 @@ describe("buildMessageNavEntries across the window start", () => {
   // window: listed where the history puts it, with that copy's round.
   it("takes a message's sub-agents from the copy its files come from", () => {
     const entries = buildMessageNavEntries({
-      earlierTurns: [
+      earlier: earlierOf([
         user("turn-0", "first"),
         delegations("turn-1", [
           { id: "above", name: "run_workflow", meta: AGY_WF_META },
         ]),
-      ],
+      ]),
       earlierUserCount: 1,
       loadedTurns: [
         reply("turn-2"),
@@ -373,12 +402,12 @@ describe("buildMessageNavEntries across the window start", () => {
 
   it("deduplicates the same native agentSession across the window boundary", () => {
     const entries = buildMessageNavEntries({
-      earlierTurns: [
+      earlier: earlierOf([
         user("turn-0", "first"),
         delegations("turn-1", [
           { id: "started", name: "run_workflow", meta: AGY_WF_META },
         ]),
-      ],
+      ]),
       earlierUserCount: 1,
       loadedTurns: [reply("turn-2")],
       threadIndexByTurnId: new Map(),
@@ -413,7 +442,7 @@ describe("buildMessageNavEntries across rebuilds", () => {
     over: Partial<Parameters<typeof buildMessageNavEntries>[0]> = {}
   ) =>
     buildMessageNavEntries({
-      earlierTurns: null,
+      earlier: null,
       earlierUserCount: 0,
       loadedTurns,
       threadIndexByTurnId: thread,

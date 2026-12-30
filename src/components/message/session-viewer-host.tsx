@@ -210,7 +210,7 @@ function DelegationViewer({
   open: boolean
   onOpenChange: (open: boolean) => void
 }) {
-  const { identity, task, childConversationId, childConnectionId } =
+  const { identity, childConversationId, childConnectionId } =
     useDelegationCardModel(source)
 
   if (childConversationId == null) return null
@@ -222,7 +222,6 @@ function DelegationViewer({
       childConversationId={childConversationId}
       childConnectionId={childConnectionId}
       identity={identity}
-      kickoffTask={task}
     />
   )
 }
@@ -398,20 +397,13 @@ function AgentSessionViewer({
     }
     const entry = state.byConversationId.get(targetRuntimeConversationId)
     if (!entry) return false
-    if (
-      entry.liveMessage != null ||
-      entry.optimisticTurns.length > 0 ||
-      entry.activeTurnToken != null
-    ) {
+    if (entry.optimisticTurns.length || entry.activeTurnToken != null)
       return true
-    }
-    const hasLocallySettledTurn =
-      entry.localTurns.length > 0 ||
-      entry.lastTurnOwned ||
-      entry.backgroundTurns.some((b) => b.turn.role === "assistant")
-    return Boolean(
-      entry.detail?.in_flight_user_turn_id != null && !hasLocallySettledTurn
-    )
+    const transcript = entry.transcript
+    const last = transcript?.turns[transcript.turns.length - 1]
+    // A settled live transcript supersedes stale mid-turn detail metadata.
+    if (last && transcript?.connectionId != null) return !last.stop_reason
+    return entry.detail?.in_flight_user_turn_id != null
   })
   const transcriptSubagentLive = useTranscriptInsightsStore(
     (state): boolean | null => {
@@ -582,6 +574,8 @@ function AgentSessionViewer({
       open={open}
       onOpenChange={onOpenChange}
       sessionId={request.sessionId}
+      conversationId={request.conversationId ?? null}
+      instance={request.instance}
       agentType={request.agentType}
       subagentType={request.subagentType}
       description={request.description}

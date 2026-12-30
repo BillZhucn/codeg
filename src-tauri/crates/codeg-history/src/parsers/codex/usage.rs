@@ -278,6 +278,7 @@ impl Records {
         for (cell, origin) in &self.shell.aliases {
             sessions.insert(cell.clone(), ShellSession {
                 command: String::new(),
+                card: origin.clone(),
                 origin: Some(origin.clone()),
             });
         }

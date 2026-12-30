@@ -47,6 +47,46 @@ function makeFixtureRepo(eol = "\n") {
   copy(REGISTRY_REL)
   copy(LATEST_RELEASE_REL)
   copy(PREFLIGHT_REL)
+  copy("src-tauri/crates/codeg-core/src/agents/catalog/data/antigravity.json")
+  return root
+}
+
+// Keep the historical adapter updater covered on an explicit fixture,
+// independent of the live native registry.
+function legacyFixture(eol) {
+  const root = makeFixtureRepo(eol)
+  const reg = path.join(root, REGISTRY_REL)
+  let rust = fs.readFileSync(reg, "utf8")
+  rust += 'pub const CODEX_NESTED_VERSION_FALLBACK: &str = "0.180.0";' + eol
+  const packages = []
+  for (const [kind, pkg] of [
+    ["Codex", "codex-acp"],
+    ["ClaudeCode", "claude-agent-acp"],
+  ]) {
+    const spec = "@agentclientprotocol/" + pkg + "@1.0.0"
+    const pos = rust.indexOf("AgentType::" + kind + " => AcpAgentMeta {")
+    assert.ok(pos >= 0)
+    rust =
+      rust.slice(0, pos) +
+      rust
+        .slice(pos)
+        .replace(
+          /distribution: AgentDistribution::Native \{[^}]+\}/,
+          'distribution: AgentDistribution::Npx { version: "1.0.0", package: "' +
+            spec +
+            '", node_required: Some("20.0.0"), }'
+        )
+    rust +=
+      "assert_npx_version(AgentType::" +
+      kind +
+      ', "1.0.0", "' +
+      spec +
+      '", Some("20.0.0"));' +
+      eol
+    packages.push(JSON.stringify(spec))
+  }
+  fs.writeFileSync(reg, rust)
+  fs.writeFileSync(path.join(root, PREFLIGHT_REL), packages.join(eol))
   return root
 }
 
@@ -69,18 +109,38 @@ test("parsePinnedRegistry parses live repository registry.rs cleanly", () => {
     assert.match(entry.sha256, /^[0-9a-f]{64}$/)
   }
 
-  assert.ok(isStableSemver(parsed.codex.version))
-  assert.equal(
-    parsed.codex.package,
-    `@agentclientprotocol/codex-acp@${parsed.codex.version}`
-  )
-  assert.ok(isStableSemver(parsed.codex.nestedVersionFallback))
-
-  assert.ok(isStableSemver(parsed.claude.version))
-  assert.equal(
-    parsed.claude.package,
-    `@agentclientprotocol/claude-agent-acp@${parsed.claude.version}`
-  )
+  assert.deepEqual(Object.keys(parsed), ["antigravity"])
+  for (const [kind, protocol] of [
+    ["codex", "native_codex"],
+    ["claude_code", "native_claude"],
+    ["antigravity", "acp"],
+  ]) {
+    const catalog = JSON.parse(
+      fs.readFileSync(
+        path.join(
+          REPO_ROOT,
+          "src-tauri/crates/codeg-core/src/agents/catalog/data",
+          kind + ".json"
+        ),
+        "utf8"
+      )
+    )
+    assert.equal(catalog.protocol, protocol)
+    if (kind === "antigravity")
+      assert.equal(catalog.tested_version, parsed.antigravity.version)
+    else {
+      const manifest = JSON.parse(
+        fs.readFileSync(
+          path.join(
+            REPO_ROOT,
+            "src-tauri/crates/codeg-core/src/agents/manifest/bundled.json"
+          ),
+          "utf8"
+        )
+      )
+      assert.equal(manifest.agents[kind][0].tested, catalog.tested_version)
+    }
+  }
 })
 
 test("version, node floor, nested version, and branch helpers behave strictly", () => {
@@ -274,10 +334,21 @@ test("runCheck marks updates accurately and requires all 6 Antigravity digests",
     }),
   })
   assert.equal(report.agents.antigravity.updateAvailable, true)
-  assert.equal(report.agents.codex.updateAvailable, true)
-  assert.equal(report.agents.codex.nodeFloor, "22.0.0")
-  assert.equal(report.agents.codex.nestedVersion, "0.999.0")
-  assert.equal(report.agents.claude.updateAvailable, false)
+  assert.deepEqual(Object.keys(report.agents), ["antigravity"])
+  for (const name of ["codex", "claude"]) {
+    await assert.rejects(
+      runCheck({ agent: name, repoRoot: REPO_ROOT }),
+      /Unsupported agent/
+    )
+    assert.throws(
+      () =>
+        applyBumpToRepo({
+          agent: name,
+          entry: { updateAvailable: true, latestVersion: "9.0.0" },
+        }),
+      /Native CLI/
+    )
+  }
 
   const missingDigestReport = await runCheck({
     agent: "antigravity",
@@ -295,7 +366,7 @@ test("runCheck marks updates accurately and requires all 6 Antigravity digests",
 
 test("applyBumpToRepo updates antigravity, codex, and claude preserving EOL and no BOM", () => {
   for (const eol of ["\r\n", "\n"]) {
-    const fixture = makeFixtureRepo(eol)
+    const fixture = legacyFixture(eol)
     try {
       const initialPinned = parsePinnedRegistry(
         fs.readFileSync(path.join(fixture, REGISTRY_REL), "utf8")
@@ -356,6 +427,18 @@ test("applyBumpToRepo updates antigravity, codex, and claude preserving EOL and 
       }
       const reparsed = parsePinnedRegistry(regText)
       assert.equal(reparsed.antigravity.version, "9.9.9")
+      assert.equal(
+        JSON.parse(
+          fs.readFileSync(
+            path.join(
+              fixture,
+              "src-tauri/crates/codeg-core/src/agents/catalog/data/antigravity.json"
+            ),
+            "utf8"
+          )
+        ).tested_version,
+        "9.9.9"
+      )
       assert.equal(reparsed.codex.version, "9.1.0")
       assert.equal(reparsed.codex.nodeRequired, "22.0.0")
       assert.equal(reparsed.codex.nestedVersionFallback, "0.999.0")

@@ -173,6 +173,10 @@ pub fn record_sample(
     if entry.fingerprint.as_deref() != fingerprint {
         entry.fingerprint = fingerprint.map(str::to_string);
         entry.points.clear();
+        // A signal for the new account can arrive before its labels. Never
+        // show it under the previous login's name.
+        entry.account_label = None;
+        entry.provider_name = None;
         entry.coalesce_anchor_at = None;
         changed = true;
     }

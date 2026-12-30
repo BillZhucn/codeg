@@ -9,17 +9,18 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 use super::auth::{unauthorized, AuthKind};
 use super::direct_devices::{DeviceConnection, DirectDevices};
-use super::event_bridge::{emit_event, EventEmitter};
+use super::event_bridge::{emit_event, EventEmitter, WebEvent};
 use super::relay_guard::RequestChannel;
 use super::shutdown::ShutdownSignal;
 use super::ws_attach::{self, ClientMsg, DetachReason, ServerMsg, OUTBOUND_CAPACITY};
 use crate::app_state::AppState;
 use crate::logging::throttle::{LagLogThrottle, LAG_LOG_WINDOW};
+use crate::driver::shell::AGENT_EVENT_CHANNEL;
 
 /// Announces a change in the number of direct-access browsers (live event
 /// sockets on the web service, relay tunnels not counted). Payload:
@@ -53,6 +54,35 @@ fn hidden_from(channel: RequestChannel, device: bool, event: &str) -> bool {
         &[]
     };
     hidden.iter().any(|prefix| event.starts_with(prefix))
+}
+
+/// The transcript events a client reads of connections it is not attached to:
+/// a request of a sub-agent nobody opened marks its conversation's row and is
+/// announced, and an agent may ask something as it starts, before the client
+/// that started it is attached. What other clients' connections ask, a client
+/// leaves alone. Everything else goes to the sockets attached to the connection.
+const UNATTACHED_AGENT_EVENTS: &[&str] =
+    &["request.open", "request.resolved", "request.withdrawn"];
+
+/// Whether `event` is a piece of a transcript this socket is not showing: a
+/// client shows a connection's transcript only while attached to it, and
+/// loads the snapshot again once the attach is answered, so what is held
+/// back before that leaves no gap.
+fn is_unshown_transcript(
+    event: &WebEvent,
+    subscriptions: &HashMap<String, ActiveSubscription>,
+) -> bool {
+    if event.channel != AGENT_EVENT_CHANNEL {
+        return false;
+    }
+    let field = |name: &str| event.payload.get(name).and_then(|value| value.as_str());
+    if field("type").is_some_and(|kind| UNATTACHED_AGENT_EVENTS.contains(&kind)) {
+        return false;
+    }
+    let connection = field("connection_id");
+    !subscriptions
+        .values()
+        .any(|sub| Some(sub.connection_id.as_str()) == connection)
 }
 
 /// How many browsers are connected through direct access.
@@ -117,6 +147,8 @@ fn announce_direct_clients(emitter: &EventEmitter, online: usize) {
 /// accidentally remove the fresh handle. See the `cleanup_tx` comment in
 /// `handle_ws_connection` for full rationale.
 struct ActiveSubscription {
+    /// The connection attached to.
+    connection_id: String,
     handle: JoinHandle<()>,
     epoch: u64,
 }
@@ -296,6 +328,12 @@ async fn handle_ws_connection(
     let mut ping_interval =
         tokio::time::interval_at(last_rx + WS_PING_INTERVAL, WS_PING_INTERVAL);
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // What this socket is not to see of the global broadcast.
+    let is_device = device.is_some();
+    let kept_back = |event: &WebEvent, subscriptions: &HashMap<String, ActiveSubscription>| {
+        hidden_from(channel, is_device, &event.channel)
+            || is_unshown_transcript(event, subscriptions)
+    };
 
     loop {
         tokio::select! {
@@ -365,6 +403,26 @@ async fn handle_ws_connection(
             // signal a no-op.
             cleanup = cleanup_rx.recv() => {
                 if let Some((sub_id, signal_epoch)) = cleanup {
+                    // A connection that ended may have its last words waiting
+                    // in the broadcast: they go out while it still counts as
+                    // attached.
+                    let mut sent = true;
+                    for _ in 0..global_rx.len() {
+                        sent = match global_rx.try_recv() {
+                            Ok(event) if kept_back(&event, &subscriptions) => true,
+                            Ok(event) => send_event(&mut socket, &event).await,
+                            Err(broadcast::error::TryRecvError::Lagged(missed)) => {
+                                signal_lag(&mut socket, &mut lag_throttle, missed, !subscriptions.is_empty()).await
+                            }
+                            Err(_) => break,
+                        };
+                        if !sent {
+                            break;
+                        }
+                    }
+                    if !sent {
+                        break;
+                    }
                     apply_cleanup_signal(&mut subscriptions, &sub_id, signal_epoch);
                 }
             }
@@ -395,47 +453,22 @@ async fn handle_ws_connection(
             }
 
             // Global state/control firehose. Forwarded as-is (`WebEvent { channel, payload }`).
-            // If a slow client still overflows the 4096-slot control ring, emit
-            // `__lagged__` so the client re-reads conversations, tabs, and asks.
+            // A missing transcript delta needs a new attachment. Control-only
+            // clients can re-read conversations, tabs, and asks in place.
             result = global_rx.recv() => {
                 match result {
-                    Ok(event) if hidden_from(channel, device.is_some(), &event.channel) => {}
+                    Ok(event) if kept_back(&event, &subscriptions) => {}
                     Ok(event) => {
-                        if let Ok(msg) = serde_json::to_string(&event) {
-                            if send_ws_frame(&mut socket, Message::Text(msg.into()))
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
+                        if !send_event(&mut socket, &event).await {
+                            break;
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        if let Some(s) = lag_throttle.record(n) {
-                            tracing::warn!(
-                                "[WS][WARN] global receiver lagged: skipped {} events across \
-                                 {} occurrence(s) in the last {}s",
-                                s.dropped,
-                                s.occurrences,
-                                LAG_LOG_WINDOW.as_secs()
-                            );
-                        }
-                        let lagged_payload = serde_json::json!({
-                            "channel": WS_LAGGED_CHANNEL,
-                            "payload": null,
-                        });
-                        if let Ok(text) = serde_json::to_string(&lagged_payload) {
-                            if send_ws_frame(&mut socket, Message::Text(text.into()))
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
+                    Err(broadcast::error::RecvError::Lagged(missed)) => {
+                        if !signal_lag(&mut socket, &mut lag_throttle, missed, !subscriptions.is_empty()).await {
+                            break;
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        break;
-                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
 
@@ -504,6 +537,37 @@ async fn handle_ws_connection(
     }
 }
 
+/// Send one broadcast event; `false` once the socket is gone.
+async fn send_event(socket: &mut WebSocket, event: &WebEvent) -> bool {
+    match serde_json::to_string(event) {
+        Ok(text) => send_ws_frame(socket, Message::Text(text.into())).await.is_ok(),
+        Err(_) => true,
+    }
+}
+
+/// Both the ordinary broadcast and the priority drain must surface a gap.
+/// Since 0.61 an attached transcript shares the global ring. A missing
+/// fragment cannot be distinguished from a dropped control event.
+async fn signal_lag(
+    socket: &mut WebSocket,
+    throttle: &mut LagLogThrottle,
+    missed: u64,
+    attached: bool,
+) -> bool {
+    if let Some(s) = throttle.record(missed) {
+        tracing::warn!(
+            "[WS][WARN] global receiver lagged: skipped {} events across {} occurrences in {}s",
+            s.dropped, s.occurrences, LAG_LOG_WINDOW.as_secs()
+        );
+    }
+    if attached {
+        let _ = send_ws_frame(socket, Message::Close(None)).await;
+        return false;
+    }
+    let marker = serde_json::json!({"channel": WS_LAGGED_CHANNEL, "payload": null});
+    send_ws_frame(socket, Message::Text(marker.to_string().into())).await.is_ok()
+}
+
 async fn handle_client_msg(
     msg: ClientMsg,
     state: &Arc<AppState>,
@@ -517,6 +581,7 @@ async fn handle_client_msg(
             subscription_id,
             connection_id,
             since_seq,
+            reads_transcript,
         } => {
             // Re-attach with the same subscription_id replaces the prior
             // forwarder. Abort the old one first so its receiver drops
@@ -525,11 +590,24 @@ async fn handle_client_msg(
                 old.handle.abort();
             }
 
+            if !reads_transcript {
+                let refusal = ws_attach::refuse_old_client(
+                    &state.connection_manager,
+                    &subscription_id,
+                    &connection_id,
+                )
+                .await;
+                if let Some(msg) = refusal {
+                    let _ = outbound_tx.send(msg).await;
+                    return;
+                }
+            }
+
             match ws_attach::handle_attach(
                 &state.connection_manager,
                 state.acp_event_bus.metrics(),
                 subscription_id.clone(),
-                connection_id,
+                connection_id.clone(),
                 since_seq,
             )
             .await
@@ -556,7 +634,14 @@ async fn handle_client_msg(
                         outbound_tx.clone(),
                         cleanup_tx.clone(),
                     );
-                    subscriptions.insert(subscription_id, ActiveSubscription { handle, epoch });
+                    subscriptions.insert(
+                        subscription_id,
+                        ActiveSubscription {
+                            connection_id,
+                            handle,
+                            epoch,
+                        },
+                    );
                 }
                 Err(reason) => {
                     let _ = outbound_tx
@@ -659,7 +744,11 @@ mod tests {
             // Park forever; aborted by cleanup paths or dropped at test end.
             std::future::pending::<()>().await;
         });
-        ActiveSubscription { handle, epoch }
+        ActiveSubscription {
+            connection_id: "conn".into(),
+            handle,
+            epoch,
+        }
     }
 
     #[tokio::test]

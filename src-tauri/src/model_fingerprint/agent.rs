@@ -200,6 +200,10 @@ pub async fn list_agent_models(
         db,
         data_dir,
         agent_type,
+        None,
+        // Isolated samples use PickFor::Background too. A user-session
+        // default could advertise a model on a different connection.
+        false,
         Some(cwd.to_string_lossy().into_owned()),
         BTreeMap::new(),
     )

@@ -1,48 +1,55 @@
-import { act, render, screen } from "@testing-library/react"
+import { act, fireEvent, render, screen } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { NextIntlClientProvider } from "next-intl"
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-import {
-  useSearchJumpStore,
-  requestSearchJump,
-} from "@/stores/search-jump-store"
 import { SearchCommandDialog } from "./search-command-dialog"
+import {
+  BUILDING,
+  INDEXED,
+  conversationRow,
+  fakeServer,
+  messageHit,
+  titleHit,
+  type FakeServer,
+} from "./search/test-fixtures"
 import enMessages from "@/i18n/messages/en.json"
+import {
+  CONVERSATION_SEARCH_STATUS_EVENT,
+  type ConversationSearchHit,
+  type ConversationSearchStatus,
+} from "@/lib/api/conversation-search"
+import type { DbConversationSummary } from "@/lib/types"
 
-// The active folder and its conversations, per test: the agent filter chips
-// only render once the folder holds more than one agent type.
+interface TestFolder {
+  id: number
+  name: string
+  alias: string | null
+  path: string
+  kind: string
+}
+
+// The active folder and the conversations of the workspace, per test: the
+// agent filter chips only render once the scope holds more than one agent
+// type.
 const workspace = vi.hoisted(() => ({
-  activeFolderId: null as number | null,
-  conversations: [] as {
-    id?: number
-    folder_id: number
-    agent_type: string
-    title?: string | null
-  }[],
+  activeFolder: null as unknown,
+  allFolders: [] as unknown[],
+  conversations: [] as unknown[],
 }))
 
-const apiMocks = vi.hoisted(() => ({
-  listAllConversations: vi.fn<(...args: unknown[]) => Promise<unknown[]>>(
-    async () => []
-  ),
-  searchConversationPage: vi.fn(),
-  openTab: vi.fn(),
-}))
+const link = vi.hoisted(() => ({ server: null as unknown }))
+const openHit = vi.hoisted(() => vi.fn())
 
 vi.mock("@/components/agent-icon", () => ({ AgentIcon: () => null }))
 
-vi.mock("@/lib/api", () => ({
-  listAllConversations: apiMocks.listAllConversations,
-  searchConversationPage: apiMocks.searchConversationPage,
+vi.mock("@/lib/transport", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/transport")>()),
+  getTransport: () => (link.server as FakeServer).transport,
 }))
 
-vi.mock("@/contexts/tab-context", () => ({
-  useTabActions: () => ({ openTab: apiMocks.openTab }),
-}))
-
-vi.mock("@/contexts/workbench-route-context", () => ({
-  useWorkbenchRoute: () => ({ openConversations: vi.fn() }),
+vi.mock("@/components/conversations/search/use-open-search-hit", () => ({
+  useOpenSearchHit: () => openHit,
 }))
 
 vi.mock("@/contexts/workspace-context", () => ({
@@ -56,72 +63,77 @@ vi.mock("@/contexts/aux-panel-context", () => ({
 }))
 
 vi.mock("@/contexts/active-folder-context", () => ({
-  useActiveFolder: () => ({
-    activeFolder: null,
-    activeFolderId: workspace.activeFolderId,
-  }),
+  useActiveFolder: () => ({ activeFolder: workspace.activeFolder }),
 }))
 
 vi.mock("@/stores/app-workspace-store", () => ({
   useAppWorkspaceStore: (selector: (s: unknown) => unknown) =>
-    selector({ conversations: workspace.conversations }),
+    selector(workspace),
 }))
 
-const fileTree = vi.hoisted(() => ({ reset: vi.fn() }))
+const fileTree = vi.hoisted(() => ({
+  reset: vi.fn(),
+  asked: vi.fn(),
+  files: [] as unknown[],
+}))
 
 vi.mock("@/hooks/use-file-tree", () => ({
-  useFileTree: () => ({ allFiles: [], loading: false, reset: fileTree.reset }),
+  useFileTree: (options: unknown) => {
+    fileTree.asked(options)
+    return { allFiles: fileTree.files, loading: false, reset: fileTree.reset }
+  },
 }))
 
-function dialog(open: boolean) {
+const text = enMessages.Folder.search
+const listText = enMessages.ConversationSearch.list
+
+const CODEG: TestFolder = {
+  id: 1,
+  name: "codeg",
+  alias: null,
+  path: "/repo/codeg",
+  kind: "regular",
+}
+const RELAY: TestFolder = {
+  id: 2,
+  name: "relay",
+  alias: null,
+  path: "/repo/relay",
+  kind: "regular",
+}
+
+let server: FakeServer
+
+beforeEach(() => {
+  server = fakeServer()
+  server.call.mockImplementation(async (command: string) =>
+    command === "conversation_search"
+      ? { hits: [], more: false, status: INDEXED }
+      : []
+  )
+  link.server = server
+  workspace.activeFolder = null
+  workspace.allFolders = [CODEG, RELAY]
+  workspace.conversations = []
+  fileTree.files = []
+  fileTree.asked.mockReset()
+  fileTree.reset.mockReset()
+  openHit.mockReset()
+})
+
+function dialog(open: boolean, onOpenChange: (open: boolean) => void) {
   return (
     <NextIntlClientProvider locale="en" messages={enMessages}>
-      <SearchCommandDialog open={open} onOpenChange={() => {}} />
+      <SearchCommandDialog open={open} onOpenChange={onOpenChange} />
     </NextIntlClientProvider>
   )
 }
 
-function renderDialog() {
-  return render(dialog(true))
+function renderDialog(onOpenChange: (open: boolean) => void = () => {}) {
+  return render(dialog(true, onOpenChange))
 }
 
-const labels = enMessages.Folder.search
-const emptyPage = { hits: [], unavailable: 0, pending: [] }
-const result = (id: number, text = "needle", index = 5) => ({
-  conversation_id: id,
-  match_count: 1,
-  matches: [
-    {
-      turn_index: index,
-      turn_id: "turn-" + index,
-      role: "assistant",
-      quality: 2,
-      excerpt: "found \u0002" + text + "\u0003 here",
-    },
-  ],
-})
-function row(id: number, title: string, folder_id = 1) {
-  return {
-    id,
-    title,
-    folder_id,
-    status: "completed",
-    agent_type: "codex",
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
-  }
-}
-
-describe("SearchCommandDialog", () => {
-  beforeEach(() => {
-    workspace.activeFolderId = null
-    workspace.conversations = []
-    fileTree.reset.mockReset()
-    apiMocks.listAllConversations.mockReset().mockResolvedValue([])
-    apiMocks.searchConversationPage.mockReset().mockResolvedValue(emptyPage)
-    apiMocks.openTab.mockReset()
-  })
-
+describe("SearchCommandDialog focus", () => {
   it("opens with the cursor in the search box, so typing searches", async () => {
     const user = userEvent.setup()
     renderDialog()
@@ -151,12 +163,10 @@ describe("SearchCommandDialog", () => {
   })
 
   it("keeps the cursor in the search box when picking an agent filter", async () => {
-    workspace.activeFolderId = 1
     workspace.conversations = [
-      { folder_id: 1, agent_type: "claude_code" },
-      { folder_id: 1, agent_type: "codex" },
+      conversationRow(1, { agent_type: "claude_code" }),
+      conversationRow(2, { agent_type: "codex" }),
     ]
-    apiMocks.listAllConversations.mockResolvedValue(workspace.conversations)
     const user = userEvent.setup()
     renderDialog()
 
@@ -197,201 +207,312 @@ describe("SearchCommandDialog", () => {
   })
 
   it("asks for a native snapshot newer than each opening once it closes", () => {
-    const { rerender } = render(dialog(false))
+    const ignore = () => {}
+    const { rerender } = render(dialog(false, ignore))
     expect(fileTree.reset).toHaveBeenLastCalledWith(true)
-    rerender(dialog(true))
+    rerender(dialog(true, ignore))
     fileTree.reset.mockClear()
-    rerender(dialog(false))
+    rerender(dialog(false, ignore))
     expect(fileTree.reset).toHaveBeenCalledExactlyOnceWith(true)
   })
+})
 
-  it("keeps title hits searchable, merges previews and opens an individual child turn", async () => {
-    workspace.activeFolderId = 1
-    apiMocks.listAllConversations.mockResolvedValue([
-      row(10, "Parent Chat"),
-      { ...row(11, "Needle sub-session"), parent_id: 10 },
-      row(22, "Different heading"),
-    ])
-    apiMocks.searchConversationPage
-      .mockResolvedValueOnce({
-        ...emptyPage,
-        hits: [{ ...result(11), match_count: 2 }, result(22)],
-      })
-      .mockResolvedValueOnce({
-        ...emptyPage,
-        hits: [
-          {
-            ...result(11),
-            match_count: 2,
-            matches: [...result(11).matches, ...result(11, "older", 1).matches],
-          },
-        ],
-      })
-    const user = userEvent.setup()
-    renderDialog()
-    await user.keyboard("needle")
-    expect(await screen.findByText("Different heading")).toBeInTheDocument()
-    expect(screen.getAllByText("Needle sub-session")).toHaveLength(1)
-    expect(screen.getByText("↳ Parent Chat")).toBeInTheDocument()
-    expect(apiMocks.listAllConversations).toHaveBeenCalledWith({
-      include_children: true,
-    })
-    expect(apiMocks.searchConversationPage).toHaveBeenCalledWith({
-      query: "needle",
-      conversation_ids: [11, 10, 22],
-      cache_only: true,
-      scope: "all",
-    })
-    expect(screen.getByText(labels.titleMatchesHeading)).toBeInTheDocument()
-    expect(screen.getByText(labels.contentMatchesHeading)).toBeInTheDocument()
-    expect(document.querySelector("mark")?.textContent).toBe("needle")
-    await user.click(screen.getByRole("button", { name: /2 matches/ }))
-    expect(apiMocks.openTab).not.toHaveBeenCalled()
-    await user.click(await screen.findByText("older"))
-    expect(apiMocks.openTab).toHaveBeenCalledWith(1, 11, "codex", true)
-    expect(useSearchJumpStore.getState().target).toMatchObject({
-      conversationId: 11,
-      turnId: "turn-1",
-      turnIndex: 1,
-      role: "assistant",
-    })
-    requestSearchJump(11, undefined, "")
+describe("SearchCommandDialog conversations", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ now: new Date("2026-12-04T10:00:00Z") })
+  })
+  afterEach(() => {
+    vi.useRealTimers()
   })
 
-  it("ranks literal titles with reordered terms and searches other projects on demand", async () => {
-    workspace.activeFolderId = 1
-    apiMocks.listAllConversations.mockResolvedValue([
-      row(1, "进度 50% 的 CST_1"),
-      row(2, "CST_1 50%"),
-      row(3, "CSTa1 50%"),
-      row(4, "CST_1 50% project", 2),
-    ])
-    const user = userEvent.setup()
-    renderDialog()
-    await user.selectOptions(screen.getByLabelText(labels.searchIn), "titles")
-    await user.keyboard("CST_1 50%")
-    const options = await screen.findAllByRole("option", { name: /CST_1/ })
-    expect(options).toHaveLength(2)
-    expect(options[0]).toHaveTextContent("CST_1 50%")
-    expect(screen.queryByText("CSTa1 50%")).toBeNull()
-    await user.selectOptions(screen.getByLabelText(labels.projects), "all")
-    await user.click(await screen.findByText("CST_1 50% project"))
-    expect(apiMocks.openTab).toHaveBeenCalledWith(2, 4, "codex", true)
-    expect(apiMocks.searchConversationPage).not.toHaveBeenCalled()
-  })
+  const input = () => screen.getByRole<HTMLInputElement>("combobox")
+  const rows = () => screen.queryAllByRole("option")
+  const button = (name: string) => screen.getByRole("button", { name })
+  const searches = () =>
+    server.asked("conversation_search").map(({ query }) => query)
 
-  it("filters by speaker and update time before reading messages, and retries errors", async () => {
-    apiMocks.listAllConversations.mockResolvedValue([
-      row(1, "needle"),
-      { ...row(2, "older"), updated_at: "2020-01-01T00:00:00Z" },
-    ])
-    apiMocks.searchConversationPage
-      .mockRejectedValueOnce(new Error("offline"))
-      .mockResolvedValueOnce({ ...emptyPage, pending: [1] })
-      .mockResolvedValueOnce({ ...emptyPage, hits: [result(1)] })
-    const user = userEvent.setup()
-    renderDialog()
-    await user.selectOptions(
-      screen.getByLabelText(labels.searchIn),
-      "assistant"
+  /** The search answers `words` with these, and anything else with nothing. */
+  function answer(
+    found: Record<string, ConversationSearchHit[]>,
+    more = false,
+    status: ConversationSearchStatus = INDEXED
+  ) {
+    server.call.mockImplementation(
+      async (command: string, args: { query: { query: string } }) =>
+        command === "conversation_search"
+          ? { hits: found[args.query.query] ?? [], more, status }
+          : []
     )
-    await user.selectOptions(screen.getByLabelText(labels.updated), "7")
-    await user.keyboard("needle")
-    expect(screen.queryByText("needle")).toBeNull()
-    await user.click(await screen.findByText(labels.retry))
+  }
+
+  async function settle(ms = 300) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms)
+    })
+  }
+
+  async function type(value: string) {
+    fireEvent.change(input(), { target: { value } })
+    await settle()
+  }
+
+  it("searches every folder, and only the current one when told to", async () => {
+    workspace.activeFolder = CODEG
+    answer({ loader: [titleHit(1, { folder_id: 2 })] })
+    renderDialog()
+    expect(button(listText.allFolders)).toHaveAttribute("aria-pressed", "true")
+
+    await type("loader")
+    expect(rows()).toHaveLength(1)
+    expect(rows()[0]).toHaveTextContent("relay")
+
+    fireEvent.click(button("codeg"))
+    await settle()
+    fireEvent.click(button(listText.allFolders))
+    await settle()
+    expect(searches()).toEqual([
+      { query: "loader", folder_ids: null, agent_types: null },
+      { query: "loader", folder_ids: [1], agent_types: null },
+      { query: "loader", folder_ids: null, agent_types: null },
+    ])
+  })
+
+  it.each([
+    ["no folder is open", null],
+    [
+      "the open one is a chat's own",
+      { ...CODEG, id: 9, name: "c-9", kind: "chat" },
+    ],
+  ])("offers no other scope when %s", async (_when, activeFolder) => {
+    workspace.activeFolder = activeFolder
+    renderDialog()
     expect(
-      await screen.findByText("needle", { selector: "mark" })
-    ).toBeInTheDocument()
-    expect(apiMocks.searchConversationPage).toHaveBeenLastCalledWith({
-      query: "needle",
-      conversation_ids: [1],
-      scope: "assistant",
-      cache_only: false,
+      screen.queryByRole("button", { name: listText.allFolders })
+    ).toBeNull()
+    await type("loader")
+    expect(searches()).toMatchObject([{ folder_ids: null }])
+  })
+
+  it("offers the agents of the scope, and filters by no other", async () => {
+    workspace.activeFolder = CODEG
+    workspace.conversations = [
+      conversationRow(1, { agent_type: "claude_code" }),
+      conversationRow(2, { agent_type: "codex" }),
+      conversationRow(3, { agent_type: "gemini", folder_id: 2 }),
+    ]
+    renderDialog()
+    await type("loader")
+    fireEvent.click(button("Gemini CLI"))
+    await settle()
+    expect(searches().slice(-1)[0]).toMatchObject({ agent_types: ["gemini"] })
+
+    fireEvent.click(button("codeg"))
+    await settle()
+    expect(screen.queryByRole("button", { name: "Gemini CLI" })).toBeNull()
+    expect(button(text.allAgents)).toHaveAttribute("aria-pressed", "true")
+    expect(searches().slice(-1)[0]).toMatchObject({
+      folder_ids: [1],
+      agent_types: null,
     })
   })
 
-  it("lets the keyboard pause and resume without opening the selected result", async () => {
-    apiMocks.listAllConversations.mockResolvedValue([row(1, "Needle")])
-    let finishProbe!: () => void
-    apiMocks.searchConversationPage.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          finishProbe = () => resolve({ ...emptyPage, pending: [1] })
-        })
+  it("asks for words, and without them lists what an agent has", async () => {
+    workspace.conversations = [
+      conversationRow(1, { agent_type: "claude_code" }),
+      conversationRow(2, { agent_type: "codex" }),
+    ]
+    server.call.mockImplementation(
+      async (command: string): Promise<DbConversationSummary[]> =>
+        command === "list_all_conversations"
+          ? [conversationRow(2, { title: "Relay notes" })]
+          : []
     )
-    const user = userEvent.setup()
     renderDialog()
-    await user.keyboard("needle")
-    await vi.waitFor(() => expect(finishProbe).toBeDefined())
-    const pause = await screen.findByRole("button", { name: labels.pause })
-    act(() => pause.focus())
-    await user.keyboard("{Enter}")
-    expect(apiMocks.openTab).not.toHaveBeenCalled()
-    await act(async () => finishProbe())
-    const resume = await screen.findByRole("button", { name: labels.continue })
-    act(() => resume.focus())
-    await user.keyboard("{Enter}")
-    await vi.waitFor(() =>
-      expect(apiMocks.searchConversationPage).toHaveBeenCalledTimes(2)
-    )
-    expect(apiMocks.openTab).not.toHaveBeenCalled()
-  })
+    await settle()
+    expect(screen.getByText(text.typeToSearch)).toBeInTheDocument()
+    expect(server.call).not.toHaveBeenCalled()
 
-  it("can resume past 120 cold transcripts with no duplicate reads or false empty state", async () => {
-    apiMocks.listAllConversations.mockResolvedValue(
-      Array.from({ length: 125 }, (_, i) => row(i + 1, "Chat " + i))
-    )
-    const reads: number[] = []
-    apiMocks.searchConversationPage.mockImplementation(
-      async ({ cache_only, conversation_ids }) => {
-        if (cache_only) return { ...emptyPage, pending: conversation_ids }
-        reads.push(...conversation_ids)
-        return {
-          ...emptyPage,
-          hits: conversation_ids.includes(125) ? [result(125)] : [],
-        }
-      }
-    )
-    const user = userEvent.setup()
-    renderDialog()
-    await user.keyboard("needle")
-    const more = await screen.findByText(labels.continue)
-    expect(screen.getByText(labels.partial)).toBeInTheDocument()
-    expect(reads.length).toBeLessThanOrEqual(120)
-    await user.click(more)
-    expect(await screen.findByText("Chat 124")).toBeInTheDocument()
-    expect(reads).toEqual(Array.from({ length: 125 }, (_, i) => i + 1))
-  })
-
-  it("invalidates old results immediately and never starts a late disk page after the query changes", async () => {
-    apiMocks.listAllConversations.mockResolvedValue([
-      row(1, "Auth session"),
-      row(2, "Billing session"),
+    fireEvent.click(button("Codex"))
+    await settle()
+    expect(server.asked("list_all_conversations")).toMatchObject([
+      { folderIds: null, search: null, agentType: "codex" },
     ])
-    let resolveLate: ((page: unknown) => void) | undefined
-    apiMocks.searchConversationPage.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          resolveLate = resolve
-        })
-    )
-    const user = userEvent.setup()
+    expect(rows()[0]).toHaveTextContent("Relay notes")
+  })
+
+  // cmdk would drop it: the words aren't in the row's value.
+  it("lists a conversation that has the words only in a message", async () => {
+    answer({ loader: [messageHit(1, {}, { title: "Something else" })] })
     renderDialog()
-    const input = screen.getByPlaceholderText(labels.placeholder)
-    await user.keyboard("auth")
-    expect(await screen.findByText("Auth session")).toBeInTheDocument()
-    await vi.waitFor(() => expect(resolveLate).toBeDefined())
-    await user.clear(input)
-    await user.type(input, "billing")
-    expect(screen.queryByText("Auth session")).toBeNull()
-    await act(async () =>
-      resolveLate?.({ ...emptyPage, hits: [result(1)], pending: [2] })
+    await type("loader")
+    expect(rows()).toHaveLength(1)
+    expect(rows()[0]).toHaveTextContent("Something else")
+    expect(rows()[0]).toHaveTextContent("…the loader of 1…")
+  })
+
+  it("opens the first conversation of a new list on Enter", async () => {
+    const onOpenChange = vi.fn()
+    answer({
+      load: [titleHit(1), titleHit(2), titleHit(3)],
+      loader: [titleHit(4), titleHit(1)],
+    })
+    renderDialog(onOpenChange)
+    await type("load")
+    fireEvent.keyDown(input(), { key: "ArrowDown" })
+    expect(rows()[1]).toHaveAttribute("aria-selected", "true")
+
+    await type("loader")
+    expect(rows()[0]).toHaveAttribute("aria-selected", "true")
+    fireEvent.keyDown(input(), { key: "Enter" })
+    expect(openHit).toHaveBeenCalledExactlyOnceWith(titleHit(4))
+    expect(onOpenChange).toHaveBeenCalledWith(false)
+  })
+
+  it("doesn't open one found for the words before on Enter", async () => {
+    answer({ load: [titleHit(1)], loader: [titleHit(4)] })
+    renderDialog()
+    await type("load")
+    fireEvent.change(input(), { target: { value: "loader" } })
+    fireEvent.keyDown(input(), { key: "Enter" })
+    expect(openHit).not.toHaveBeenCalled()
+    await settle()
+    fireEvent.keyDown(input(), { key: "Enter" })
+    expect(openHit).toHaveBeenCalledExactlyOnceWith(titleHit(4))
+  })
+
+  it("doesn't search in the middle of an IME composition", async () => {
+    answer({ "loader 搜索": [titleHit(1)] })
+    renderDialog()
+    fireEvent.change(input(), { target: { value: "loader " } })
+    // Typed just before it, and still to be searched for.
+    fireEvent.compositionStart(input())
+    fireEvent.change(input(), { target: { value: "loader sou" } })
+    await settle(1000)
+    fireEvent.change(input(), { target: { value: "loader sousuo" } })
+    await settle(1000)
+    expect(searches()).toEqual([])
+    expect(input()).toHaveValue("loader sousuo")
+
+    fireEvent.change(input(), { target: { value: "loader 搜索" } })
+    fireEvent.compositionEnd(input())
+    await settle()
+    expect(searches()).toMatchObject([{ query: "loader 搜索" }])
+    expect(rows()).toHaveLength(1)
+  })
+
+  it("tells a failed search from one that found nothing", async () => {
+    server.call.mockRejectedValue(new TypeError("Failed to fetch"))
+    renderDialog()
+    await type("loader")
+    expect(screen.getByText(listText.failed)).toBeInTheDocument()
+
+    answer({})
+    await type("loaders")
+    expect(screen.getByText(text.noResults)).toBeInTheDocument()
+    expect(screen.queryByText(listText.failed)).toBeNull()
+  })
+
+  it("says so while the index is being built", async () => {
+    answer({ loader: [titleHit(1)] }, false, BUILDING)
+    renderDialog()
+    await type("loader")
+    expect(screen.getByText(/320 \/ 900/)).toBeInTheDocument()
+
+    act(() =>
+      server.emit(CONVERSATION_SEARCH_STATUS_EVENT, { ...BUILDING, done: 400 })
     )
-    expect(await screen.findByText("Billing session")).toBeInTheDocument()
-    expect(screen.queryByText("Auth session")).toBeNull()
-    expect(apiMocks.searchConversationPage).not.toHaveBeenCalledWith(
-      expect.objectContaining({ query: "auth", cache_only: false })
-    )
-    expect(apiMocks.listAllConversations).toHaveBeenCalledTimes(1)
+    expect(screen.getByText(/400 \/ 900/)).toBeInTheDocument()
+
+    // Built, it is searched once more for what was missing.
+    answer({ loader: [titleHit(1), titleHit(2)] })
+    act(() => server.emit(CONVERSATION_SEARCH_STATUS_EVENT, INDEXED))
+    expect(screen.queryByText(/ \/ 900/)).toBeNull()
+    await settle()
+    expect(rows()).toHaveLength(2)
+  })
+
+  it("says when only titles were searched, and when there is more", async () => {
+    answer({ loader: [titleHit(1)] }, true, {
+      enabled: false,
+      building: false,
+      done: 0,
+      total: 0,
+    })
+    renderDialog()
+    await type("loader")
+    expect(screen.getByText(listText.titlesOnly)).toBeInTheDocument()
+    expect(screen.getByText(listText.more)).toBeInTheDocument()
+
+    // Neither is about files.
+    fireEvent.click(button(text.tabFiles))
+    expect(screen.queryByText(listText.titlesOnly)).toBeNull()
+    expect(screen.queryByText(listText.more)).toBeNull()
+  })
+
+  it("searches titles with a server that has no more", async () => {
+    server.call.mockImplementation(async (command: string) => {
+      if (command === "list_all_conversations") {
+        return [conversationRow(1, { title: "Loader fails" })]
+      }
+      throw { code: "not_implemented", message: "not available in web mode" }
+    })
+    renderDialog()
+    await type("loader")
+    expect(rows()[0]).toHaveTextContent("Loader fails")
+    await type("loader f")
+    expect(searches()).toHaveLength(1)
+    expect(screen.queryByText(listText.titlesOnly)).toBeNull()
+  })
+
+  it("starts over the next time it opens", async () => {
+    workspace.activeFolder = CODEG
+    answer({ loader: [titleHit(1)] })
+    const ignore = () => {}
+    const { rerender } = renderDialog(ignore)
+    fireEvent.click(button("codeg"))
+    await type("loader")
+    rerender(dialog(false, ignore))
+    await settle(1000)
+    rerender(dialog(true, ignore))
+    expect(input()).toHaveValue("")
+    expect(rows()).toHaveLength(0)
+    expect(button(listText.allFolders)).toHaveAttribute("aria-pressed", "true")
+  })
+})
+
+describe("SearchCommandDialog files", () => {
+  it("looks in the current folder for what is in the box, as before", async () => {
+    workspace.activeFolder = CODEG
+    fileTree.files = ["loader.ts", "index.ts"].map((name) => ({
+      name,
+      lowerName: name,
+      relativePath: `src/${name}`,
+      lowerPath: `src/${name}`,
+      kind: "file",
+    }))
+    renderDialog()
+    fireEvent.click(screen.getByRole("button", { name: text.tabFiles }))
+    // The heading, and the dialog's own name.
+    expect(
+      screen.getAllByText(
+        text.dialogTitleWithFolder.replace("{name}", CODEG.name)
+      )
+    ).toHaveLength(2)
+    expect(
+      screen.queryByRole("button", { name: listText.allFolders })
+    ).toBeNull()
+
+    const box = screen.getByRole("combobox")
+    fireEvent.compositionStart(box)
+    fireEvent.change(box, { target: { value: "loader" } })
+    expect(fileTree.asked).toHaveBeenLastCalledWith({
+      folderPath: "/repo/codeg",
+      enabled: true,
+      query: "loader",
+    })
+    const files = screen.getAllByRole("option")
+    expect(files).toHaveLength(1)
+    expect(files[0]).toHaveTextContent("loader.ts")
+    expect(server.asked("conversation_search")).toEqual([])
   })
 })

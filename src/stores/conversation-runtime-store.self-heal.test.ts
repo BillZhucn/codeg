@@ -49,15 +49,15 @@ afterEach(() => {
   resetConversationRuntimeStore()
 })
 
-describe("MARK_OPTIMISTIC_UNSENT", () => {
+describe("removeOptimisticTurn", () => {
   it("settles awaiting_persist once the only optimistic turn never went out", () => {
     const sent = turn("t-1", "hello")
     actions().appendOptimisticTurn(CID, sent, sent.id)
     actions().setSyncState(CID, "awaiting_persist")
 
-    actions().markOptimisticUnsent(CID, sent.id)
+    actions().removeOptimisticTurn(CID, sent.id)
 
-    expect(session()?.unsentOptimisticIds).toEqual([sent.id])
+    expect(session()?.optimisticTurns).toEqual([])
     expect(session()?.syncState).toBe("idle")
   })
 
@@ -68,23 +68,23 @@ describe("MARK_OPTIMISTIC_UNSENT", () => {
     actions().appendOptimisticTurn(CID, second, second.id)
     actions().setSyncState(CID, "awaiting_persist")
 
-    actions().markOptimisticUnsent(CID, first.id)
+    actions().removeOptimisticTurn(CID, first.id)
 
     expect(session()?.syncState).toBe("awaiting_persist")
 
-    actions().markOptimisticUnsent(CID, second.id)
+    actions().removeOptimisticTurn(CID, second.id)
 
     expect(session()?.syncState).toBe("idle")
   })
 
-  it("does not record the same id twice", () => {
+  it("allows repeated removal of the same unsent id", () => {
     const sent = turn("t-1", "hello")
     actions().appendOptimisticTurn(CID, sent, sent.id)
 
-    actions().markOptimisticUnsent(CID, sent.id)
-    actions().markOptimisticUnsent(CID, sent.id)
+    actions().removeOptimisticTurn(CID, sent.id)
+    actions().removeOptimisticTurn(CID, sent.id)
 
-    expect(session()?.unsentOptimisticIds).toEqual([sent.id])
+    expect(session()?.optimisticTurns).toEqual([])
   })
 })
 

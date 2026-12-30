@@ -1,3 +1,4 @@
+import { useDraftSourcesStore } from "@/stores/draft-sources-store"
 import { act, render, renderHook, screen } from "@testing-library/react"
 import { useEffect } from "react"
 import type { Monaco } from "@monaco-editor/react"
@@ -166,7 +167,7 @@ beforeEach(() => {
 
 vi.mock("@/lib/api", () => ({
   acpGetAgentStatus: vi.fn(),
-  acpFindConnectionForConversation: vi.fn(),
+  acpFollowConversation: vi.fn(),
   acpConnect: vi.fn(),
   acpDisconnect: vi.fn(),
   acpGetSessionSnapshot: vi.fn(),
@@ -5272,10 +5273,12 @@ it("retains mobile conversation identity, connection and runtime through A(files
     available: true,
     installed_version: "1.0.0",
     host_tools_agent_mode: false,
-    is_acp_adapter: true,
   } as never)
-  vi.mocked(api.acpFindConnectionForConversation).mockResolvedValue(null)
-  vi.mocked(api.acpConnect).mockResolvedValue("mobile-connection")
+  vi.mocked(api.acpFollowConversation).mockResolvedValue(null)
+  vi.mocked(api.acpConnect).mockResolvedValue({
+    connectionId: "mobile-connection",
+    started: true,
+  })
   vi.mocked(api.acpGetSessionSnapshot).mockResolvedValue(null)
   vi.mocked(api.acpDisconnect).mockReset().mockResolvedValue(true)
   const mounted = vi.fn()
@@ -6037,6 +6040,7 @@ describe("Folder-tabs file closes, restores and selection", () => {
     act(() => {
       draftTabId = scopedWorkspace.openNewAskTab({
         parentConversationId: 101,
+        agentInstance: "codex@work",
         agentType: "codex",
         folderId: 1,
         workingDir: "/repo",
@@ -6061,6 +6065,7 @@ describe("Folder-tabs file closes, restores and selection", () => {
     expect(createdTab?.kind).toBe("ask")
     if (createdTab?.kind !== "ask") throw new Error("expected ask tab")
     const contextKey = createdTab.ask.contextKey!
+    expect(useDraftSourcesStore.getState().picks[contextKey]).toBe("codex@work")
     expect(scopedWorkspace.isAskTabOpen?.(draftTabId)).toBe(true)
     expect(getSavedPrefsForConnect("codex", contextKey).configValues).toEqual({
       model: "gpt-5.5",
@@ -6123,6 +6128,7 @@ describe("Folder-tabs file closes, restores and selection", () => {
     })
     expect(scopedWorkspace.fileTabs).toHaveLength(0)
     expect(scopedWorkspace.isAskTabOpen?.(draftTabId)).toBe(false)
+    expect(useDraftSourcesStore.getState().picks[contextKey]).toBeUndefined()
     expect(getSavedPrefsForConnect("codex", contextKey).configValues).toBeNull()
   })
 })

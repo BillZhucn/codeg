@@ -471,6 +471,7 @@ async fn codex_upgrade_settles_a_missing_source_without_rebuilding_other_agents(
     for row in usage_service::list_sync_candidates(conn).await.unwrap() {
         let fact = UsageFact {
             turn_key: "kept".into(),
+            agent_type: None,
             occurred_at: row.updated_at,
             model: None,
             input_tokens: 4,

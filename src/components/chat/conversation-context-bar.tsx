@@ -37,7 +37,12 @@ import {
   useMoveTargetFolders,
   type MovableConversation,
 } from "@/components/conversations/move-conversation-dialog"
-import { FolderOptionItem } from "@/components/shared/folder-select"
+import {
+  FolderOptionItem,
+  FolderSheetList,
+} from "@/components/shared/folder-select"
+import { PHONE_SHEET_ROW, PhoneSheet } from "@/components/shared/phone-sheet"
+import { useMobileUi } from "@/contexts/mobile-ui-context"
 import { BranchDropdown } from "@/components/layout/branch-dropdown"
 import { useTabHibernationHold } from "@/contexts/tab-hibernation-hold-context"
 
@@ -539,6 +544,10 @@ const FolderPicker = memo(function FolderPicker({
   variant = "chip",
   alias = null,
 }: FolderPickerProps) {
+  const t = useTranslations("Folder.conversationContextBar")
+  const phone = useMobileUi()
+  const [open, setOpen] = useState(false)
+
   // Header variant: no icons, `alias [ name ]` inline (matching the sidebar
   // folder header), sized to the neighbouring conversation title. A new/editable
   // conversation renders in the theme color to advertise that it's switchable;
@@ -606,6 +615,44 @@ const FolderPicker = memo(function FolderPicker({
     return trigger
   }
 
+  if (phone && mode === "draft") {
+    return (
+      <PhoneSheet
+        open={open}
+        onOpenChange={setOpen}
+        title={t("folderTitle")}
+        trigger={trigger}
+        column
+      >
+        <MobileDraftFolderSheetList
+          value={isChatMode ? null : currentFolderId}
+          onSelect={(folderId) => {
+            setOpen(false)
+            void onSelect(folderId)
+          }}
+          footer={
+            <button
+              type="button"
+              aria-current={isChatMode ? "true" : undefined}
+              data-decor-part="menuItem"
+              onClick={() => {
+                setOpen(false)
+                onSelectChatMode()
+              }}
+              className={PHONE_SHEET_ROW}
+            >
+              <MessageSquare aria-hidden className="size-4 shrink-0" />
+              <span className="min-w-0 flex-1 truncate font-medium">
+                {labelChatMode}
+              </span>
+              {isChatMode ? <Check className="size-4 shrink-0" /> : null}
+            </button>
+          }
+        />
+      </PhoneSheet>
+    )
+  }
+
   return (
     <EditableFolderPickerPopover
       trigger={trigger}
@@ -622,6 +669,18 @@ const FolderPicker = memo(function FolderPicker({
     />
   )
 })
+
+function MobileDraftFolderSheetList(
+  props: Omit<React.ComponentProps<typeof FolderSheetList>, "folders">
+) {
+  const folders = useAppWorkspaceStore((s) => s.folders)
+  return (
+    <FolderSheetList
+      {...props}
+      folders={excludeChatFolders(filterTopLevelFolders(folders))}
+    />
+  )
+}
 
 interface EditableFolderPickerPopoverProps {
   trigger: React.ReactElement

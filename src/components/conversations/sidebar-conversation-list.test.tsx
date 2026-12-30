@@ -6,7 +6,14 @@ import {
   useImperativeHandle,
   useState,
 } from "react"
-import { act, fireEvent, render, screen, within } from "@testing-library/react"
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react"
 import { NextIntlClientProvider } from "next-intl"
 import { toast } from "sonner"
 import {
@@ -49,6 +56,12 @@ import {
   resetSessionViewModeStore,
   useSessionViewModeStore,
 } from "@/stores/session-view-mode-store"
+import {
+  testSource,
+  testSources,
+} from "@/components/agents/source-picker/test-fixtures"
+import type { KindSources } from "@/lib/agent-contract"
+import { refreshSources, resetSourcesForTest } from "@/stores/sources-store"
 
 // ── Probes ────────────────────────────────────────────────────────────────
 // AgentIcon renders once per card body → counts card re-renders. The Folder /
@@ -269,8 +282,7 @@ vi.mock("@/contexts/tab-context", () => ({
     selector({
       activeTabId: store.activeTabId,
       // Fresh array + fresh objects every render → worst-case churn, exactly
-      // what the list's reuseSelected/reuseSet must absorb to keep folders
-      // memoized.
+      // what the list's reuseSet must absorb to keep folders memoized.
       tabs: store.tabSpec.map((t) => ({ ...t })),
     }),
 }))
@@ -303,6 +315,7 @@ type FolderDialogProbe = {
 const folderDialogs = vi.hoisted(() => ({
   clone: null as FolderDialogProbe | null,
   browser: null as FolderDialogProbe | null,
+  connections: null as { folderId: number } | null,
 }))
 vi.mock("@/components/layout/clone-dialog", () => ({
   CloneDialog: (props: FolderDialogProbe) => {
@@ -377,6 +390,36 @@ vi.mock("@/hooks/use-subsession-sync", () => ({
 }))
 vi.mock("@/components/shared/directory-browser-dialog", () => ({
   DirectoryBrowserDialog: () => null,
+}))
+
+vi.mock("./folder-connections-dialog", () => ({
+  FolderConnectionsDialog: (props: { folderId: number }) => {
+    folderDialogs.connections = props
+    return null
+  },
+}))
+
+// The agents' sources: never read unless a test says (a list landing would
+// re-render the sidebar under the render-count probes).
+const sources = vi.hoisted(() => {
+  /** A read of the sources that never answers. */
+  const unread = () => new Promise<KindSources[]>(() => {})
+  return { unread, listSources: vi.fn(unread) }
+})
+vi.mock("@/lib/api/conversation-stop", () => ({
+  listConversationStops: async () => [],
+  getConversationStop: async () => null,
+}))
+vi.mock("@/lib/api/sources", async (orig) => ({
+  ...(await orig<typeof import("@/lib/api/sources")>()),
+  listSources: sources.listSources,
+}))
+const folderApi = vi.hoisted(() => ({
+  updateFolderDefaultAgent: vi.fn(async () => ({})),
+}))
+vi.mock("@/lib/api", async (orig) => ({
+  ...(await orig<typeof import("@/lib/api")>()),
+  ...folderApi,
 }))
 
 const MINUTE = 60_000
@@ -544,6 +587,42 @@ describe("SidebarConversationList — single status event re-render scope", () =
     // stable callbacks) unchanged, so no header re-renders at all.
     expect(probes.folder).toBe(0)
   })
+
+  it.each(["flat", "time", "activity"] as const)(
+    "keeps the row of a conversation that goes on with another agent, still selected (%s)",
+    (mode) => {
+      if (mode === "activity") harness.listMode = "activity"
+      else localStorage.setItem(RECENT_GROUPING_MODE_KEY, mode)
+      useSessionViewModeStore.getState().setMode("tabs")
+      const { container } = render(tree())
+      const rowOf = (id: number) =>
+        container.querySelector<HTMLElement>(`[data-conv-key="${id}"]`)!
+      const row = rowOf(11)
+      expect(row.querySelector(".sidebar-row-selected")).not.toBeNull()
+      expect(rowOf(12).querySelector(".sidebar-row-selected")).toBeNull()
+
+      const next = useAppWorkspaceStore.getState().conversations.slice()
+      const idx = next.findIndex((c) => c.id === 11)
+      next[idx] = { ...next[idx], agent_type: "codex" }
+      act(() => {
+        useAppWorkspaceStore.setState({ conversations: next })
+      })
+
+      // The very same element, not a new one in its place — here the tab still
+      // says the agent it was opened with.
+      expect(rowOf(11)).toBe(row)
+      expect(row.querySelector(".sidebar-row-selected")).not.toBeNull()
+      expect(within(row).getByText("conv-11")).toHaveClass(
+        "sidebar-conv-open-tab"
+      )
+      probes.card = 0
+      store.tabSpec[0] = { ...store.tabSpec[0], agentType: "codex" }
+      act(() => harness.rerender())
+      expect(rowOf(11)).toBe(row)
+      expect(probes.card).toBe(0)
+      localStorage.removeItem(RECENT_GROUPING_MODE_KEY)
+    }
+  )
 
   it("re-renders nothing when conversations are unchanged despite tab churn", () => {
     render(tree())
@@ -2968,7 +3047,6 @@ describe("SidebarConversationList — folder session preview & expand", () => {
           name: "Dev Tools",
           color: "inherit",
           sort_order: 1,
-          created_at: "",
         },
       ],
       conversations: Array.from({ length: 7 }, (_, i) => conv(101 + i, 1)),
@@ -3254,7 +3332,8 @@ describe("SidebarConversationList — active sub-session trees", () => {
     expect(folderBtn?.textContent).toContain("1")
 
     // Intermediate child 501 (1/1 running child) hides its toggle; root 500 shows Expand.
-    const row501 = document.querySelector('[data-conv-key="claude_code:501"]')
+    const row501 = document.querySelector('[data-conv-key="501"]')
+    expect(row501).not.toBeNull()
     expect(
       row501?.querySelector(
         `[aria-label="${enMessages.Folder.conversationCard.collapseSubsessions}"]`
@@ -3377,8 +3456,8 @@ describe("SidebarConversationList — active sub-session trees", () => {
     )
 
     // While loading a 1/1 running subtree, no toggle button is rendered.
-    const row700 = () =>
-      document.querySelector('[data-conv-key="claude_code:700"]')
+    const row700 = () => document.querySelector('[data-conv-key="700"]')
+    expect(row700()).not.toBeNull()
     expect(
       row700()?.querySelector(
         `[aria-label="${enMessages.Folder.conversationCard.collapseSubsessions}"]`
@@ -4226,9 +4305,7 @@ describe("SidebarConversationList — Activity mode pinned group", () => {
       // Re-showing with showCompleted=true displays the persistent count pill on the collapsed parent.
       harness.showCompleted = true
       rerender(tree())
-      const parentRow = document.querySelector(
-        '[data-conv-key="claude_code:101"]'
-      )
+      const parentRow = document.querySelector('[data-conv-key="101"]')
       expect(
         parentRow?.querySelector("[data-subsession-count-badge]")?.textContent
       ).toBe("1")
@@ -4581,5 +4658,88 @@ describe("SidebarConversationList — open-tab title highlight gating", () => {
     expect(screen.getByText("conv-11").className).not.toContain(
       "sidebar-conv-open-tab"
     )
+  })
+})
+
+describe("SidebarConversationList — a folder's agent and connections", () => {
+  const ONE = testSources("claude_code", [testSource("claude_code")])
+  const TWO = testSources("claude_code", [
+    testSource("claude_code"),
+    testSource("claude_code@work", "Work"),
+  ])
+
+  function seed(over: Partial<FolderDetail>) {
+    const folders = [{ ...folder(1, "Folder 1"), ...over } as FolderDetail]
+    useAppWorkspaceStore.setState({
+      folders,
+      allFolders: folders,
+      conversations: [conv(11, 1)],
+    })
+  }
+
+  async function openMenu(kinds: KindSources[]) {
+    sources.listSources.mockResolvedValue(kinds)
+    render(tree())
+    // Read now, and waited for.
+    await act(() => refreshSources())
+    act(() => {
+      fireEvent.click(document.querySelector('[aria-label="More options"]')!)
+    })
+  }
+
+  beforeEach(() => {
+    resetSourcesForTest()
+    store.activeTabId = null
+    store.tabSpec = []
+    stableAgents.sortedTypes = ["claude_code"]
+    folderDialogs.connections = null
+  })
+
+  afterEach(() => {
+    resetSourcesForTest()
+    sources.listSources.mockImplementation(sources.unread)
+    folderApi.updateFolderDefaultAgent.mockClear()
+  })
+
+  it("sets the default agent by its kind, whatever connections it has", async () => {
+    seed({ default_agent_type: null })
+    await openMenu([TWO])
+    act(() => {
+      fireEvent.click(
+        screen.getByRole("menuitem", { name: "Set default agent" })
+      )
+    })
+    act(() => {
+      fireEvent.click(screen.getByRole("menuitem", { name: "Claude Code" }))
+    })
+    await waitFor(() =>
+      expect(folderApi.updateFolderDefaultAgent).toHaveBeenCalledWith(
+        1,
+        "claude_code"
+      )
+    )
+  })
+
+  it("opens the folder's connections once an agent has two", async () => {
+    seed({})
+    await openMenu([TWO])
+    act(() => {
+      fireEvent.click(screen.getByRole("menuitem", { name: "Connections…" }))
+    })
+    await waitFor(() => expect(folderDialogs.connections?.folderId).toBe(1))
+  })
+
+  it("has no connections to choose with one each", async () => {
+    seed({})
+    await openMenu([ONE])
+    expect(screen.queryByRole("menuitem", { name: "Connections…" })).toBeNull()
+  })
+
+  it("keeps a limit in reach when one connection is left", async () => {
+    seed({ source_limits: { claude_code: ["claude_code@gone"] } })
+    await openMenu([ONE])
+    expect(
+      screen.getByRole("menuitem", { name: "Connections…" })
+    ).toBeInTheDocument()
   })
 })

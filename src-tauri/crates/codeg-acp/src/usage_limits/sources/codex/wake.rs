@@ -1,4 +1,4 @@
-//! A wake is one disposable turn in the official CLI bundled with Codex ACP.
+//! One disposable turn on the instance's managed or official npm Codex CLI.
 //! Only a definite usage rejection is retryable. A timeout, lost output or
 //! interrupted child can still have consumed the request.
 //!
@@ -12,7 +12,10 @@ use serde_json::Value;
 use tokio::io::AsyncReadExt;
 
 use super::{AuthFile, CodexLocation};
-use crate::acp::codex_runtime;
+use crate::acp::npm_package;
+use crate::drivers::runtime::{self, LocatedCli};
+use crate::models::agent::AgentType;
+use crate::runtime_store::{codex_vendor_binary, Cli, Platform};
 use crate::process_tree::{spawn_owned, OwnedChild, OwnedGroup};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,12 +50,52 @@ fn subscription(raw: &str) -> Option<String> {
     Some(auth.fingerprint())
 }
 
+/// Extra sources can override the shared config's credential store on argv.
+/// Accept only the built-in login overrides produced by the resolver. The
+/// wake itself never forwards these arguments or a provider's environment.
+fn file_override(location: &CodexLocation) -> Option<bool> {
+    if location.instance.kind() != AgentType::Codex || !location.home.is_absolute() {
+        return None;
+    }
+    if location.overrides.iter().any(|(name, value)| {
+        !value.trim().is_empty() && crate::agents::resolver::CODEX_KEY_VARS.iter()
+            .any(|key| name.eq_ignore_ascii_case(key))
+    }) {
+        return None;
+    }
+    let mut file = false;
+    for pair in location.args.chunks(2) {
+        let [option, setting] = pair else { return None };
+        if !matches!(option.as_str(), "-c" | "--config") {
+            return None;
+        }
+        let (key, value) = setting.split_once('=')?;
+        let table = format!("value={value}").parse::<toml::Table>().ok()?;
+        let value = table.get("value")?;
+        let text = value.as_str().unwrap_or_default();
+        match key.trim() {
+            "cli_auth_credentials_store" if text == "file" => file = true,
+            "model_provider" if text == "openai" => {}
+            "forced_login_method" if text == "chatgpt" => {}
+            "chatgpt_base_url" if text.trim_end_matches('/') == "https://chatgpt.com/backend-api" => {}
+            "openai_base_url" if text.is_empty() => {}
+            "model" | "model_catalog_json" if value.as_str().is_some() => {}
+            "model_providers.codeg-openai.name" if text == "OpenAI" => {}
+            "model_providers.codeg-openai.wire_api" if text == "responses" => {}
+            "model_providers.codeg-openai.requires_openai_auth" if value.as_bool() == Some(true) => {}
+            _ => return None,
+        }
+    }
+    Some(file)
+}
+
 pub(in crate::usage_limits) async fn login_fingerprint(location: &CodexLocation) -> Option<String> {
+    let force_file = file_override(location)?;
     // An old auth.json beside a keyring login is not necessarily that login.
     match tokio::fs::read_to_string(location.home.join("config.toml")).await {
         Ok(raw) => {
             let config = raw.parse::<toml::Table>().ok()?;
-            if config
+            if !force_file && config
                 .get("cli_auth_credentials_store")
                 .is_some_and(|mode| mode.as_str() != Some("file"))
             {
@@ -68,8 +111,29 @@ pub(in crate::usage_limits) async fn login_fingerprint(location: &CodexLocation)
     subscription(&raw)
 }
 
-fn command(node: &Path, cli: &Path, home: &Path, cwd: &Path) -> tokio::process::Command {
-    let mut cmd = crate::process::tokio_command(node);
+/// The resolver records npm provenance only when it found the platform
+/// binary through @openai/codex/bin/codex.js. Never fall back to a bare PATH
+/// program or trust a name/version string supplied by an arbitrary executable.
+fn recognized(cli: &LocatedCli) -> bool {
+    if cli.cli != Cli::Codex || !cli.program.is_absolute() || !cli.program.is_file() {
+        return false;
+    }
+    if cli.managed {
+        return true;
+    }
+    let var = |key: &str| cli.env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+    let Some(root) = var("CODEX_MANAGED_PACKAGE_ROOT") else { return false };
+    let root = Path::new(root);
+    let Some(platform) = Platform::current() else { return false };
+    var("CODEX_MANAGED_BY_NPM") == Some("1")
+        && root.is_absolute()
+        && npm_package::is_package(root, "@openai/codex")
+        && npm_package::field(root, "version").as_deref() == Some(cli.version.as_str())
+        && codex_vendor_binary(root, platform).as_ref() == Some(&cli.program)
+}
+
+fn command(cli: &Path, home: &Path, cwd: &Path) -> tokio::process::Command {
+    let mut cmd = crate::process::tokio_command(cli);
     // No inherited API keys, provider routing, NODE_OPTIONS or session
     // overrides. Only the verified login location goes to the CLI.
     cmd.env_clear();
@@ -94,7 +158,6 @@ fn command(node: &Path, cli: &Path, home: &Path, cwd: &Path) -> tokio::process::
     crate::process::configure_tokio_command(&mut cmd);
     cmd.current_dir(cwd)
         .env("CODEX_HOME", home)
-        .arg(cli)
         .args([
             "exec",
             "--ephemeral",
@@ -191,25 +254,32 @@ async fn collect(child: &mut OwnedChild) -> std::io::Result<Outcome> {
     Ok(outcome(&bytes, status.success()))
 }
 
-pub(in crate::usage_limits) async fn send(
+pub(in crate::usage_limits) async fn send<F: std::future::Future<Output = bool> + Send>(
     location: &CodexLocation,
     fingerprint: &str,
-    still_enabled: impl FnOnce() -> bool + Send,
+    still_enabled: impl FnOnce() -> F + Send,
+    still_current: impl FnOnce() -> bool + Send,
 ) -> Outcome {
-    let Some(runtime) = codex_runtime::current().await.validated_entry() else {
+    let Some(clis) = runtime::installed() else {
         return Outcome::Failed;
     };
-    let (Ok(node), Ok(cwd)) = (which::which("node"), tempfile::tempdir()) else {
+    let Ok(cli) = clis.locate(&location.instance).await else {
         return Outcome::Failed;
     };
-    let cmd = command(
-        &node,
-        Path::new(&runtime.codex_js),
-        &location.home,
-        cwd.path(),
-    );
+    if !recognized(&cli) || (cli.managed && !clis.in_managed_store(&cli.program)) {
+        return Outcome::Failed;
+    }
+    // Hold a managed installation in use until the process tree is reaped.
+    let _running = clis.running(&format!("codex-wake-{}", uuid::Uuid::new_v4()), &cli.program);
+    let Ok(cwd) = tempfile::tempdir() else {
+        return Outcome::Failed;
+    };
+    let cmd = command(&cli.program, &location.home, cwd.path());
     // Resolve the runtime first so the identity check is right at dispatch.
-    if login_fingerprint(location).await.as_deref() != Some(fingerprint) || !still_enabled() {
+    if !still_enabled().await
+        || login_fingerprint(location).await.as_deref() != Some(fingerprint)
+        || !still_current()
+    {
         return Outcome::Failed;
     }
     let Ok(mut child) = spawn_owned(cmd) else {
@@ -233,9 +303,11 @@ mod tests {
     #[tokio::test]
     async fn accepts_only_file_backed_chatgpt_logins_with_stable_membership() {
         let dir = tempfile::tempdir().unwrap();
-        let location = CodexLocation {
+        let mut location = CodexLocation {
+            instance: codeg_protocol::agent::AgentInstanceId::default_for(AgentType::Codex),
             home: dir.path().to_path_buf(),
             overrides: Default::default(),
+            args: Vec::new(),
         };
         let path = location.home.join("auth.json");
         let login = json!({
@@ -249,7 +321,7 @@ mod tests {
         assert_eq!(login_fingerprint(&location).await, None);
         std::fs::write(&path, login.to_string()).unwrap();
         let expected = AuthFile::parse(&login.to_string()).fingerprint();
-        assert_eq!(login_fingerprint(&location).await, Some(expected));
+        assert_eq!(login_fingerprint(&location).await.as_ref(), Some(&expected));
         for field in ["auth_mode", "OPENAI_API_KEY", "personal_access_token"] {
             let mut other = login.clone();
             other[field] = json!("other");
@@ -264,18 +336,59 @@ mod tests {
         )
         .unwrap();
         assert_eq!(login_fingerprint(&location).await, None);
+
+        location.instance = "codex@work".parse().unwrap();
+        location.args = vec!["-c".into(), "cli_auth_credentials_store='file'".into()];
+        assert_eq!(login_fingerprint(&location).await.as_ref(), Some(&expected));
+        for blocked in ["cli_auth_credentials_store='ephemeral'", "model_provider='custom'",
+                        "chatgpt_base_url='https://example.invalid'"] {
+            location.args = vec!["-c".into(), blocked.to_owned()];
+            assert_eq!(login_fingerprint(&location).await, None);
+        }
+    }
+
+    #[test]
+    fn the_executable_name_alone_cannot_authorize_a_wake() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(platform) = Platform::current() else { return };
+        let program = dir.path().join(platform.exe("codex"));
+        std::fs::write(&program, b"fixture only").unwrap();
+        let mut cli = LocatedCli {
+            cli: Cli::Codex,
+            program,
+            env: Vec::new(),
+            version: "0.180.0".into(),
+            managed: false,
+        };
+        assert!(!recognized(&cli));
+        cli.env = vec![
+            ("CODEX_MANAGED_BY_NPM".into(), "1".into()),
+            ("CODEX_MANAGED_PACKAGE_ROOT".into(), dir.path().to_string_lossy().into_owned()),
+        ];
+        let manifest = dir.path().join("package.json");
+        std::fs::write(&manifest, r#"{"name":"codex","version":"0.180.0"}"#).unwrap();
+        assert!(!recognized(&cli));
+        std::fs::write(&manifest, r#"{"name":"@openai/codex","version":"0.180.0"}"#).unwrap();
+        assert!(!recognized(&cli), "another binary beside the package");
+        let vendor = dir.path().join("vendor").join(platform.codex_triple()).join("bin");
+        std::fs::create_dir_all(&vendor).unwrap();
+        cli.program = vendor.join(platform.exe("codex"));
+        std::fs::write(&cli.program, b"fixture only").unwrap();
+        assert!(recognized(&cli));
+        cli.version = "0.181.0".into();
+        assert!(!recognized(&cli));
+        cli.managed = true;
+        assert!(recognized(&cli));
     }
 
     #[test]
     fn always_runs_isolated_without_a_project_or_session() {
         let dir = tempfile::tempdir().unwrap();
-        let cmd = command(
-            Path::new("node"),
-            Path::new("codex.js"),
-            Path::new("test-home"),
-            dir.path(),
-        );
+        let program = dir.path().join(if cfg!(windows) { "codex.exe" } else { "codex" });
+        let cmd = command(&program, Path::new("test-home"), dir.path());
         let run = cmd.as_std();
+        assert_eq!(run.get_program(), program.as_os_str());
+        assert!(!run.get_envs().any(|(key, _)| key == "CODEX_API_KEY" || key == "OPENAI_API_KEY"));
         assert_eq!(run.get_current_dir(), Some(dir.path()));
         let args: Vec<_> = run.get_args().map(|s| s.to_str().unwrap()).collect();
         for required in [

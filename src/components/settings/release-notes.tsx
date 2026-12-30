@@ -1,17 +1,12 @@
 "use client"
 
-import { useMemo, type ComponentProps } from "react"
+import { useMemo } from "react"
 import { useLocale } from "next-intl"
 import ReactMarkdown, { type Components } from "react-markdown"
-import remarkGfm from "remark-gfm"
-import { GFM_NO_SINGLE_TILDE_OPTIONS } from "@/components/ai-elements/remark-no-single-tilde"
 import { BrowserLink } from "@/components/ui/browser-link"
+import { markdownGfm } from "@/lib/markdown-gfm"
 import { localizeReleaseNotes } from "@/lib/release-notes"
 import { cn } from "@/lib/utils"
-
-const REMARK_PLUGINS: ComponentProps<typeof ReactMarkdown>["remarkPlugins"] = [
-  [remarkGfm, GFM_NO_SINGLE_TILDE_OPTIONS],
-]
 
 /**
  * A release-note link opens outside the app. A plain anchor would load the
@@ -81,7 +76,7 @@ export function ReleaseNotes({
   return (
     <div className={cn(NOTES_PROSE, className)}>
       {localized ? (
-        <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={COMPONENTS}>
+        <ReactMarkdown remarkPlugins={[markdownGfm]} components={COMPONENTS}>
           {localized}
         </ReactMarkdown>
       ) : (

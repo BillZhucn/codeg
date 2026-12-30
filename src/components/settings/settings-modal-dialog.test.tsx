@@ -47,7 +47,7 @@ vi.mock("./general-settings", () => ({
 vi.mock("./collaboration-settings", () => ({
   CollaborationSettings: () => <div>Stub: Collaboration</div>,
 }))
-vi.mock("./acp-agent-settings", () => ({
+vi.mock("./agents/page/agent-settings-page", () => ({
   AcpAgentSettings: ({
     requestedAgentType,
     requestedAgentRequestId,

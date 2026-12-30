@@ -62,6 +62,15 @@ export class PromptDeniedError extends Error {
   }
 }
 
+/** A send that continues a cut-off turn came second: another message had gone
+ *  out, so this one was not sent (`alreadyContinued`). */
+export class AlreadyContinuedError extends Error {
+  constructor() {
+    super("the turn was already continued")
+    this.name = "AlreadyContinuedError"
+  }
+}
+
 /**
  * What goes back into the composer when an extension refused a send: the
  * person's own draft the backend handed back with a refused handle send
@@ -104,6 +113,7 @@ export function readPromptOutcome(raw: unknown): PromptSendOutcome {
   switch (kindOf(raw)) {
     case "rerouted":
     case "denied":
+    case "alreadyContinued":
       return raw as PromptSendOutcome
     case "admitted": {
       const id = (raw as { conversationId?: unknown }).conversationId
@@ -160,7 +170,8 @@ export function readPermissionSettlement(raw: unknown): PermissionSettlement {
  * `TurnBusyError`, the "turn in progress" path. The error carries the held
  * prompt ({@link heldPromptOf}): the conversation view queues its handle and
  * display copy; a caller that does not know handles queues the draft as it
- * always did.
+ * always did. `alreadyContinued` → {@link AlreadyContinuedError}, only for a
+ * send that asked to continue a cut-off turn.
  */
 export function admittedOrThrow(outcome: PromptSendOutcome): void {
   switch (outcome.kind) {
@@ -172,14 +183,15 @@ export function admittedOrThrow(outcome: PromptSendOutcome): void {
       throw holdingPrompt(new TurnBusyError(), outcome)
     case "denied":
       throw new PromptDeniedError(outcome)
+    case "alreadyContinued":
+      throw new AlreadyContinuedError()
   }
 }
 
 /**
  * `submitSessionFeedback`'s old contract: the stored note, or a rejection.
  * `submitted` → its item, unchanged; `rerouted` → the old `NoActiveTurn`
- * rejection (the dialog resends the draft as a prompt, the composer and the
- * queued steer queue it, as before); `denied` → {@link PromptDeniedError}.
+ * rejection; `denied` → {@link PromptDeniedError}.
  */
 export function feedbackItemOrThrow(
   outcome: FeedbackSubmitOutcome
@@ -254,6 +266,8 @@ export interface PromptSendRequest {
   rewind?: PromptRewindTarget | null
   branchEdit?: PromptBranchEditTarget | null
   promptHandle?: PromptHandle | null
+  /** The message continues a turn that Codeg's closing cut off. */
+  continuesCutOff?: boolean
 }
 
 /**
@@ -275,6 +289,7 @@ export function promptSendArgs(
     rewind: PromptRewindTarget | null
     branchEdit?: PromptBranchEditTarget | null
     promptHandle: PromptHandle | null
+    continuesCutOff?: boolean
   }
 } {
   const rewind = request.rewind ?? null
@@ -290,6 +305,7 @@ export function promptSendArgs(
       rewind,
       ...(branchEdit ? { branchEdit } : {}),
       promptHandle,
+      ...(request.continuesCutOff ? { continuesCutOff: true } : {}),
     },
   }
 }

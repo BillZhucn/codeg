@@ -363,6 +363,11 @@ export function clearConnectSelection(contextKey: string) {
   connectSelections.delete(contextKey)
 }
 
+/** Whether the surface's first connect starts from a one-off selection. */
+export function hasConnectSelection(contextKey: string): boolean {
+  return connectSelections.has(contextKey)
+}
+
 // ── Save (user actions only) ──
 
 /** No-op: session mode picks apply only to the current session/draft. */

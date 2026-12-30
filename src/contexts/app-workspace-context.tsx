@@ -10,7 +10,6 @@ import {
 } from "@/lib/conversation-unchecked-attendance"
 import { useAskConversationDrawerStore } from "@/stores/ask-conversation-drawer-store"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
-import { useConversationRuntimeStore } from "@/stores/conversation-runtime-store"
 import {
   ATTENDED_CLEAR_DELAY_MS,
   followStoredUncheckedResults,
@@ -31,21 +30,13 @@ import {
   type FolderGroupChange,
 } from "@/lib/types"
 
+/** How long after a failed first load of the folders they are asked for
+ *  again, twice as long each time up to the second. */
+const FOLDERS_RETRY_MS = 1_000
+const FOLDERS_RETRY_MAX_MS = 30_000
+
 interface AppWorkspaceProviderProps {
   children: ReactNode
-}
-
-/**
- * On a cross-client `conversation://changed` nudge, poll the persisted detail of
- * a conversation THIS client is passively viewing back into sync (its just-
- * completed reply, streamed to whoever owns the agent, isn't on our live path).
- * The runtime store no-ops unless the conversation is open and this client is a
- * pure viewer of it — the owner's in-memory reply is never refetched over.
- */
-function syncOpenViewerDetail(conversationId: number): void {
-  useConversationRuntimeStore
-    .getState()
-    .actions.syncViewerDetail(conversationId)
 }
 
 /**
@@ -59,13 +50,26 @@ export function AppWorkspaceProvider({ children }: AppWorkspaceProviderProps) {
   useEffect(() => {
     installUncheckedAttendancePredicate()
     useConversationUncheckedStore.getState().hydrate()
-    const { fetchFolders, refreshConversations } =
-      useAppWorkspaceStore.getState()
-    void fetchFolders()
-    void refreshConversations()
+    let stopped = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let wait = FOLDERS_RETRY_MS
+    // Asked for again until they are in: a conversation opens only with them,
+    // and nothing on the screen says that one request was lost.
+    const loadFolders = async () => {
+      await useAppWorkspaceStore.getState().fetchFolders()
+      if (stopped || useAppWorkspaceStore.getState().foldersHydrated) return
+      timer = setTimeout(() => {
+        if (!useAppWorkspaceStore.getState().foldersHydrated) void loadFolders()
+      }, wait)
+      wait = Math.min(wait * 2, FOLDERS_RETRY_MAX_MS)
+    }
+    void loadFolders()
+    void useAppWorkspaceStore.getState().refreshConversations()
     window.addEventListener("storage", followStoredUncheckedResults)
     return () => {
       window.removeEventListener("storage", followStoredUncheckedResults)
+      stopped = true
+      clearTimeout(timer)
     }
   }, [])
 
@@ -82,14 +86,9 @@ export function AppWorkspaceProvider({ children }: AppWorkspaceProviderProps) {
         (change) => {
           const store = useAppWorkspaceStore.getState()
           if (change.kind === "upsert") {
+            // Only the sidebar: an open conversation's transcript follows its
+            // connection's events, on a viewer as on the owner.
             store.applyConversationUpsert(change.summary)
-            // This side-channel keeps the sidebar in sync but does NOT touch an
-            // open conversation's detail. If THIS client is only viewing that
-            // conversation (another client owns the live agent), a turn that
-            // just completed there has no live promotion path here — so pull the
-            // reply from the persisted transcript. No-op unless the conversation
-            // is open and this client is a pure viewer of it.
-            syncOpenViewerDetail(change.summary.id)
           } else if (change.kind === "deleted") {
             store.applyConversationRemove(change.id)
           } else if (change.kind === "read") {
@@ -98,7 +97,6 @@ export function AppWorkspaceProvider({ children }: AppWorkspaceProviderProps) {
             store.updateConversationLocal(change.id, {
               status: change.status,
             })
-            syncOpenViewerDetail(change.id)
           }
         }
       )
@@ -145,10 +143,11 @@ export function AppWorkspaceProvider({ children }: AppWorkspaceProviderProps) {
     }
   }, [])
 
-  // Subscribe to the global `folder://changed` side-channel so a folder created
-  // headlessly (e.g. an automation per-run worktree) lands in this client's
-  // workspace list in real time — without it, a conversation produced in that
-  // worktree has no known folder to group under and never renders in the sidebar.
+  // Subscribe to the global `folder://changed` side-channel so a folder opened on
+  // another client, or created headlessly (e.g. an automation per-run worktree),
+  // lands in this client's workspace list in real time — without it, a
+  // conversation produced in that folder has no known folder to group under and
+  // never renders in the sidebar.
   // `deleted` closes the loop: a task worktree removed after its merge vanishes
   // from the sidebar right away instead of lingering until the next reload.
   // Only syncs the list (+ seeds branches); unlike WorkspaceOpenFolderListener

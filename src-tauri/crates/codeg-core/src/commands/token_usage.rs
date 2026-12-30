@@ -66,6 +66,7 @@ use crate::models::token_usage::{
     TokenUsageSyncStatus, TokenUsageTotals,
 };
 use crate::parsers::codex::UsageBatch;
+use crate::models::AgentType;
 use crate::web::event_bridge::{emit_event, EventEmitter, TOKEN_USAGE_SYNC_PROGRESS_EVENT};
 
 use sea_orm::EntityTrait;
@@ -304,8 +305,12 @@ fn clamp_i64(v: u64) -> i64 {
 /// session's spend lands in the dashboard's "unknown model" slice. A turn that
 /// does name its own model always wins, so mid-session switches recorded by a
 /// parser are never overwritten.
+///
+/// `agents` names the agent of each turn, for a conversation that has had
+/// several; a turn it says nothing of is its conversation's.
 pub fn facts_from_turns(
     turns: &[MessageTurn],
+    agents: &[AgentType],
     session_model: Option<&str>,
 ) -> Vec<UsageFact> {
     let session_model = session_model.map(str::trim).filter(|m| !m.is_empty());
@@ -335,6 +340,7 @@ pub fn facts_from_turns(
             Some(UsageFact {
                 turn_key,
                 occurred_at: turn.timestamp,
+                agent_type: agents.get(idx).map(|agent| agent.as_wire().into_owned()),
                 model,
                 input_tokens: input,
                 output_tokens: output,
@@ -369,12 +375,15 @@ pub const SESSION_TOTAL_TURN_KEY: &str = "__session_total__";
 ///
 /// Agents that record no token data anywhere (Cursor) still contribute nothing,
 /// which is the honest answer for them.
+///
+/// `agents`: as [`facts_from_turns`].
 pub fn facts_from_detail(
     detail: &DbConversationDetail,
+    agents: &[AgentType],
     fallback_at: DateTime<Utc>,
 ) -> Vec<UsageFact> {
     let session_model = detail.summary.model.as_deref();
-    let per_turn = facts_from_turns(&detail.turns, session_model);
+    let per_turn = facts_from_turns(&detail.turns, agents, session_model);
     if !per_turn.is_empty() {
         return per_turn;
     }
@@ -405,6 +414,7 @@ pub fn facts_from_detail(
     vec![UsageFact {
         turn_key: SESSION_TOTAL_TURN_KEY.to_string(),
         occurred_at,
+        agent_type: agents.last().map(|agent| agent.as_wire().into_owned()),
         model: detail
             .summary
             .model
@@ -950,8 +960,10 @@ pub async fn token_usage_report_core(
         .await
         .map_err(AppCommandError::from)?;
     for item in report.top_conversations.iter_mut() {
-        if let Some((title, _, _)) = labels.get(&item.conversation_id) {
+        if let Some((title, agent, _)) = labels.get(&item.conversation_id) {
             item.title = title.clone();
+            // Of several agents, the one it is on, as everywhere it is listed.
+            item.agent_type = agent.clone();
         }
     }
 
@@ -1019,7 +1031,7 @@ struct WorkerCheck {
 async fn check_workers(
     conn: &sea_orm::DatabaseConnection,
     batch: &UsageBatch,
-    current: &HashMap<i32, crate::models::AgentType>,
+    current: &HashMap<i32, (AgentType, Option<String>)>,
     keep_watches: bool,
 ) -> Result<WorkerCheck, AppCommandError> {
     let mut check = WorkerCheck::default();
@@ -1028,68 +1040,64 @@ async fn check_workers(
     }
     // A single indexed query covers both parsers. Only fetch an agent's
     // environment when a current parent actually has a watch to probe.
-    let mut codex = Vec::new();
-    #[cfg(not(unix))]
-    let mut agy = Vec::new();
+    let mut groups = HashMap::new();
     for (id, external, data) in usage_service::watched_children(conn).await? {
-        let Some(agent) = current.get(&id) else {
-            if keep_watches {
-                check.previous.insert(id, data);
-            }
-            continue;
-        };
         if keep_watches {
             check.previous.insert(id, data.clone());
         }
+        if let Some((kind, instance)) = current.get(&id) {
+            groups.entry((*kind, instance.as_deref())).or_insert_with(Vec::new).push((id, external, data));
+        }
+    }
+    for ((kind, instance), rows) in groups {
+        // All these watches use the same instance's current store. Resolve
+        // a non-default instance once for the group; never fall back to the
+        // default home if a source went away or changed during this pass.
+        let env = if let Some(instance) = instance {
+            let Some((id, _, _)) = rows.first() else { continue };
+            let Ok(read) = crate::commands::conversation_ops::conversation_segments(conn, *id).await else {
+                continue;
+            };
+            if read.summary.agent_instance.as_ref().map(ToString::to_string).as_deref() != Some(instance) {
+                continue;
+            }
+            let Some(env) = read.segments.into_iter()
+                .find(|segment| segment.is_current && segment.kind == kind)
+                .and_then(|segment| segment.env) else {
+                    continue;
+            };
+            env
+        } else {
+            crate::db::service::agent_setting_service::load_agent_env(conn, kind).await
+        };
         #[cfg(not(unix))]
-        if matches!(agent, crate::models::AgentType::Antigravity) {
-            agy.push((id, external, data));
+        if kind == AgentType::Antigravity {
+            let changed = tokio::task::spawn_blocking(move || {
+                crate::parsers::antigravity::changed_usage_children(&env, &rows)
+            })
+            .await
+            .map_err(|error| {
+                AppCommandError::task_execution_failed("Failed to inspect Antigravity worker metadata")
+                    .with_detail(error.to_string())
+            })?;
+            check.changed.extend(changed);
             continue;
         }
-        if matches!(agent, crate::models::AgentType::Codex) {
-            codex.push((id, external, data));
-        }
-    }
-    #[cfg(not(unix))]
-    if !agy.is_empty() {
-        let env = crate::db::service::agent_setting_service::load_agent_env(
-            conn,
-            crate::models::AgentType::Antigravity,
-        )
-        .await;
-        check.changed = tokio::task::spawn_blocking(move || {
-            crate::parsers::antigravity::changed_usage_children(&env, &agy)
-        })
-        .await
-        .map_err(|error| {
-            AppCommandError::task_execution_failed("Failed to inspect Antigravity worker metadata")
-                .with_detail(error.to_string())
-        })?;
-    }
-    if codex.is_empty() {
-        return Ok(check);
-    }
-
-    let env = crate::db::service::agent_setting_service::load_agent_env(
-        conn,
-        crate::models::AgentType::Codex,
-    )
-    .await;
-    let batch = batch.clone();
-    let result = tokio::task::spawn_blocking(move || batch.changed_children(&env, &codex))
-        .await
-        .map_err(|error| {
-            AppCommandError::task_execution_failed("Failed to inspect Codex worker metadata")
-                .with_detail(error.to_string())
-        })?;
-    match result {
-        Ok(ids) => check.changed.extend(ids),
-        Err(error) => {
-            // An unavailable inventory is not evidence of missing workers.
-            // Keep prior facts and watches, and still sync unrelated agents.
-            tracing::warn!(target: "codeg_lib::commands::token_usage",
-                %error, "token usage: Codex worker check deferred"
-            );
+        let batch = batch.clone();
+        let result = tokio::task::spawn_blocking(move || batch.changed_children(&env, &rows))
+            .await
+            .map_err(|error| {
+                AppCommandError::task_execution_failed("Failed to inspect Codex worker metadata")
+                    .with_detail(error.to_string())
+            })?;
+        match result {
+            Ok(ids) => check.changed.extend(ids),
+            Err(error) => {
+                // An unavailable inventory is not evidence of missing workers.
+                tracing::warn!(target: "codeg_lib::commands::token_usage",
+                    %error, "token usage: Codex worker check deferred"
+                );
+            }
         }
     }
     Ok(check)
@@ -1126,13 +1134,12 @@ pub async fn token_usage_status_core(
 
 /// True when a parse came back empty for a conversation that previously had
 /// recorded usage — the signature of an unreadable source rather than a real
-/// drop to zero.
+/// drop. One that came back without some of its sessions
+/// (`ReadConversation::unread`) is written: only their own rows are left alone.
 ///
-/// The test is `turns.is_empty()`, not `facts.is_empty()`: a conversation whose
+/// Empty is `turns.is_empty()`, not `facts.is_empty()`: a conversation whose
 /// turns parsed fine but genuinely carry no token counts (Cursor) must still be
-/// stamped, or every pass would re-parse it forever. Only a transcript that
-/// produced *no turns at all* while we hold recorded facts for it is treated as
-/// lost.
+/// stamped, or every pass would re-parse it forever.
 fn parse_lost_a_readable_source(
     detail: &DbConversationDetail,
     candidate: &usage_service::SyncCandidate,
@@ -1239,7 +1246,7 @@ pub async fn token_usage_sync_core_with(
     let project = mode != TokenUsageSyncMode::Full && also.is_none();
     let current = candidates.iter()
         .filter(|c| !should_reparse(c, mode))
-        .filter_map(|c| c.worker_agent().map(|agent| (c.id, agent)))
+        .filter_map(|c| c.worker_agent().map(|agent| (c.id, (agent, c.agent_instance.clone()))))
         .collect();
     let keep_watches = !project && candidates.iter().any(|c| c.worker_agent().is_some());
     let mut workers = check_workers(conn, &batch, &current, keep_watches).await?;
@@ -1321,14 +1328,15 @@ pub async fn token_usage_sync_core_with(
     }))
     .buffered(PARSE_CONCURRENCY);
 
-    while let Some((candidate, detail)) = parsed.next().await {
+    while let Some((candidate, read)) = parsed.next().await {
         done += 1;
-        match detail {
-            Ok((detail, _)) if parse_lost_a_readable_source(&detail, &candidate) => {
-                // `get_usage_conversation` reports a transcript it can no
-                // longer find as a *successful* parse with zero turns (see its
-                // `ConversationNotFound` arm). Writing that through would delete
-                // real recorded usage, so the fact rows are left alone.
+        match read {
+            Ok((read, _)) if parse_lost_a_readable_source(&read.detail, &candidate) => {
+                // `get_usage_conversation` reports a transcript it can no longer
+                // find as a *successful* parse without its turns (see
+                // `DbConversationDetail::incomplete`). Writing that through
+                // would delete real recorded usage, so the fact rows are left
+                // alone.
                 //
                 // The stamp, though, is settled rather than held open. There is
                 // no third state to wait for: a transcript the agent's CLI
@@ -1360,9 +1368,10 @@ pub async fn token_usage_sync_core_with(
                     }
                 }
             }
-            Ok((mut detail, output)) => {
-                if let Some(also) = also {
-                    also.parsed(candidate.id, candidate.updated_at, &detail)
+            Ok((mut read, output)) => {
+                let detail = &mut read.detail;
+                if let Some(also) = also.filter(|_| !detail.incomplete) {
+                    also.parsed(candidate.id, candidate.updated_at, detail)
                         .await;
                 }
                 // Search indexes the original transcript clock. Only the
@@ -1374,8 +1383,8 @@ pub async fn token_usage_sync_core_with(
                         }
                     }
                 }
-                let facts = facts_from_detail(&detail, candidate.updated_at);
-                match usage_service::commit_usage(
+                let facts = facts_from_detail(detail, &read.agents, candidate.updated_at);
+                match usage_service::commit_usage_outside(
                     conn,
                     candidate.id,
                     candidate.updated_at,
@@ -1383,6 +1392,7 @@ pub async fn token_usage_sync_core_with(
                     candidate.revision(),
                     output.checkpoint,
                     candidate.generation,
+                    &read.unread,
                 )
                 .await
                 {
@@ -1575,7 +1585,7 @@ mod tests {
             turn("b", Some(usage(0, 0, 0, 0)), "2026-08-01T11:00:00Z"),
             turn("c", Some(usage(10, 5, 0, 0)), "2026-08-01T12:00:00Z"),
         ];
-        let facts = facts_from_turns(&turns, None);
+        let facts = facts_from_turns(&turns, &[], None);
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].turn_key, "c");
         assert_eq!(facts[0].total_tokens(), 15);
@@ -1592,14 +1602,14 @@ mod tests {
         // were spent when the assistant spoke, so that is where they land.
         let mut t = turn("a", Some(usage(1, 1, 0, 0)), "2026-08-01T23:50:00Z");
         t.completed_at = Some(ts("2026-08-02T09:30:00Z"));
-        let facts = facts_from_turns(&[t], None);
+        let facts = facts_from_turns(&[t], &[], None);
         assert_eq!(facts[0].occurred_at, ts("2026-08-01T23:50:00Z"));
     }
 
     #[test]
     fn facts_fall_back_to_positional_turn_key() {
         let t = turn("", Some(usage(1, 0, 0, 0)), "2026-08-01T10:00:00Z");
-        let facts = facts_from_turns(&[t], None);
+        let facts = facts_from_turns(&[t], &[], None);
         assert_eq!(facts[0].turn_key, "turn-0");
     }
 
@@ -1608,20 +1618,46 @@ mod tests {
         // The Codex shape: usage per turn, model only at the session level.
         let mut bare = turn("a", Some(usage(10, 5, 0, 0)), "2026-08-01T10:00:00Z");
         bare.model = None;
-        let facts = facts_from_turns(&[bare], Some("gpt-5.5"));
+        let facts = facts_from_turns(&[bare], &[], Some("gpt-5.5"));
         assert_eq!(facts[0].model.as_deref(), Some("gpt-5.5"));
 
         // A turn that names its own model keeps it — a recorded mid-session
         // switch must not be flattened to the session default.
         let named = turn("b", Some(usage(10, 5, 0, 0)), "2026-08-01T10:00:00Z");
-        let facts = facts_from_turns(&[named], Some("gpt-5.5"));
+        let facts = facts_from_turns(&[named], &[], Some("gpt-5.5"));
         assert_eq!(facts[0].model.as_deref(), Some("claude-opus-5"));
 
         // A whitespace-only session model is no model at all.
         let mut blank = turn("c", Some(usage(1, 0, 0, 0)), "2026-08-01T10:00:00Z");
         blank.model = None;
-        let facts = facts_from_turns(&[blank], Some("   "));
+        let facts = facts_from_turns(&[blank], &[], Some("   "));
         assert_eq!(facts[0].model, None);
+    }
+
+    #[test]
+    fn a_fact_names_the_agent_its_turn_ran_on() {
+        let at = "2026-08-01T10:00:00Z";
+        let turns = [
+            turn("a", Some(usage(10, 5, 0, 0)), at),
+            turn("b", None, at),
+            turn("c", Some(usage(1, 1, 0, 0)), at),
+        ];
+        let agents = [AgentType::ClaudeCode, AgentType::ClaudeCode, AgentType::Pi];
+        let named = |facts: &[UsageFact]| -> Vec<Option<String>> {
+            facts.iter().map(|fact| fact.agent_type.clone()).collect()
+        };
+        assert_eq!(
+            named(&facts_from_turns(&turns, &agents, None)),
+            [Some("claude_code".to_owned()), Some("pi".to_owned())]
+        );
+        assert_eq!(named(&facts_from_turns(&turns, &[], None)), [None, None]);
+
+        // A total no turn accounts for is the last agent's.
+        let whole = detail(vec![turn("a", None, at)], Some(session_stats(300, 40)));
+        assert_eq!(
+            named(&facts_from_detail(&whole, &agents[2..], ts(at))),
+            [Some("pi".to_owned())]
+        );
     }
 
     fn detail(turns: Vec<MessageTurn>, stats: Option<SessionStats>) -> DbConversationDetail {
@@ -1646,6 +1682,9 @@ mod tests {
                 pinned_at: None,
                 turn_ended_at: None,
                 read_through_at: None,
+                cut_off_at: None,
+                turn_failed: false,
+                background_work: Vec::new(),
                 parent_id: None,
                 parent_tool_use_id: None,
                 delegation_call_id: None,
@@ -1654,10 +1693,13 @@ mod tests {
                 source: None,
                 assistant_name: None,
                 bot_uid: None,
+                agent_instance: None,
                 tag_ids: Vec::new(),
             },
             turns,
             session_stats: stats,
+            agent_stats: Vec::new(),
+            turn_agents: Vec::new(),
             transcript_watermark: None,
             synthetic_timestamp_turn_ids: Vec::new(),
             in_flight_user_turn_id: None,
@@ -1667,6 +1709,7 @@ mod tests {
             user_turns_before_offset: None,
             prefix_hash: None,
             uncovered_prefix_max_ts: None,
+            incomplete: false,
         }
     }
 
@@ -1691,6 +1734,7 @@ mod tests {
         ];
         let facts = facts_from_detail(
             &detail(turns, Some(session_stats(500, 100))),
+            &[],
             ts("2026-08-01T12:00:00Z"),
         );
         assert_eq!(facts.len(), 1);
@@ -1708,6 +1752,7 @@ mod tests {
         let facts = facts_from_detail(
             // A session total that disagrees must not be added on top.
             &detail(turns, Some(session_stats(999_999, 999_999))),
+            &[],
             ts("2026-08-01T12:00:00Z"),
         );
         assert_eq!(facts.len(), 1);
@@ -1719,18 +1764,17 @@ mod tests {
     fn a_conversation_with_no_token_data_anywhere_contributes_nothing() {
         // Cursor's shape: no per-turn usage and no session totals either.
         let turns = vec![turn("a", None, "2026-08-01T10:00:00Z")];
-        assert!(facts_from_detail(&detail(turns.clone(), None), ts("2026-08-01T12:00:00Z")).is_empty());
+        let at = ts("2026-08-01T12:00:00Z");
+        assert!(facts_from_detail(&detail(turns.clone(), None), &[], at).is_empty());
         // A stats block that exists but reports zeros is equally empty.
-        assert!(
-            facts_from_detail(&detail(turns, Some(session_stats(0, 0))), ts("2026-08-01T12:00:00Z"))
-                .is_empty()
-        );
+        assert!(facts_from_detail(&detail(turns, Some(session_stats(0, 0))), &[], at).is_empty());
     }
 
     fn candidate(synced_turns: Option<i32>) -> usage_service::SyncCandidate {
         usage_service::SyncCandidate {
             id: 1,
             agent_type: "codex".to_owned(),
+            agent_instance: None,
             synced_revision: Some(usage_service::accounting_revision("codex")),
             generation: None,
             title: None,
@@ -1795,11 +1839,32 @@ mod tests {
 
     #[test]
     fn an_unreadable_transcript_never_erases_recorded_usage() {
-        // `get_folder_conversation_core` reports a missing transcript as a
-        // successful parse with zero turns; writing that through would delete
-        // real history and stamp the conversation current.
+        // `read_conversation` reports a missing transcript as a successful
+        // parse with zero turns; writing that through would delete real history
+        // and stamp the conversation current.
         let empty = detail(vec![], None);
         assert!(parse_lost_a_readable_source(&empty, &candidate(Some(12))));
+    }
+
+    #[test]
+    fn a_conversation_that_lost_one_of_its_sessions_is_still_counted() {
+        // What it spends from now on is in the sessions that can be read.
+        let partial = DbConversationDetail {
+            incomplete: true,
+            ..detail(
+                vec![turn("a", Some(usage(1, 1, 0, 0)), "2026-08-01T10:00:00Z")],
+                None,
+            )
+        };
+        assert!(!parse_lost_a_readable_source(&partial, &candidate(Some(3))));
+        let nothing_left = DbConversationDetail {
+            incomplete: true,
+            ..detail(vec![], None)
+        };
+        assert!(parse_lost_a_readable_source(
+            &nothing_left,
+            &candidate(Some(3))
+        ));
     }
 
     #[test]
@@ -1827,6 +1892,7 @@ mod tests {
     fn a_session_total_with_no_turns_at_all_lands_on_the_rows_updated_at() {
         let facts = facts_from_detail(
             &detail(vec![], Some(session_stats(300, 0))),
+            &[],
             ts("2026-08-02T08:00:00Z"),
         );
         assert_eq!(facts.len(), 1);
@@ -2171,6 +2237,7 @@ mod tests {
             &[UsageFact {
                 turn_key: "t1".into(),
                 occurred_at: ts("2026-08-01T10:00:00Z"),
+                agent_type: None,
                 model: Some("claude-opus-5".into()),
                 input_tokens: 100,
                 output_tokens: 20,
@@ -2336,6 +2403,7 @@ mod tests {
             &[UsageFact {
                 turn_key: "t1".into(),
                 occurred_at: ts("2026-08-01T10:00:00Z"),
+                agent_type: None,
                 model: Some("claude-opus-5".into()),
                 input_tokens: 100,
                 output_tokens: 20,
@@ -2430,7 +2498,7 @@ mod tests {
         d.summary.agent_type = crate::models::AgentType::Antigravity;
         d.summary.model = parsed.summary.model;
 
-        let facts = facts_from_detail(&d, ts("2026-08-01T12:00:00Z"));
+        let facts = facts_from_detail(&d, &[], ts("2026-08-01T12:00:00Z"));
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].turn_key, "agy-0");
 

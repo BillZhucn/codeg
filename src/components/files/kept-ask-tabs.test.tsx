@@ -343,6 +343,31 @@ describe("KeptAskTabs", () => {
     expect(mocks.setActiveKey).not.toHaveBeenCalled()
   })
 
+  it("uses an existing ask's current agent after a switch", () => {
+    const tab = askTab(30)
+    mocks.activeFileTabId = tab.id
+    mocks.fileTabs = [tab]
+    mocks.linkedAsks = [
+      {
+        id: 30,
+        parent_id: 1,
+        kind: "ask",
+        folder_id: 3,
+        agent_type: "claude_code",
+        status: "cancelled",
+        title: "Ask about a change",
+        created_at: "2026-12-29T12:00:00Z",
+        updated_at: "2026-12-29T12:30:00Z",
+      },
+    ]
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <KeptAskTabs />
+      </NextIntlClientProvider>
+    )
+    expect(mocks.surfaceProps["file-ask-30"].agentType).toBe("claude_code")
+  })
+
   it("mounts draft ask tabs with initialSend and keeps the surface pinned after creation", async () => {
     const draftSend = {
       draft: {
@@ -401,9 +426,10 @@ describe("KeptAskTabs", () => {
     await act(async () => {
       const create = initialProps.createDraftConversation as (
         agent: string,
-        seed: string | undefined
+        seed: string | undefined,
+        agentInstance?: string
       ) => Promise<{ conversationId: number; folderId: number }>
-      await create("codex", "Why did this fail?")
+      await create("codex", "Why did this fail?", "codex@work")
       ;(initialProps.onInitialSendConsumed as () => void)()
     })
 
@@ -411,7 +437,8 @@ describe("KeptAskTabs", () => {
       1,
       3,
       "codex",
-      "Why did this fail?"
+      "Why did this fail?",
+      "codex@work"
     )
     expect(mocks.updateAskTabCreated).toHaveBeenCalledWith(draftTab.id, 88, 1)
     expect(mocks.consumeAskTabInitialSend).toHaveBeenCalledWith(draftTab.id)

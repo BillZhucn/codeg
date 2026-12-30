@@ -1,9 +1,9 @@
 import type { FlatFileEntry } from "@/hooks/use-file-tree"
 import { formatConversationTitle } from "@/lib/conversation-title"
 import { buildFileUri } from "@/lib/reference-link"
+import type { MentionedConversation } from "@/lib/session-attachment-events"
 import {
   type AcpAgentInfo,
-  type DbConversationSummary,
   type GitLogEntry,
   type RosterEntry,
 } from "@/lib/types"
@@ -120,7 +120,10 @@ export function assistantToSuggestion(
  * badge shows a neutral conversation glyph, not the agent icon.
  */
 export function sessionToSuggestion(
-  conversation: DbConversationSummary,
+  conversation: MentionedConversation & {
+    parent_id?: number | null
+    kind?: string | null
+  },
   options?: {
     parentTitle?: string | null
     excerpt?: string | null

@@ -25,7 +25,7 @@ import { defaultRehypePlugins, defaultRemarkPlugins } from "streamdown"
 import { MessageResponse } from "@/components/ai-elements/message"
 import { rehypeListDirection } from "@/components/ai-elements/rehype-list-direction"
 import { remarkInlineCodeHttpLinks } from "@/components/ai-elements/remark-inline-code-http-links"
-import { remarkPluginsWithoutSingleTilde } from "@/components/ai-elements/remark-no-single-tilde"
+import { markdownGfm } from "@/lib/markdown-gfm"
 import { remarkTrimCjkAutolinkTail } from "@/components/ai-elements/remark-cjk-autolink-tail"
 import { BrowserLink } from "@/components/ui/browser-link"
 import type {
@@ -42,7 +42,7 @@ import { cn } from "@/lib/utils"
 // highlighting, while stripping `codeg://`, `file://`, and local workspace image
 // plugins so untrusted Markdown cannot probe local files or deep links.
 const UNTRUSTED_REMARK_PLUGINS = [
-  ...remarkPluginsWithoutSingleTilde(defaultRemarkPlugins),
+  ...Object.values({ ...defaultRemarkPlugins, gfm: markdownGfm }),
   remarkTrimCjkAutolinkTail,
   remarkInlineCodeHttpLinks,
 ]

@@ -1,5 +1,7 @@
+import { MobileUiProvider } from "@/contexts/mobile-ui-context"
+import { decorPartOf } from "@/lib/theme-decor/test-parts"
 import { Profiler } from "react"
-import { act, render, screen, cleanup } from "@testing-library/react"
+import { act, render, screen, cleanup, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -24,6 +26,7 @@ import {
 // ---------------------------------------------------------------------------
 
 const openNewConversationTab = vi.fn()
+const openChatModeTab = vi.fn()
 const moveConversationsMock = vi.fn()
 
 vi.mock("@/lib/api", () => ({
@@ -75,7 +78,7 @@ vi.mock("@/contexts/tab-context", async () => {
     useTabStore: store,
     useTabActions: () => ({
       openNewConversationTab,
-      openChatModeTab: vi.fn(),
+      openChatModeTab,
     }),
   }
 })
@@ -131,6 +134,7 @@ beforeEach(() => {
   moveConversationsMock.mockReset()
   moveConversationsMock.mockResolvedValue({ moved: [], skipped: [] })
   tabStoreRef.setState?.({ tabs: [], activeTabId: null })
+  openChatModeTab.mockClear()
   resetAppWorkspaceStore()
   useAppWorkspaceStore.setState({
     folders: [repo],
@@ -645,5 +649,65 @@ describe("ConversationFolderBranchPicker", () => {
       screen.getAllByText("sync-upstream-v0.58").length
     ).toBeGreaterThanOrEqual(2)
     expect(screen.getByTestId("branch-dropdown")).toBeTruthy()
+  })
+})
+
+describe("ConversationFolderBranchPicker on the phone", () => {
+  const other = mkFolder({
+    id: 2,
+    name: "other-repo",
+    path: "/work/clients/acme/other-repo",
+    alias: "Acme",
+  })
+
+  async function openSheet() {
+    useAppWorkspaceStore.setState({
+      folders: [repo, other],
+      allFolders: [repo, other],
+    })
+    tabStoreRef.setState?.({
+      tabs: [{ id: "tab-draft", folderId: 1, conversationId: null }],
+      activeTabId: "tab-draft",
+    })
+    const user = userEvent.setup()
+    render(
+      <MobileUiProvider>
+        <ConversationFolderBranchPicker tabId="tab-draft" />
+      </MobileUiProvider>
+    )
+    await user.click(screen.getByRole("button", { name: "repo" }))
+    const sheet = await screen.findByRole("dialog", { name: "folderTitle" })
+    return { user, sheet }
+  }
+
+  it("opens a sheet to search the folders in, the keyboard down", async () => {
+    const { user, sheet } = await openSheet()
+    expect(sheet).toHaveAttribute("data-slot", "drawer-popup")
+    const search = within(sheet).getByRole("textbox")
+    expect(search).not.toHaveFocus()
+    const chosen = within(sheet).getByRole("button", { current: true })
+    expect(chosen).toHaveTextContent("/repo")
+    expect(decorPartOf(search, "field")).not.toBeNull()
+    expect(decorPartOf(chosen, "menuItem", "active")).toBe(chosen)
+
+    await user.type(search, "acme other")
+    expect(within(sheet).queryByRole("button", { current: true })).toBeNull()
+    await user.click(within(sheet).getByRole("button", { name: /other-repo/ }))
+    expect(openNewConversationTab).toHaveBeenCalledWith(
+      2,
+      "/work/clients/acme/other-repo",
+      { inheritFromActive: true, retargetTabId: "tab-draft" }
+    )
+    expect(screen.queryByRole("dialog")).toBeNull()
+  })
+
+  it("keeps the chat mode in reach whatever is searched", async () => {
+    const { user, sheet } = await openSheet()
+    await user.type(within(sheet).getByRole("textbox"), "nothing like it")
+    expect(sheet).toHaveTextContent("noFolders")
+    const chat = within(sheet).getByRole("button", { name: "chatModeLabel" })
+    expect(decorPartOf(chat, "menuItem")).toBe(chat)
+    await user.click(chat)
+    expect(openChatModeTab).toHaveBeenCalledWith({ retargetTabId: "tab-draft" })
   })
 })

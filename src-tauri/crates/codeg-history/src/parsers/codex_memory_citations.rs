@@ -19,7 +19,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-const OPEN: &str = "<oai-mem-citation>";
+pub(super) const OPEN: &str = "<oai-mem-citation>";
 const CLOSE: &str = "</oai-mem-citation>";
 const STRUCTURED_CHILD_OPENERS: [&str; 2] = ["<citation_entries>", "<rollout_ids>"];
 

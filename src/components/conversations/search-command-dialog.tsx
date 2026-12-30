@@ -1,32 +1,37 @@
 "use client"
 
-import { useState, useEffect, useRef, useCallback, useMemo } from "react"
+import {
+  useState,
+  useEffect,
+  useRef,
+  useCallback,
+  useMemo,
+  type ReactNode,
+} from "react"
+import { toast } from "sonner"
+import type { JumpTarget } from "@/stores/conversation-jump-store"
+import type { SearchTurnMatch } from "@/lib/types"
 import { File, Folder } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { useAuxPanelContext } from "@/contexts/aux-panel-context"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
-import { useTabActions } from "@/contexts/tab-context"
-import { useWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { useWorkspaceActions } from "@/contexts/workspace-context"
-import { listAllConversations } from "@/lib/api"
-import type {
-  AgentType,
-  DbConversationSummary,
-  SearchTurnMatch,
-} from "@/lib/types"
-import { requestSearchJump } from "@/stores/search-jump-store"
-import { ConversationSearchResults } from "./conversation-search-results"
-import {
-  handleControlKey,
-  titleRank,
-  type SearchScope,
-} from "./use-conversation-search"
+import { DeepConversationSearch } from "./search/deep-conversation-search"
+import { handleControlKey } from "./use-conversation-search"
+import type { ConversationSearchHit } from "@/lib/api/conversation-search"
 import { useFileTree, type FlatFileEntry } from "@/hooks/use-file-tree"
 import { rankFileMatches } from "@/lib/file-search-match"
-import { compareAgentType } from "@/lib/types"
+import {
+  excludeChatFolders,
+  formatFolderLabelWithAlias,
+} from "@/lib/folder-display"
+import { compareAgentType, type AgentType } from "@/lib/types"
 import { getAgentLabel } from "@/lib/custom-agents"
 import { AgentIcon } from "@/components/agent-icon"
+import { SearchHitRow } from "@/components/conversations/search/search-hit-row"
+import { useConversationSearch } from "@/components/conversations/search/use-conversation-search"
+import { useOpenSearchHit } from "@/components/conversations/search/use-open-search-hit"
 import {
   CommandDialog,
   CommandInput,
@@ -36,13 +41,58 @@ import {
   CommandItem,
 } from "@/components/ui/command"
 import { cn } from "@/lib/utils"
-import { formatConversationTitle } from "@/lib/conversation-title"
 
 type SearchTab = "conversations" | "files"
+
+/** The folders whose conversations are searched. */
+type SearchScope = "all" | "folder"
 
 interface SearchCommandDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
+}
+
+/** Indexed ids survive a reload. Other matches need the original words and
+ * time to find the right item on the connection that actually opens. A
+ * pre-migration server may supply neither: never guess by a turn number. */
+function deepTarget(match: SearchTurnMatch): JumpTarget | undefined {
+  if (match.match_id != null && match.match_id > 0)
+    return { matchId: match.match_id }
+  if (!match.at || !Number.isFinite(Date.parse(match.at))) return undefined
+  const { turn_id, role, at, excerpt } = match
+  return { matchId: 0, onDemand: { turn_id, role, at, excerpt } }
+}
+
+/** One of a row of filters. Leaves the cursor in the search box. */
+function FilterChip({
+  selected,
+  onSelect,
+  className,
+  children,
+}: {
+  selected: boolean
+  onSelect: () => void
+  className?: string
+  children: ReactNode
+}) {
+  return (
+    <button
+      type="button"
+      aria-pressed={selected}
+      onKeyDown={handleControlKey}
+      onMouseDown={(e) => e.preventDefault()}
+      onClick={onSelect}
+      className={cn(
+        "flex h-6 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs transition-colors",
+        selected
+          ? "bg-secondary text-secondary-foreground"
+          : "text-muted-foreground hover:text-foreground",
+        className
+      )}
+    >
+      {children}
+    </button>
+  )
 }
 
 export function SearchCommandDialog({
@@ -50,13 +100,25 @@ export function SearchCommandDialog({
   onOpenChange,
 }: SearchCommandDialogProps) {
   const t = useTranslations("Folder.search")
-  const { activeFolder: folder, activeFolderId } = useActiveFolder()
+  const tList = useTranslations("ConversationSearch.list")
+  const { activeFolder: folder } = useActiveFolder()
   const allConversations = useAppWorkspaceStore((s) => s.conversations)
-  const { openTab } = useTabActions()
-  const { openConversations } = useWorkbenchRoute()
+  const allFolders = useAppWorkspaceStore((s) => s.allFolders)
+  const folderNames = useMemo(
+    () =>
+      new Map(
+        excludeChatFolders(allFolders).map((f) => [
+          f.id,
+          formatFolderLabelWithAlias(f),
+        ])
+      ),
+    [allFolders]
+  )
+  const openHit = useOpenSearchHit()
   const { openFilePreview } = useWorkspaceActions()
   const { revealInFileTree } = useAuxPanelContext()
 
+  const [deep, setDeep] = useState(false)
   const [activeTab, setActiveTab] = useState<SearchTab>("conversations")
   // The search box owns the keyboard: the dialog opens with the cursor in it,
   // and switching tabs or agent filters leaves it there, so typing always
@@ -67,70 +129,46 @@ export function SearchCommandDialog({
     inputRef.current?.focus()
   }, [])
   const [query, setQuery] = useState("")
-  const [agentFilter, setAgentFilter] = useState<AgentType | null>(null)
-  const [all, setAll] = useState(false)
+  // The search box's text as an IME composition began, while one goes on: the
+  // letters typed on the way to a Chinese or Japanese word are not a query.
+  const [beforeComposing, setBeforeComposing] = useState<string | null>(null)
+  const words = beforeComposing ?? query
   const [scope, setScope] = useState<SearchScope>("all")
-  const [days, setDays] = useState(0)
-  const [snapshot, setSnapshot] = useState<DbConversationSummary[] | null>(null)
-  const [failed, setFailed] = useState(false)
-  const [attempt, setAttempt] = useState(0)
-  const [openedAt, setOpenedAt] = useState(() => Date.now())
-  const folderId = all ? null : activeFolderId
-  const trimmed = query.trim()
-  const key = JSON.stringify([folderId, agentFilter, days, scope, trimmed])
+  const [agentFilter, setAgentFilter] = useState<AgentType | null>(null)
 
-  // One summary snapshot per opening, including children. Refreshing for every
-  // keystroke would also re-read the native thread-name index.
-  useEffect(() => {
-    if (!open) return
-    let ignore = false
-    listAllConversations({ include_children: true })
-      .then((rows) => {
-        if (!ignore) {
-          setOpenedAt(Date.now())
-          setSnapshot(rows)
-        }
-      })
-      .catch(() => {
-        if (!ignore) setFailed(true)
-      })
-    return () => {
-      ignore = true
+  // A conversation without a folder has a hidden one of its own, which is no
+  // place to search in.
+  const scopeFolder = folder?.kind === "regular" ? folder : null
+  const scopeFolderId =
+    scope === "folder" && scopeFolder ? scopeFolder.id : null
+
+  // The agents that have conversations in the scope.
+  const availableAgents = useMemo(() => {
+    const agents = new Set<AgentType>()
+    for (const c of allConversations) {
+      if (scopeFolderId === null || c.folder_id === scopeFolderId) {
+        agents.add(c.agent_type)
+      }
     }
-  }, [open, attempt])
+    return Array.from(agents).sort(compareAgentType)
+  }, [allConversations, scopeFolderId])
+  const offersAgents = availableAgents.length > 1
+  // One that the scope no longer offers would filter without being seen.
+  const agentType =
+    offersAgents && agentFilter && availableAgents.includes(agentFilter)
+      ? agentFilter
+      : null
 
-  const source = snapshot ?? allConversations
-  const conversations = useMemo(() => {
-    return folderId == null
-      ? source
-      : source.filter((row) => row.folder_id === folderId)
-  }, [source, folderId])
-
-  const parentTitles = useMemo(() => {
-    const map = new Map<number, string>()
-    for (const row of [...allConversations, ...(snapshot ?? [])]) {
-      if (row.title) map.set(row.id, formatConversationTitle(row.title))
-    }
-    return map
-  }, [allConversations, snapshot])
-
-  const { rows, titles } = useMemo(() => {
-    const ranks = new Map<number, number>()
-    const cutoff = openedAt - days * 86400000
-    const filtered = conversations.filter((row) => {
-      if (agentFilter && row.agent_type !== agentFilter) return false
-      if (days && Date.parse(row.updated_at) < cutoff) return false
-      const rank =
-        !trimmed || scope === "all" || scope === "titles"
-          ? titleRank(row.title, trimmed)
-          : 0
-      if (rank) ranks.set(row.id, rank)
-      return scope !== "titles" || rank > 0
-    })
-    // The snapshot is newest first. Keep recency as the tie-breaker.
-    filtered.sort((a, b) => (ranks.get(b.id) ?? 0) - (ranks.get(a.id) ?? 0))
-    return { rows: filtered, titles: new Set(ranks.keys()) }
-  }, [conversations, agentFilter, days, openedAt, trimmed, scope])
+  const { hits, more, status, searching, failed } = useConversationSearch({
+    query: deep ? "" : words,
+    folderIds: scopeFolderId === null ? null : [scopeFolderId],
+    agentType,
+    enabled:
+      open &&
+      !deep &&
+      activeTab === "conversations" &&
+      beforeComposing === null,
+  })
 
   const folderPath = folder?.path ?? ""
 
@@ -145,11 +183,6 @@ export function SearchCommandDialog({
     query,
   })
 
-  // Compute which agent types exist in current folder
-  const availableAgents = Array.from(
-    new Set(conversations.map((c) => c.agent_type))
-  ).sort(compareAgentType)
-
   // The backend ranks the whole workspace before capping the response, so a
   // deeply nested match remains reachable without retaining the full index.
   const filteredFiles = useMemo(
@@ -157,29 +190,30 @@ export function SearchCommandDialog({
     [allFiles, query]
   )
 
+  // Reset state when dialog closes. Kept in an effect because it also resets
+  // the shared file-tree hook (`resetFileTree`), which is not this component's
+  // own state and so cannot be adjusted during render.
   useEffect(() => {
     if (!open) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect -- clear the query and both snapshots on close
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- reset on close alongside the file-tree hook reset
       setQuery("")
-      setAgentFilter(null)
+      setBeforeComposing(null)
+      setDeep(false)
       setScope("all")
-      setDays(0)
-      setAll(false)
-      setFailed(false)
-      setSnapshot(null)
+      setAgentFilter(null)
       setActiveTab("conversations")
+      // Like the full re-list this replaced, each opening searches files as
+      // they are now, not a native snapshot left over from before it opened.
       resetFileTree(true)
     }
   }, [open, resetFileTree])
 
-  const handleSelectConversation = useCallback(
-    (conv: DbConversationSummary, match?: SearchTurnMatch) => {
-      requestSearchJump(conv.id, match, t("jumpFailed"))
-      openConversations()
-      openTab(conv.folder_id, conv.id, conv.agent_type, true)
+  const handleSelectHit = useCallback(
+    (hit: ConversationSearchHit) => {
+      openHit(hit)
       onOpenChange(false)
     },
-    [openTab, onOpenChange, openConversations, t]
+    [openHit, onOpenChange]
   )
 
   const handleSelectFile = useCallback(
@@ -201,16 +235,20 @@ export function SearchCommandDialog({
 
   const placeholder =
     activeTab === "conversations" ? t("placeholder") : t("filePlaceholder")
+  // Files are always the current folder's.
+  const inFolder = activeTab === "files" || scopeFolderId !== null
 
   return (
     <CommandDialog
       title={
-        folder && (activeTab === "files" || !all)
+        folder && inFolder
           ? t("dialogTitleWithFolder", { name: folder.name })
           : t("dialogTitle")
       }
       open={open}
       onOpenChange={onOpenChange}
+      // What both tabs list was matched already, and a conversation that has
+      // the words in a message doesn't have them in its row's value.
       shouldFilter={false}
       // Not `autoFocus`: an input focused while mounting takes focus before
       // the focus trap starts listening, so the trap never records it and has
@@ -222,11 +260,48 @@ export function SearchCommandDialog({
         inputRef.current?.focus()
       }}
     >
+      {/* Which folders' conversations are searched. `pr-12` clears the close
+          button, which is on the right in either direction. */}
+      {activeTab === "conversations" && !deep && scopeFolder && (
+        <div
+          role="group"
+          aria-label={tList("scope")}
+          className="flex items-center gap-1 border-b py-2 pr-12 pl-3"
+        >
+          <FilterChip
+            selected={scopeFolderId === null}
+            onSelect={() => setScope("all")}
+          >
+            {tList("allFolders")}
+          </FilterChip>
+          <FilterChip
+            selected={scopeFolderId !== null}
+            onSelect={() => setScope("folder")}
+            className="min-w-0 shrink"
+          >
+            <Folder className="size-3.5 shrink-0" />
+            <span className="truncate" dir="auto">
+              {formatFolderLabelWithAlias(scopeFolder)}
+            </span>
+          </FilterChip>
+        </div>
+      )}
+
+      {/* Folder context header */}
+      {activeTab === "files" && folder && (
+        <div className="flex items-center gap-2 border-b px-4 py-2.5">
+          <Folder className="w-4 h-4 shrink-0 text-muted-foreground" />
+          <span className="text-sm font-medium truncate">
+            {t("dialogTitleWithFolder", { name: folder.name })}
+          </span>
+        </div>
+      )}
+
       {/* Tabs */}
       <div className="flex items-center gap-0 border-b ps-3 pe-11">
         <button
-          onKeyDown={handleControlKey}
           onMouseDown={(e) => e.preventDefault()}
+          onKeyDown={handleControlKey}
           onClick={() => switchTab("conversations")}
           className={cn(
             "relative h-9 px-3 text-sm font-medium transition-colors",
@@ -241,8 +316,8 @@ export function SearchCommandDialog({
           )}
         </button>
         <button
-          onKeyDown={handleControlKey}
           onMouseDown={(e) => e.preventDefault()}
+          onKeyDown={handleControlKey}
           onClick={() => switchTab("files")}
           className={cn(
             "relative h-9 px-3 text-sm font-medium transition-colors",
@@ -256,15 +331,18 @@ export function SearchCommandDialog({
             <span className="absolute bottom-0 left-3 right-3 h-0.5 bg-foreground rounded-4xl" />
           )}
         </button>
-        {folder && (
-          <span
-            className="ms-auto min-w-0 truncate text-xs text-muted-foreground"
-            title={folder.path}
+        {activeTab === "conversations" && (
+          <FilterChip
+            selected={deep}
+            className="ms-auto min-w-0 shrink"
+            onSelect={() => {
+              if (!deep) setAgentFilter(agentType)
+              setDeep((value) => !value)
+              inputRef.current?.focus()
+            }}
           >
-            {activeTab === "conversations" && all
-              ? t("allProjects")
-              : folder.name}
-          </span>
+            <span className="truncate">{t("deepSearch")}</span>
+          </FilterChip>
         )}
       </div>
 
@@ -273,170 +351,169 @@ export function SearchCommandDialog({
         placeholder={placeholder}
         value={query}
         onValueChange={setQuery}
+        onKeyDown={(event) => {
+          // The rows are still those of the words before: Enter is not for
+          // them.
+          if (event.key === "Enter" && activeTab === "conversations") {
+            if (beforeComposing !== null || event.nativeEvent.isComposing)
+              event.stopPropagation()
+            else if (!deep && searching) event.preventDefault()
+          }
+        }}
+        onCompositionStart={(event) =>
+          setBeforeComposing(event.currentTarget.value)
+        }
+        onCompositionEnd={(event) => {
+          // The composed word is in the box now, whether or not this engine
+          // follows up with a change event of its own.
+          setQuery(event.currentTarget.value)
+          setBeforeComposing(null)
+        }}
       />
 
-      {activeTab === "conversations" && (
-        <div className="flex flex-wrap items-center gap-2 border-b px-3 py-2 text-xs [&_select]:max-w-full [&_select]:rounded-md [&_select]:border [&_select]:bg-background [&_select]:px-1.5 [&_select]:py-1">
-          {activeFolderId != null && (
-            <select
-              onKeyDown={handleControlKey}
-              aria-label={t("projects")}
-              value={all ? "all" : "current"}
-              onChange={(e) => {
-                setAll(e.target.value === "all")
-                setAgentFilter(null)
-                inputRef.current?.focus()
-              }}
-            >
-              <option value="current">{t("currentProject")}</option>
-              <option value="all">{t("allProjects")}</option>
-            </select>
-          )}
-          <select
-            onKeyDown={handleControlKey}
-            aria-label={t("searchIn")}
-            value={scope}
-            onChange={(e) => {
-              setScope(e.target.value as SearchScope)
-              inputRef.current?.focus()
-            }}
-          >
-            <option value="all">{t("everywhere")}</option>
-            <option value="titles">{t("titles")}</option>
-            <option value="messages">{t("messages")}</option>
-            <option value="user">{t("mine")}</option>
-            <option value="assistant">{t("replies")}</option>
-          </select>
-          <select
-            onKeyDown={handleControlKey}
-            aria-label={t("updated")}
-            value={days}
-            onChange={(e) => {
-              setDays(Number(e.target.value))
-              inputRef.current?.focus()
-            }}
-          >
-            <option value="0">{t("anyTime")}</option>
-            {[1, 7, 30, 90].map((n) => (
-              <option key={n} value={n}>
-                {t("days", { days: n })}
-              </option>
-            ))}
-          </select>
-        </div>
-      )}
       {/* Agent filter (conversations tab only). Wraps: one chip per agent type
-          present in the folder, each carrying a full name, so a workspace with
+          present in the scope, each carrying a full name, so a workspace with
           a dozen enabled agents runs past the dialog — which is
           `overflow-hidden`, so the tail chips were clipped away and simply
           could not be clicked. Wrapping keeps every filter reachable and lets
           the block grow by a row instead of hiding options. */}
-      {activeTab === "conversations" &&
-        (availableAgents.length > 1 || agentFilter) && (
-          <div className="flex max-h-20 flex-wrap items-center gap-1 overflow-y-auto px-3 py-2 border-b">
-            <button
-              onKeyDown={handleControlKey}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => setAgentFilter(null)}
-              className={cn(
-                "h-6 shrink-0 text-xs px-2 rounded-md transition-colors",
-                agentFilter === null
-                  ? "bg-secondary text-secondary-foreground"
-                  : "text-muted-foreground hover:text-foreground"
-              )}
-            >
-              {t("allAgents")}
-            </button>
-            {availableAgents.map((at) => (
-              <button
-                onKeyDown={handleControlKey}
-                key={at}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => setAgentFilter(at)}
-                className={cn(
-                  "flex shrink-0 items-center gap-1.5 h-6 text-xs px-2 rounded-md transition-colors",
-                  agentFilter === at
-                    ? "bg-secondary text-secondary-foreground"
-                    : "text-muted-foreground hover:text-foreground"
-                )}
-              >
-                <AgentIcon agentType={at} className="w-3.5 h-3.5" />
-                {getAgentLabel(at)}
-              </button>
-            ))}
-          </div>
-        )}
-
-      {activeTab === "conversations" &&
-        open &&
-        (failed ? (
-          <button
-            onKeyDown={handleControlKey}
-            className="p-6 text-sm"
-            onClick={() => {
-              setFailed(false)
-              setAttempt((n) => n + 1)
-            }}
+      {activeTab === "conversations" && !deep && offersAgents && (
+        <div className="flex max-h-20 flex-wrap items-center gap-1 overflow-y-auto px-3 py-2 border-b">
+          <FilterChip
+            selected={agentType === null}
+            onSelect={() => setAgentFilter(null)}
           >
-            {t("failed")} · {t("retry")}
-          </button>
-        ) : !snapshot ||
-          !rows.length ||
-          Array.from(trimmed).length > 200 ||
-          (!trimmed && !agentFilter && !days) ? (
-          <div className="h-[min(24rem,45dvh)] py-8 text-center text-sm text-muted-foreground">
-            {Array.from(trimmed).length > 200
-              ? t("tooLong")
-              : !trimmed && !agentFilter && !days
-                ? t("typeToSearch")
-                : !snapshot
-                  ? t("searching")
-                  : t("noResults")}
-          </div>
-        ) : (
-          <ConversationSearchResults
-            key={key}
-            rows={rows}
-            titles={titles}
-            parentTitles={parentTitles}
-            query={trimmed}
-            scope={scope}
-            allProjects={folderId == null}
-            select={handleSelectConversation}
+            {t("allAgents")}
+          </FilterChip>
+          {availableAgents.map((at) => (
+            <FilterChip
+              key={at}
+              selected={agentType === at}
+              onSelect={() => setAgentFilter(at)}
+            >
+              <AgentIcon agentType={at} className="w-3.5 h-3.5" />
+              {getAgentLabel(at)}
+            </FilterChip>
+          ))}
+        </div>
+      )}
+
+      {activeTab === "conversations" && deep ? (
+        open && (
+          <DeepConversationSearch
+            query={beforeComposing === null ? words : ""}
+            inputRef={inputRef}
+            folderId={scopeFolderId}
+            activeFolderId={scopeFolder?.id ?? null}
+            setAll={(all) => setScope(all ? "all" : "folder")}
+            agentFilter={agentFilter}
+            setAgentFilter={setAgentFilter}
+            select={(conversation, match) => {
+              const target = match && deepTarget(match)
+              if (match && !target) toast.warning(t("jumpFailed"))
+              openHit(
+                {
+                  conversation,
+                  best: null,
+                  matches: match ? 1 : 0,
+                  title_matched: !match,
+                },
+                target
+              )
+              onOpenChange(false)
+            }}
           />
-        ))}
-      {activeTab === "files" && (
-        <CommandList className="h-[min(24rem,45dvh)] max-h-none">
-          <CommandEmpty>
-            {filesLoading
-              ? t("searching")
-              : !query.trim()
-                ? t("typeToSearchFiles")
-                : t("noResults")}
-          </CommandEmpty>
-          {filteredFiles.length > 0 && (
-            <CommandGroup>
-              {filteredFiles.map((entry) => (
-                <CommandItem
-                  key={entry.relativePath}
-                  value={entry.relativePath}
-                  onSelect={() => handleSelectFile(entry)}
-                >
-                  {entry.kind === "dir" ? (
-                    <Folder className="w-4 h-4 shrink-0 text-blue-500" />
-                  ) : (
-                    <File className="w-4 h-4 shrink-0 text-muted-foreground" />
-                  )}
-                  <span className="flex-1 truncate">{entry.name}</span>
-                  <span className="text-xs text-muted-foreground shrink-0 truncate max-w-48">
-                    {entry.relativePath}
-                  </span>
-                </CommandItem>
-              ))}
-            </CommandGroup>
+        )
+      ) : (
+        <CommandList className="min-h-96">
+          {/* Conversations tab */}
+          {activeTab === "conversations" && (
+            <>
+              <CommandEmpty>
+                {!words.trim() && !agentType
+                  ? t("typeToSearch")
+                  : searching
+                    ? t("searching")
+                    : failed
+                      ? tList("failed")
+                      : t("noResults")}
+              </CommandEmpty>
+              {hits.length > 0 && (
+                <CommandGroup>
+                  {hits.map((hit, index) => (
+                    <CommandItem
+                      key={hit.conversation.id}
+                      // By its place: cmdk keeps the value it has selected, and
+                      // a new list is to start at its first row, which Enter
+                      // opens, wherever the conversation selected before went.
+                      value={`hit-${index}`}
+                      onSelect={() => handleSelectHit(hit)}
+                    >
+                      <SearchHitRow
+                        hit={hit}
+                        query={words}
+                        folderName={
+                          folderNames.get(hit.conversation.folder_id) ?? null
+                        }
+                      />
+                    </CommandItem>
+                  ))}
+                </CommandGroup>
+              )}
+              {more && (
+                <p className="px-4 pt-1 pb-3 text-center text-xs text-muted-foreground">
+                  {tList("more")}
+                </p>
+              )}
+            </>
+          )}
+
+          {/* Files tab */}
+          {activeTab === "files" && (
+            <>
+              <CommandEmpty>
+                {filesLoading
+                  ? t("searching")
+                  : !query.trim()
+                    ? t("typeToSearchFiles")
+                    : t("noResults")}
+              </CommandEmpty>
+              {filteredFiles.length > 0 && (
+                <CommandGroup>
+                  {filteredFiles.map((entry) => (
+                    <CommandItem
+                      key={entry.relativePath}
+                      value={entry.relativePath}
+                      onSelect={() => handleSelectFile(entry)}
+                    >
+                      {entry.kind === "dir" ? (
+                        <Folder className="w-4 h-4 shrink-0 text-blue-500" />
+                      ) : (
+                        <File className="w-4 h-4 shrink-0 text-muted-foreground" />
+                      )}
+                      <span className="flex-1 truncate">{entry.name}</span>
+                      <span className="text-xs text-muted-foreground shrink-0 truncate max-w-48">
+                        {entry.relativePath}
+                      </span>
+                    </CommandItem>
+                  ))}
+                </CommandGroup>
+              )}
+            </>
           )}
         </CommandList>
       )}
+
+      {/* What the list may be missing. */}
+      {activeTab === "conversations" && !deep && status && !status.enabled ? (
+        <p className="border-t px-4 py-2 text-xs text-muted-foreground">
+          {tList("titlesOnly")}
+        </p>
+      ) : activeTab === "conversations" && !deep && status?.building ? (
+        <p className="border-t px-4 py-2 text-xs text-muted-foreground tabular-nums">
+          {tList("building", { done: status.done, total: status.total })}
+        </p>
+      ) : null}
     </CommandDialog>
   )
 }

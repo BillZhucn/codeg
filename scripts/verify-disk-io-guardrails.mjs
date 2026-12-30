@@ -217,7 +217,11 @@ export function stripCfgTestItems(codeNoComments) {
       const attrEnd = consumeBalanced(codeNoComments, i + 1, "[", "]")
       const inner = codeNoComments.slice(i + 2, attrEnd - 1).replace(/\s+/g, "")
 
-      if (inner === "cfg(test)") {
+      if (
+        inner === "cfg(test)" ||
+        (inner === 'cfg(any(test,feature="test-utils"))' &&
+          /^\s*pub mod testing\s*\{/.test(codeNoComments.slice(attrEnd)))
+      ) {
         if (i > copyStart) chunks.push(codeNoComments.slice(copyStart, i))
 
         let pos = attrEnd
@@ -424,6 +428,22 @@ export function runGuardrails(rootDir = DEFAULT_ROOT) {
     }
 
     const baseName = path.posix.basename(relPath)
+    // A separate unit-test file is only exempt when its parent gates it.
+    if (baseName === "tests.rs") {
+      const parent = path.posix.dirname(relPath)
+      const parentModule = [parent + ".rs", parent + "/mod.rs"].find((p) =>
+        fs.existsSync(path.join(rootDir, p))
+      )
+      if (
+        parentModule &&
+        /^\s*#\[cfg\(test\)\]\s*mod tests;/m.test(
+          stripRustComments(
+            fs.readFileSync(path.join(rootDir, parentModule), "utf8")
+          )
+        )
+      )
+        continue
+    }
     if (
       baseName !== "sqlite_ro.rs" &&
       baseName !== "summary_cache.rs" &&
@@ -515,10 +535,21 @@ export function runGuardrails(rootDir = DEFAULT_ROOT) {
   const gitCredRel = "src-tauri/crates/codeg-core/src/git_credential.rs"
   const gitCred = parseRustSources(rootDir, gitCredRel, errors)
   if (gitCred) {
-    const matches = gitCred.prod.match(/read_to_string\(\s*&script_path\s*\)/g)
-    if (!matches || matches.length < 2) {
+    const calls = gitCred.prod.match(
+      /place_helper\(\s*&script_path,\s*&content\s*\)\?/g
+    )
+    if (
+      calls?.length !== 2 ||
+      !/if is_in_place\(path, content\)\s*\{\s*return Ok\(\(\)\);/.test(
+        gitCred.prod
+      ) ||
+      !gitCred.prod.includes(
+        "std::fs::read(path).is_ok_and(|there| there == content.as_bytes())"
+      ) ||
+      !gitCred.prod.includes("codeg_extension::atomic::rename(&part, path)")
+    ) {
       errors.push(
-        `${gitCredRel} create_credential_helper_script must check read_to_string(&script_path) before writing in both Unix and Windows branches`
+        `${gitCredRel} must skip identical helpers in both branches and replace changed helpers atomically`
       )
     }
     if (

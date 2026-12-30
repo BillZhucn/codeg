@@ -171,7 +171,12 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let plain = root.join("rollout-2026-12-01T12-00-00-a.jsonl");
         fs::write(&plain, history("a", 12)).unwrap();
-        write_packed_usage_fixture(&plain.with_extension("jsonl.zst"), &history("a", 100));
+        let packed = plain.with_extension("jsonl.zst");
+        write_packed_usage_fixture(&packed, &history("a", 100));
+        // Codex carries over the mtime during conversion. A tie always
+        // prefers plain JSONL in the inventory, chat and accounting.
+        let stamp = fs::metadata(&plain).unwrap().modified().unwrap();
+        fs::File::options().write(true).open(&packed).unwrap().set_modified(stamp).unwrap();
         let archived = dir.path().join("archived_sessions");
         fs::create_dir(&archived).unwrap();
         write_packed_usage_fixture(
@@ -185,6 +190,10 @@ mod tests {
         let second = CodexParser::with_base_dir(root.clone()).with_usage_batch(batch);
         assert_eq!(input(&first, "a"), 9);
         assert_eq!(input(&second, "b"), 14);
+        let older = stamp - std::time::Duration::from_secs(30);
+        fs::File::options().write(true).open(&plain).unwrap().set_modified(older).unwrap();
+        let fresh = CodexParser::with_base_dir(root.clone());
+        assert_eq!(input(&fresh, "a"), 97);
         assert!(Arc::ptr_eq(&first.usage_snapshot().unwrap(), &second.usage_snapshot().unwrap()));
         write_packed_usage_fixture(
             &root.join("rollout-2026-12-01T12-00-02-a_new.jsonl.zst"),

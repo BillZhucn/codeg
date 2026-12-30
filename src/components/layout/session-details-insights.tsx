@@ -71,6 +71,8 @@ import { useAntigravitySwarmBoard } from "@/hooks/use-antigravity-swarm-board"
 import { useAntigravityTeamworkBoard } from "@/hooks/use-antigravity-teamwork-board"
 import { useOpenConversationTab } from "@/hooks/use-open-conversation-tab"
 import type { StepStatus } from "@/lib/activity/types"
+import type { AgentInstanceId } from "@/lib/agent-contract"
+import { conversationOutcome } from "@/lib/conversation-outcome"
 import { formatConversationTitle } from "@/lib/conversation-title"
 import {
   useSessionDetailsMessageNavOrder,
@@ -106,6 +108,8 @@ import {
  *  agent, in its folder — where the ask's row is created. */
 export interface SessionDetailsAskTarget {
   agentType: AgentType
+  /** The conversation's own source; the bare agent for its own settings. */
+  agentInstance: AgentInstanceId
   folderId: number
   workingDir: string
   /** The conversation's title, for the composer's mention of it. */
@@ -1271,6 +1275,7 @@ function LinkedConversationsSection({
                       <LinkedRowIcon conversation={ask} />
                       <ConversationStatusDot
                         status={status}
+                        stopped={conversationOutcome(ask) === "stopped"}
                         size="sm"
                         className={cn(
                           "absolute -end-0.5 -bottom-0.5 ring-2 ring-background",
@@ -1431,6 +1436,7 @@ function AskThisConversation({
             `#${parentConversationId}`,
         }}
         defaultAgentType={target.agentType}
+        defaultAgentInstance={target.agentInstance}
         defaultPath={target.workingDir}
         placeholder={t("askThisPlaceholder")}
         onClose={() => setComposing(false)}
@@ -1439,6 +1445,7 @@ function AskThisConversation({
             openNewAskTab({
               parentConversationId,
               agentType: pick.agentType,
+              agentInstance: pick.agentInstance,
               folderId: target.folderId,
               workingDir: target.workingDir,
               initialSend: { draft, modeId: pick.modeId },
@@ -1450,6 +1457,7 @@ function AskThisConversation({
           const opened = openNew({
             parentConversationId,
             agentType: pick.agentType,
+            agentInstance: pick.agentInstance,
             folderId: target.folderId,
             workingDir: target.workingDir,
             initialSend: { draft, modeId: pick.modeId },

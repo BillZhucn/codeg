@@ -302,18 +302,18 @@ describe("TabProvider tab state transitions", () => {
     openConversationTab(1, 1, "First")
     openConversationTab(1, 2, "Second")
     act(() => {
-      latestContext?.switchTab("conv-1-codex-1")
+      latestContext?.switchTab("conv-1")
     })
 
-    expect(screen.getByTestId("active")).toHaveTextContent("conv-1-codex-1")
+    expect(screen.getByTestId("active")).toHaveTextContent("conv-1")
 
     act(() => {
-      latestContext?.setTabRuntimeConversationId("conv-1-codex-1", -1)
-      latestContext?.closeTab("conv-1-codex-1")
+      latestContext?.setTabRuntimeConversationId("conv-1", -1)
+      latestContext?.closeTab("conv-1")
     })
 
-    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-2")
-    expect(screen.getByTestId("active")).toHaveTextContent("conv-1-codex-2")
+    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-2")
+    expect(screen.getByTestId("active")).toHaveTextContent("conv-2")
   })
 
   it("keeps the current active tab when closing an inactive tab", () => {
@@ -324,17 +324,17 @@ describe("TabProvider tab state transitions", () => {
     openConversationTab(1, 1, "First")
     openConversationTab(1, 2, "Second")
     act(() => {
-      latestContext?.switchTab("conv-1-codex-1")
+      latestContext?.switchTab("conv-1")
     })
 
-    expect(screen.getByTestId("active")).toHaveTextContent("conv-1-codex-1")
+    expect(screen.getByTestId("active")).toHaveTextContent("conv-1")
 
     act(() => {
-      latestContext?.closeTab("conv-1-codex-2")
+      latestContext?.closeTab("conv-2")
     })
 
-    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-1")
-    expect(screen.getByTestId("active")).toHaveTextContent("conv-1-codex-1")
+    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1")
+    expect(screen.getByTestId("active")).toHaveTextContent("conv-1")
   })
 
   it("creates and activates a replacement draft when closing the last tab with folders available", () => {
@@ -345,7 +345,7 @@ describe("TabProvider tab state transitions", () => {
     openConversationTab(1, 1, "First")
 
     act(() => {
-      latestContext?.closeTab("conv-1-codex-1")
+      latestContext?.closeTab("conv-1")
     })
 
     const tabsText = screen.getByTestId("tabs").textContent ?? ""
@@ -364,7 +364,7 @@ describe("TabProvider tab state transitions", () => {
     openConversationTab(1, 1, "First")
 
     act(() => {
-      latestContext?.closeTab("conv-1-codex-1")
+      latestContext?.closeTab("conv-1")
     })
 
     expect(screen.getByTestId("tabs")).toHaveTextContent("")
@@ -380,18 +380,18 @@ describe("TabProvider tab state transitions", () => {
     openConversationTab(1, 2, "Second")
     openConversationTab(2, 3, "Third")
     act(() => {
-      latestContext?.switchTab("conv-2-codex-3")
+      latestContext?.switchTab("conv-3")
     })
 
-    expect(screen.getByTestId("active")).toHaveTextContent("conv-2-codex-3")
+    expect(screen.getByTestId("active")).toHaveTextContent("conv-3")
 
     act(() => {
-      latestContext?.switchTab("conv-1-codex-1")
+      latestContext?.switchTab("conv-1")
       latestContext?.closeTabsByFolder(1)
     })
 
-    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-2-codex-3")
-    expect(screen.getByTestId("active")).toHaveTextContent("conv-2-codex-3")
+    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-3")
+    expect(screen.getByTestId("active")).toHaveTextContent("conv-3")
   })
 
   it("ignores closeOtherTabs when its target was removed earlier in the same batch", () => {
@@ -403,12 +403,12 @@ describe("TabProvider tab state transitions", () => {
     openConversationTab(1, 2, "Second")
 
     act(() => {
-      latestContext?.closeTab("conv-1-codex-1")
-      latestContext?.closeOtherTabs("conv-1-codex-1")
+      latestContext?.closeTab("conv-1")
+      latestContext?.closeOtherTabs("conv-1")
     })
 
-    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-2")
-    expect(screen.getByTestId("active")).toHaveTextContent("conv-1-codex-2")
+    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-2")
+    expect(screen.getByTestId("active")).toHaveTextContent("conv-2")
   })
 
   it.each(["codex", "claude_code", "antigravity"] as const)(
@@ -461,7 +461,7 @@ describe("TabProvider tab state transitions", () => {
       store.recoverActiveContext()
       expect(readyForLaunchMock).not.toHaveBeenCalled()
       store.openTab(1, 1, "codex")
-      store.closeOtherTabs("conv-1-codex-1")
+      store.closeOtherTabs("conv-1")
       store.openNewConversationTab(1, "/repo")
       expect(readyForLaunchMock).toHaveBeenCalledTimes(1)
     })
@@ -571,7 +571,7 @@ describe("TabProvider tab state transitions", () => {
       latestContext?.openTab(42, 5, "codex", true, "chat conversation")
     })
     act(() => {
-      latestContext?.closeTab("conv-42-codex-5")
+      latestContext?.closeTab("conv-5")
     })
 
     const replId = latestContext?.activeTabId ?? ""
@@ -732,16 +732,16 @@ describe("TabProvider tab state transitions", () => {
 
     openConversationTab(1, 1, "First")
 
-    expect(screen.getByTestId("active")).toHaveTextContent("conv-1-codex-1")
+    expect(screen.getByTestId("active")).toHaveTextContent("conv-1")
 
     act(() => {
-      latestContext?.setTabRuntimeConversationId("conv-1-codex-1", -1)
+      latestContext?.setTabRuntimeConversationId("conv-1", -1)
       latestContext?.openTab(1, 2, "codex", true, "Second")
     })
 
-    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-1")
-    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-2")
-    expect(screen.getByTestId("active")).toHaveTextContent("conv-1-codex-2")
+    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1")
+    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-2")
+    expect(screen.getByTestId("active")).toHaveTextContent("conv-2")
   })
 
   it("keeps the retained draft tab active when binding it over an existing duplicate conversation tab", () => {
@@ -763,9 +763,7 @@ describe("TabProvider tab state transitions", () => {
     })
 
     expect(screen.getByTestId("tabs")).toHaveTextContent(draftTabId!)
-    expect(screen.getByTestId("tabs").textContent).not.toContain(
-      "conv-1-codex-1"
-    )
+    expect(screen.getByTestId("tabs").textContent).not.toContain("conv-1")
     expect(screen.getByTestId("active")).toHaveTextContent(draftTabId!)
   })
 
@@ -782,15 +780,15 @@ describe("TabProvider tab state transitions", () => {
       latestContext?.openTab(1, 1, "codex", false, "First")
     })
 
-    expect(screen.getByTestId("active")).toHaveTextContent("conv-1-codex-1")
+    expect(screen.getByTestId("active")).toHaveTextContent("conv-1")
 
     act(() => {
-      latestContext?.closeTab("conv-1-codex-1")
+      latestContext?.closeTab("conv-1")
       latestContext?.openTab(1, 2, "codex", false, "Second")
     })
 
-    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-2")
-    expect(screen.getByTestId("active")).toHaveTextContent("conv-1-codex-2")
+    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-2")
+    expect(screen.getByTestId("active")).toHaveTextContent("conv-2")
     expect(replacedTabIds).toEqual([])
   })
 })
@@ -860,7 +858,7 @@ describe("TabProvider cross-client sync", () => {
       })
     })
 
-    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-1")
+    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1")
   })
 
   it("preserves an active chat-mode draft across an inbound remote snapshot", async () => {
@@ -922,21 +920,19 @@ describe("TabProvider cross-client sync", () => {
       })
     })
     act(() => {
-      latestContext?.switchTab("conv-1-codex-2")
+      latestContext?.switchTab("conv-2")
     })
-    expect(screen.getByTestId("active")).toHaveTextContent("conv-1-codex-2")
+    expect(screen.getByTestId("active")).toHaveTextContent("conv-2")
 
     act(() => {
       tabsChangedHandler?.({ version: 2, origin: "x", tabs: [tabItem(1, 1)] })
     })
 
-    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-1")
-    expect(screen.getByTestId("tabs").textContent).not.toContain(
-      "conv-1-codex-2"
-    )
+    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1")
+    expect(screen.getByTestId("tabs").textContent).not.toContain("conv-2")
     // The remote snapshot carried no active marker (sender was on a draft), so
     // focus re-picks the surviving neighbor.
-    expect(screen.getByTestId("active")).toHaveTextContent("conv-1-codex-1")
+    expect(screen.getByTestId("active")).toHaveTextContent("conv-1")
   })
 
   it("preserves the device-local draft across a remote apply", async () => {
@@ -953,14 +949,14 @@ describe("TabProvider cross-client sync", () => {
     })
 
     const tabsText = screen.getByTestId("tabs").textContent ?? ""
-    expect(tabsText).toContain("conv-1-codex-1")
+    expect(tabsText).toContain("conv-1")
     expect(tabsText).toContain(draftId ?? "")
   })
 
   it("synthesizes a replacement draft when a remote snapshot is empty", async () => {
     listOpenedTabsMock.mockResolvedValue({ items: [tabItem(1, 1)], version: 1 })
     await renderHydrated()
-    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-1")
+    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1")
 
     act(() => {
       tabsChangedHandler?.({ version: 2, origin: "x", tabs: [] })
@@ -978,16 +974,12 @@ describe("TabProvider cross-client sync", () => {
     act(() => {
       tabsChangedHandler?.({ version: 3, origin: "x", tabs: [tabItem(1, 1)] })
     })
-    expect(screen.getByTestId("tabs").textContent).not.toContain(
-      "conv-1-codex-1"
-    )
+    expect(screen.getByTestId("tabs").textContent).not.toContain("conv-1")
 
     act(() => {
       tabsChangedHandler?.({ version: 5, origin: "x", tabs: [tabItem(1, 2)] })
     })
-    expect(screen.getByTestId("tabs").textContent).not.toContain(
-      "conv-1-codex-2"
-    )
+    expect(screen.getByTestId("tabs").textContent).not.toContain("conv-2")
   })
 
   it("buffers a remote change that beats hydration and applies it after", async () => {
@@ -1010,9 +1002,7 @@ describe("TabProvider cross-client sync", () => {
     act(() => {
       tabsChangedHandler?.({ version: 1, origin: "x", tabs: [tabItem(1, 1)] })
     })
-    expect(screen.getByTestId("tabs").textContent).not.toContain(
-      "conv-1-codex-1"
-    )
+    expect(screen.getByTestId("tabs").textContent).not.toContain("conv-1")
 
     // Hydrate at version 0 → the buffered v1 change is applied.
     await act(async () => {
@@ -1020,7 +1010,7 @@ describe("TabProvider cross-client sync", () => {
       await Promise.resolve()
     })
     await waitFor(() => {
-      expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-1")
+      expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1")
     })
   })
 
@@ -1034,7 +1024,7 @@ describe("TabProvider cross-client sync", () => {
       version: 0,
     })
     await renderHydrated()
-    expect(screen.getByTestId("active")).toHaveTextContent("conv-1-codex-1")
+    expect(screen.getByTestId("active")).toHaveTextContent("conv-1")
 
     act(() => {
       tabsChangedHandler?.({
@@ -1044,9 +1034,9 @@ describe("TabProvider cross-client sync", () => {
       })
     })
 
-    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-2")
+    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-2")
     // Focus is mirrored: the remote's active tab (c2) becomes ours.
-    expect(screen.getByTestId("active")).toHaveTextContent("conv-1-codex-2")
+    expect(screen.getByTestId("active")).toHaveTextContent("conv-2")
   })
 
   it("does not steal focus from an in-progress local draft", async () => {
@@ -1069,7 +1059,7 @@ describe("TabProvider cross-client sync", () => {
     })
 
     const tabsText = screen.getByTestId("tabs").textContent ?? ""
-    expect(tabsText).toContain("conv-1-codex-1")
+    expect(tabsText).toContain("conv-1")
     expect(tabsText).toContain(draftId ?? "")
     expect(screen.getByTestId("active")).toHaveTextContent(draftId ?? "")
   })
@@ -1080,11 +1070,11 @@ describe("TabProvider cross-client sync", () => {
       version: 1,
     })
     await renderHydrated()
-    expect(screen.getByTestId("active")).toHaveTextContent("conv-1-codex-1")
+    expect(screen.getByTestId("active")).toHaveTextContent("conv-1")
     saveOpenedTabsMock.mockClear()
 
     act(() => {
-      latestContext?.switchTab("conv-1-codex-2")
+      latestContext?.switchTab("conv-2")
     })
 
     // The debounced save fires with the new focus reflected in `is_active`.
@@ -1104,7 +1094,7 @@ describe("TabProvider cross-client sync", () => {
     })
     await renderHydrated()
 
-    expect(screen.getByTestId("active")).toHaveTextContent("conv-1-codex-2")
+    expect(screen.getByTestId("active")).toHaveTextContent("conv-2")
   })
 
   it("cancels a pending local save when a remote snapshot supersedes it", async () => {
@@ -1117,7 +1107,7 @@ describe("TabProvider cross-client sync", () => {
 
     // Arm a debounced save by switching focus...
     act(() => {
-      latestContext?.switchTab("conv-1-codex-2")
+      latestContext?.switchTab("conv-2")
     })
     // ...then a newer remote snapshot lands before the 500ms timer fires.
     act(() => {
@@ -1145,7 +1135,7 @@ describe("TabProvider cross-client sync", () => {
       latestContext?.openTab(1, 2, "codex", true, "Second")
     })
     act(() => {
-      latestContext?.closeTab("conv-1-codex-2")
+      latestContext?.closeTab("conv-2")
     })
 
     await new Promise((r) => setTimeout(r, 600))
@@ -1182,7 +1172,7 @@ describe("TabProvider cross-client sync", () => {
 
     // Revert (close c2) BEFORE the in-flight save resolves.
     act(() => {
-      latestContext?.closeTab("conv-1-codex-2")
+      latestContext?.closeTab("conv-2")
     })
     // The in-flight save resolves accepted — it persisted the obsolete [c1,c2].
     await act(async () => {
@@ -1231,7 +1221,7 @@ describe("TabProvider cross-client sync", () => {
         tabs: [tabItem(1, 1), tabItem(1, 3)],
       })
     })
-    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-3")
+    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-3")
 
     // The stale save resolves accepted at the older v2.
     await act(async () => {
@@ -1243,9 +1233,7 @@ describe("TabProvider cross-client sync", () => {
     act(() => {
       tabsChangedHandler?.({ version: 3, origin: "x", tabs: [tabItem(1, 9)] })
     })
-    expect(screen.getByTestId("tabs").textContent).not.toContain(
-      "conv-1-codex-9"
-    )
+    expect(screen.getByTestId("tabs").textContent).not.toContain("conv-9")
   })
 
   it("ignores a rejected save's stale snapshot when a newer remote already applied", async () => {
@@ -1278,7 +1266,7 @@ describe("TabProvider cross-client sync", () => {
         tabs: [tabItem(1, 1), tabItem(1, 3)],
       })
     })
-    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-3")
+    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-3")
 
     // The save is REJECTED carrying the server's older v2 snapshot, which holds
     // a tab (c8) that the applied v5 truth no longer has.
@@ -1294,19 +1282,15 @@ describe("TabProvider cross-client sync", () => {
     // The stale v2 reconciliation must NOT clobber the applied v5 state nor
     // regress the version: c3 stays, c8 never appears, and a later remote at v3
     // is still dropped (version stayed at 5).
-    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-3")
-    expect(screen.getByTestId("tabs").textContent).not.toContain(
-      "conv-1-codex-8"
-    )
+    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-3")
+    expect(screen.getByTestId("tabs").textContent).not.toContain("conv-8")
     // c2 was opened here and never acknowledged by any snapshot, so the v5 apply
     // merged it rather than dropping it (see the bound-draft regression below).
-    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-2")
+    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-2")
     act(() => {
       tabsChangedHandler?.({ version: 3, origin: "x", tabs: [tabItem(1, 9)] })
     })
-    expect(screen.getByTestId("tabs").textContent).not.toContain(
-      "conv-1-codex-9"
-    )
+    expect(screen.getByTestId("tabs").textContent).not.toContain("conv-9")
   })
 
   it("merges the server snapshot when a save is rejected with no newer remote already applied", async () => {
@@ -1353,9 +1337,9 @@ describe("TabProvider cross-client sync", () => {
     // server had at v1 and has since dropped) goes — and the local addition c2
     // rides through, since no snapshot has ever contained it.
     const tabsText = screen.getByTestId("tabs").textContent ?? ""
-    expect(tabsText).toContain("conv-1-codex-9")
-    expect(tabsText).toContain("conv-1-codex-2")
-    expect(tabsText).not.toContain("conv-1-codex-1")
+    expect(tabsText).toContain("conv-9")
+    expect(tabsText).toContain("conv-2")
+    expect(tabsText).not.toContain("conv-1")
   })
 
   it("keeps a locally-closed tab closed when the rejected snapshot still has it", async () => {
@@ -1375,10 +1359,10 @@ describe("TabProvider cross-client sync", () => {
         })
     )
     await renderHydrated()
-    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-2")
+    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-2")
 
     act(() => {
-      latestContext?.closeTab("conv-1-codex-2")
+      latestContext?.closeTab("conv-2")
     })
     await waitFor(() => expect(saveOpenedTabsMock).toHaveBeenCalledTimes(1), {
       timeout: 2000,
@@ -1394,9 +1378,7 @@ describe("TabProvider cross-client sync", () => {
       await Promise.resolve()
     })
 
-    expect(screen.getByTestId("tabs").textContent).not.toContain(
-      "conv-1-codex-2"
-    )
+    expect(screen.getByTestId("tabs").textContent).not.toContain("conv-2")
     // …and the close is re-pushed at the version we just learned.
     await waitFor(() => expect(saveOpenedTabsMock).toHaveBeenCalledTimes(2), {
       timeout: 2000,
@@ -1426,11 +1408,11 @@ describe("TabProvider cross-client sync", () => {
       tabsChangedHandler?.({ version: 1, origin: "x", tabs: [tabItem(1, 1)] })
     })
 
-    // The tab keeps its original id (no remount under conv-1-codex-1) and its
+    // The tab keeps its original id (no remount under conv-1) and its
     // live runtime session id survives — the in-progress conversation isn't lost.
     const tabsText = screen.getByTestId("tabs").textContent ?? ""
     expect(tabsText).toContain(draftId ?? "")
-    expect(tabsText).not.toContain("conv-1-codex-1")
+    expect(tabsText).not.toContain("conv-1")
     const bound = latestContext?.tabs.find((tb) => tb.id === draftId)
     expect(bound?.runtimeConversationId).toBe(-7)
   })
@@ -1498,7 +1480,7 @@ describe("TabProvider cross-client sync", () => {
     await renderHydrated()
 
     await waitFor(() => {
-      expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-1")
+      expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1")
     })
   })
 })
@@ -1626,7 +1608,7 @@ describe("TabProvider post-hydration recovery", () => {
     clearLastActiveContextMock.mockClear()
     act(() => {
       latestContext?.openTab(1, 1, "codex", true, "First")
-      latestContext?.switchTab("conv-1-codex-1")
+      latestContext?.switchTab("conv-1")
     })
     await waitFor(() => expect(clearLastActiveContextMock).toHaveBeenCalled())
   })
@@ -1642,12 +1624,12 @@ describe("TabProvider post-hydration recovery", () => {
     })
     await renderHydrated()
     await waitFor(() =>
-      expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-1")
+      expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1")
     )
     const drafts =
       latestContext?.tabs.filter((t) => t.conversationId == null) ?? []
     expect(drafts).toHaveLength(0)
-    expect(screen.getByTestId("active")).toHaveTextContent("conv-1-codex-1")
+    expect(screen.getByTestId("active")).toHaveTextContent("conv-1")
   })
 })
 
@@ -1733,6 +1715,31 @@ describe("TabProvider sub-session tabs", () => {
       })
     })
     expect(subTab()?.status).toBe("completed")
+  })
+
+  it("tells a sub-session the user stopped from one that failed", async () => {
+    const failed = subSummary({ status: "cancelled", turn_failed: true })
+    listConversationSummariesMock.mockResolvedValue([failed])
+    renderTabs()
+    await act(async () => {})
+    act(() => {
+      latestContext?.openTab(1, 99, "codex", true)
+    })
+    await act(async () => {})
+    const subTab = () =>
+      latestContext?.tabs.find((tab) => tab.conversationId === 99)
+    expect(subTab()).toMatchObject({ status: "cancelled", stopped: false })
+    // It runs again, and this time the user stops it.
+    act(() => {
+      for (const status of ["in_progress", "cancelled"])
+        conversationChangedHandler?.({ kind: "status", id: 99, status })
+    })
+    expect(subTab()).toMatchObject({ status: "cancelled", stopped: true })
+    // The same status, told by a row that says it failed.
+    act(() => {
+      conversationChangedHandler?.({ kind: "upsert", summary: failed })
+    })
+    expect(subTab()).toMatchObject({ status: "cancelled", stopped: false })
   })
 
   it("does not fetch a summary for a root conversation tab (resolved from the list)", async () => {
@@ -1850,7 +1857,7 @@ describe("TabProvider sub-session tabs", () => {
 
   it("seeds an open child tab even when the (loaded) root list is empty", async () => {
     // Loaded-but-empty root list: the seed must still fire (gated on loading, not
-    // on conversationMap.size, which an old `size === 0` guard would skip).
+    // on how many rows there are, which an old `size === 0` guard would skip).
     act(() => {
       useAppWorkspaceStore.setState({
         conversations: [],
@@ -2008,24 +2015,24 @@ describe("TabProvider tab groups", () => {
     const home = leaves()[0]
 
     act(() => {
-      store().splitTab("conv-1-codex-2", "right", { move: true })
+      store().splitTab("conv-2", "right", { move: true })
     })
 
     expect(selectIsSplit(store())).toBe(true)
     expect(leaves()).toHaveLength(2)
     const g1 = newLeafBeside(home)
-    expect(groupOfId("conv-1-codex-1")).toBe(home)
-    expect(groupOfId("conv-1-codex-2")).toBe(g1)
-    expect(store().activeTabId).toBe("conv-1-codex-2")
-    expect(store().groupSelection[home]).toBe("conv-1-codex-1")
-    expect(store().groupSelection[g1]).toBe("conv-1-codex-2")
+    expect(groupOfId("conv-1")).toBe(home)
+    expect(groupOfId("conv-2")).toBe(g1)
+    expect(store().activeTabId).toBe("conv-2")
+    expect(store().groupSelection[home]).toBe("conv-1")
+    expect(store().groupSelection[g1]).toBe("conv-2")
   })
 
   it("split-and-move is a no-op when the tab is alone in its group", async () => {
     await renderWithTabs([tabItem(1, 1, true)])
 
     act(() => {
-      store().splitTab("conv-1-codex-1", "right", { move: true })
+      store().splitTab("conv-1", "right", { move: true })
     })
 
     expect(selectIsSplit(store())).toBe(false)
@@ -2037,7 +2044,7 @@ describe("TabProvider tab groups", () => {
     const home = leaves()[0]
 
     act(() => {
-      store().splitTab("conv-1-codex-1", "down", { move: false })
+      store().splitTab("conv-1", "down", { move: false })
     })
 
     expect(leaves()).toHaveLength(2)
@@ -2049,7 +2056,7 @@ describe("TabProvider tab groups", () => {
     expect(draft?.workingDir).toBe("/repo")
     expect(groupOfId(draft!.id)).toBe(g1)
     expect(store().activeTabId).toBe(draft!.id)
-    expect(groupOfId("conv-1-codex-1")).toBe(home)
+    expect(groupOfId("conv-1")).toBe(home)
     const layout = store().groupLayout
     expect(layout.type === "split" && layout.orientation).toBe("vertical")
   })
@@ -2078,12 +2085,12 @@ describe("TabProvider tab groups", () => {
     await renderWithTabs([tabItem(1, 1, true), tabItem(1, 2), tabItem(2, 3)])
 
     act(() => {
-      store().splitTab("conv-1-codex-2", "right", { move: true })
+      store().splitTab("conv-2", "right", { move: true })
     })
     act(() => {
-      store().splitTab("conv-2-codex-3", "right", { move: true })
+      store().splitTab("conv-3", "right", { move: true })
     })
-    // conv-2-codex-3 was still in the home group, and home's parent split is
+    // conv-3 was still in the home group, and home's parent split is
     // already horizontal — so this second right-split inserts a SIBLING,
     // giving one flat 3-way split rather than nesting.
     const root = store().groupLayout
@@ -2095,7 +2102,7 @@ describe("TabProvider tab groups", () => {
 
     // Splitting downward from inside the row nests a vertical split.
     act(() => {
-      store().splitTab("conv-2-codex-3", "down", { move: false })
+      store().splitTab("conv-3", "down", { move: false })
     })
     const nested = store().groupLayout
     expect(nested.type).toBe("split")
@@ -2112,18 +2119,18 @@ describe("TabProvider tab groups", () => {
     await renderWithTabs([tabItem(1, 1, true), tabItem(1, 2)])
 
     act(() => {
-      store().splitTab("conv-1-codex-2", "right", { move: true })
+      store().splitTab("conv-2", "right", { move: true })
     })
     expect(selectIsSplit(store())).toBe(true)
 
     act(() => {
-      store().closeTab("conv-1-codex-2")
+      store().closeTab("conv-2")
     })
 
     expect(selectIsSplit(store())).toBe(false)
     expect(leaves()).toHaveLength(1)
-    expect(store().activeTabId).toBe("conv-1-codex-1")
-    expect(Object.keys(store().groupOf)).not.toContain("conv-1-codex-2")
+    expect(store().activeTabId).toBe("conv-1")
+    expect(Object.keys(store().groupOf)).not.toContain("conv-2")
   })
 
   it("moveTabToGroup moves and focuses; draining a group collapses it", async () => {
@@ -2131,19 +2138,19 @@ describe("TabProvider tab groups", () => {
     const home = leaves()[0]
 
     act(() => {
-      store().splitTab("conv-1-codex-2", "right", { move: true })
+      store().splitTab("conv-2", "right", { move: true })
     })
     const g1 = newLeafBeside(home)
 
     act(() => {
-      store().moveTabToGroup("conv-1-codex-1", g1)
+      store().moveTabToGroup("conv-1", g1)
     })
 
     // Home drained → the tree collapses back to a single group (g1).
     expect(selectIsSplit(store())).toBe(false)
     expect(leaves()).toEqual([g1])
-    expect(store().activeTabId).toBe("conv-1-codex-1")
-    expect(store().groupSelection[g1]).toBe("conv-1-codex-1")
+    expect(store().activeTabId).toBe("conv-1")
+    expect(store().groupSelection[g1]).toBe("conv-1")
   })
 
   it("dissolveGroup merges its tabs into the neighbor without reordering rawTabs", async () => {
@@ -2151,7 +2158,7 @@ describe("TabProvider tab groups", () => {
     const home = leaves()[0]
 
     act(() => {
-      store().splitTab("conv-1-codex-2", "right", { move: true })
+      store().splitTab("conv-2", "right", { move: true })
     })
     const g1 = newLeafBeside(home)
 
@@ -2160,21 +2167,18 @@ describe("TabProvider tab groups", () => {
     })
 
     expect(selectIsSplit(store())).toBe(false)
-    expect(store().rawTabs.map((t) => t.id)).toEqual([
-      "conv-1-codex-1",
-      "conv-1-codex-2",
-    ])
-    expect(groupOfId("conv-1-codex-2")).toBe(home)
+    expect(store().rawTabs.map((t) => t.id)).toEqual(["conv-1", "conv-2"])
+    expect(groupOfId("conv-2")).toBe(home)
   })
 
   it("unsplitAll flattens every group and keeps the rawTabs order", async () => {
     await renderWithTabs([tabItem(1, 1, true), tabItem(1, 2), tabItem(2, 3)])
 
     act(() => {
-      store().splitTab("conv-1-codex-2", "right", { move: true })
+      store().splitTab("conv-2", "right", { move: true })
     })
     act(() => {
-      store().splitTab("conv-2-codex-3", "right", { move: true })
+      store().splitTab("conv-3", "right", { move: true })
     })
     expect(leaves()).toHaveLength(3)
 
@@ -2184,9 +2188,9 @@ describe("TabProvider tab groups", () => {
 
     expect(selectIsSplit(store())).toBe(false)
     expect(store().rawTabs.map((t) => t.id)).toEqual([
-      "conv-1-codex-1",
-      "conv-1-codex-2",
-      "conv-2-codex-3",
+      "conv-1",
+      "conv-2",
+      "conv-3",
     ])
   })
 
@@ -2195,7 +2199,7 @@ describe("TabProvider tab groups", () => {
 
     const home = leaves()[0]
     act(() => {
-      store().splitTab("conv-1-codex-2", "right", { move: true })
+      store().splitTab("conv-2", "right", { move: true })
     })
     const g1 = newLeafBeside(home)
     act(() => {
@@ -2216,20 +2220,20 @@ describe("TabProvider tab groups", () => {
     await renderWithTabs([tabItem(1, 1, true), tabItem(1, 2), tabItem(2, 3)])
 
     act(() => {
-      store().splitTab("conv-2-codex-3", "right", { move: true })
+      store().splitTab("conv-3", "right", { move: true })
     })
 
     act(() => {
-      store().closeOtherTabs("conv-1-codex-1")
+      store().closeOtherTabs("conv-1")
     })
 
     expect(
       store()
         .rawTabs.map((t) => t.id)
         .sort()
-    ).toEqual(["conv-1-codex-1", "conv-2-codex-3"])
+    ).toEqual(["conv-1", "conv-3"])
     expect(selectIsSplit(store())).toBe(true)
-    expect(store().activeTabId).toBe("conv-1-codex-1")
+    expect(store().activeTabId).toBe("conv-1")
   })
 
   it("reorderGroupTabs permutes only its group's slots in rawTabs", async () => {
@@ -2237,16 +2241,16 @@ describe("TabProvider tab groups", () => {
     const home = leaves()[0]
 
     act(() => {
-      store().splitTab("conv-2-codex-3", "right", { move: true })
+      store().splitTab("conv-3", "right", { move: true })
     })
     const g1 = newLeafBeside(home)
     act(() => {
-      store().moveTabToGroup("conv-1-codex-2", g1)
+      store().moveTabToGroup("conv-2", g1)
     })
     expect(store().rawTabs.map((t) => t.id)).toEqual([
-      "conv-1-codex-1",
-      "conv-1-codex-2",
-      "conv-2-codex-3",
+      "conv-1",
+      "conv-2",
+      "conv-3",
     ])
 
     const g1Tabs = store().tabs.filter((t) => groupOfId(t.id) === g1)
@@ -2256,9 +2260,9 @@ describe("TabProvider tab groups", () => {
 
     // g1 occupied slots 1 and 2; slot 0 (the other group) is untouched.
     expect(store().rawTabs.map((t) => t.id)).toEqual([
-      "conv-1-codex-1",
-      "conv-2-codex-3",
-      "conv-1-codex-2",
+      "conv-1",
+      "conv-3",
+      "conv-2",
     ])
 
     // Mismatched ids are refused outright.
@@ -2290,8 +2294,8 @@ describe("TabProvider tab groups", () => {
       })
 
       // The omitted tab is still open — and still the one being looked at.
-      expect(store().rawTabs.map((t) => t.id)).toContain("conv-1-codex-1")
-      expect(store().activeTabId).toBe("conv-1-codex-1")
+      expect(store().rawTabs.map((t) => t.id)).toContain("conv-1")
+      expect(store().activeTabId).toBe("conv-1")
       expect(store().rawTabs).toHaveLength(3)
     })
 
@@ -2313,10 +2317,7 @@ describe("TabProvider tab groups", () => {
         store().reorderTabs([rendered[1], rendered[0]])
       })
 
-      expect(store().rawTabs.map((t) => t.id)).toEqual([
-        draftId,
-        "conv-1-codex-1",
-      ])
+      expect(store().rawTabs.map((t) => t.id)).toEqual([draftId, "conv-1"])
       const moved = store().rawTabs.find((t) => t.id === draftId)!
       expect(moved.conversationId).toBe(7)
       expect(moved.runtimeConversationId).toBe(-42)
@@ -2331,9 +2332,9 @@ describe("TabProvider tab groups", () => {
       })
 
       expect(store().rawTabs.map((t) => t.id)).toEqual([
-        "conv-1-codex-2",
-        "conv-1-codex-3",
-        "conv-1-codex-1",
+        "conv-2",
+        "conv-3",
+        "conv-1",
       ])
     })
 
@@ -2355,7 +2356,7 @@ describe("TabProvider tab groups", () => {
     const home = leaves()[0]
 
     act(() => {
-      store().splitTab("conv-1-codex-1", "right", { move: false })
+      store().splitTab("conv-1", "right", { move: false })
     })
     const g1 = newLeafBeside(home)
     const draftInG1 = store().rawTabs.find((t) => t.conversationId == null)!
@@ -2382,9 +2383,9 @@ describe("TabProvider tab groups", () => {
     const first = await renderWithTabs([tabItem(1, 1, true), tabItem(1, 2)])
 
     act(() => {
-      store().splitTab("conv-1-codex-2", "right", { move: true })
+      store().splitTab("conv-2", "right", { move: true })
     })
-    const movedGroup = groupOfId("conv-1-codex-2")
+    const movedGroup = groupOfId("conv-2")
 
     const blobRaw = localStorage.getItem("workspace:tab-groups:v1")
     expect(blobRaw).not.toBeNull()
@@ -2393,7 +2394,7 @@ describe("TabProvider tab groups", () => {
       layout: { type: string }
     }
     expect(blob.layout.type).toBe("split")
-    expect(blob.assignments["conv-1-codex-2"]).toBe(movedGroup)
+    expect(blob.assignments["conv-2"]).toBe(movedGroup)
     expect(
       Object.keys(blob.assignments).every((key) => !key.startsWith("new-"))
     ).toBe(true)
@@ -2406,8 +2407,8 @@ describe("TabProvider tab groups", () => {
     await renderWithTabs([tabItem(1, 1, true), tabItem(1, 2)])
 
     expect(selectIsSplit(store())).toBe(true)
-    expect(groupOfId("conv-1-codex-2")).toBe(movedGroup)
-    expect(groupOfId("conv-1-codex-1")).not.toBe(movedGroup)
+    expect(groupOfId("conv-2")).toBe(movedGroup)
+    expect(groupOfId("conv-1")).not.toBe(movedGroup)
   })
 
   // Drafts are device-local (no DB row before the first send), so without the
@@ -2417,7 +2418,7 @@ describe("TabProvider tab groups", () => {
     const first = await renderWithTabs([tabItem(1, 1, true)])
     const home = leaves()[0]
     act(() => {
-      store().splitTab("conv-1-codex-1", "right", { move: false })
+      store().splitTab("conv-1", "right", { move: false })
     })
     const g1 = newLeafBeside(home)
     const draft = store().rawTabs.find((t) => t.conversationId == null)!
@@ -2479,7 +2480,7 @@ describe("TabProvider tab groups", () => {
     const first = await renderWithTabs([tabItem(1, 1, true)])
     const home = leaves()[0]
     act(() => {
-      store().splitTab("conv-1-codex-1", "right", { move: false })
+      store().splitTab("conv-1", "right", { move: false })
     })
     const g1 = newLeafBeside(home)
     const draft = store().rawTabs.find((t) => t.conversationId == null)!
@@ -2532,7 +2533,7 @@ describe("TabProvider tab groups", () => {
     const first = await renderWithTabs([tabItem(1, 1, true)])
     const home = leaves()[0]
     act(() => {
-      store().splitTab("conv-1-codex-1", "right", { move: false })
+      store().splitTab("conv-1", "right", { move: false })
     })
     const g1 = newLeafBeside(home)
     const draft = store().rawTabs.find((t) => t.conversationId == null)!
@@ -2556,10 +2557,10 @@ describe("TabProvider tab groups", () => {
 
     // The conversation tab is back alongside the restored draft, each in its
     // own group — the split survived the failed launch.
-    expect(store().rawTabs.some((t) => t.id === "conv-1-codex-1")).toBe(true)
+    expect(store().rawTabs.some((t) => t.id === "conv-1")).toBe(true)
     expect(store().rawTabs.some((t) => t.id === draft.id)).toBe(true)
     expect(selectIsSplit(store())).toBe(true)
-    expect(groupOfId("conv-1-codex-1")).toBe(home)
+    expect(groupOfId("conv-1")).toBe(home)
     expect(groupOfId(draft.id)).toBe(g1)
     second.unmount()
   })
@@ -2567,7 +2568,7 @@ describe("TabProvider tab groups", () => {
   it("restores drafts without dirtying the synced payload", async () => {
     const first = await renderWithTabs([tabItem(1, 1, true)])
     act(() => {
-      store().splitTab("conv-1-codex-1", "right", { move: false })
+      store().splitTab("conv-1", "right", { move: false })
     })
     first.unmount()
     act(() => {
@@ -2595,7 +2596,7 @@ describe("TabProvider tab groups", () => {
     })
     const draft = store().rawTabs.find((t) => t.conversationId == null)!
     act(() => {
-      store().splitTab("conv-1-codex-1", "right", { move: true })
+      store().splitTab("conv-1", "right", { move: true })
     })
     expect(selectIsSplit(store())).toBe(true)
 
@@ -2617,9 +2618,9 @@ describe("TabProvider tab groups", () => {
   it("loads a pre-drafts blob (no `drafts` field) unchanged", async () => {
     const first = await renderWithTabs([tabItem(1, 1, true), tabItem(1, 2)])
     act(() => {
-      store().splitTab("conv-1-codex-2", "right", { move: true })
+      store().splitTab("conv-2", "right", { move: true })
     })
-    const movedGroup = groupOfId("conv-1-codex-2")
+    const movedGroup = groupOfId("conv-2")
     const blob = JSON.parse(localStorage.getItem("workspace:tab-groups:v1")!)
     delete blob.drafts
     delete blob.activeDraft
@@ -2631,14 +2632,38 @@ describe("TabProvider tab groups", () => {
     await renderWithTabs([tabItem(1, 1, true), tabItem(1, 2)])
 
     expect(selectIsSplit(store())).toBe(true)
-    expect(groupOfId("conv-1-codex-2")).toBe(movedGroup)
+    expect(groupOfId("conv-2")).toBe(movedGroup)
     expect(store().rawTabs.some((t) => t.conversationId == null)).toBe(false)
+  })
+
+  it("reads a layout stored with the folder and the agent in the tab ids", async () => {
+    const first = await renderWithTabs([tabItem(1, 1, true), tabItem(1, 2)])
+    act(() => {
+      store().splitTab("conv-2", "right", { move: true })
+    })
+    const movedGroup = groupOfId("conv-2")
+    const blob = JSON.parse(localStorage.getItem("workspace:tab-groups:v1")!)
+    first.unmount()
+    // Written by an earlier version, when conversation 2 was in another folder
+    // and ran on another agent.
+    blob.assignments = { "conv-2-claude_code-2": movedGroup }
+    blob.selection = { [movedGroup]: "conv-2-claude_code-2" }
+    localStorage.setItem("workspace:tab-groups:v1", JSON.stringify(blob))
+    act(() => {
+      resetTabStore()
+    })
+    expect(store().groupSelection).toEqual({ [movedGroup]: "conv-2" })
+    await renderWithTabs([tabItem(1, 1, true), tabItem(1, 2)])
+
+    expect(selectIsSplit(store())).toBe(true)
+    expect(groupOfId("conv-2")).toBe(movedGroup)
+    expect(groupOfId("conv-1")).not.toBe(movedGroup)
   })
 
   it("prunes a restored group whose tabs no longer exist after hydration", async () => {
     const first = await renderWithTabs([tabItem(1, 1, true), tabItem(1, 2)])
     act(() => {
-      store().splitTab("conv-1-codex-2", "right", { move: true })
+      store().splitTab("conv-2", "right", { move: true })
     })
     expect(selectIsSplit(store())).toBe(true)
 
@@ -2667,7 +2692,7 @@ describe("TabProvider tab groups", () => {
     const home = leaves()[0]
 
     act(() => {
-      store().splitTab("conv-1-codex-1", "right", { move: false })
+      store().splitTab("conv-1", "right", { move: false })
     })
     const g1 = newLeafBeside(home)
     const draft = store().rawTabs.find((t) => t.conversationId == null)!
@@ -2681,7 +2706,7 @@ describe("TabProvider tab groups", () => {
     const blob = JSON.parse(
       localStorage.getItem("workspace:tab-groups:v1")!
     ) as { assignments: Record<string, string> }
-    expect(blob.assignments["conv-1-codex-99"]).toBe(g1)
+    expect(blob.assignments["conv-99"]).toBe(g1)
   })
 
   it("remote snapshots keep open tabs' groups, default new tabs to the first group, and keep drafts", async () => {
@@ -2690,7 +2715,7 @@ describe("TabProvider tab groups", () => {
     const home = leaves()[0]
 
     act(() => {
-      store().splitTab("conv-1-codex-1", "right", { move: false })
+      store().splitTab("conv-1", "right", { move: false })
     })
     const g1 = newLeafBeside(home)
     const draft = store().rawTabs.find((t) => t.conversationId == null)!
@@ -2703,8 +2728,8 @@ describe("TabProvider tab groups", () => {
       })
     })
 
-    expect(groupOfId("conv-1-codex-1")).toBe(home)
-    expect(groupOfId("conv-1-codex-2")).toBe(home)
+    expect(groupOfId("conv-1")).toBe(home)
+    expect(groupOfId("conv-2")).toBe(home)
     expect(store().rawTabs.some((t) => t.id === draft.id)).toBe(true)
     expect(groupOfId(draft.id)).toBe(g1)
     expect(selectIsSplit(store())).toBe(true)
@@ -2715,22 +2740,22 @@ describe("TabProvider tab groups", () => {
     const home = leaves()[0]
 
     act(() => {
-      store().splitTab("conv-2-codex-3", "right", { move: true })
+      store().splitTab("conv-3", "right", { move: true })
     })
     const g1 = newLeafBeside(home)
 
     act(() => {
-      store().switchTab("conv-1-codex-1")
+      store().switchTab("conv-1")
     })
-    expect(store().groupSelection[home]).toBe("conv-1-codex-1")
-    expect(store().groupSelection[g1]).toBe("conv-2-codex-3")
+    expect(store().groupSelection[home]).toBe("conv-1")
+    expect(store().groupSelection[g1]).toBe("conv-3")
 
     act(() => {
-      store().switchTab("conv-2-codex-3")
+      store().switchTab("conv-3")
     })
-    expect(store().groupSelection[home]).toBe("conv-1-codex-1")
-    expect(store().groupSelection[g1]).toBe("conv-2-codex-3")
-    expect(store().activeTabId).toBe("conv-2-codex-3")
+    expect(store().groupSelection[home]).toBe("conv-1")
+    expect(store().groupSelection[g1]).toBe("conv-3")
+    expect(store().activeTabId).toBe("conv-3")
   })
 
   // Cross-group drag drops land at a specific position via
@@ -2756,7 +2781,7 @@ describe("TabProvider tab groups", () => {
       ])
       const home = leaves()[0]
       act(() => {
-        store().splitTab("conv-1-codex-3", "right", { move: true })
+        store().splitTab("conv-3", "right", { move: true })
       })
       return { home, g1: newLeafBeside(home) }
     }
@@ -2765,37 +2790,37 @@ describe("TabProvider tab groups", () => {
       const { home, g1 } = await splitFour()
 
       act(() => {
-        store().moveTabToGroup("conv-1-codex-1", g1, { index: 0 })
+        store().moveTabToGroup("conv-1", g1, { index: 0 })
       })
 
-      expect(groupOfId("conv-1-codex-1")).toBe(g1)
-      expect(store().activeTabId).toBe("conv-1-codex-1")
+      expect(groupOfId("conv-1")).toBe(g1)
+      expect(store().activeTabId).toBe("conv-1")
       // g1 display order: dropped tab first, then the old member.
       expect(
         store()
           .rawTabs.filter((t) => groupOfId(t.id) === g1)
           .map((t) => t.id)
-      ).toEqual(["conv-1-codex-1", "conv-1-codex-3"])
+      ).toEqual(["conv-1", "conv-3"])
       // Partition insert: home's remaining tabs keep their relative order.
       expect(
         store()
           .rawTabs.filter((t) => groupOfId(t.id) === home)
           .map((t) => t.id)
-      ).toEqual(["conv-1-codex-2", "conv-1-codex-4"])
+      ).toEqual(["conv-2", "conv-4"])
     })
 
     it("appends past the last member when the index overshoots", async () => {
       const { g1 } = await splitFour()
 
       act(() => {
-        store().moveTabToGroup("conv-1-codex-2", g1, { index: 99 })
+        store().moveTabToGroup("conv-2", g1, { index: 99 })
       })
 
       expect(
         store()
           .rawTabs.filter((t) => groupOfId(t.id) === g1)
           .map((t) => t.id)
-      ).toEqual(["conv-1-codex-3", "conv-1-codex-2"])
+      ).toEqual(["conv-3", "conv-2"])
     })
 
     it("keeps the menu move (no index) free of rawTabs reorder and saves", async () => {
@@ -2803,7 +2828,7 @@ describe("TabProvider tab groups", () => {
       const orderBefore = store().rawTabs.map((t) => t.id)
 
       act(() => {
-        store().moveTabToGroup("conv-1-codex-1", g1)
+        store().moveTabToGroup("conv-1", g1)
       })
 
       expect(store().rawTabs.map((t) => t.id)).toEqual(orderBefore)
@@ -2817,7 +2842,7 @@ describe("TabProvider tab groups", () => {
       const { g1 } = await splitFour()
 
       act(() => {
-        store().moveTabToGroup("conv-1-codex-1", g1, { index: 0 })
+        store().moveTabToGroup("conv-1", g1, { index: 0 })
       })
 
       await act(async () => {
@@ -2834,7 +2859,7 @@ describe("TabProvider tab groups", () => {
       await renderWithTabs([tabItem(1, 1, true), tabItem(1, 2)])
       const home = leaves()[0]
       act(() => {
-        store().splitTab("conv-1-codex-1", "right", { move: false })
+        store().splitTab("conv-1", "right", { move: false })
       })
       const g1 = newLeafBeside(home)
       const g1Draft = store().rawTabs.find(
@@ -2870,11 +2895,7 @@ describe("TabProvider tab groups", () => {
       })
       const draft = store().rawTabs.find((t) => t.conversationId == null)!
       const homeTabs = store().tabs.filter((t) => groupOfId(t.id) === home)
-      expect(homeTabs.map((t) => t.id)).toEqual([
-        "conv-1-codex-1",
-        "conv-1-codex-2",
-        draft.id,
-      ])
+      expect(homeTabs.map((t) => t.id)).toEqual(["conv-1", "conv-2", draft.id])
 
       act(() => {
         store().reorderGroupTabs(home, [homeTabs[2], homeTabs[0], homeTabs[1]])
@@ -2884,7 +2905,7 @@ describe("TabProvider tab groups", () => {
         store()
           .rawTabs.filter((t) => groupOfId(t.id) === home)
           .map((t) => t.id)
-      ).toEqual([draft.id, "conv-1-codex-1", "conv-1-codex-2"])
+      ).toEqual([draft.id, "conv-1", "conv-2"])
     })
   })
 
@@ -2899,8 +2920,8 @@ describe("TabProvider tab groups", () => {
 
       // Mobile conversation→file pane switch / workbench route overlay: the
       // whole surface unmounts, but nothing about the tab or its group moved.
-      expect(isReparentUnmount(store(), "conv-1-codex-1", home)).toBe(false)
-      expect(isReparentUnmount(store(), "conv-1-codex-2", home)).toBe(false)
+      expect(isReparentUnmount(store(), "conv-1", home)).toBe(false)
+      expect(isReparentUnmount(store(), "conv-2", home)).toBe(false)
     })
 
     it("is false for a closed tab so the connection still tears down", async () => {
@@ -2908,52 +2929,52 @@ describe("TabProvider tab groups", () => {
       const home = leaves()[0]
 
       act(() => {
-        store().closeTab("conv-1-codex-2")
+        store().closeTab("conv-2")
       })
 
-      expect(isReparentUnmount(store(), "conv-1-codex-2", home)).toBe(false)
+      expect(isReparentUnmount(store(), "conv-2", home)).toBe(false)
     })
 
     it("is true only for the tab a cross-group move actually reparents", async () => {
       await renderWithTabs([tabItem(1, 1, true), tabItem(1, 2)])
       const home = leaves()[0]
       act(() => {
-        store().splitTab("conv-1-codex-2", "right", { move: true })
+        store().splitTab("conv-2", "right", { move: true })
       })
       const g1 = newLeafBeside(home)
 
       // The moved view rendered under `home` and now belongs to `g1`.
-      expect(isReparentUnmount(store(), "conv-1-codex-2", home)).toBe(true)
+      expect(isReparentUnmount(store(), "conv-2", home)).toBe(true)
       // Its sibling never left `home`, so its unmount would be a real one.
-      expect(isReparentUnmount(store(), "conv-1-codex-1", home)).toBe(false)
+      expect(isReparentUnmount(store(), "conv-1", home)).toBe(false)
       // And once remounted under g1, a later surface teardown is not a
       // reparent either.
-      expect(isReparentUnmount(store(), "conv-1-codex-2", g1)).toBe(false)
+      expect(isReparentUnmount(store(), "conv-2", g1)).toBe(false)
     })
 
     it("is true for tabs merged back by dissolve and unsplit-all", async () => {
       await renderWithTabs([tabItem(1, 1, true), tabItem(1, 2)])
       const home = leaves()[0]
       act(() => {
-        store().splitTab("conv-1-codex-2", "right", { move: true })
+        store().splitTab("conv-2", "right", { move: true })
       })
       const g1 = newLeafBeside(home)
 
       act(() => {
         store().dissolveGroup(g1)
       })
-      expect(isReparentUnmount(store(), "conv-1-codex-2", g1)).toBe(true)
+      expect(isReparentUnmount(store(), "conv-2", g1)).toBe(true)
 
       act(() => {
-        store().splitTab("conv-1-codex-2", "down", { move: true })
+        store().splitTab("conv-2", "down", { move: true })
       })
       const g2 = newLeafBeside(home)
       act(() => {
         store().unsplitAll()
       })
-      expect(isReparentUnmount(store(), "conv-1-codex-2", g2)).toBe(true)
+      expect(isReparentUnmount(store(), "conv-2", g2)).toBe(true)
       // The tab that stayed in the surviving group is untouched.
-      expect(isReparentUnmount(store(), "conv-1-codex-1", home)).toBe(false)
+      expect(isReparentUnmount(store(), "conv-1", home)).toBe(false)
     })
   })
 })
@@ -3008,7 +3029,7 @@ describe("Folder-tabs preference hydration", () => {
       expect(useFolderTabsStore.getState().enabled).toBe(true)
     )
     expect(useFolderTabsStore.getState().scope).toBe(2)
-    expect(useTabStore.getState().activeTabId).toBe("conv-2-codex-21")
+    expect(useTabStore.getState().activeTabId).toBe("conv-21")
     expect(useAppWorkspaceStore.getState().activeFolderId).toBe(2)
     resetFolderTabsStore()
     setActiveFolderIdMock.mockReset()
@@ -3094,7 +3115,7 @@ it("leaves an empty folder scope empty after the final tab closes", async () => 
   expect(useTabStore.getState().activeTabId).toBeNull()
 })
 
-describe("TabProvider: a conversation moved to another project", () => {
+describe("TabProvider: a conversation that changes under its tab", () => {
   const chatFolder: FolderDetail = {
     id: 42,
     name: "Chat",
@@ -3131,8 +3152,9 @@ describe("TabProvider: a conversation moved to another project", () => {
 
   async function renderWithTabs(items: OpenedTab[], version = 1) {
     listOpenedTabsMock.mockResolvedValue({ items, version })
-    renderTabs()
+    const view = renderTabs()
     await act(async () => {})
+    return view
   }
 
   const store = () => useTabStore.getState()
@@ -3224,7 +3246,7 @@ describe("TabProvider: a conversation moved to another project", () => {
     // Close conversation 1 here; the save is debounced, so the server still
     // has it…
     act(() => {
-      latestContext?.closeTab("conv-1-codex-1")
+      latestContext?.closeTab("conv-1")
     })
     // …when another client moves it: the server re-points its tab and
     // broadcasts the new set (the row upsert comes first).
@@ -3392,6 +3414,310 @@ describe("TabProvider: a conversation moved to another project", () => {
     })
     const tab = store().rawTabs.find((t) => t.conversationId === 1)!
     expect(tab.folderId).toBe(2)
-    expect(tab.id).toBe("conv-2-codex-1")
+    expect(tab.id).toBe("conv-1")
+  })
+
+  describe("when it goes on with another agent", () => {
+    const withAgent = (item: OpenedTab, agent: AgentType): OpenedTab => ({
+      ...item,
+      agent_type: agent,
+    })
+    const groupOf = (tabId: string) =>
+      groupOfTab(store().groupOf, store().groupLayout, tabId)
+    /** What this window saves by itself once the save's delay is over. */
+    const savedMeanwhile = async () => {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 700))
+      })
+      const saved = saveOpenedTabsMock.mock.calls.map(
+        ([items]) => items as OpenedTab[]
+      )
+      saveOpenedTabsMock.mockClear()
+      return saved
+    }
+    /** Another window, seeing the same change, saved that. */
+    const receive = (saved: OpenedTab[][]) =>
+      act(() => {
+        saved.forEach((tabs, i) =>
+          tabsChangedHandler?.({ version: 50 + i, origin: "other", tabs })
+        )
+      })
+
+    it("keeps the tab as it is, showing the new agent, and tells it with the next save", async () => {
+      await renderWithTabs([tabItem(1, 1, true), tabItem(1, 2)])
+      act(() => {
+        store().splitTab("conv-2", "right", { move: true })
+        store().switchTab("conv-1")
+        store().setTabRuntimeConversationId("conv-1", -5)
+      })
+      const before = store().rawTabs
+      const group = groupOf("conv-1")
+      expect(groupOf("conv-2")).not.toBe(group)
+      saveOpenedTabsMock.mockClear()
+
+      moveRow(1, {
+        agent_type: "claude_code",
+        title: "Renamed",
+        status: "completed",
+      })
+
+      expect(store().rawTabs).toEqual([
+        { ...before[0], agentType: "claude_code" },
+        before[1],
+      ])
+      expect(store().activeTabId).toBe("conv-1")
+      expect(groupOf("conv-1")).toBe(group)
+      expect(groupOf("conv-2")).not.toBe(group)
+      expect(store().tabs[0]).toMatchObject({
+        id: "conv-1",
+        agentType: "claude_code",
+        title: "Renamed",
+        status: "completed",
+      })
+      expect(disconnectMock).not.toHaveBeenCalled()
+
+      expect(await savedMeanwhile()).toEqual([])
+      act(() => {
+        store().switchTab("conv-2")
+      })
+      await waitFor(() => expect(saveOpenedTabsMock).toHaveBeenCalled(), {
+        timeout: 2000,
+      })
+      expect(lastSaveCall()[0]).toEqual([
+        expect.objectContaining({
+          conversation_id: 1,
+          agent_type: "claude_code",
+        }),
+        expect.objectContaining({ conversation_id: 2, agent_type: "codex" }),
+      ])
+    })
+
+    it.each(["codex", "claude_code"] as const)(
+      "is brought forward for a caller that names %s",
+      async (named) => {
+        await renderWithTabs([tabItem(1, 1), tabItem(1, 2, true)])
+        moveRow(1, { agent_type: "claude_code" })
+        act(() => {
+          latestContext?.openTab(1, 1, named, true, "First")
+        })
+        expect(store().rawTabs.map((t) => t.id)).toEqual(["conv-1", "conv-2"])
+        expect(store().rawTabs[0].agentType).toBe("claude_code")
+        expect(store().activeTabId).toBe("conv-1")
+      }
+    )
+
+    it("opens with the agent it has now, whatever the caller remembered", async () => {
+      await renderWithTabs([tabItem(1, 2, true)])
+      moveRow(1, { agent_type: "claude_code" })
+      act(() => {
+        latestContext?.openTab(1, 1, "codex", true, "First")
+      })
+      const tab = store().rawTabs.find((t) => t.conversationId === 1)
+      expect(tab).toMatchObject({ id: "conv-1", agentType: "claude_code" })
+    })
+
+    it("closes when the conversation is deleted", async () => {
+      await renderWithTabs([tabItem(1, 1), tabItem(1, 2, true)])
+      moveRow(1, { agent_type: "claude_code" })
+      act(() => {
+        latestContext?.closeConversationTab(1)
+      })
+      expect(store().rawTabs.map((t) => t.id)).toEqual(["conv-2"])
+    })
+
+    it.each(["codex", "claude_code"] as const)(
+      "stays the same tab in a snapshot that says %s",
+      async (stored) => {
+        await renderWithTabs([tabItem(1, 1, true), tabItem(1, 2)])
+        moveRow(1, { agent_type: "claude_code" })
+        // The row counts while the list is being read again, too.
+        act(() => {
+          useAppWorkspaceStore.setState({ conversationsLoading: true })
+        })
+        act(() => {
+          tabsChangedHandler?.({
+            version: 5,
+            origin: "other-client",
+            tabs: [withAgent(tabItem(1, 1, true), stored), tabItem(1, 2)],
+          })
+        })
+        expect(store().rawTabs.map((t) => t.id)).toEqual(["conv-1", "conv-2"])
+        expect(store().rawTabs[0].agentType).toBe("claude_code")
+        expect(store().activeTabId).toBe("conv-1")
+        expect(disconnectMock).not.toHaveBeenCalled()
+      }
+    )
+
+    it("takes the snapshot's agent for a conversation whose row it doesn't have", async () => {
+      await renderWithTabs([tabItem(1, 50, true), tabItem(1, 2)])
+      act(() => {
+        tabsChangedHandler?.({
+          version: 5,
+          origin: "other-client",
+          tabs: [withAgent(tabItem(1, 50, true), "claude_code"), tabItem(1, 2)],
+        })
+      })
+      expect(store().rawTabs.map((t) => t.id)).toEqual(["conv-50", "conv-2"])
+      expect(store().rawTabs[0].agentType).toBe("claude_code")
+      expect(store().activeTabId).toBe("conv-50")
+    })
+
+    it("keeps a close this client has not pushed yet", async () => {
+      await renderWithTabs([tabItem(1, 2, true), tabItem(1, 1)])
+      saveOpenedTabsMock.mockClear()
+      act(() => {
+        latestContext?.closeTab("conv-1")
+      })
+      moveRow(1, { agent_type: "claude_code" })
+      act(() => {
+        tabsChangedHandler?.({
+          version: 2,
+          origin: "server",
+          tabs: [tabItem(1, 2, true), withAgent(tabItem(1, 1), "claude_code")],
+        })
+      })
+      expect(store().rawTabs.map((t) => t.id)).toEqual(["conv-2"])
+      await waitFor(() => expect(saveOpenedTabsMock).toHaveBeenCalled(), {
+        timeout: 2000,
+      })
+      expect(lastSaveCall()[1]).toBe(2)
+      expect(lastSaveCall()[0]).toEqual([
+        expect.objectContaining({ conversation_id: 2 }),
+      ])
+    })
+
+    it("leaves a draft in another window where it is", async () => {
+      await renderWithTabs([tabItem(1, 1, true)])
+      act(() => {
+        store().openNewConversationTab(1, "/repo", { index: 0 })
+      })
+      const draftId = store().activeTabId!
+      expect(store().rawTabs.map((t) => t.id)).toEqual([draftId, "conv-1"])
+      // The change of focus.
+      await savedMeanwhile()
+
+      moveRow(1, { agent_type: "claude_code" })
+      receive(await savedMeanwhile())
+
+      expect(store().rawTabs.map((t) => t.id)).toEqual([draftId, "conv-1"])
+      expect(store().rawTabs[1].agentType).toBe("claude_code")
+    })
+
+    it("leaves a draft in another window that has no folders yet", async () => {
+      const view = await renderWithTabs([tabItem(1, 1, true)])
+      act(() => {
+        store().openNewConversationTab(1, "/repo", { index: 0 })
+      })
+      const draftId = store().activeTabId!
+      const draftKey = buildNewConversationDraftStorageKey(draftId)
+      saveMessageInputDraftV2(draftKey, {
+        type: "doc",
+        content: [
+          { type: "paragraph", content: [{ type: "text", text: "wip" }] },
+        ],
+      })
+
+      // A restart, with the change made in between: the server's tab still
+      // says the old agent, and the folders take longer than the rows.
+      view.unmount()
+      useAppWorkspaceStore.setState({
+        folders: [],
+        allFolders: [],
+        foldersHydrated: false,
+      })
+      act(() => {
+        resetTabStore()
+      })
+      moveRow(1, { agent_type: "claude_code" })
+      saveOpenedTabsMock.mockClear()
+      await renderWithTabs([tabItem(1, 1, true)])
+      receive(await savedMeanwhile())
+      act(() => {
+        useAppWorkspaceStore.setState({
+          folders: defaultFoldersMock,
+          allFolders: defaultFoldersMock,
+          foldersHydrated: true,
+        })
+      })
+
+      expect(store().rawTabs.map((t) => t.id)).toEqual([draftId, "conv-1"])
+      expect(store().rawTabs[1].agentType).toBe("claude_code")
+      expect(loadMessageInputDraftV2(draftKey)).toMatchObject({ kind: "doc" })
+    })
+
+    it("does not undo a pin that isn't saved yet", async () => {
+      await renderWithTabs([{ ...tabItem(1, 1, true), is_pinned: false }])
+      moveRow(1, { agent_type: "claude_code" })
+      const saved = await savedMeanwhile()
+      act(() => {
+        store().pinTab("conv-1")
+      })
+      receive(saved)
+      // A click in the sidebar replaces a preview, and only a preview.
+      act(() => {
+        latestContext?.openTab(1, 2, "codex", false, "Second")
+      })
+
+      expect(store().rawTabs).toEqual([
+        expect.objectContaining({ id: "conv-1", isPinned: true }),
+        expect.objectContaining({ id: "conv-2", isPinned: false }),
+      ])
+      await waitFor(() => expect(saveOpenedTabsMock).toHaveBeenCalled(), {
+        timeout: 2000,
+      })
+      expect((lastSaveCall()[0] as OpenedTab[])[0]).toMatchObject({
+        conversation_id: 1,
+        agent_type: "claude_code",
+        is_pinned: true,
+      })
+    })
+
+    it("is restored with the agent of its row", async () => {
+      moveRow(1, { agent_type: "claude_code" })
+      await renderWithTabs([tabItem(1, 1, true)])
+      expect(store().rawTabs).toHaveLength(1)
+      expect(store().rawTabs[0]).toMatchObject({
+        id: "conv-1",
+        agentType: "claude_code",
+      })
+      expect(await savedMeanwhile()).toEqual([])
+    })
+
+    // An earlier version could store a tab for each agent the conversation had.
+    const twoTabsOfOne = () => [
+      { ...tabItem(1, 1), is_pinned: false },
+      tabItem(1, 2),
+      withAgent(tabItem(1, 1, true), "claude_code"),
+    ]
+
+    it("restores one tab where two were stored", async () => {
+      moveRow(1, { agent_type: "claude_code" })
+      await renderWithTabs(twoTabsOfOne())
+      expect(store().rawTabs.map((t) => t.id)).toEqual(["conv-1", "conv-2"])
+      expect(store().rawTabs[0]).toMatchObject({
+        agentType: "claude_code",
+        isPinned: true,
+      })
+      expect(store().activeTabId).toBe("conv-1")
+    })
+
+    it("clears a second tab of it off the server", async () => {
+      await renderWithTabs([tabItem(1, 2, true)])
+      saveOpenedTabsMock.mockClear()
+      act(() => {
+        tabsChangedHandler?.({
+          version: 4,
+          origin: "other-client",
+          tabs: twoTabsOfOne(),
+        })
+      })
+      expect(store().rawTabs.map((t) => t.id)).toEqual(["conv-1", "conv-2"])
+      await waitFor(() => expect(saveOpenedTabsMock).toHaveBeenCalled(), {
+        timeout: 2000,
+      })
+      expect(lastSaveCall()[1]).toBe(4)
+      const saved = lastSaveCall()[0] as OpenedTab[]
+      expect(saved.map((t) => t.conversation_id)).toEqual([1, 2])
+    })
   })
 })

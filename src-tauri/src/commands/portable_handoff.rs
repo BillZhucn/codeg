@@ -690,9 +690,22 @@ fn extract_original_request(turns: &[MessageTurn], max_chars: usize) -> Option<S
 /// Pure compaction builder: turns a conversation summary + parsed turns into a
 /// budgeted [`PortableHandoffPreview`] whose `char_count` never exceeds the
 /// clamped `budget_chars`.
-pub fn build_portable_handoff_preview(
+#[cfg(test)]
+fn build_portable_handoff_preview(
     summary: &DbConversationSummary,
     turns: &[MessageTurn],
+    folder_path: Option<&str>,
+    is_chat: bool,
+    source_busy: bool,
+    budget_chars: Option<usize>,
+) -> PortableHandoffPreview {
+    build_handoff_with_agents(summary, turns, &[], folder_path, is_chat, source_busy, budget_chars)
+}
+
+fn build_handoff_with_agents(
+    summary: &DbConversationSummary,
+    turns: &[MessageTurn],
+    agents: &[AgentType],
     folder_path: Option<&str>,
     is_chat: bool,
     source_busy: bool,
@@ -792,7 +805,8 @@ pub fn build_portable_handoff_preview(
         } else {
             OLDER_TURN_MAX_CHARS
         };
-        let turn_heading_overhead = 28usize;
+        let turn_heading_overhead = 28usize + agents.get(turn_idx)
+            .map_or(0, |agent| agent.as_wire().len() + 3);
         if !selected_turns.is_empty() && remaining_budget <= turn_heading_overhead + 48 {
             break;
         }
@@ -833,8 +847,11 @@ pub fn build_portable_handoff_preview(
             if idx > 0 {
                 log.push_str("\n\n");
             }
+            let agent = agents.get(*turn_idx)
+                .map(|agent| format!(" / {}", agent.as_wire()))
+                .unwrap_or_default();
             log.push_str(&format!(
-                "### Turn {} ({})\n{}",
+                "### Turn {} ({}{agent})\n{}",
                 turn_idx + 1,
                 entry.heading,
                 sanitize_handoff_section_body(&entry.body)
@@ -987,17 +1004,7 @@ async fn is_source_conversation_busy(
     manager: &ConnectionManager,
     source_conversation_id: i32,
 ) -> bool {
-    let Some(conn_id) = manager
-        .find_connection_by_conversation_id(source_conversation_id)
-        .await
-    else {
-        return false;
-    };
-    let Some(state_arc) = manager.get_state(&conn_id).await else {
-        return false;
-    };
-    let state = state_arc.read().await;
-    state.turn_in_flight
+    manager.has_live_turn_for_conversation(source_conversation_id).await
 }
 
 pub async fn preview_conversation_handoff_core(
@@ -1028,14 +1035,27 @@ pub async fn preview_conversation_handoff_core(
     let folder_path = folder.as_ref().map(|f| f.path.as_str());
     let source_busy = is_source_conversation_busy(manager, source_conversation_id).await;
 
-    Ok(build_portable_handoff_preview(
+    let mut preview = build_handoff_with_agents(
         &summary,
         &detail.turns,
+        &detail.turn_agents,
         folder_path,
         is_chat,
         source_busy,
         budget_chars,
-    ))
+    );
+    if detail.incomplete {
+        // Never silently attribute a partial read to the entire conversation.
+        let notice = "Some earlier sessions could not be read. This handoff includes only the available history.";
+        preview.context_markdown = cut_middle(
+            &format!("{notice}\n\n{}", preview.context_markdown),
+            clamp_budget(budget_chars),
+        );
+        preview.char_count = preview.context_markdown.chars().count();
+        preview.estimated_tokens = estimate_tokens(&preview.context_markdown);
+        preview.truncated = true;
+    }
+    Ok(preview)
 }
 
 pub async fn create_conversation_handoff_core(
@@ -1090,9 +1110,15 @@ pub async fn create_conversation_handoff_core(
             cut_middle(&sanitize_envelope_tags(provided), budget)
         }
         None => {
-            let preview = build_portable_handoff_preview(
+            if detail.incomplete {
+                return Err(AppCommandError::invalid_input(
+                    "Some sessions are unavailable. Review the partial handoff before continuing.",
+                ));
+            }
+            let preview = build_handoff_with_agents(
                 &summary,
                 &detail.turns,
+                &detail.turn_agents,
                 folder_path,
                 is_chat,
                 false,
@@ -1125,12 +1151,20 @@ pub async fn create_conversation_handoff_core(
                 .map(|s| truncate_tail(s, HEADER_TITLE_MAX_CHARS))
         });
 
+    if is_source_conversation_busy(manager, input.source_conversation_id).await {
+        return Err(AppCommandError::new(
+            AppErrorCode::TurnInProgress,
+            "A new turn started while preparing the handoff. Wait for it to finish.",
+        ));
+    }
+
     let (new_conversation_id, new_folder_id, created_chat_folder) = if is_chat {
         let source_scratch = folder_path.map(std::path::PathBuf::from);
         let created = create_chat_conversation_core(
             conn,
             data_dir,
             input.target_agent_type,
+            None,
             seed_title.clone(),
             None,
         )
@@ -1167,6 +1201,8 @@ pub async fn create_conversation_handoff_core(
     let clean_config = input.config_values.unwrap_or_default();
     if clean_mode.is_some() || !clean_config.is_empty() {
         let selection = ConversationSelection {
+            picked_mode: clean_mode.clone(),
+            unchosen: Default::default(),
             mode_id: clean_mode.clone(),
             composer_mode_id: clean_mode,
             config_values: clean_config,
@@ -1267,6 +1303,10 @@ mod tests {
     fn sample_summary(id: i32, agent_type: AgentType, title: Option<&str>) -> DbConversationSummary {
         let now = Utc::now();
         DbConversationSummary {
+            cut_off_at: None,
+            turn_failed: false,
+            background_work: Vec::new(),
+            agent_instance: None,
             id,
             folder_id: 7,
             title: title.map(String::from),
@@ -1383,6 +1423,12 @@ mod tests {
             Some(24_000),
         );
 
+        let joined = build_handoff_with_agents(
+            &summary, &turns, &[AgentType::Codex, AgentType::ClaudeCode],
+            Some("/repo"), false, false, Some(24_000),
+        );
+        assert!(joined.context_markdown.contains(" / codex)"));
+        assert!(joined.context_markdown.contains(" / claude_code)"));
         assert_eq!(preview.total_turns, 2);
         assert_eq!(preview.included_turns, 2);
         assert!(!preview.truncated);

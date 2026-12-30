@@ -1,20 +1,9 @@
-//! On-demand conversation content search backing `search_conversation_contents`.
-//!
-//! Designed to avoid new database migrations and protect SSDs:
-//!   * Tier 1 queries the existing `personal_agent_history_fts` /
-//!     `personal_agent_history_doc` index (`source = 'session'`) for any
-//!     conversation whose cursor stamp matches its current `updated_at`.
-//!   * Tier 2 performs a bounded on-demand scan over unindexed/stale
-//!     candidates (newest first, capped count, bounded concurrency, wall-clock
-//!     time budget) backed by a process-local 16 MB LRU text cache keyed by
-//!     `(conversation_id, updated_at_millis, external_id)`. Transcript reads go
-//!     through `get_folder_conversation_core`, reusing its `detail_cache` and
-//!     `sqlite_ro::with_read_tx` guardrails.
-//!
-//! Both tiers match the same body contract: all user text blocks plus each
-//! assistant turn's final answer (`personal_agent::history::last_answer`), so
-//! hits stay consistent before and after background indexing.
+//! On-demand reference search over the shared conversation index. Read
+//! missing or outdated sessions only within the candidate/time budget.
+//! Batch search additionally looks through intermediate agent text in a
+//! process-local LRU, never storing that extra material in the database.
 
+#[path = "conversation_search/batch.rs"]
 pub mod batch;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -30,10 +19,10 @@ use serde::Serialize;
 
 use crate::app_error::AppCommandError;
 use crate::db::entities::conversation;
-use crate::db::entities::personal_agent_history_cursor as history_cursor;
-use crate::db::entities::personal_agent_history_doc as history_doc;
+use crate::db::entities::conversation_search_state as history_cursor;
+use crate::db::entities::conversation_search_doc as history_doc;
 use crate::db::service::conversation_service;
-use crate::db::service::personal_agent_history_service::SESSION;
+use crate::db::service::conversation_search_service as store;
 #[cfg(feature = "tauri-runtime")]
 use crate::db::AppDatabase;
 use crate::models::agent::AgentType;
@@ -109,7 +98,7 @@ struct CachedConversationText {
     truncated: bool,
 }
 
-type CacheKey = (i32, i64, Option<String>);
+type CacheKey = (i32, i64, Option<String>, String);
 
 struct CacheEntry {
     cached: Arc<CachedConversationText>,
@@ -128,7 +117,7 @@ struct SearchTextCache {
 impl SearchTextCache {
     fn entry_bytes(key: &CacheKey, cached: &CachedConversationText) -> usize {
         let turns_bytes: usize = cached.turns.iter().map(|t| t.text.len() + 16).sum();
-        let key_bytes = key.2.as_ref().map_or(0, String::len) + 64;
+        let key_bytes = key.2.as_ref().map_or(0, String::len) + key.3.len() + 64;
         turns_bytes.saturating_add(key_bytes)
     }
 
@@ -201,6 +190,30 @@ fn truncate_chars_in_place(text: &mut String, max_chars: usize) -> bool {
     false
 }
 
+fn last_answer(turn: &MessageTurn) -> String {
+    let mut run: Vec<&str> = Vec::new();
+    let mut before: Vec<&str> = Vec::new();
+    for b in &turn.blocks {
+        match b {
+            ContentBlock::Text { text } => {
+                if !text.trim().is_empty() {
+                    run.push(text.trim());
+                }
+            }
+            ContentBlock::Thinking { .. } => {}
+            _ => {
+                if !run.is_empty() {
+                    before = std::mem::take(&mut run);
+                }
+            }
+        }
+    }
+    if run.is_empty() {
+        run = before;
+    }
+    run.join("\n")
+}
+
 fn extract_cached_turns(turns: &[MessageTurn]) -> CachedConversationText {
     let mut kept = Vec::new();
     let mut total_bytes = 0usize;
@@ -229,7 +242,7 @@ fn extract_cached_turns(turns: &[MessageTurn]) -> CachedConversationText {
             // `last_answer(turn)` for assistant turns, so hits remain
             // consistent before and after background indexing.
             TurnRole::Assistant => {
-                let mut answer = crate::personal_agent::history::last_answer(turn);
+                let mut answer = last_answer(turn);
                 truncated |= truncate_chars_in_place(&mut answer, MAX_CACHED_TURN_CHARS);
                 ("assistant", answer)
             }
@@ -467,7 +480,7 @@ fn match_turns_for_query(turns: &[CachedTurnText], terms: &[String]) -> Option<T
 
 fn normalize_fts_role(role: &str) -> &'static str {
     match role {
-        "owner" | "prompt" => "user",
+        "user" => "user",
         _ => "assistant",
     }
 }
@@ -487,23 +500,23 @@ fn escape_like_term(term: &str) -> String {
 
 #[derive(Debug, FromQueryResult)]
 struct TermHistoryMatch {
-    doc_id: i32,
+    doc_id: i64,
     ref_id: i32,
     part: String,
-    at: DateTime<Utc>,
+    at: i64,
 }
 
 #[derive(Debug, FromQueryResult)]
 struct TermHistoryMatchWithBody {
-    doc_id: i32,
+    doc_id: i64,
     ref_id: i32,
     part: String,
-    at: DateTime<Utc>,
+    at: i64,
     body: String,
 }
 
 struct GroupedHistoryMatch {
-    doc_id: i32,
+    doc_id: i64,
     ref_id: i32,
     match_count: u32,
 }
@@ -511,6 +524,9 @@ struct GroupedHistoryMatch {
 /// Strip the `#k` chunk suffix appended by `personal_agent::history::split`
 /// so multi-term queries match across pieces belonging to the same turn.
 fn base_turn_part(part: &str) -> &str {
+    if !part.starts_with("old:") {
+        return part;
+    }
     if let Some((prefix, suffix)) = part.rsplit_once('#') {
         if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
             return prefix;
@@ -528,9 +544,7 @@ fn push_tier1_common_filters(
     restrict_ref_ids: Option<&[i32]>,
 ) {
     where_clause.push_str(
-        " AND d.source = 'session' \
-          AND d.role != 'title' \
-          AND c.deleted_at IS NULL \
+        " AND c.deleted_at IS NULL \
           AND c.kind NOT IN ('personal', 'loop')",
     );
     if !include_children {
@@ -564,7 +578,7 @@ fn push_tier1_common_filters(
     }
 }
 
-type TurnMatchesMap = HashMap<i32, HashMap<String, (DateTime<Utc>, i32)>>;
+type TurnMatchesMap = HashMap<i32, HashMap<String, (i64, i64)>>;
 
 #[derive(Clone, Copy)]
 struct Tier1ScanLimits {
@@ -674,9 +688,9 @@ async fn query_tier1_short_unicode_matches(
 
         let remaining_docs = limits.max_unicode_docs - docs_scanned;
         let fetch_limit = (remaining_docs + 1) as i64;
-        let sql = "SELECT d.id AS doc_id, d.ref_id, d.part, d.at, d.body \
-                   FROM personal_agent_history_doc d \
-                   WHERE d.source = 'session' AND d.ref_id = ? AND d.role != 'title' \
+        let sql = "SELECT d.id AS doc_id, d.conversation_id AS ref_id, d.item_id AS part, d.at, d.body \
+                   FROM conversation_search_doc d \
+                   WHERE d.conversation_id = ? \
                    ORDER BY d.at DESC, d.id DESC \
                    LIMIT ?";
         let page = TermHistoryMatchWithBody::find_by_statement(Statement::from_sql_and_values(
@@ -762,9 +776,9 @@ async fn query_tier1_short_like_matches(
         values.push(like_pattern.clone().into());
 
         let sql = format!(
-            "SELECT d.id AS doc_id, d.ref_id, d.part, d.at \
-             FROM personal_agent_history_doc d \
-             WHERE d.source = 'session' AND d.ref_id IN ({placeholders}) AND d.role != 'title' \
+            "SELECT d.id AS doc_id, d.conversation_id AS ref_id, d.item_id AS part, d.at \
+             FROM conversation_search_doc d \
+             WHERE d.conversation_id IN ({placeholders}) \
                AND d.body LIKE ? ESCAPE '\\'"
         );
         let rows = TermHistoryMatch::find_by_statement(Statement::from_sql_and_values(
@@ -803,9 +817,18 @@ async fn query_tier1_fts_matches(
     filter: &Tier1Filter<'_>,
     restrict_ref_ids: Option<&[i32]>,
 ) -> Vec<TermHistoryMatch> {
-    let expr = format!("\"{}\"", term.replace('"', "\"\""));
+    let Some(expr) = store::trigram_query(&[term.to_owned()]) else {
+        return Vec::new();
+    };
     let mut values: Vec<Value> = vec![expr.into()];
-    let mut where_clause = "WHERE personal_agent_history_fts MATCH ?".to_string();
+    // The index is detail=none: trigrams give candidates, not proof
+    // that the contiguous word occurred.
+    let mut where_clause = "WHERE conversation_search_fts MATCH ?".to_owned();
+    let unicode = needs_unicode_case_fold(term);
+    if !unicode {
+        where_clause.push_str(" AND d.body LIKE ? ESCAPE '\\'");
+        values.push(escape_like_term(term).into());
+    }
     push_tier1_common_filters(
         &mut where_clause,
         &mut values,
@@ -818,21 +841,31 @@ async fn query_tier1_fts_matches(
     // No premature LIMIT so excluded conversations, other agent types, title
     // docs, or chatty conversations cannot crowd out eligible fresh-indexed
     // matches.
+    let body = if unicode { ", d.body" } else { "" };
     let sql = format!(
-        "SELECT d.id AS doc_id, d.ref_id, d.part, d.at \
-         FROM personal_agent_history_fts \
-         JOIN personal_agent_history_doc d ON d.id = personal_agent_history_fts.rowid \
-         JOIN conversation c ON c.id = d.ref_id \
+        "SELECT d.id AS doc_id, d.conversation_id AS ref_id, d.item_id AS part, d.at{body} \
+         FROM conversation_search_fts \
+         JOIN conversation_search_doc d ON d.id = conversation_search_fts.rowid \
+         JOIN conversation c ON c.id = d.conversation_id \
          {where_clause}"
     );
-    TermHistoryMatch::find_by_statement(Statement::from_sql_and_values(
-        DbBackend::Sqlite,
-        sql,
-        values,
-    ))
-    .all(conn)
-    .await
-    .unwrap_or_default()
+    let statement = Statement::from_sql_and_values(DbBackend::Sqlite, sql, values);
+    if unicode {
+        let needle = fold_term(term);
+        return TermHistoryMatchWithBody::find_by_statement(statement)
+            .all(conn).await.unwrap_or_default().into_iter()
+            .filter(|row| FoldedText::new(&row.body).contains(&needle))
+            .map(|row| TermHistoryMatch {
+                doc_id: row.doc_id,
+                ref_id: row.ref_id,
+                part: row.part,
+                at: row.at,
+            }).collect();
+    }
+    TermHistoryMatch::find_by_statement(statement)
+        .all(conn)
+        .await
+        .unwrap_or_default()
 }
 
 async fn query_tier1_matches(
@@ -1048,20 +1081,22 @@ async fn search_conversation_contents_with_limits(
         });
     }
 
-    // Tier 1: reuse existing `personal_agent_history_fts` / `doc` rows when
-    // cursor stamps match each conversation's current `updated_at`.
-    let stamped: HashMap<i32, DateTime<Utc>> = history_cursor::Entity::find()
-        .filter(history_cursor::Column::Source.eq(SESSION))
+    // Reuse only the exact indexed source stamp; an alias can change
+    // without bumping the conversation's activity time.
+    let stamped: HashMap<_, _> = history_cursor::Entity::find()
+        .filter(history_cursor::Column::ReaderVersion.gte(store::READER_VERSION))
         .all(conn)
         .await
-        .unwrap_or_default()
+        .map_err(crate::db::error::DbError::from)?
         .into_iter()
-        .filter_map(|row| Some((row.ref_id, row.at?)))
+        .map(|row| (row.conversation_id, row))
         .collect();
 
     let mut fresh_ordered: Vec<(i32, DateTime<Utc>)> = candidates
         .iter()
-        .filter(|c| stamped.get(&c.id) == Some(&c.updated_at))
+        .filter(|c| stamped.get(&c.id).is_some_and(|stamp| {
+            stamp.read_updated_at == Some(c.updated_at) && stamp.read_external_id == c.external_id
+        }))
         .map(|c| (c.id, c.updated_at))
         .collect();
     fresh_ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
@@ -1096,9 +1131,9 @@ async fn search_conversation_contents_with_limits(
         });
         grouped.truncate(limit);
 
-        let doc_ids: Vec<i32> = grouped.iter().map(|row| row.doc_id).collect();
+        let doc_ids: Vec<i64> = grouped.iter().map(|row| row.doc_id).collect();
         if !doc_ids.is_empty() {
-            let docs_by_id: HashMap<i32, history_doc::Model> = history_doc::Entity::find()
+            let docs_by_id: HashMap<i64, history_doc::Model> = history_doc::Entity::find()
                 .filter(history_doc::Column::Id.is_in(doc_ids))
                 .all(conn)
                 .await
@@ -1161,6 +1196,7 @@ async fn search_conversation_contents_with_limits(
         let deadline = Instant::now() + ON_DEMAND_TIME_BUDGET;
         let mut stopped_by_deadline_at: Option<DateTime<Utc>> = None;
 
+        let search_batch = codeg_history::parsers::codex::SearchBatch::default();
         for chunk in scan_slice.chunks(PARSE_CONCURRENCY) {
             let cutoff = nth_hit_updated_at(&combined, limit);
             if cutoff.is_some_and(|ts| chunk[0].updated_at < ts) {
@@ -1182,6 +1218,7 @@ async fn search_conversation_contents_with_limits(
                 break;
             }
             let terms_ref = &terms;
+            let batch = &search_batch;
             let batch_results: Vec<(Option<PendingHit>, Option<DateTime<Utc>>)> =
                 stream::iter(eligible_chunk)
                     .map(|summary| async move {
@@ -1189,6 +1226,9 @@ async fn search_conversation_contents_with_limits(
                             summary.id,
                             summary.updated_at.timestamp_millis(),
                             summary.external_id.clone(),
+                            summary.agent_instance.as_ref().map_or_else(
+                                || summary.agent_type.as_wire().into_owned(), ToString::to_string,
+                            ),
                         );
                         let cached = match cache_get(&key) {
                             Some(cached) => cached,
@@ -1200,15 +1240,15 @@ async fn search_conversation_contents_with_limits(
                                 {
                                     return (None, None);
                                 }
-                                let Ok((detail, _)) =
-                                    crate::commands::conversation_ops::get_folder_conversation_core(
-                                        conn, summary.id,
+                                let Ok(turns) =
+                                    crate::commands::conversation_ops::search_conversation_turns(
+                                        conn, summary.clone(), batch.clone(),
                                     )
                                     .await
                                 else {
                                     return (None, None);
                                 };
-                                let extracted = Arc::new(extract_cached_turns(&detail.turns));
+                                let extracted = Arc::new(extract_cached_turns(&turns));
                                 cache_insert(key, Arc::clone(&extracted));
                                 extracted
                             }
@@ -1351,7 +1391,42 @@ pub async fn search_conversation_contents(
 mod tests {
     use super::*;
     use crate::db::service::folder_service;
-    use crate::db::service::personal_agent_history_service::{replace_session, NewDoc};
+    use crate::db::service::personal_agent_history_service::{NewDoc, SESSION};
+
+    // Fixtures use the pre-migration shape to cover old:<part> chunk ids,
+    // but real searches read only the new table and its trigram index.
+    async fn replace_session(
+        conn: &sea_orm::DatabaseConnection,
+        conversation_id: i32,
+        at: DateTime<Utc>,
+        docs: Vec<NewDoc>,
+    ) -> Result<(), sea_orm::DbErr> {
+        use sea_orm::{ActiveValue::NotSet, Set};
+        let row = conversation::Entity::find_by_id(conversation_id).one(conn).await?.unwrap();
+        history_doc::Entity::delete_many()
+            .filter(history_doc::Column::ConversationId.eq(conversation_id))
+            .exec(conn).await?;
+        history_cursor::Entity::delete_by_id(conversation_id).exec(conn).await?;
+        let messages = docs.into_iter().filter(|doc| doc.role != "title")
+            .map(|doc| history_doc::ActiveModel {
+                id: NotSet,
+                conversation_id: Set(conversation_id),
+                item_id: Set(format!("old:{}", doc.part)),
+                at: Set(doc.at.timestamp_millis()),
+                role: Set(match doc.role { "owner" | "prompt" => "user", _ => "agent" }.into()),
+                body: Set(doc.body),
+            });
+        history_doc::Entity::insert_many(messages).exec(conn).await?;
+        history_cursor::Entity::insert(history_cursor::ActiveModel {
+            conversation_id: Set(conversation_id),
+            read_updated_at: Set(Some(at)),
+            read_external_id: Set(row.external_id),
+            failures: Set(0),
+            revision: Set(1),
+            reader_version: Set(store::READER_VERSION),
+        }).exec(conn).await?;
+        Ok(())
+    }
     use crate::db::test_helpers::fresh_in_memory_db;
     use codeg_core::acp::delegation::link::DelegationLink;
 
@@ -1424,6 +1499,7 @@ mod tests {
                 parent_conversation_id: parent.id,
                 parent_tool_use_id: "tool-1".into(),
                 delegation_call_id: "call-1".into(),
+                agent_instance: None,
                 assistant: None,
             }),
         )
@@ -1535,7 +1611,7 @@ mod tests {
     #[test]
     fn search_text_cache_keeps_lru_index_bounded_across_repeated_hits() {
         let mut cache = SearchTextCache::default();
-        let key: CacheKey = (1, 100, Some("ext-1".into()));
+        let key: CacheKey = (1, 100, Some("ext-1".into()), "codex".into());
         let cached = Arc::new(CachedConversationText {
             turns: vec![CachedTurnText {
                 role: "user",
@@ -1788,7 +1864,7 @@ mod tests {
         .unwrap();
 
         cache_insert(
-            (mid.id, t_mid.timestamp_millis(), mid.external_id.clone()),
+            (mid.id, t_mid.timestamp_millis(), mid.external_id.clone(), "codex".into()),
             Arc::new(CachedConversationText {
                 turns: vec![CachedTurnText {
                     role: "assistant",
@@ -1802,6 +1878,7 @@ mod tests {
                 newest.id,
                 t_new.timestamp_millis(),
                 newest.external_id.clone(),
+                "codex".into(),
             ),
             Arc::new(CachedConversationText {
                 turns: vec![CachedTurnText {
@@ -2322,6 +2399,7 @@ mod tests {
                 conv.id,
                 conv.updated_at.timestamp_millis(),
                 conv.external_id.clone(),
+                "codex".into(),
             ),
             Arc::new(clipped_turn),
         );

@@ -33,6 +33,7 @@ import {
   captureQuoteSelectionAnchor,
   type QuoteSelectionAnchor,
 } from "@/lib/selection-quote-anchor"
+import { isDirectPointer } from "@/lib/direct-pointer"
 import { extractSelectionText } from "@/lib/selection-text"
 import { cn, copyTextToClipboard } from "@/lib/utils"
 
@@ -348,6 +349,13 @@ export function SelectionActionBubble({
     const checkable = checkFromRef.current !== null
     quoteAnchorRef.current = captureQuoteSelectionAnchor(range, container)
 
+    // Touch / mobile renders a docked bottom bar instead of chasing the
+    // selection rect (where iOS / Android draw their OS-level Edit Menu), so
+    // constant coordinates avoid unnecessary re-renders on scroll.
+    if (useDockedBarRef.current) {
+      return { kind: "visible", text, x: 0, y: 0, below: false, checkable }
+    }
+
     const rect = selectionRectOf(range)
     const box = container.getBoundingClientRect()
     if (rect.width === 0 && rect.height === 0)
@@ -357,13 +365,6 @@ export function SelectionActionBubble({
       rect.top > box.bottom - OUT_OF_VIEW_SLACK
     ) {
       return { kind: "offscreen", text }
-    }
-
-    // Touch / mobile renders a docked bottom bar instead of chasing the
-    // selection rect (where iOS / Android draw their OS-level Edit Menu), so
-    // constant coordinates avoid unnecessary re-renders on scroll.
-    if (useDockedBarRef.current) {
-      return { kind: "visible", text, x: 0, y: 0, below: false, checkable }
     }
 
     // Clamp the toolbar's BOX inside the container, not just its anchor point:
@@ -500,7 +501,7 @@ export function SelectionActionBubble({
       ) {
         return
       }
-      const isTouch = event.pointerType === "touch"
+      const isTouch = isDirectPointer(event.pointerType)
       if (isTouch) setTouchMode(true)
       else if (event.pointerType === "mouse") setTouchMode(false)
       releasePressInside()
@@ -533,7 +534,7 @@ export function SelectionActionBubble({
         if (pressedInsideRef.current) schedulePressInsideRelease()
         return
       }
-      scheduleMeasure(event.pointerType === "touch")
+      scheduleMeasure(isDirectPointer(event.pointerType))
     }
     // A cancelled press (scroll takeover, palm rejection) is never followed by a
     // `click`, so the guard below would stay armed forever and strand the
@@ -542,7 +543,7 @@ export function SelectionActionBubble({
       releasePressInside()
       draggingRef.current = false
       if (insideBubble(event.target)) return
-      scheduleMeasure(event.pointerType === "touch")
+      scheduleMeasure(isDirectPointer(event.pointerType))
     }
     const handleTouchStart = (event: TouchEvent) => {
       if (insideBubble(event.target)) return
@@ -982,6 +983,7 @@ export function SelectionActionBubble({
     return createPortal(
       <div
         ref={bubbleRef}
+        data-decor-part="menu"
         role="toolbar"
         aria-label={t("selectionActions")}
         data-selection-docked="composer"
@@ -1023,6 +1025,7 @@ export function SelectionActionBubble({
     return (
       <div
         ref={bubbleRef}
+        data-decor-part="menu"
         role={asking ? "dialog" : "toolbar"}
         aria-label={asking ? t("selectionAsk") : t("selectionActions")}
         data-selection-docked="container"
@@ -1075,6 +1078,7 @@ export function SelectionActionBubble({
   return (
     <div
       ref={bubbleRef}
+      data-decor-part="menu"
       role={asking ? "dialog" : "toolbar"}
       aria-label={asking ? t("selectionAsk") : t("selectionActions")}
       className={cn(

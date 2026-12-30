@@ -64,6 +64,11 @@ struct Hit {
 struct Match {
     turn_id: String,
     turn_index: usize,
+    at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    match_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    item_id: Option<String>,
     role: &'static str,
     excerpt: String,
     /// 2 = phrase, 1 = same message, 0 = terms spread over the conversation.
@@ -72,6 +77,8 @@ struct Match {
 
 struct Text {
     id: String,
+    at: DateTime<Utc>,
+    match_id: Option<i64>,
     index: usize,
     role: &'static str,
     body: String,
@@ -107,7 +114,7 @@ fn extract(turns: Vec<MessageTurn>) -> Vec<Text> {
                     }
                 }
             }
-            (!body.is_empty()).then_some(Text { id: turn.id, index, role, body })
+            (!body.is_empty()).then_some(Text { id: turn.id, index, role, body, at: turn.timestamp, match_id: None })
         })
         .collect()
 }
@@ -181,6 +188,9 @@ impl Query {
             .skip(self.offset.unwrap_or(0))
             .take(if self.offset.is_some() { MATCH_PAGE } else { 1 })
             .map(|(quality, _, turn, first)| Match {
+                at: turn.at,
+                match_id: turn.match_id,
+                item_id: turn.match_id.filter(|_| !turn.id.starts_with("old:")).map(|_| turn.id.clone()),
                 turn_id: turn.id.clone(),
                 turn_index: turn.index,
                 role: turn.role,
@@ -212,7 +222,7 @@ fn excerpt(body: &str, folded_start: usize, terms: &[String]) -> String {
 
 enum Outcome {
     Done(Option<Hit>),
-    Pending(i32),
+    Pending,
     Unavailable,
 }
 
@@ -227,19 +237,24 @@ async fn search_one(
     let Some(external_id) = summary.external_id.as_ref().filter(|s| !s.trim().is_empty()) else {
         return Outcome::Unavailable;
     };
-    let key = (id, summary.updated_at, summary.agent_type.as_wire().into_owned(), external_id.clone());
+    let source = summary.agent_instance.as_ref()
+        .map_or_else(|| summary.agent_type.as_wire().into_owned(), ToString::to_string);
+    let key = (id, summary.updated_at, source, external_id.clone());
     let cached = cache().lock().ok().and_then(|mut c| c.get_cloned(&key));
     let title = summary.title.clone().unwrap_or_default();
     let texts = match cached {
         Some(texts) => texts,
-        None if cache_only => return Outcome::Pending(id),
+        None if cache_only => return Outcome::Pending,
         None => {
             let Ok(turns) = search_conversation_turns(conn, summary, batch).await else {
                 return Outcome::Unavailable;
             };
             let texts = Arc::new(extract(turns));
             // A temporarily empty transcript can still be arriving.
-            if !texts.is_empty() {
+            if texts.is_empty() {
+                return Outcome::Unavailable;
+            }
+            {
                 let bytes = 256 + key.2.len() + key.3.len()
                     + texts.capacity() * std::mem::size_of::<Text>()
                     + texts.iter().map(|t| t.id.capacity() + t.body.capacity()).sum::<usize>();
@@ -251,6 +266,73 @@ async fn search_one(
         }
     };
     Outcome::Done(query.matches(id, &title, &texts))
+}
+
+/// The index may be the only copy left by the CLI. Its rows are never
+/// re-saved in the LRU as a complete transcript: an agent's intermediate
+/// messages are deliberately absent from persistent search.
+async fn indexed_text(
+    conn: &sea_orm::DatabaseConnection,
+    rows: &HashMap<i32, String>,
+    query: &Query,
+    quick: bool,
+) -> Result<HashMap<i32, Vec<Text>>, AppCommandError> {
+    use sea_orm::{DbBackend, FromQueryResult, Statement, Value};
+
+    let mut indexed = HashMap::<i32, Vec<Text>>::new();
+    if rows.is_empty() || query.terms.is_empty() {
+        return Ok(indexed);
+    }
+    let mut values: Vec<Value> = Vec::new();
+    let mut sql = String::from("SELECT d.* FROM conversation_search_doc d WHERE ");
+    // Terms can be spread over several messages. SQLite's detail=none
+    // trigram index selects a superset; Rust verifies every literal below.
+    let runs = query.terms.iter()
+        .filter(|term| !super::has_unicode_case_expansion(term))
+        .filter_map(|term| super::store::trigram_query(std::slice::from_ref(term)))
+        .map(|run| format!("({run})"))
+        .collect::<Vec<_>>();
+    if runs.len() == query.terms.len() {
+        sql.push_str("d.id IN (SELECT rowid FROM conversation_search_fts WHERE conversation_search_fts MATCH ?) AND ");
+        values.push(runs.join(" OR ").into());
+    } else if !query.terms.iter().any(|term| super::needs_unicode_case_fold(term) || super::has_unicode_case_expansion(term)) {
+        sql.push('(');
+        for (i, term) in query.terms.iter().enumerate() {
+            if i > 0 {
+                sql.push_str(" OR ");
+            }
+            sql.push_str("d.body LIKE ? ESCAPE '\\'");
+            values.push(super::escape_like_term(term).into());
+        }
+        sql.push_str(") AND ");
+    }
+    let placeholders = vec!["?"; rows.len()].join(", ");
+    sql.push_str(&format!("d.conversation_id IN ({placeholders}) ORDER BY d.at DESC, d.id DESC"));
+    values.extend(rows.keys().copied().map(Value::from));
+    if quick {
+        // A deep pass will inspect every pending id, including those which
+        // didn't make this preview. Don't load arbitrarily large result sets.
+        sql.push_str(" LIMIT 512");
+    }
+    let statement = Statement::from_sql_and_values(DbBackend::Sqlite, sql, values);
+    let docs = super::history_doc::Model::find_by_statement(statement)
+        .all(conn).await.map_err(crate::db::error::DbError::from)?;
+    for doc in docs.into_iter().rev() {
+        let role = super::normalize_fts_role(&doc.role);
+        let index = doc.item_id.strip_prefix("old:")
+            .and_then(|part| part.split_once(':'))
+            .and_then(|(index, _)| index.parse().ok())
+            .unwrap_or(0);
+        indexed.entry(doc.conversation_id).or_default().push(Text {
+            id: doc.item_id,
+            at: DateTime::from_timestamp_millis(doc.at).unwrap_or_default(),
+            match_id: Some(doc.id),
+            index,
+            role,
+            body: doc.body,
+        });
+    }
+    Ok(indexed)
 }
 
 pub async fn search_conversation_page_core(
@@ -277,17 +359,40 @@ pub async fn search_conversation_page_core(
         unavailable: ids.len() - rows.len(),
     };
     let ordered: Vec<_> = ids.iter().filter_map(|id| rows.remove(id)).collect();
+    let mut fallback = HashMap::new();
     let mut pages = stream::iter(ordered)
-        .map(|s| search_one(conn, s, batch.clone(), &query, request.cache_only))
+        .map(|s| {
+            let id = s.id;
+            let title = s.title.clone().unwrap_or_default();
+            let search = search_one(conn, s, batch.clone(), &query, request.cache_only);
+            async move { (id, title, search.await) }
+        })
         .buffered(2);
-    while let Some(outcome) = pages.next().await {
+    while let Some((id, title, outcome)) = pages.next().await {
         match outcome {
             Outcome::Done(Some(hit)) => results.hits.push(hit),
             Outcome::Done(None) => {}
-            Outcome::Pending(id) => results.pending.push(id),
-            Outcome::Unavailable => results.unavailable += 1,
+            Outcome::Pending | Outcome::Unavailable => {
+                // The quick index covers final replies. A hit or miss cannot
+                // rule out additional pre-tool text in a full read.
+                if matches!(outcome, Outcome::Pending) {
+                    results.pending.push(id);
+                }
+                fallback.insert(id, title);
+            }
         }
     }
+    let mut indexed = indexed_text(conn, &fallback, &query, request.cache_only).await?;
+    for id in ids {
+        if let Some(title) = fallback.remove(id) {
+            if let Some(hit) = indexed.remove(id).and_then(|texts| query.matches(*id, &title, &texts)) {
+                results.hits.push(hit);
+            } else if !results.pending.contains(id) {
+                results.unavailable += 1;
+            }
+        }
+    }
+    results.hits.sort_by_key(|hit| ids.iter().position(|id| id == &hit.conversation_id));
     Ok(results)
 }
 
@@ -318,7 +423,7 @@ mod tests {
     }
 
     fn turn(index: usize, role: &'static str, body: &str) -> Text {
-        Text { id: format!("turn-{index}"), role, index, body: body.into() }
+        Text { id: format!("turn-{index}"), role, index, body: body.into(), at: Utc::now(), match_id: None }
     }
 
     #[test]
@@ -379,6 +484,54 @@ mod tests {
         let mut more = request("CST 网格", Scope::Messages);
         more.offset = Some(1);
         assert_eq!(Query::new(&more).matches(1, "", &texts).unwrap().matches[0].turn_index, 3);
+    }
+
+    #[tokio::test]
+    async fn a_kept_answer_is_available_when_the_log_is_gone_but_a_preview_never_ends_the_search() {
+        use crate::db::service::conversation_search_service as store;
+
+        let db = fresh_in_memory_db().await;
+        let conn = &db.conn;
+        let folder = folder_service::add_folder(conn, "/tmp/search-kept").await.unwrap();
+        let row = conversation_service::create(
+            conn, folder.id, AgentType::Codex, Some("testing".into()), None
+        ).await.unwrap();
+        conversation_service::bind_external_id(conn, row.id, "search-kept-session", &[]).await.unwrap();
+        let ticket = store::begin_read(conn, row.id).await.unwrap().unwrap();
+        let said = store::Said {
+            messages: vec![store::NewMessage {
+                item_id: "old:4:old-id".into(),
+                from_user: false,
+                body: "the retained result".into(),
+                at: row.updated_at,
+                turn_at: row.updated_at,
+            }],
+            ..Default::default()
+        };
+        store::store(conn, &ticket, &said).await.unwrap();
+        let mut page = request("retained", Scope::Assistant);
+        page.conversation_ids = vec![row.id];
+        let result = search_conversation_page_core(conn, page).await.unwrap();
+        assert_eq!(result.pending, [row.id]);
+        let found = &result.hits[0].matches[0];
+        assert_eq!(found.turn_index, 4);
+        let kept = store::message(conn, row.id, found.match_id.unwrap()).await.unwrap().unwrap();
+        assert_eq!(kept.body, said.messages[0].body);
+
+        let mut page = request("retained", Scope::User);
+        page.conversation_ids = vec![row.id];
+        let result = search_conversation_page_core(conn, page).await.unwrap();
+        assert!(result.hits.is_empty());
+        assert_eq!(result.pending, [row.id]);
+
+        // A missing native source is not permission to erase a saved answer.
+        let mut page = request("retained", Scope::Assistant);
+        page.conversation_ids = vec![row.id];
+        page.cache_only = false;
+        page.offset = Some(0);
+        let result = search_conversation_page_core(conn, page).await.unwrap();
+        assert_eq!(result.hits[0].matches[0].match_id, found.match_id);
+        assert_eq!(result.unavailable, 0);
     }
 
     #[tokio::test]

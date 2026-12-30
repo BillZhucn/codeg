@@ -4,7 +4,7 @@
  * Inline read-only session preview panel for `get_session_info` (`读取会话 #<id>`).
  *
  * Isolation: unlike `LiveTranscriptView`, this panel holds its own React
- * state via `getFolderConversation` / `getFolderConversationTurns` and NEVER
+ * state via read-only metadata and normalized history snapshots and NEVER
  * writes to or removes from `conversation-runtime-store`, so previewing a
  * session that is already open (or streaming) in a tab never disturbs it.
  *
@@ -68,8 +68,25 @@ import { Button } from "@/components/ui/button"
 import { useTabStore } from "@/contexts/tab-context"
 import { useOptionalWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { EMPTY_TOOL_APPROVALS } from "@/lib/activity/approval"
-import { adaptMessageTurns } from "@/lib/adapters/ai-elements-adapter"
-import { getFolderConversation, getFolderConversationTurns } from "@/lib/api"
+import { createTimelineAdapter } from "@/lib/adapters/ai-elements-adapter"
+import { timelineViewsOf } from "@/lib/adapters/timeline-views"
+import { getFolderConversation } from "@/lib/api"
+import {
+  getConversationTranscript,
+  getConversationTranscriptPage,
+  getConversationTranscriptItems,
+} from "@/lib/api/history-transcript"
+import { isStaleTranscriptCursor } from "@/lib/api/transcript"
+import {
+  sessionsOf,
+  accountLeftWith,
+  agentOf,
+  transcriptFromSnapshot,
+  prependPage,
+  replaceItems,
+  type ClientTranscript,
+} from "@/stores/conversation-runtime/transcript"
+import { OwnConnectionProvider } from "./own-connection-context"
 import { toErrorMessage } from "@/lib/app-error"
 import { usePageHandoffName } from "@/lib/browser/use-page-handoff-name"
 import { formatConversationTitle } from "@/lib/conversation-title"
@@ -77,11 +94,7 @@ import {
   collectDelegationStatusTasks,
   createDelegationStatusIndexer,
 } from "@/lib/delegation-status-index"
-import type {
-  ConversationStatus,
-  DbConversationSummary,
-  MessageTurn,
-} from "@/lib/types"
+import type { ConversationStatus, DbConversationSummary } from "@/lib/types"
 import { cn, copyTextToClipboard } from "@/lib/utils"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 
@@ -92,6 +105,7 @@ const PREVIEW_OLDER_PAGE_TURNS = 40
 // and status so read-only previews never trigger actions or badges on an outer tab.
 const READONLY_GOAL_CONTROL: GoalControlValue = {
   onGoalControl: null,
+  currentStep: null,
   actions: NO_GOAL_ACTIONS,
 }
 
@@ -103,9 +117,18 @@ const READONLY_ACTIVITY_LIVE: ActivityLiveValue = {
 
 const EMPTY_RUNNING_BACKGROUND_AGENTS: ReadonlySet<string> = new Set()
 
-interface TurnEntry {
-  key: string
-  turn: MessageTurn
+async function readPreview(conversationId: number) {
+  const [detail, snapshot] = await Promise.all([
+    getFolderConversation(conversationId, {
+      tailTurns: PREVIEW_TAIL_TURNS,
+      withoutReplies: true,
+    }),
+    getConversationTranscript(conversationId),
+  ])
+  return {
+    summary: detail.summary,
+    transcript: transcriptFromSnapshot(snapshot, null),
+  }
 }
 
 export interface SessionInfoPreviewPanelProps {
@@ -152,13 +175,9 @@ function SessionInfoPreviewBody({
     isError && hasRaw ? "raw" : "preview"
   )
   const [summary, setSummary] = useState<DbConversationSummary | null>(null)
-  const [turnEntries, setTurnEntries] = useState<TurnEntry[]>([])
-  const turns = useMemo(
-    () => turnEntries.map((entry) => entry.turn),
-    [turnEntries]
-  )
-  const [turnsOffset, setTurnsOffset] = useState(0)
-  const [prefixHash, setPrefixHash] = useState<string | null>(null)
+  const [transcript, setTranscript] = useState<ClientTranscript | null>(null)
+  const cursor = transcript?.older
+  const turnsOffset = cursor?.before ?? 0
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [loadingOlder, setLoadingOlder] = useState(false)
@@ -167,7 +186,6 @@ function SessionInfoPreviewBody({
   const [copiedRaw, setCopiedRaw] = useState(false)
 
   const mountedRef = useRef(true)
-  const nextTurnKeyRef = useRef(0)
   const copyTimerRef = useRef<number | null>(null)
   const scrollContainerRef = useRef<HTMLDivElement>(null)
   const didInitialScrollRef = useRef(false)
@@ -175,15 +193,6 @@ function SessionInfoPreviewBody({
     scrollHeight: number
     scrollTop: number
   } | null>(null)
-
-  const stampTurnEntries = useCallback(
-    (list: MessageTurn[]): TurnEntry[] =>
-      list.map((turn) => ({
-        key: `${turn.id}:${++nextTurnKeyRef.current}`,
-        turn,
-      })),
-    []
-  )
 
   useEffect(() => {
     mountedRef.current = true
@@ -198,15 +207,11 @@ function SessionInfoPreviewBody({
   useEffect(() => {
     let cancelled = false
 
-    void getFolderConversation(conversationId, {
-      tailTurns: PREVIEW_TAIL_TURNS,
-    })
-      .then((detail) => {
+    void readPreview(conversationId)
+      .then((result) => {
         if (cancelled) return
-        setSummary(detail.summary)
-        setTurnEntries(stampTurnEntries(detail.turns))
-        setTurnsOffset(detail.turns_offset ?? 0)
-        setPrefixHash(detail.prefix_hash ?? null)
+        setSummary(result.summary)
+        setTranscript(result.transcript)
       })
       .catch((err) => {
         if (cancelled) return
@@ -219,17 +224,47 @@ function SessionInfoPreviewBody({
     return () => {
       cancelled = true
     }
-  }, [conversationId, stampTurnEntries])
+  }, [conversationId])
 
-  const messages = useMemo(
-    () =>
-      adaptMessageTurns(turns, {
-        attachedResources: sharedT("attachedResources"),
-        toolCallFailed: sharedT("toolCallFailed"),
-        pageHandoffName,
-      }),
-    [turns, sharedT, pageHandoffName]
+  // Expand trimmed tool payloads only while the preview is visible. Never
+  // let an old read replace a newly loaded snapshot or a prepended page.
+  useEffect(() => {
+    if (!transcript || !transcript.trimmed.size || viewMode !== "preview")
+      return
+    let cancelled = false
+    void getConversationTranscriptItems(conversationId, [
+      ...transcript.trimmed,
+    ]).then(
+      ({ items = [] }) => {
+        if (cancelled || items.length === 0) return
+        setTranscript((current) =>
+          current === transcript ? replaceItems(current, items) : current
+        )
+      },
+      () => {
+        /* Keep the trimmed previews readable when the session moved. */
+      }
+    )
+    return () => {
+      cancelled = true
+    }
+  }, [conversationId, transcript, viewMode])
+  const [adapter] = useState(createTimelineAdapter)
+  const text = useMemo(
+    () => ({
+      attachedResources: sharedT("attachedResources"),
+      toolCallFailed: sharedT("toolCallFailed"),
+      pageHandoffName,
+    }),
+    [sharedT, pageHandoffName]
   )
+  const messages = useMemo(() => {
+    if (!transcript) return []
+    const ctx = { text, trimmed: transcript.trimmed }
+    return timelineViewsOf(transcript.items, transcript.turns, false).flatMap(
+      (view) => adapter.adapt(view, ctx)
+    )
+  }, [adapter, transcript, text])
 
   const [indexDelegationStatus] = useState(() =>
     createDelegationStatusIndexer()
@@ -264,25 +299,24 @@ function SessionInfoPreviewBody({
   }, [loading, messages.length, viewMode])
 
   const handleLoadEarlier = useCallback(async () => {
-    if (loadingOlder || turnsOffset <= 0) return
+    if (loadingOlder || !cursor || !transcript) return
     setLoadingOlder(true)
     setOlderError(null)
     try {
-      const page = await getFolderConversationTurns(
+      const page = await getConversationTranscriptPage(
         conversationId,
-        turnsOffset,
+        cursor,
         PREVIEW_OLDER_PAGE_TURNS
-      )
+      ).catch((err) => {
+        if (!isStaleTranscriptCursor(err)) throw err
+        return null
+      })
       if (!mountedRef.current) return
-      if (prefixHash != null && page.prefix_hash_before_index !== prefixHash) {
-        const fresh = await getFolderConversation(conversationId, {
-          tailTurns: PREVIEW_TAIL_TURNS,
-        })
+      if (!page) {
+        const fresh = await readPreview(conversationId)
         if (!mountedRef.current) return
         setSummary(fresh.summary)
-        setTurnEntries(stampTurnEntries(fresh.turns))
-        setTurnsOffset(fresh.turns_offset ?? 0)
-        setPrefixHash(fresh.prefix_hash ?? null)
+        setTranscript(fresh.transcript)
         return
       }
       const container = scrollContainerRef.current
@@ -292,18 +326,18 @@ function SessionInfoPreviewBody({
           scrollTop: container.scrollTop,
         }
       }
-      setTurnEntries((prev) => [...stampTurnEntries(page.turns), ...prev])
-      setTurnsOffset(
-        page.turns.length === 0 ? 0 : Math.max(0, page.turns_offset)
+      setTranscript((current) =>
+        current && current.loaded === transcript.loaded
+          ? prependPage(current, page)
+          : current
       )
-      setPrefixHash(page.prefix_hash ?? null)
     } catch (err) {
       if (!mountedRef.current) return
       setOlderError(toErrorMessage(err))
     } finally {
       if (mountedRef.current) setLoadingOlder(false)
     }
-  }, [conversationId, loadingOlder, prefixHash, stampTurnEntries, turnsOffset])
+  }, [conversationId, loadingOlder, cursor, transcript])
 
   const canOpen =
     summary?.kind !== "personal" &&
@@ -366,12 +400,26 @@ function SessionInfoPreviewBody({
     [allFolders, summary]
   )
 
+  const previewSessions = useMemo(
+    () => (transcript ? sessionsOf(transcript) : null),
+    [transcript]
+  )
   const previewTurnAgent = useMemo<TurnAgent>(
     () => ({
       agentType: summary?.agent_type ?? null,
+      accountOf: (itemId) =>
+        (previewSessions && accountLeftWith(previewSessions, itemId)) ??
+        previewSessions?.instance ??
+        summary?.agent_instance ??
+        null,
       conversationId,
     }),
-    [conversationId, summary?.agent_type]
+    [
+      conversationId,
+      summary?.agent_type,
+      summary?.agent_instance,
+      previewSessions,
+    ]
   )
 
   const headerTitle = summary?.title
@@ -539,12 +587,12 @@ function SessionInfoPreviewBody({
             ref={scrollContainerRef}
             className="chat-scroll-port max-h-96 min-w-0 overflow-y-auto overscroll-contain px-3 py-3 [overflow-anchor:none]"
           >
-            {loading && turns.length === 0 ? (
+            {loading && messages.length === 0 ? (
               <div className="flex min-h-24 items-center justify-center py-6 text-xs text-muted-foreground">
                 <Loader2 className="mr-2 size-3.5 animate-spin" aria-hidden />
                 {t("sessionPreviewLoading")}
               </div>
-            ) : error && turns.length === 0 ? (
+            ) : error && messages.length === 0 ? (
               <div className="flex flex-col items-start gap-2.5">
                 <p className="text-xs text-destructive" role="alert">
                   {error}
@@ -567,116 +615,129 @@ function SessionInfoPreviewBody({
                 ) : null}
               </div>
             ) : messages.length > 0 ? (
-              <GoalControlProvider value={READONLY_GOAL_CONTROL}>
-                <ActivityLiveProvider value={READONLY_ACTIVITY_LIVE}>
-                  <RunningBackgroundAgentsProvider
-                    value={EMPTY_RUNNING_BACKGROUND_AGENTS}
-                  >
-                    <TurnAgentProvider value={previewTurnAgent}>
-                      <ModelLabelProvider value={null}>
-                        <KnownInvocationsProvider value={null}>
-                          <MessageScrollProvider value={null}>
-                            <TimelineRevealContext.Provider value={null}>
-                              <FileReferenceMenuContext.Provider value={null}>
-                                <MarkdownImageProvider rootPath={imageRoot}>
-                                  <DelegationStatusIndexProvider
-                                    value={delegationStatusIndex}
-                                  >
-                                    <div className="flex min-w-0 flex-col gap-3">
-                                      {turnsOffset > 0 ? (
-                                        <div className="flex flex-col items-center gap-1.5">
-                                          <Button
-                                            type="button"
-                                            variant="outline"
-                                            size="xs"
-                                            disabled={loadingOlder}
-                                            onClick={() =>
-                                              void handleLoadEarlier()
-                                            }
-                                          >
-                                            {loadingOlder ? (
-                                              <Loader2
-                                                className="size-3 animate-spin"
-                                                aria-hidden
-                                              />
-                                            ) : null}
-                                            {t("sessionPreviewLoadEarlier", {
-                                              count: turnsOffset,
-                                            })}
-                                          </Button>
-                                          {olderError ? (
-                                            <p
-                                              className="text-xs text-destructive"
-                                              role="alert"
+              <OwnConnectionProvider value={null}>
+                <GoalControlProvider value={READONLY_GOAL_CONTROL}>
+                  <ActivityLiveProvider value={READONLY_ACTIVITY_LIVE}>
+                    <RunningBackgroundAgentsProvider
+                      value={EMPTY_RUNNING_BACKGROUND_AGENTS}
+                    >
+                      <TurnAgentProvider value={previewTurnAgent}>
+                        <ModelLabelProvider value={null}>
+                          <KnownInvocationsProvider value={null}>
+                            <MessageScrollProvider value={null}>
+                              <TimelineRevealContext.Provider value={null}>
+                                <FileReferenceMenuContext.Provider value={null}>
+                                  <MarkdownImageProvider rootPath={imageRoot}>
+                                    <DelegationStatusIndexProvider
+                                      value={delegationStatusIndex}
+                                    >
+                                      <div className="flex min-w-0 flex-col gap-3">
+                                        {turnsOffset > 0 ? (
+                                          <div className="flex flex-col items-center gap-1.5">
+                                            <Button
+                                              type="button"
+                                              variant="outline"
+                                              size="xs"
+                                              disabled={loadingOlder}
+                                              onClick={() =>
+                                                void handleLoadEarlier()
+                                              }
                                             >
-                                              {olderError}
-                                            </p>
-                                          ) : null}
-                                        </div>
-                                      ) : null}
-                                      {messages.map((message, i) =>
-                                        message.role === "system" ? (
-                                          <div
-                                            key={
-                                              turnEntries[i]?.key ?? message.id
-                                            }
-                                            className="rounded-lg border border-border/50 bg-muted/30 px-3 py-2 text-xs text-muted-foreground"
-                                          >
-                                            <ContentPartsRenderer
-                                              parts={message.content}
-                                              role="system"
-                                            />
+                                              {loadingOlder ? (
+                                                <Loader2
+                                                  className="size-3 animate-spin"
+                                                  aria-hidden
+                                                />
+                                              ) : null}
+                                              {t("sessionPreviewLoadEarlier", {
+                                                count: turnsOffset,
+                                              })}
+                                            </Button>
+                                            {olderError ? (
+                                              <p
+                                                className="text-xs text-destructive"
+                                                role="alert"
+                                              >
+                                                {olderError}
+                                              </p>
+                                            ) : null}
                                           </div>
-                                        ) : (
-                                          <Message
-                                            key={
-                                              turnEntries[i]?.key ?? message.id
-                                            }
-                                            from={
-                                              message.role === "user"
-                                                ? "user"
-                                                : "assistant"
+                                        ) : null}
+                                        {messages.map((message) => (
+                                          <TurnAgentProvider
+                                            key={message.id}
+                                            value={
+                                              previewSessions?.starts.length
+                                                ? {
+                                                    ...previewTurnAgent,
+                                                    agentType:
+                                                      agentOf(
+                                                        previewSessions,
+                                                        message.id
+                                                      ) ??
+                                                      previewTurnAgent.agentType,
+                                                  }
+                                                : previewTurnAgent
                                             }
                                           >
-                                            {message.role === "user" &&
-                                            message.userImages &&
-                                            message.userImages.length > 0 ? (
-                                              <UserImageAttachments
-                                                images={message.userImages}
-                                                className="self-end"
-                                              />
-                                            ) : null}
-                                            <MessageContent>
-                                              <ContentPartsRenderer
-                                                parts={message.content}
-                                                role={message.role}
-                                              />
-                                            </MessageContent>
-                                            {message.role === "user" &&
-                                            message.userResources &&
-                                            message.userResources.length > 0 ? (
-                                              <UserResourceLinks
-                                                resources={
-                                                  message.userResources
+                                            {message.role === "system" ? (
+                                              <div className="rounded-lg border border-border/50 bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+                                                <ContentPartsRenderer
+                                                  parts={message.content}
+                                                  role="system"
+                                                />
+                                              </div>
+                                            ) : (
+                                              <Message
+                                                from={
+                                                  message.role === "user"
+                                                    ? "user"
+                                                    : "assistant"
                                                 }
-                                                className="self-end"
-                                              />
-                                            ) : null}
-                                          </Message>
-                                        )
-                                      )}
-                                    </div>
-                                  </DelegationStatusIndexProvider>
-                                </MarkdownImageProvider>
-                              </FileReferenceMenuContext.Provider>
-                            </TimelineRevealContext.Provider>
-                          </MessageScrollProvider>
-                        </KnownInvocationsProvider>
-                      </ModelLabelProvider>
-                    </TurnAgentProvider>
-                  </RunningBackgroundAgentsProvider>
-                </ActivityLiveProvider>
-              </GoalControlProvider>
+                                              >
+                                                {message.role === "user" &&
+                                                message.userImages &&
+                                                message.userImages.length >
+                                                  0 ? (
+                                                  <UserImageAttachments
+                                                    images={message.userImages}
+                                                    className="self-end"
+                                                  />
+                                                ) : null}
+                                                <MessageContent>
+                                                  <ContentPartsRenderer
+                                                    parts={message.content}
+                                                    role={message.role}
+                                                  />
+                                                </MessageContent>
+                                                {message.role === "user" &&
+                                                message.userResources &&
+                                                message.userResources.length >
+                                                  0 ? (
+                                                  <UserResourceLinks
+                                                    resources={
+                                                      message.userResources
+                                                    }
+                                                    className="self-end"
+                                                  />
+                                                ) : null}
+                                              </Message>
+                                            )}
+                                          </TurnAgentProvider>
+                                        ))}
+                                      </div>
+                                    </DelegationStatusIndexProvider>
+                                  </MarkdownImageProvider>
+                                </FileReferenceMenuContext.Provider>
+                              </TimelineRevealContext.Provider>
+                            </MessageScrollProvider>
+                          </KnownInvocationsProvider>
+                        </ModelLabelProvider>
+                      </TurnAgentProvider>
+                    </RunningBackgroundAgentsProvider>
+                  </ActivityLiveProvider>
+                </GoalControlProvider>
+              </OwnConnectionProvider>
             ) : (
               <p className="text-xs text-muted-foreground">
                 {t("sessionPreviewEmpty")}

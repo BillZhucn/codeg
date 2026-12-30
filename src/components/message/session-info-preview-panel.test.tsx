@@ -33,7 +33,6 @@ import {
 import enMessages from "@/i18n/messages/en.json"
 import { EMPTY_TOOL_APPROVALS } from "@/lib/activity/approval"
 import type {
-  ConversationTurnsPage,
   DbConversationDetail,
   DbConversationSummary,
   MessageTurn,
@@ -43,6 +42,7 @@ import { SessionInfoPreviewPanel } from "./session-info-preview-panel"
 const {
   mockGetFolderConversation,
   mockGetFolderConversationTurns,
+  mockSnapshot,
   mockOpenConversations,
   mockOpenTab,
   mockAddFolderToWorkspaceById,
@@ -59,6 +59,7 @@ const {
   return {
     mockGetFolderConversation: vi.fn(),
     mockGetFolderConversationTurns: vi.fn(),
+    mockSnapshot: vi.fn(),
     mockOpenConversations: openConversations,
     mockOpenTab: vi.fn(),
     mockAddFolderToWorkspaceById: addFolderToWorkspaceById,
@@ -83,7 +84,13 @@ const {
 vi.mock("@/lib/api", () => ({
   getFolderConversation: (...args: unknown[]) =>
     mockGetFolderConversation(...args),
-  getFolderConversationTurns: (...args: unknown[]) =>
+}))
+vi.mock("@/lib/api/transcript", () => ({
+  isStaleTranscriptCursor: (e: unknown) => e === "stale",
+}))
+vi.mock("@/lib/api/history-transcript", () => ({
+  getConversationTranscript: (...args: unknown[]) => mockSnapshot(...args),
+  getConversationTranscriptPage: (...args: unknown[]) =>
     mockGetFolderConversationTurns(...args),
 }))
 
@@ -265,6 +272,32 @@ function makeDetail(
   }
 }
 
+function previewSnapshot(list: MessageTurn[], before = 0) {
+  return {
+    seq: 1,
+    session: {},
+    turns: list.map((t) => ({
+      turn_id: t.id,
+      attempt: 1,
+      stop_reason: "end_turn",
+    })),
+    items: list.map((t) => {
+      const first = t.blocks[0]
+      const text = first?.type === "text" ? first.text : ""
+      const core = { id: "item-" + t.id, turn_id: t.id, status: "completed" }
+      return t.role === "user"
+        ? {
+            ...core,
+            type: "user_message",
+            source: "prompt",
+            content: [{ type: "text", text }],
+          }
+        : { ...core, type: "assistant_text", text }
+    }),
+    older: before ? { before, prefix_hash: "0000000000000002" } : undefined,
+  }
+}
+
 function renderPanel(props: {
   conversationId?: number
   rawOutput?: string | null
@@ -293,6 +326,9 @@ function renderPanel(props: {
 describe("SessionInfoPreviewPanel", () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    mockSnapshot
+      .mockReset()
+      .mockResolvedValue(previewSnapshot(makeDetail().turns))
     mockEnv.route = { openConversations: mockOpenConversations }
     mockEnv.workspaceState = {
       folders: [{ id: 7, path: "D:\\work\\sample-project" }],
@@ -314,6 +350,7 @@ describe("SessionInfoPreviewPanel", () => {
 
     expect(mockGetFolderConversation).toHaveBeenCalledWith(209, {
       tailTurns: 40,
+      withoutReplies: true,
     })
 
     expect(
@@ -486,18 +523,13 @@ describe("SessionInfoPreviewPanel", () => {
         prefix_hash: "0000000000000002",
       })
     )
-    const olderPage: ConversationTurnsPage = {
-      turns: [
+    mockSnapshot.mockResolvedValueOnce(previewSnapshot(makeDetail().turns, 2))
+    mockGetFolderConversationTurns.mockResolvedValue(
+      previewSnapshot([
         makeTurn("turn-0a", "user", "Earlier user question"),
         makeTurn("turn-0b", "assistant", "Earlier assistant answer"),
-      ],
-      turns_offset: 0,
-      turns_total: 4,
-      assistant_turns_before_offset: 0,
-      prefix_hash: "0000000000000000",
-      prefix_hash_before_index: "0000000000000002",
-    }
-    mockGetFolderConversationTurns.mockResolvedValue(olderPage)
+      ])
+    )
 
     renderPanel({})
 
@@ -508,7 +540,11 @@ describe("SessionInfoPreviewPanel", () => {
     fireEvent.click(loadMoreBtn)
 
     await waitFor(() => {
-      expect(mockGetFolderConversationTurns).toHaveBeenCalledWith(209, 2, 40)
+      expect(mockGetFolderConversationTurns).toHaveBeenCalledWith(
+        209,
+        { before: 2, prefix_hash: "0000000000000002" },
+        40
+      )
     })
 
     const turns = screen.getAllByTestId("preview-turn-parts")
@@ -541,15 +577,14 @@ describe("SessionInfoPreviewPanel", () => {
           prefix_hash: null,
         })
       )
-    const mismatchedPage: ConversationTurnsPage = {
-      turns: [makeTurn("turn-stale", "user", "Stale turn")],
-      turns_offset: 0,
-      turns_total: 4,
-      assistant_turns_before_offset: 0,
-      prefix_hash: "0000000000000000",
-      prefix_hash_before_index: "ffffffffffffffff",
-    }
-    mockGetFolderConversationTurns.mockResolvedValue(mismatchedPage)
+    mockSnapshot
+      .mockResolvedValueOnce(previewSnapshot(makeDetail().turns, 2))
+      .mockResolvedValueOnce(
+        previewSnapshot([
+          makeTurn("turn-fresh", "assistant", "Compacted fresh summary"),
+        ])
+      )
+    mockGetFolderConversationTurns.mockRejectedValueOnce("stale")
 
     renderPanel({})
 
@@ -565,12 +600,17 @@ describe("SessionInfoPreviewPanel", () => {
     expect(mockGetFolderConversation).toHaveBeenCalledTimes(2)
     expect(mockGetFolderConversation).toHaveBeenLastCalledWith(209, {
       tailTurns: 40,
+      withoutReplies: true,
     })
   })
 
   it("isolates enclosing goal controls and live conversation contexts", async () => {
     const outerGoalControl = vi.fn()
-    const outerScroll = { scrollToIndex: vi.fn(), revealFromAbove: vi.fn() }
+    const outerScroll = {
+      alignRow: vi.fn(),
+      scrollToIndex: vi.fn(),
+      revealFromAbove: vi.fn(),
+    }
     const outerReveal = new RevealRequests()
     mockGetFolderConversation.mockResolvedValue(makeDetail())
 
@@ -578,6 +618,7 @@ describe("SessionInfoPreviewPanel", () => {
       <GoalControlProvider
         value={{
           onGoalControl: outerGoalControl,
+          currentStep: null,
           actions: LEGACY_GOAL_ACTIONS,
         }}
       >

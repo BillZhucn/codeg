@@ -26,6 +26,14 @@ struct Verification {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Plan {
     pub(super) fingerprint: String,
+    // Old books predate named sources. Their grants were made for the
+    // default account only, never for a later user of the same home.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) instance: Option<codeg_protocol::agent::AgentInstanceId>,
+    // Two homes can name the same member. Remember which actual reset
+    // slots were reserved so their reads need not finish at the same instant.
+    #[serde(default)]
+    pub(super) reserved_slots: [Option<Time>; 2],
     clocks: [Clock; 2],
     daily_since: Time,
     last_daily: Option<NaiveDate>,
@@ -37,6 +45,7 @@ pub(super) struct Plan {
 pub(super) struct Decision {
     pub(super) read: bool,
     pub(super) send: [bool; 2],
+    pub(super) slots: [Option<Time>; 2],
     pub(super) due: Option<Time>,
 }
 
@@ -85,6 +94,8 @@ impl Plan {
     pub(super) fn new(fingerprint: String, figures: &UsageFigures, now: Time) -> Self {
         Self {
             fingerprint,
+            instance: None,
+            reserved_slots: [None; 2],
             clocks: [baseline(figures, 0), baseline(figures, 1)],
             daily_since: now,
             last_daily: None,
@@ -244,6 +255,7 @@ impl Plan {
             *clock = baseline(figures, i);
             if !already_used {
                 decision.send[i] = true;
+                decision.slots[i] = Some(due);
             }
         }
         if self.checking.iter().any(Option::is_some) {

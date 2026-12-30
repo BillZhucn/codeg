@@ -69,6 +69,7 @@ function renderRow(
     onToggleExpand?: (id: number) => void
     depth?: number
     expanded?: boolean
+    waitsUntil?: string
   }
 ) {
   return render(
@@ -81,6 +82,7 @@ function renderRow(
           depth={extra?.depth}
           expanded={extra?.expanded}
           onToggleExpand={extra?.onToggleExpand}
+          waitsUntil={extra?.waitsUntil}
         />
       </ul>
     </NextIntlClientProvider>
@@ -114,6 +116,45 @@ describe("MobileConversationRow", () => {
     expect(view.container.textContent).not.toBe(ticking)
     act(() => useInboxStore.setState({ live: true }))
     expect(view.container.textContent).toBe(ticking)
+  })
+
+  it("says that a stopped one goes on by itself, and when", () => {
+    act(() => useInboxStore.setState({ live: true }))
+    const now = Date.now()
+    const running: ConversationRowData = {
+      ...row,
+      state: { kind: "running", since: now - 65_000 },
+      unread: true,
+      at: now,
+    }
+    const until = new Date(now + 2 * 3_600_000).toISOString()
+    const view = renderRow(false, running, { waitsUntil: until })
+    expect(view.container.querySelector(".animate-spin")).toBeNull()
+    expect(screen.getByText("Goes on by itself")).toBeInTheDocument()
+    expect(view.container.textContent).toMatch(/\d:\d\d/)
+  })
+
+  it("says that sub-agents still work behind an ended turn", () => {
+    act(() => useInboxStore.setState({ live: true }))
+    const view = renderRow(false, {
+      ...row,
+      state: { kind: "background" },
+      unread: true,
+      at: Date.now(),
+    })
+    expect(view.container.querySelector(".animate-spin")).toBeNull()
+    expect(screen.getByText("Background tasks")).toBeInTheDocument()
+    // Unknown while the connection is down.
+    act(() => markInboxStale())
+    expect(screen.queryByText("Background tasks")).toBeNull()
+  })
+
+  it("says that one waits for what to go on with", () => {
+    renderRow(false, {
+      ...row,
+      state: { kind: "needs", block: "source", since: null },
+    })
+    expect(screen.getByText("Choose")).toBeInTheDocument()
   })
 
   it("is not marked otherwise", () => {
@@ -285,10 +326,27 @@ describe("MobileConversationRow", () => {
       expect(fromAttention.state.block).toBe("plan")
     }
 
+    expect(
+      childConversationRowOf(base, { awaitingKind: "source" }).state
+    ).toMatchObject({ kind: "needs", block: "source" })
+
     const cancelled = childConversationRowOf(
       makeConv(21, { status: "cancelled" })
     )
-    expect(cancelled.state).toEqual({ kind: "cancelled" })
+    expect(cancelled.state).toEqual({ kind: "stopped" })
+    expect(
+      childConversationRowOf(
+        makeConv(21, { status: "cancelled", turn_failed: true })
+      ).state
+    ).toEqual({ kind: "failed" })
+    expect(
+      childConversationRowOf(
+        makeConv(21, {
+          status: "cancelled",
+          cut_off_at: "2026-12-10T12:00:00Z",
+        })
+      ).state
+    ).toEqual({ kind: "interrupted" })
 
     const idle = childConversationRowOf(makeConv(22, { status: "completed" }))
     expect(idle.state).toEqual({ kind: "idle" })

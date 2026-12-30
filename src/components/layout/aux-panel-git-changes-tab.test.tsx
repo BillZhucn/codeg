@@ -16,6 +16,8 @@ import {
   MAX_VISIBLE_ROWS,
 } from "./aux-panel-git-changes-tab"
 import enMessages from "@/i18n/messages/en.json"
+import type { DbConversationSummary } from "@/lib/types"
+import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 
 // ---------------------------------------------------------------------------
 // Pure helpers — the cap algorithm, tested without React.
@@ -201,6 +203,8 @@ vi.mock("@/hooks/use-git-quick-actions", () => ({
 }))
 
 type MockTabItem = {
+  folderId?: number
+  conversationId?: number
   id: string
   kind: string
   agentType?: string | null
@@ -493,6 +497,50 @@ describe("GitChangesTab commit message box", () => {
       ["f0001"],
       "f1"
     )
+  })
+
+  it.each([
+    ["codex@work", "codex@work"],
+    // Its own settings, not whatever the rules pick.
+    [null, "codex@own"],
+  ])("has the session's agent write it, on %s", async (source, agent) => {
+    tabStoreRef.setState?.({
+      tabs: [
+        {
+          id: "tab-1",
+          kind: "conversation",
+          agentType: "codex",
+          folderId: 1,
+          conversationId: 5,
+        },
+      ],
+      activeTabId: "tab-1",
+    })
+    try {
+      setup()
+      // A source can change without a tab change while the panel stays open.
+      act(() =>
+        useAppWorkspaceStore.setState({
+          conversations: [
+            { id: 5, agent_instance: source },
+          ] as unknown as DbConversationSummary[],
+        })
+      )
+      generateMock.mockResolvedValueOnce({
+        message: "fix: a",
+        agent_type: "codex",
+        auto_commit: false,
+      })
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: GENERATE }))
+      })
+      expect(generateMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({ fallbackAgent: agent })
+      )
+    } finally {
+      tabStoreRef.setState?.({ tabs: [], activeTabId: null })
+      useAppWorkspaceStore.setState({ conversations: [] })
+    }
   })
 
   it("fills the box with a message written for the tracked changes", async () => {

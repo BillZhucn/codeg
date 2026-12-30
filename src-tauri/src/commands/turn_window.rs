@@ -156,8 +156,7 @@ pub struct WindowMeta {
     pub offset: usize,
     pub total: usize,
     pub assistant_before: usize,
-    /// User turns in `turns[0..offset)` — the messages above the window the
-    /// navigator counts without having loaded them.
+    /// User turns in `turns[0..offset)` — the messages above the window.
     pub user_before: usize,
     /// Fingerprint of `turns[0..offset)` as a fixed-width 16-hex string.
     /// Serialized as a string because a raw u64 JSON number is rounded by

@@ -234,6 +234,15 @@ impl AccessDesk {
 }
 
 impl ComputerService {
+    pub(super) fn install_access_wait(self: &std::sync::Arc<Self>) {
+        let weak = std::sync::Arc::downgrade(self);
+        self.access.connections.install_computer_wait(move |connection_id| {
+            let Some(service) = weak.upgrade() else { return false; };
+            let queue = service.access.inbox.0.lock().unwrap_or_else(|p| p.into_inner());
+            queue.values().any(|p| p.request.prompt.connection_id == connection_id)
+        });
+    }
+
     pub fn access_requests(&self) -> Vec<AccessPrompt> {
         let queue = self.access.inbox.0.lock().unwrap_or_else(|p| p.into_inner());
         queue.values().map(|p| p.request.prompt.clone()).collect()

@@ -133,7 +133,7 @@ async fn collect_active_live_sessions(
         };
         let external_id = state.read().await.external_id.clone();
         if let Some(eid) = external_id.filter(|id| !id.is_empty()) {
-            for ancestor in crate::acp::continued_session_ids(info.agent_type, &eid) {
+            for ancestor in crate::acp::continued_session_ids(&info.id, info.agent_type, &eid) {
                 live.insert((info.agent_type, ancestor));
             }
             live.insert((info.agent_type, eid));

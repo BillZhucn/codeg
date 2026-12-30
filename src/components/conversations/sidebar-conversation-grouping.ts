@@ -4,7 +4,8 @@ import type {
   FolderGroupDetail,
   SidebarLayoutEntry,
 } from "@/lib/types"
-import type { AttentionIndex } from "@/lib/conversation-attention"
+import type { AttentionKind } from "@/lib/conversation-attention"
+import { waitsForBackgroundWork } from "@/lib/background-work"
 import {
   DEFAULT_SECTION_ORDER,
   normalizeSectionOrder,
@@ -14,6 +15,20 @@ import {
   type SidebarSectionKey,
   type SidebarSectionOrder,
 } from "@/lib/sidebar-view-mode-storage"
+
+type AttentionIndex = ReadonlyMap<number, AttentionKind>
+
+/** A switch of agent changes the conversation, never its row identity. */
+export interface SelectedConversationRef {
+  id: number
+}
+
+export function hasOngoingWork(conversation: DbConversationSummary): boolean {
+  return (
+    conversation.status === "in_progress" ||
+    waitsForBackgroundWork(conversation)
+  )
+}
 
 // How many conversations the "Recent" section shows before its "show more" row,
 // and how many each click adds. Recent deliberately re-lists what the Folders /
@@ -313,47 +328,22 @@ function arraysShallowEqual<T>(a: readonly T[], b: readonly T[]): boolean {
 }
 
 /**
- * Return `prev` when `next` has identical string membership, else `next`.
+ * Return `prev` when `next` has identical membership, else `next`.
  *
  * `tabs` is rebuilt (new array) on every `conversations` change (tab-context
- * re-derives titles/status), so `openTabKeys` recomputes every status event.
+ * re-derives titles/status), so `openIds` recomputes every status event.
  * Without this reuse the freshly-built Set would be a new reference each time
  * and would defeat the `FolderGroupItem` memo for *every* folder. Content
  * equality keeps the reference stable when the open-tab set is actually
  * unchanged.
  */
-export function reuseSet(prev: Set<string>, next: Set<string>): Set<string> {
+export function reuseSet<T>(prev: Set<T>, next: Set<T>): Set<T> {
   if (prev === next) return prev
   if (prev.size !== next.size) return next
   for (const key of next) {
     if (!prev.has(key)) return next
   }
   return prev
-}
-
-export interface SelectedConversationRef {
-  id: number
-  agentType: string
-}
-
-/**
- * Return `prev` when it denotes the same conversation as `next`, else `next`.
- * Same motivation as {@link reuseSet}: keeps `selectedConversation` reference
- * stable across the `tabs` churn so unaffected folders stay memoized.
- */
-export function reuseSelected(
-  prev: SelectedConversationRef | null,
-  next: SelectedConversationRef | null
-): SelectedConversationRef | null {
-  if (
-    prev &&
-    next &&
-    prev.id === next.id &&
-    prev.agentType === next.agentType
-  ) {
-    return prev
-  }
-  return next
 }
 
 /**
@@ -1491,7 +1481,7 @@ export function collectSettledRetainedDescendantIds(
       visited.add(kid.id)
       if (
         ctx.sessionRetainedChildIds.has(kid.id) &&
-        kid.status !== "in_progress" &&
+        !hasOngoingWork(kid) &&
         !ctx.attention?.has(kid.id)
       ) {
         collected.push(kid.id)
@@ -1663,7 +1653,7 @@ function countRunningDescendantsInner(
     let loadedRunning = 0
     for (const kid of kids) {
       if (visited.has(kid.id)) continue
-      if (kid.status === "in_progress") {
+      if (hasOngoingWork(kid)) {
         loadedRunning += 1
       }
       loadedRunning += countRunningDescendantsInner(
@@ -1692,7 +1682,7 @@ export function countConversationTreeRunning(
   > = EMPTY_CHILDREN,
   childrenLoading: ReadonlySet<number> = EMPTY_EXPANDED
 ): number {
-  const own = conv.status === "in_progress" ? 1 : 0
+  const own = hasOngoingWork(conv) ? 1 : 0
   if (childrenByParent.size === 0 || !childrenByParent.has(conv.id)) {
     return own + (conv.running_child_count ?? 0)
   }
@@ -1848,7 +1838,7 @@ function collectMatchingDescendantIds(
 
 function hasMatchingSelectedDescendant(
   conv: DbConversationSummary,
-  selected: { id: number; agentType: string },
+  selected: SelectedConversationRef,
   childrenByParent: ReadonlyMap<number, readonly DbConversationSummary[]>,
   visited: Set<number>
 ): boolean {
@@ -1858,7 +1848,7 @@ function hasMatchingSelectedDescendant(
   if (!kids) return false
   for (const kid of kids) {
     if (
-      (kid.id === selected.id && kid.agent_type === selected.agentType) ||
+      kid.id === selected.id ||
       hasMatchingSelectedDescendant(kid, selected, childrenByParent, visited)
     ) {
       return true
@@ -1940,10 +1930,7 @@ export function isConversationSelectedOrHasSelectedDescendant(
   parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID
 ): boolean {
   if (!selectedConversation) return false
-  if (
-    conv.id === selectedConversation.id &&
-    conv.agent_type === selectedConversation.agentType
-  ) {
+  if (conv.id === selectedConversation.id) {
     return true
   }
   return hasSelectedDescendant(
@@ -1993,7 +1980,6 @@ export function collectSelectedSubtreeParentIds(args: {
  */
 export function resolveRootConversationForId(
   targetId: number,
-  targetAgent: string,
   conversations: readonly DbConversationSummary[],
   childrenByParent: ReadonlyMap<
     number,
@@ -2001,9 +1987,7 @@ export function resolveRootConversationForId(
   > = EMPTY_CHILDREN,
   parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID
 ): { root: DbConversationSummary; ancestorIds: number[] } | null {
-  const directRoot = conversations.find(
-    (c) => c.id === targetId && c.agent_type === targetAgent
-  )
+  const directRoot = conversations.find((c) => c.id === targetId)
   if (directRoot) {
     return { root: directRoot, ancestorIds: [] }
   }
@@ -2089,7 +2073,7 @@ export function countConversationTreePriority(
   const walk = (node: DbConversationSummary): number => {
     if (loadedIds.has(node.id)) return 0
     loadedIds.add(node.id)
-    const nodeRunning = node.status === "in_progress" ? 1 : 0
+    const nodeRunning = hasOngoingWork(node) ? 1 : 0
     if (
       nodeRunning > 0 ||
       Boolean(attention?.has(node.id)) ||
@@ -2746,7 +2730,7 @@ export function buildRows(args: {
   /** Folder ids currently expanded past `folderPreviewLimit`. Optional. */
   folderShowAll?: ReadonlySet<number>
   /** Active conversation so a tail session stays visible inside capped folders. */
-  activeConversation?: { id: number; agentType: string } | null
+  activeConversation?: SelectedConversationRef | null
   /** Live blocking-prompt attention index so awaiting trees (including waiting
    *  sub-sessions) land in Recent's "In Progress" bucket and stay un-hidden in
    *  capped folders. Optional. */
@@ -3249,10 +3233,10 @@ export function buildRows(args: {
 }
 
 /**
- * Flat index of the conversation row for `(id, agentType)`, or -1 if absent
- * (folder collapsed, filtered out, or unknown). Used by `scrollToActive` to
- * drive `VirtualizerHandle.scrollToIndex` — off-screen virtualized rows are not
- * in the DOM, so a querySelector-based lookup no longer works.
+ * Flat index of the conversation row for `id`, or -1 if absent (folder
+ * collapsed, filtered out, or unknown). Used by `scrollToActive` to drive
+ * `VirtualizerHandle.scrollToIndex` — off-screen virtualized rows are not in
+ * the DOM, so a querySelector-based lookup no longer works.
  *
  * A conversation listed in Recent occupies two rows; the CANONICAL one (its
  * folder / Chat / Pinned row) always wins, whichever comes first in the array,
@@ -3262,17 +3246,12 @@ export function buildRows(args: {
  */
 export function flatIndexOfConversation(
   rows: readonly SidebarRow[],
-  id: number,
-  agentType: string
+  id: number
 ): number {
   let recentMatch = -1
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i]
-    if (
-      row.kind === "conversation" &&
-      row.conversation.id === id &&
-      row.conversation.agent_type === agentType
-    ) {
+    if (row.kind === "conversation" && row.conversation.id === id) {
       if (!row.recent) return i
       if (recentMatch < 0) recentMatch = i
     }

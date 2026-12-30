@@ -1,336 +1,134 @@
 import { act, renderHook } from "@testing-library/react"
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import type { ReactNode } from "react"
+import { afterEach, describe, expect, it, vi } from "vitest"
 
-import type { DelegationBinding } from "@/contexts/delegation-context"
 import {
-  resetDelegatedConversationStatusStore,
-  useDelegatedConversationStatusStore,
-} from "@/stores/delegated-conversation-status-store"
+  StaticDelegationProvider,
+  type DelegationBinding,
+} from "@/contexts/delegation-context"
+import type { AgentEvent, BackgroundTaskKind, Item } from "@/lib/agent-contract"
+import {
+  resetConversationRuntimeStore,
+  useConversationRuntimeStore,
+} from "@/stores/conversation-runtime/store"
+import { transcriptFromSnapshot } from "@/stores/conversation-runtime/transcript"
+
 import { useDelegationCardModel } from "./use-delegation-card-model"
 
-let mockBinding: DelegationBinding | undefined
-
-vi.mock("@/hooks/use-delegated-sub-session", () => ({
-  useDelegatedSubSession: () => ({
-    binding: mockBinding,
-    detail: null,
-    loading: false,
-    error: null,
-  }),
+const h = vi.hoisted(() => ({ pausedUntil: null as string | null }))
+vi.mock("@/hooks/use-paused-until", () => ({
+  usePausedUntil: () => h.pausedUntil,
 }))
 
-vi.mock("@/contexts/acp-connections-context", async () => {
-  const actual = await vi.importActual<
-    typeof import("@/contexts/acp-connections-context")
-  >("@/contexts/acp-connections-context")
+const CHILD = 42
+const CONNECTION = "child-conn"
+
+const BINDING: DelegationBinding = {
+  parentConnectionId: "parent-conn",
+  parentToolUseId: "call-1",
+  childConnectionId: CONNECTION,
+  childConversationId: CHILD,
+  agentType: "codex",
+  status: "running",
+  task: "start the server",
+  taskId: "task-1",
+  assistantId: null,
+  assistantName: null,
+  botUid: null,
+}
+
+/** The card's status, with the child's binding as `binding` says. */
+function statusOf(binding: Partial<DelegationBinding> = {}) {
+  const bound = { ...BINDING, ...binding }
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <StaticDelegationProvider
+      value={{
+        findByParentToolUseId: () => bound,
+        findByChildConversationId: () => bound,
+        findByTaskId: () => bound,
+        bindingsForParent: () => [bound],
+      }}
+    >
+      {children}
+    </StaticDelegationProvider>
+  )
+  const { result } = renderHook(
+    () => useDelegationCardModel({ parentToolUseId: "call-1" }),
+    { wrapper }
+  )
+  return () => result.current.status
+}
+
+function command(
+  status: Item["status"],
+  kind: BackgroundTaskKind = "shell"
+): Item {
   return {
-    ...actual,
-    useConnectionStore: () => ({
-      subscribeKey: () => () => {},
-      getConnection: () => undefined,
-      getConnectPending: () => undefined,
-      getConnectError: () => undefined,
-      getActiveKey: () => null,
-      subscribeActiveKey: () => () => {},
-    }),
+    id: "command-1",
+    turn_id: "t1",
+    type: "background_task",
+    status,
+    task_id: "b1",
+    kind,
+    name: "npm run dev",
   }
+}
+
+/** The child has ended its turn and left `item`. */
+function childReplied(item: Item, connectionId: string | null = CONNECTION) {
+  const transcript = transcriptFromSnapshot(
+    {
+      seq: 10,
+      turns: [{ turn_id: "t1", attempt: 1, stop_reason: "end_turn" }],
+      items: [item],
+      session: {},
+    },
+    connectionId
+  )
+  const { actions } = useConversationRuntimeStore.getState()
+  act(() => actions.setTranscript(CHILD, transcript))
+}
+
+function apply(seq: number, event: AgentEvent) {
+  const { actions } = useConversationRuntimeStore.getState()
+  act(() => actions.applyAgentEvents(CHILD, CONNECTION, [{ seq, event }]))
+}
+
+afterEach(() => {
+  resetConversationRuntimeStore()
+  h.pausedUntil = null
 })
 
-describe("useDelegationCardModel live child status reconciliation", () => {
-  beforeEach(() => {
-    resetDelegatedConversationStatusStore()
-    mockBinding = {
-      parentConnectionId: "p1",
-      parentToolUseId: "pt-1",
-      childConnectionId: "c1",
-      childConversationId: 370,
-      agentType: "codex",
-      status: "err",
-      errorCode: "canceled",
-      settledAtSeq: 0,
-      task: "Analyze upstream",
-      taskId: "t-1",
-      assistantId: null,
-      assistantName: null,
-      botUid: null,
-    }
+describe("useDelegationCardModel", () => {
+  it("tells a child whose command outlives its reply from one at work", () => {
+    childReplied(command("in_progress"))
+    const status = statusOf()
+    expect(status()).toBe("replied")
+    // The agent begins a turn by itself.
+    apply(11, { type: "turn.started", turn_id: "t2", attempt: 1 })
+    expect(status()).toBe("running")
+    apply(12, {
+      type: "turn.completed",
+      turn_id: "t2",
+      attempt: 1,
+      stop_reason: "end_turn",
+    })
+    expect(status()).toBe("replied")
+    apply(13, { type: "item.upsert", item: command("completed") })
+    expect(status()).toBe("running")
   })
 
-  it("flips a canceled delegation card to running and ok without stale canceled errorCode", () => {
-    const { result } = renderHook(() =>
-      useDelegationCardModel({
-        parentToolUseId: "pt-1",
-        input: JSON.stringify({
-          agent_type: "codex",
-          task: "Analyze upstream",
-        }),
-        state: "output-available",
-      })
-    )
-
-    expect(result.current.status).toBe("err")
-    expect(result.current.errorCode).toBe("canceled")
-
-    act(() => {
-      useDelegatedConversationStatusStore
-        .getState()
-        .observeStatus(370, "in_progress")
-    })
-    expect(result.current.status).toBe("running")
-    expect(result.current.errorCode).toBeUndefined()
-
-    act(() => {
-      useDelegatedConversationStatusStore
-        .getState()
-        .observeStatus(370, "pending_review")
-    })
-    expect(result.current.status).toBe("ok")
-    expect(result.current.errorCode).toBeUndefined()
+  it("says so only while the task runs", () => {
+    childReplied(command("in_progress"))
+    expect(statusOf({ status: "ok" })()).toBe("ok")
+    h.pausedUntil = "2099-12-28T09:00:00Z"
+    expect(statusOf()()).toBe("running")
   })
 
-  it("preserves a genuine failure errorCode when the child row settles as pending_review", () => {
-    mockBinding = {
-      ...mockBinding!,
-      errorCode: "agent_error",
-    }
-    const { result } = renderHook(() =>
-      useDelegationCardModel({
-        parentToolUseId: "pt-1",
-        input: JSON.stringify({
-          agent_type: "codex",
-          task: "Analyze upstream",
-        }),
-        state: "output-available",
-      })
-    )
-
-    act(() => {
-      useDelegatedConversationStatusStore
-        .getState()
-        .observeStatus(370, "pending_review")
-    })
-    expect(result.current.status).toBe("err")
-    expect(result.current.errorCode).toBe("agent_error")
-  })
-
-  it("settles a metadata-only failed card to ok after observing in_progress then pending_review", () => {
-    mockBinding = undefined
-    const { result } = renderHook(() =>
-      useDelegationCardModel({
-        parentToolUseId: "pt-meta-only",
-        input: JSON.stringify({
-          agent_type: "codex",
-          task: "Analyze upstream",
-        }),
-        meta: {
-          "codeg.delegation": {
-            status: "failed",
-            child_conversation_id: 372,
-          },
-        },
-        state: "output-available",
-      })
-    )
-
-    expect(result.current.status).toBe("err")
-
-    act(() => {
-      useDelegatedConversationStatusStore
-        .getState()
-        .observeStatus(372, "in_progress")
-    })
-    expect(result.current.status).toBe("running")
-
-    act(() => {
-      useDelegatedConversationStatusStore
-        .getState()
-        .observeStatus(372, "pending_review")
-    })
-    expect(result.current.status).toBe("ok")
-    expect(result.current.errorCode).toBeUndefined()
-  })
-
-  it("does not let an earlier in_progress history mask a newly mounted agent_error meta card", () => {
-    mockBinding = undefined
-    // Simulate original turn running and settling as pending_review BEFORE the
-    // parent session (with persisted agent_error meta) is opened.
-    useDelegatedConversationStatusStore
-      .getState()
-      .observeStatus(373, "in_progress")
-    useDelegatedConversationStatusStore
-      .getState()
-      .observeStatus(373, "pending_review")
-
-    const { result } = renderHook(() =>
-      useDelegationCardModel({
-        parentToolUseId: "pt-prior-fail",
-        input: JSON.stringify({
-          agent_type: "codex",
-          task: "Analyze upstream",
-        }),
-        meta: {
-          "codeg.delegation": {
-            status: "failed",
-            child_conversation_id: 373,
-            error_code: "agent_error",
-          },
-        },
-        state: "output-available",
-      })
-    )
-
-    expect(result.current.status).toBe("err")
-    expect(result.current.errorCode).toBe("agent_error")
-  })
-
-  it("ignores live in_progress status once a summary is detached to a non-delegate root row", () => {
-    mockBinding = undefined
-    const detachedSummary = {
-      id: 374,
-      folder_id: 1,
-      title: "Converted standalone",
-      title_locked: false,
-      agent_type: "codex" as const,
-      status: "in_progress",
-      kind: "regular" as const,
-      model: null,
-      git_branch: null,
-      external_id: null,
-      message_count: 1,
-      child_count: 0,
-      created_at: "2026-12-23T00:00:00Z",
-      updated_at: "2026-12-23T00:00:00Z",
-      pinned_at: null,
-      parent_id: null,
-    }
-    useDelegatedConversationStatusStore
-      .getState()
-      .observeSummary(detachedSummary)
-
-    const completedCard = renderHook(() =>
-      useDelegationCardModel({
-        parentToolUseId: "pt-detached-completed",
-        input: JSON.stringify({
-          agent_type: "codex",
-          task: "Analyze upstream",
-        }),
-        meta: {
-          "codeg.delegation": {
-            status: "completed",
-            child_conversation_id: 374,
-          },
-        },
-        state: "output-available",
-      })
-    )
-    expect(completedCard.result.current.status).toBe("ok")
-
-    const detachedCard = renderHook(() =>
-      useDelegationCardModel({
-        parentToolUseId: "pt-detached-err",
-        input: JSON.stringify({
-          agent_type: "codex",
-          task: "Analyze upstream",
-        }),
-        meta: {
-          "codeg.delegation": {
-            status: "failed",
-            error_code: "detached",
-            child_conversation_id: 374,
-          },
-        },
-        state: "output-available",
-      })
-    )
-    expect(detachedCard.result.current.status).toBe("err")
-    expect(detachedCard.result.current.errorCode).toBe("detached")
-  })
-
-  it("ignores subsequent status events for standalone ids not yet present in byId", () => {
-    mockBinding = undefined
-    act(() => {
-      useDelegatedConversationStatusStore.getState().observeStandalone(376)
-      useDelegatedConversationStatusStore
-        .getState()
-        .observeStatus(376, "in_progress")
-    })
-
-    const { result } = renderHook(() =>
-      useDelegationCardModel({
-        parentToolUseId: "pt-standalone-unknown",
-        input: JSON.stringify({
-          agent_type: "codex",
-          task: "Analyze upstream",
-        }),
-        meta: {
-          "codeg.delegation": {
-            status: "completed",
-            child_conversation_id: 376,
-          },
-        },
-        state: "output-available",
-      })
-    )
-    expect(result.current.status).toBe("ok")
-  })
-
-  it("ignores status-only updates after restart when replayed meta carries detached: true", () => {
-    mockBinding = undefined
-    const okCard = renderHook(() =>
-      useDelegationCardModel({
-        parentToolUseId: "pt-replayed-detached-ok",
-        input: JSON.stringify({
-          agent_type: "codex",
-          task: "Analyze upstream",
-        }),
-        meta: {
-          "codeg.delegation": {
-            status: "completed",
-            detached: true,
-            child_conversation_id: 377,
-          },
-        },
-        state: "output-available",
-      })
-    )
-    const errCard = renderHook(() =>
-      useDelegationCardModel({
-        parentToolUseId: "pt-replayed-detached-err",
-        input: JSON.stringify({
-          agent_type: "codex",
-          task: "Analyze upstream",
-        }),
-        meta: {
-          "codeg.delegation": {
-            status: "failed",
-            detached: true,
-            child_conversation_id: 378,
-          },
-        },
-        state: "output-available",
-      })
-    )
-
-    act(() => {
-      useDelegatedConversationStatusStore
-        .getState()
-        .observeStatus(377, "in_progress")
-      useDelegatedConversationStatusStore
-        .getState()
-        .observeStatus(378, "in_progress")
-    })
-    expect(okCard.result.current.status).toBe("ok")
-    expect(errCard.result.current.status).toBe("err")
-
-    act(() => {
-      useDelegatedConversationStatusStore
-        .getState()
-        .observeStatus(377, "cancelled")
-      useDelegatedConversationStatusStore
-        .getState()
-        .observeStatus(378, "pending_review")
-    })
-    expect(okCard.result.current.status).toBe("ok")
-    expect(errCard.result.current.status).toBe("err")
+  it("takes nothing but a live child's commands for it", () => {
+    childReplied(command("in_progress", "agent"))
+    expect(statusOf()()).toBe("running")
+    childReplied(command("in_progress"), null)
+    expect(statusOf()()).toBe("running")
   })
 })

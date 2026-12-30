@@ -1,7 +1,7 @@
 "use client"
 
 import type { ConversationFolderPickerOverride } from "@/components/chat/conversation-context-bar"
-import { memo } from "react"
+import { memo, type ReactNode } from "react"
 import { useTranslations } from "next-intl"
 import type {
   AgentType,
@@ -25,6 +25,7 @@ import type { ComposerAgentPicker } from "@/components/chat/settings-agent-rail"
 import { MessageQueueDisplay } from "@/components/chat/message-queue-display"
 import { useMobileUi } from "@/contexts/mobile-ui-context"
 import { CHAT_DOCK_PX } from "@/lib/chat-content-width"
+import { getAgentLabel } from "@/lib/custom-agents"
 import { cn } from "@/lib/utils"
 
 interface ChatInputProps {
@@ -34,7 +35,7 @@ interface ChatInputProps {
   agentName?: string
   onFocus?: (source?: "user" | "programmatic") => void
   onUserInteraction?: () => void
-  onSend: (draft: PromptDraft, modeId?: string | null) => void
+  onSend: (draft: PromptDraft, modeId?: string | null) => unknown
   onCancel: () => void
   /** Pass-through: see `MessageInput.isAdmitting`. */
   admitting?: boolean
@@ -47,11 +48,21 @@ interface ChatInputProps {
   onModeChange?: (modeId: string) => void
   onConfigOptionChange?: (configId: string, valueId: string) => void
   agentType?: AgentType | null
+  /** Another agent, which the next message goes to: the box is about that one,
+   *  while `agentType` goes on with its turn. */
+  nextAgent?: AgentType | null
   /** Pass-through: see `MessageInput.agentPicker`. */
   agentPicker?: ComposerAgentPicker | null
+  /** What stands over the box: why its agent can't run, the messages that
+   *  didn't go through. Keep it stable between renders. */
+  notices?: ReactNode
   availableCommands?: AvailableCommandInfo[] | null
   /** Pass-through: see `MessageInput.promptSuggestion`. */
   promptSuggestion?: string | null
+  /** Pass-through: see `MessageInput.onSendHeld`. */
+  onSendHeld?: (send: () => void) => void
+  /** Pass-through: see `MessageInput.onAttachmentsHeld`. */
+  onAttachmentsHeld?: (send: () => void) => void
   attachmentTabId?: string | null
   /** Pass-through: see `MessageInput`. */
   folderPickerOverride?: ConversationFolderPickerOverride
@@ -141,9 +152,13 @@ export const ChatInput = memo(function ChatInput({
   onModeChange,
   onConfigOptionChange,
   agentType,
+  nextAgent = null,
   agentPicker,
+  notices,
   availableCommands,
   promptSuggestion,
+  onSendHeld,
+  onAttachmentsHeld,
   attachmentTabId,
   folderPickerOverride,
   draftStorageKey,
@@ -226,6 +241,7 @@ export const ChatInput = memo(function ChatInput({
         if (event.pointerType !== "mouse") event.stopPropagation()
       }}
     >
+      {notices}
       {queue &&
         queue.length > 0 &&
         onQueueReorder &&
@@ -264,10 +280,12 @@ export const ChatInput = memo(function ChatInput({
         selectedModeId={selectedModeId}
         onModeChange={onModeChange}
         onConfigOptionChange={onConfigOptionChange}
-        agentType={agentType}
+        agentType={nextAgent ?? agentType}
         agentPicker={agentPicker}
         availableCommands={availableCommands}
         promptSuggestion={promptSuggestion}
+        onSendHeld={onSendHeld}
+        onAttachmentsHeld={onAttachmentsHeld}
         commandsLoading={commandsLoading}
         attachmentTabId={attachmentTabId}
         folderPickerOverride={folderPickerOverride}
@@ -298,7 +316,12 @@ export const ChatInput = memo(function ChatInput({
             : isConnecting || (sessionInitializing && !allowOfflineCompose)
               ? t("connecting")
               : isPrompting
-                ? t("agentResponding", { agent: agentName ?? "Agent" })
+                ? nextAgent
+                  ? t("agentRespondingNext", {
+                      agent: agentName ?? "Agent",
+                      next: getAgentLabel(nextAgent),
+                    })
+                  : t("agentResponding", { agent: agentName ?? "Agent" })
                 : // A phone's one line has no room for the hints.
                   phone
                   ? t("askAnything")

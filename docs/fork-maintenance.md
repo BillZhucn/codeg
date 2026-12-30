@@ -94,6 +94,35 @@
 - 构建任务只有读取仓库内容的权限。彩排时核对日志中的 `publish=false`、安装包 artifact 和跳过的 `Publish verified Windows release`。彩排产物可沿用旧版本号，不代表已发布的同版本安装包。
 - 正式发布仍需明确授权。推送个人版标签或手动指定发布时，远端标签解引用后必须与构建提交一致，且提交属于 `fork/personal` 历史。发布前复核，遇到已有 Release 停止，不覆盖资产。手动发布不会创建缺失的标签。
 
+### 从个人版 0.60.0-3 升级、失败重试与回退
+
+0.60.0-3 有 77 项数据库迁移。0.61.0 基线保留这 77 项，增加了 10 项。使用旧库需要执行这些变更。已有程序不认识新迁移，不能靠重装旧程序打开升级过的数据库。
+
+**正式切换前**
+
+- 让正在运行的回合停在合适的位置，保存未提交输入。安装过程重启应用会中断活动连接，数据库快照无法复制运行中的进程。
+- 核对实际数据目录、旧安装包版本、工作区和每个智能体的存储位置。Windows 正式版常用 `%APPDATA%\app.codeg`，目录覆盖设置可能改变实际路径。以启动报告显示的路径为准。调试版会使用 `codeg-dev.db`。
+- 保存一份独立、受访问控制的回退档。先正常关闭所有使用该数据目录的桌面和服务端实例，再保存整个应用数据目录以及另行配置的上传、智能体目录与原始历史。不要从运行中的 SQLite 只拷走主文件。保留原副本、恢复到空目录检查，禁止把另一状态的 WAL、SHM 与主库混用。
+- 还要单独保护 CLI 配置和登录资料。普通导出包不包括 `agent-homes/`、`agent-runtimes/`、`before-sources/`、`before-terminal/` 及 Codex 的 `auth.json`。数据库内可保存自定义绝对目录，仅改变测试程序的数据目录不能隔离 CLI。测试用临时账户、合成数据与受控路径，禁止将真实密钥和备份上传 CI。
+- 对于正式升级前的独立回退档，请放在自动备份清理范围之外。不要把唯一副本留成数据目录内的 `codeg.db.before-*`。备份占用、临时文件和新版索引均需要可用空间。
+
+**按失败阶段处理**
+
+| 现象 | 可采取的动作 |
+| --- | --- |
+| 首次创建升级前副本失败，迁移尚未开始 | 新版退出。按错误信息检查路径、写权限、可用空间和占用。排除原因后重新打开同一版本。若确认迁移从未开始，可继续使用与原库匹配的旧版。 |
+| 写入迁移标记后中断，或者提示原副本丢失、损坏、校验不符 | 保留主库、日志和完整原副本。不要清除标记、将临时文件当成备份，或用当前库冒充原库。恢复匹配的原副本后重试。无法确认时先停止操作，在另一目录验证独立回退档。 |
+| 数据库已迁移，个别智能体无法启动或需要重新选账号 | 检查接入实例、CLI 路径和旧配置转换日志。先处理该来源，避免整库降级。原生转换和来源转换有各自的完成标记，未完成工作会再尝试。 |
+| 必须退回旧版 | 保存新版现场和新增内容。关闭所有实例，在隔离目录恢复旧版回退档，核对旧程序、数据库、原始日志、上传、账号和配置属于同一时点。确认可打开和检索后再切换。升级以后新写的应用记录不会自动带回旧版，不要用旧工作区副本覆盖正在编辑的项目。 |
+
+**范围和限制**
+
+数据库副本是一次一致性快照。副本名中的版本指执行迁移的程序。桌面端不会在打开失败时自动用旧库覆盖新库。服务器有独立的受监督试运行回滚逻辑；它的启动窗口不能替代升级前的独立备份。
+
+部分旧 Codex 混合认证会触发 `config.toml` 与 `auth.json` 的协调转换。转换前的文件可能位于 `before-sources/<UTC 时间[-序号]>/` 中，重复内容可能引用较早批次。该目录还可能含令牌，勿直接分享。数据库副本不能还原这些文件，也不保证外部 CLI 登录仍有效。恢复时应按修改记录比对，避免覆盖升级后更换的登录。
+
+旧搜索迁移保留未删除的普通、聊天和追问会话的已存正文。委派、循环任务等不在新索引覆盖范围内。若其原日志已丢，旧库可能是这些内容的唯一来源。不要删除唯一的旧库。升级后按项目核对重点会话、消息和附件、额度来源、草稿、工作树快照及 Token 历史，再决定是否继续使用新版。
+
 ## 4. Git 身份核验与多 `gh` 账号并发隔离
 
 - **提交作者/提交者核验**：执行提交、改写历史或打标签前，**必须**检查当前仓库/worktree 生效身份：
@@ -223,7 +252,7 @@ Rust 验证交给 Fork CI。核对三种代理冷读并发时打开主文件的�
 - **Codex 风格胶囊文件头、同标签页原位差异对比、Markdown 页内查找与多编辑器自动探测**：`src/components/files/{file-workspace-header.tsx,file-workspace-panel.tsx,file-panel-controls.ts,git-file-diff.ts,external-open-apps.tsx,markdown-document-preview.tsx,file-viewer-drawer.tsx,pdf-viewer.tsx}`、`src/components/diff/diff-viewer.tsx`、`src-tauri/src/commands/open_in.rs`。右侧文件列顶栏升级为圆角胶囊工具组——支持同标签页原位「显示更改」（`HEAD ↔ 工作区` 双栏/内联切换）、预览/源码分段切换与视图菜单、跨 Monaco / Diff / Markdown（CSS Custom Highlight API 无损高亮）/ PDF 的页内查找、正文右上角一键复制全文、自动探测本机已安装 IDE 与终端并记住默认打开目标（支持源码态 `:line` 直达行号，后台探测结果 60 秒内存缓存零重复磁盘 I/O）及右侧文件树一键展开定位。
 - **双源 GitHub 更新提醒、发版校验、PR 工作流封装与磁盘 I/O / `boxed_async` 守卫脚本**：`src-tauri/src/update/`、`scripts/verify-fork-metadata.mjs`、`scripts/verify-disk-io-guardrails.mjs`、`scripts/verify-boxed-async.mjs`、`scripts/verify-boxed-async.test.mjs`、`scripts/extract-fork-release-notes.mjs`、`scripts/with-fork-gh.mjs`、`scripts/fork-pr-workflow.mjs`、`scripts/fork-pr-workflow.test.mjs`、`FORK_CHANGELOG.md`
 - **会话级 PR / GitHub Actions 后台监听与自动唤醒**：`src-tauri/crates/codeg-protocol/src/acp/forge_watch.rs`、`src-tauri/crates/codeg-acp/src/acp/forge_watch.rs`、`src-tauri/src/forge_watch/`（`mod.rs`、`store.rs`、`poll.rs`、`wake.rs`）、`src-tauri/src/commands/forge_watch.rs`、`src-tauri/src/web/handlers/forge_watch.rs`、`src-tauri/apps/codeg-mcp/src/companion.rs`、`src/stores/forge-watch-store.ts`、`src/components/conversations/conversation-forge-watch-badge.tsx`、`src/lib/forge-watch-wake-envelope.ts`、`src/components/message/forge-watch-wake-bubble.tsx`、`src/lib/codeg-mcp-tool.ts`、`src/components/message/codeg-mcp-tool-card.tsx`（经 `codeg-mcp` 暴露 `watch_pull_request` / `unwatch_pull_request` / `watch_workflow_run` / `unwatch_workflow_run` 并渲染紧凑工具行，复用「设置 → 版本控制」账号与 `ETag` 304 零写入/低配额轮询、过滤纯 `@codex review` 自触发假唤醒，监听活跃期间跨回合结束与空闲断开保持会话 `in_progress` 黄色进行中状态并抑制提前完成通知，待全部监听取消/结束/关闭设置且会话空闲后再回落 `pending_review`，在 CI/评论/冲突/终态时自动唤醒原会话并以结构化监听通知卡片与顶栏监听徽章展示）
-- **ACP 上游版本巡检、隔离 A/B 冒烟验证与自动升级工作流**：`scripts/acp-upstream-verify.mjs`、`scripts/acp-upstream-verify.test.mjs`、`.github/workflows/fork-acp-verify.yml`、`scripts/acp-pr-autopromote.mjs`、`scripts/acp-pr-autopromote.test.mjs`、`.github/workflows/fork-acp-autopromote.yml`（每日 02:15 UTC + 手动触发；仅在 Linux + Windows 隔离临时目录 + 本地 loopback Mock 网关双双通过后创建升级 PR。由于纯 ACP 升级已归入免 Codex 审查层，配置 `FORK_ACP_BOT_TOKEN` 时 `fork-acp-verify.yml` 直接以 `--ready` 创建 PR 触发一次完整 `Fork CI`，不再调用 `@codex review`，**绝不自动合并或自动发版**，保留人工一键 Merge 拍板；未配置 `FORK_ACP_BOT_TOKEN` 时退回 `GITHUB_TOKEN` 创建 Draft 升级 PR 与补丁 artifact。`fork-acp-autopromote.yml` 仅保留手动 `workflow_dispatch` 触发，已移除噪声 `issue_comment` 监听；其与 `acp-pr-autopromote.mjs` 兼容 `gate.codexSatisfied` 门禁。`FORK_ACP_BOT_TOKEN` 权限仅开单仓 `Contents: Read and write`、`Pull requests: Read and write`、`Issues: Read and write`，**禁止授予 `Workflows` 权限**）
+- **AGY 的 ACP 版本巡检、隔离 A/B 冒烟验证与升级 PR**：`scripts/acp-upstream-verify.mjs`、`scripts/acp-upstream-verify.test.mjs`、`.github/workflows/fork-acp-verify.yml`、`scripts/acp-pr-autopromote.mjs`、`scripts/acp-pr-autopromote.test.mjs`、`.github/workflows/fork-acp-autopromote.yml`（每日 02:15 UTC + 手动触发；仅在 Linux + Windows 隔离临时目录 + 本地 loopback Mock 网关双双通过后创建升级 PR。由于纯 ACP 升级已归入免 Codex 审查层，配置 `FORK_ACP_BOT_TOKEN` 时 `fork-acp-verify.yml` 直接以 `--ready` 创建 PR 触发一次完整 `Fork CI`，不再调用 `@codex review`，**绝不自动合并或自动发版**，保留人工一键 Merge 拍板；未配置 `FORK_ACP_BOT_TOKEN` 时退回 `GITHUB_TOKEN` 创建 Draft 升级 PR 与补丁 artifact。`fork-acp-autopromote.yml` 仅保留手动 `workflow_dispatch` 触发，已移除噪声 `issue_comment` 监听；其与 `acp-pr-autopromote.mjs` 兼容 `gate.codexSatisfied` 门禁。`FORK_ACP_BOT_TOKEN` 权限仅开单仓 `Contents: Read and write`、`Pull requests: Read and write`、`Issues: Read and write`，**禁止授予 `Workflows` 权限**）
 
 - **会话输入框双行常驻与常驻发送按钮**：`src/components/chat/message-input.tsx`、`src/components/chat/session-settings-picker.tsx`。桌面与移动端统一常驻双行布局（上方全宽输入区、下方左对齐 `+`/扩展/模型与配置胶囊，右侧麦克风与常驻发送/停止按钮），移除单行折叠与打字时模型胶囊缩为纯图标的跳变，空态保持发送按钮在麦克风右侧禁用锚定。
 - **草稿归属与划词内联评论引用**：`src/lib/message-input-draft.ts`、`src/lib/message-quote.ts`、`src/lib/selection-quote-anchor.ts`、`src/components/message/{selection-action-bubble.tsx,selection-comment-popover.tsx,plain-text-with-badges.tsx,message-list-view.tsx}`、`src/components/chat/composer/{composer-quote-tiles.tsx,legacy-draft-recovery.tsx,add-to-draft.ts}`、`src/components/chat/message-input.tsx`。划词点击引用后在正文内固定高亮与编号蓝色角标（`1`、`2`）并弹出「添加可选评论...」浮窗，输入框上方展示紧凑横向胶囊与 `...` 溢出展开，发送时以 `> quote` + `↳ comment` 成对序列化并在用户气泡内成对渲染。桌面区分本机和远端连接及地址；升级前的旧草稿在对应会话空输入框确认后取回；共用来源的嵌入式中继页面仅保留内存草稿；原生手机使用每台电脑独立的回环来源。
@@ -240,6 +269,22 @@ Rust 验证交给 Fork CI。核对三种代理冷读并发时打开主文件的�
 - **输入框顶部图片附件条与发送/插话能力适配**：`src/lib/prompt-images.ts`、`src/components/chat/composer/{use-composer-attachments.ts,composer-image-thumbnails.tsx,attachment-files.ts,from-prompt-blocks.ts}`、`src/components/chat/message-input-attachments.ts`、`src/contexts/acp-connections-context.tsx`、`src/hooks/use-session-feedback.ts`、`src-tauri/src/commands/file_io.rs`、`src-tauri/crates/codeg-work/src/work_task/engine.rs`。图片附件统一展示在输入框顶部同时保留 `@` 行内引用，在正常发送、任务派发及回合中插话引导时按智能体实时能力统一适配图片块。
 - **侧栏调宽 rAF 预览与分隔线光标隔离**：`src/hooks/use-panel-width-preview.ts`、`src/app/workspace/layout.tsx`、`src/components/ui/resizable.tsx`、`src/app/globals.css`。拖动侧栏/文件栏分隔线期间以 rAF 预览宽度减少会话重渲染，禁用全局 cursor 注入并隔离分隔线光标防止残留。
 
+### 8.1 0.61.0 同步后的接入点和验证重点
+
+本次以 0.60.0（f82f65ee0）为上次同步内容，个人端为 49043e855，目标为 0.61.0（5f57781a5）。应用发布版本独立管理。下一轮同步须以 0.61.0 的标签内容为基线。
+
+| 功能 | 两边行为与整合 | 回归重点 |
+| --- | --- | --- |
+| 原生驱动和 ACP | Claude Code、Codex、Pi、OpenCode、ZCode 走上游原生驱动，AGY 和其他 ACP 智能体保留协议路径。连接按实例选源，摄取层和前端状态分别见 `codeg-acp/src/driver/` 和 `src/contexts/acp/`。 | 真实驱动有单独的注册过程。用驱动测试替身和 ACP 分别测发送、拒绝、重连、限额和取消，不能仅测默认测试进程。 |
+| CLI 升级 | Codeg 托管的原生副本遵循上游兼容清单与自动更新策略。用户安装的 CLI 仍须手动更新。AGY 继续在个人版 ACP 工作流巡检，版本变更须同时更新注册表、最新版本夹具和代理目录的 tested_version。旧 Npx 适配器只留在历史兼容测试里。 | 比较程序路径、来源和旧设置转换，确保使用中会话保持原版本。上游的独立签名发布只允许在其源仓运行，额外的协议与端到端检查在个人仓按需手动触发。 |
+| 会话搜索 | Ctrl+K 先读上游共享索引。深入搜索保留个人版完整可见正文、子会话、角色与时间筛选和按需续查。中途说明只放进程内有界缓存。位置由 `conversation_search_locate` 统一解析，避免把旧回合编号当成消息 ID。 | 一个后台读者。旧记录补建空闲时每 8 条让出 2 秒，有活跃回合时每 2 条让出 5 秒。新结束的回合优先。检查旧正文迁移、没有新内容、原日志丢失、变更和读取失败。关闭上游搜索会清除已存索引，不能把关闭当作暂停。 |
+| 历史与用量 | 多段会话采用逐轮智能体和缺段区间。个人版的分块检查点、账单时间、差量写入和外部同步仍需在来源正确时复用。ZCode 共享库按伴随文件指纹整批缓存摘要。 | 切回原账号、回合 ID 重名、子代理补写、同时间戳替换、WAL 轮换、只更新 SHM、无变化零业务写入。额度按实例区分，行归属和公告排期分别验证。 |
+| 交接、编辑和恢复 | 上游切换智能体在下一次发送时继续同一会话。个人版独立交接仍生成可预览的续聊并保留双向跳转。编辑目标用 transcript 的 itemId。文件恢复保留独占工作树、预览与过期保护，不能重复执行驱动恢复。 | 原会话不被覆盖、缺段不误恢复、预览后编辑、共享目录、失败回滚、未选暂存文件保持不变。 |
+| 审批、委派与监听 | 上游负责请求生命周期。电脑授权仍按连接独立应答。AGY 保留规则建议、用户核对和高危保护。Forge Watch 接回 MCP 和会话完成路径。 | 多卡并发、撤卡、换来源、已答不重发、主动取消、后台唤醒、权限过期和重连。 |
+| 界面和性能 | 会话 ID 跨智能体保持稳定。保留休眠例外与等待草稿、活动树、独立交接、输入法与附件、移动焦点、文件查找、三栏合并以及官方托管中继禁用。 | 切换 agent 不卸载原行、重定向草稿不误发、审批唤醒、首发、流式块复用、长历史、手机键盘、触控和中继断线恢复。 |
+
+首次启动新版本会执行数据库迁移，并转换旧版接入设置、程序路径和部分 CLI 配置。升级演练应同时隔离应用数据和测试用户目录，保留旧库和 CLI 配置的可恢复副本。只换回旧可执行文件无法回退这些变化。
+
 ## 9. 上游同步防回归与去重检查清单
 
 压缩合入不会保留上游合并提交。先核对 `package.json` 的 `upstreamVersion`、`FORK_UPSTREAM_BASE_VERSION` 和上次同步 PR，对照该上游标签至目标标签的增量，并检查与个人版定制重叠的路径。不要只用共同祖先推断上次同步版本。
@@ -251,3 +296,51 @@ Rust 验证交给 Fork CI。核对三种代理冷读并发时打开主文件的�
 3. **合并后孤立代码与调用链复核**：冲突解决完成后，针对第 8 节登记的所有定制模块以及本次合并冲突文件，核查个人版新增的 `pub` 符号、分支与守卫是否仍挂在真实主路径上（而非仅被历史分支或自身单测引用）。
 4. **定制模块索引同步维护**：每次新增、并入上游入口或退役个人版定制后，同步更新第 8 节速查表，确保下次同步账本准确。
 5. **推送前压平同步提交并隔离上游引用**：本地完成三方合并与冲突消解后，使用 `git reset --soft origin/fork/personal` 将同步结果压平为**单条干净的自有提交**再推送建 PR（不要把上游数百个 commit 及其正文中的 `Fixes #NNN`、上游 Issue/PR 链接或 `@mention` 带入 PR 与 Squash 提交；`fork-pr-workflow.mjs push` 默认拦截未压平的 `fork/sync-upstream-*` 合并提交及本地提交中的上游引用，`merge` 始终显式传干净 `--subject`/`--body`）。
+
+## 10. 上游检查命令参考
+
+以下为上游覆盖范围。个人版的重型测试、构建和完整矩阵仅在远程 CI 运行。
+
+### 前端
+
+```bash
+pnpm lint .                    # lint
+pnpm test                      # vitest 全跑（CI 用同一条命令）
+pnpm test:watch                # 开发时增量重跑
+pnpm test:coverage             # 覆盖率报告（输出到 coverage/index.html）
+pnpm build                     # 静态导出构建
+```
+
+### 后端 Rust（在 `src-tauri/` 目录下执行）
+
+`src-tauri/` 是 Cargo workspace，`default-members = ["."]`：不带 `-p`/`--workspace` 的命令只作用于根包 `codeg`。根包与中间层五个包（`codeg-core`、`codeg-acp`、`codeg-work`、`codeg-harness`、`codeg-personal-agent`）在 CI 里一起测，下面用 `$APP` 代表这组 `-p`：
+
+```bash
+APP="-p codeg -p codeg-core -p codeg-acp -p codeg-work -p codeg-harness -p codeg-personal-agent"
+
+# 桌面模式（默认 feature）
+cargo check
+cargo test $APP --features codeg/test-utils
+cargo clippy $APP --all-targets --features codeg/test-utils -- -D warnings
+
+# 服务器模式
+cargo check --no-default-features --features server-bin --bin codeg-server
+cargo test $APP --no-default-features --features codeg/server-bin --lib --bins
+cargo clippy $APP --no-default-features --features codeg/server-bin --lib --bins -- -D warnings
+
+# 单个中间层包（改了哪个包就只测它和它上面的包，下面的包不重编）
+cargo test -p codeg-acp --features codeg-acp/test-utils
+
+# 其余拆出的库与程序包（crates/codeg-{base,protocol,db-schema,history,macros,extension}、apps/*，CI 的 crates 格）
+cargo test --workspace --exclude codeg --exclude codeg-core --exclude codeg-acp --exclude codeg-work --exclude codeg-harness --exclude codeg-personal-agent --exclude codeg-mobile --exclude tauri-plugin-codeg-native --exclude tauri-plugin-codeg-secrets --features codeg-history/test-utils,codeg-extension/test-utils
+cargo clippy --workspace --exclude codeg --exclude codeg-core --exclude codeg-acp --exclude codeg-work --exclude codeg-harness --exclude codeg-personal-agent --exclude codeg-mobile --exclude tauri-plugin-codeg-native --exclude tauri-plugin-codeg-secrets --all-targets --features codeg-history/test-utils,codeg-extension/test-utils -- -D warnings
+cargo check -p codeg-mcp                       # 单个包：codeg-mcp / codeg-cli / codeg-computer-helper / codeg-history / codeg-extension …
+cargo clippy -p codeg-mcp --all-targets -- -D warnings
+bash scripts/check-crate-boundaries.sh         # 依赖方向（见下文）与服务器构建不含 tauri
+python3 scripts/check_tracing_targets.py       # crates/、apps/ 里的 tracing 宏必须写明原 target（codeg_lib::…）
+
+# 解析器快照评审（输出变化时）
+cargo insta review
+INSTA_UPDATE=auto cargo test -p codeg-history --features test-utils    # 解析器快照（crates/codeg-history/tests）
+INSTA_UPDATE=auto cargo test --features test-utils                     # 根包里的快照
+```

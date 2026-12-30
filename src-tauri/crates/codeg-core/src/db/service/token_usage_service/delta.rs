@@ -1,11 +1,11 @@
 //! Reconcile one conversation's already parsed facts. The parser may regroup
 //! turns, repeat ids or move spend between turns after a child finishes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, Set};
 
-use super::{UsageFact, INSERT_CHUNK};
+use super::{TimeSpan, UsageFact, INSERT_CHUNK};
 use crate::db::entities::token_usage_turn as turn;
 use crate::db::error::DbError;
 
@@ -15,15 +15,32 @@ pub(super) async fn replace(
     txn: &DatabaseTransaction,
     conversation_id: i32,
     facts: &[UsageFact],
-) -> Result<(), DbError> {
+    unread: &[TimeSpan],
+    current_agent: Option<String>,
+) -> Result<(i32, i64), DbError> {
     let scope = turn::Column::ConversationId.eq(conversation_id);
-    if facts.is_empty() {
+    if facts.is_empty() && unread.is_empty() {
         turn::Entity::delete_many().filter(scope).exec(txn).await?;
-        return Ok(());
+        return Ok((0, 0));
     }
 
-    let stored = turn::Entity::find().filter(scope).all(txn).await?;
-    let (obsolete, missing) = difference(stored, facts);
+    let mut stored = turn::Entity::find().filter(scope).all(txn).await?;
+    let mut kept = (0, 0);
+    if !unread.is_empty() {
+        let known: HashSet<_> = facts.iter().map(|fact| fact.occurred_at).collect();
+        stored.retain(|row| {
+            if !known.contains(&row.occurred_at)
+                && unread.iter().any(|span| span.contains(row.occurred_at))
+            {
+                kept.0 += 1;
+                kept.1 += row.total_tokens;
+                false
+            } else {
+                true
+            }
+        });
+    }
+    let (obsolete, missing) = difference(stored, facts, current_agent.as_deref());
     for ids in obsolete.chunks(INSERT_CHUNK) {
         turn::Entity::delete_many()
             .filter(turn::Column::Id.is_in(ids.iter().copied()))
@@ -39,6 +56,8 @@ pub(super) async fn replace(
                 conversation_id: Set(conversation_id),
                 turn_key: Set(f.turn_key.clone()),
                 occurred_at: Set(f.occurred_at),
+                agent_type: Set(f.agent_type.as_ref()
+                    .filter(|agent| current_agent.as_ref() != Some(*agent)).cloned()),
                 model: Set(f.model.clone()),
                 input_tokens: Set(f.input_tokens),
                 output_tokens: Set(f.output_tokens),
@@ -50,12 +69,16 @@ pub(super) async fn replace(
             .collect();
         turn::Entity::insert_many(models).exec(txn).await?;
     }
-    Ok(())
+    Ok(kept)
 }
 
 /// Match complete rows one for one. The turn key alone is not unique, and
 /// two calls can even have identical timestamps, models and counters.
-fn difference(stored: Vec<turn::Model>, facts: &[UsageFact]) -> (Vec<i32>, Vec<&UsageFact>) {
+fn difference<'a>(
+    stored: Vec<turn::Model>,
+    facts: &'a [UsageFact],
+    current_agent: Option<&str>,
+) -> (Vec<i32>, Vec<&'a UsageFact>) {
     if stored.is_empty() {
         return (Vec::new(), facts.iter().collect());
     }
@@ -66,8 +89,12 @@ fn difference(stored: Vec<turn::Model>, facts: &[UsageFact]) -> (Vec<i32>, Vec<&
     }
 
     let mut obsolete = Vec::new();
+    // Incoming facts may name the current agent explicitly. SQLite stores
+    // those as NULL. Reuse one owned spelling for the alternate lookup.
+    let mut agent = current_agent.map(str::to_owned);
     for row in stored {
-        let fact = UsageFact {
+        let mut fact = UsageFact {
+            agent_type: row.agent_type,
             turn_key: row.turn_key,
             occurred_at: row.occurred_at,
             model: row.model,
@@ -77,9 +104,20 @@ fn difference(stored: Vec<turn::Model>, facts: &[UsageFact]) -> (Vec<i32>, Vec<&
             cache_read_tokens: row.cache_read_tokens,
             duration_ms: row.duration_ms,
         };
-        if row.total_tokens != fact.total_tokens() || !take_one(&mut needed, &fact) {
-            obsolete.push(row.id);
+        if row.total_tokens == fact.total_tokens() {
+            if take_one(&mut needed, &fact) {
+                continue;
+            }
+            if fact.agent_type.is_none() && agent.is_some() {
+                std::mem::swap(&mut agent, &mut fact.agent_type);
+                let matched = take_one(&mut needed, &fact);
+                std::mem::swap(&mut agent, &mut fact.agent_type);
+                if matched {
+                    continue;
+                }
+            }
         }
+        obsolete.push(row.id);
     }
 
     // Keep parser order for new rows instead of inserting in hash order.
@@ -110,6 +148,7 @@ mod tests {
     fn fact(input_tokens: i64) -> UsageFact {
         UsageFact {
             turn_key: "shared".into(),
+            agent_type: None,
             occurred_at: DateTime::UNIX_EPOCH,
             model: None,
             input_tokens,
@@ -167,6 +206,27 @@ mod tests {
         assert!(after.contains(original.last().expect("second fact")));
         assert_eq!(after.iter().filter(|r| appended.contains(r)).count(), 2);
         assert_eq!(after.iter().filter(|r| r.duration_ms == 6).count(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_partial_read_preserves_missing_turns_and_an_unchanged_agents_row_id() {
+        use crate::db::service::token_usage_service::replace_facts_outside;
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/tu-delta-partial").await;
+        let id = seed_conversation(&db, folder, AgentType::Codex).await;
+        let now = Utc::now();
+        let mut first = fact(3);
+        first.agent_type = Some("claude_code".into());
+        let mut last = fact(4);
+        last.agent_type = Some("codex".into());
+        last.occurred_at = now;
+        replace_conversation_facts(&db.conn, id, now, &[first, last.clone()]).await.unwrap();
+        let before = rows(&db.conn).await;
+        assert_eq!(before[0].agent_type.as_deref(), Some("claude_code"));
+        assert_eq!(before[1].agent_type, None);
+        let unread = [TimeSpan { from: None, until: Some(now) }];
+        replace_facts_outside(&db.conn, id, now, &[last], &unread).await.unwrap();
+        assert_eq!(rows(&db.conn).await, before);
     }
 
     #[tokio::test]

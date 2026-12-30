@@ -37,10 +37,21 @@ fn rules(settings: &UsageLimitsSettings) -> &[Rule] {
     }
 }
 
-pub(super) fn status(state: &State, entry: &Entry) -> Option<Status> {
-    if !matches!(entry.target, Target::Codex(_)) {
-        return None;
+pub(super) fn notify_if_enabled() {
+    if lock().settings.as_ref().is_some_and(|settings| !rules(settings).is_empty()) {
+        CHANGED.notify_one();
     }
+}
+
+fn same_source(plan: &Plan, location: &CodexLocation) -> bool {
+    location.instance.kind() == AgentType::Codex && plan.instance.as_ref().map_or_else(
+        || location.instance.is_default(),
+        |source| source == &location.instance,
+    )
+}
+
+pub(super) fn status(state: &State, entry: &Entry) -> Option<Status> {
+    let Target::Codex(location) = &entry.target else { return None };
     let Some(fp) = entry.fingerprint.as_deref() else {
         return Some(Status::Blocked);
     };
@@ -49,7 +60,7 @@ pub(super) fn status(state: &State, entry: &Entry) -> Option<Status> {
         s.codex_wake.iter().any(|rule| &rule.report_id == id)
     });
     Some(if configured {
-        state.wake.get(id).filter(|plan| plan.fingerprint == fp)
+        state.wake.get(id).filter(|plan| plan.fingerprint == fp && same_source(plan, location))
             .map_or(Status::Blocked, |plan| plan.status)
     } else {
         Status::Ready
@@ -85,7 +96,8 @@ pub(super) async fn save(
     next: UsageLimitsSettings,
 ) -> Result<(UsageLimitsSettings, Book), DbError> {
     let old = lock().settings.clone().unwrap_or_default();
-    let before = read_book(conn).await?;
+    let no_rules = old.codex_wake.is_empty() && next.codex_wake.is_empty();
+    let before = if no_rules { Book::new() } else { read_book(conn).await? };
     let mut book = Book::new();
     for rule in &next.codex_wake {
         let id = &rule.report_id;
@@ -112,7 +124,8 @@ pub(super) async fn save(
                     return Err(invalid_rule());
                 };
                 if rules(&next).is_empty()
-                    || existing.as_ref().is_some_and(|p| &p.fingerprint != fp)
+                    || location.report_id() != *id
+                    || existing.as_ref().is_some_and(|p| &p.fingerprint != fp || !same_source(p, location))
                     || (rule.five_hour && window(figures, IDS[0]).is_none())
                     || (rule.weekly && window(figures, IDS[1]).is_none())
                 {
@@ -126,7 +139,9 @@ pub(super) async fn save(
             if let (Some(plan), Some(prior)) = (&mut existing, prev) {
                 plan.edit(prior, rule, &figures, now);
             } else {
-                existing = Some(Plan::new(fp, &figures, now));
+                let mut plan = Plan::new(fp, &figures, now);
+                plan.instance = Some(location.instance);
+                existing = Some(plan);
             }
         } else if let (Some(plan), Some(prior)) = (&mut existing, prev) {
             plan.edit(prior, rule, &Default::default(), now);
@@ -136,7 +151,9 @@ pub(super) async fn save(
         }
     }
     let txn = conn.begin().await?;
-    if read_book(&txn).await? != before {
+    if settings::read(&txn).await?.codex_wake != old.codex_wake
+        || (!no_rules && read_book(&txn).await? != before)
+    {
         return Err(DbError::Conflict("Codex wake state changed".into()));
     }
     let saved = settings::save(&txn, next).await?;
@@ -166,10 +183,23 @@ struct Actions {
 fn evaluate(state: &State, book: &mut Book, now: DateTime<Utc>) -> Actions {
     let mut actions = Actions::default();
     let Some(settings) = &state.settings else { return actions };
+    // Different homes for the same workspace member use one paid turn per
+    // due slot. Book all matching aliases in the same transaction, including
+    // the ones whose independent full read landed in a later tick.
+    let mut reserved: BTreeMap<String, Vec<DateTime<Utc>>> = BTreeMap::new();
+    for plan in book.values() {
+        reserved.entry(plan.fingerprint.clone()).or_default()
+            .extend(plan.reserved_slots.iter().flatten().copied());
+    }
     for rule in rules(settings) {
         let id = &rule.report_id;
         let Some(plan) = book.get_mut(id) else { continue };
         let entry = state.entries.get(id).filter(|e| e.listed && matches!(e.target, Target::Codex(_)));
+        if entry.is_some_and(|e| !matches!(&e.target, Target::Codex(location)
+            if same_source(plan, location) && location.report_id() == *id))
+        {
+            continue;
+        }
         let matching = entry.filter(|e| e.fingerprint.as_ref() == Some(&plan.fingerprint));
         let active = matching.filter(|e| {
             !e.report.fetching && matches!(e.report.state, UsageState::Available(_))
@@ -197,7 +227,20 @@ fn evaluate(state: &State, book: &mut Book, now: DateTime<Utc>) -> Actions {
         }
         if decision.send.contains(&true) {
             if let Some(Entry { target: Target::Codex(location), .. }) = active {
+                let slots = reserved.entry(plan.fingerprint.clone()).or_default();
+                let duplicate = decision.slots.iter().flatten().all(|slot| {
+                    slots.iter().any(|seen| super::reset::stable(Some(*seen), Some(*slot)))
+                }) || actions.send.iter().any(|other| other.reserved.fingerprint == plan.fingerprint);
+                for (kept, slot) in plan.reserved_slots.iter_mut().zip(decision.slots) {
+                    if let Some(slot) = slot {
+                        *kept = Some(slot);
+                        slots.push(slot);
+                    }
+                }
                 plan.reserve(decision.send, now);
+                if duplicate {
+                    continue;
+                }
                 actions.send.push(Dispatch {
                     location: location.clone(),
                     id: id.clone(),
@@ -238,7 +281,9 @@ async fn commit(
 }
 
 fn authorized(state: &State, job: &Dispatch) -> bool {
-    state.wake.get(&job.id) == Some(&job.reserved)
+    same_source(&job.reserved, &job.location)
+        && job.location.report_id() == job.id
+        && state.wake.get(&job.id) == Some(&job.reserved)
         && state.settings.as_ref().is_some_and(|s| rules(s).contains(&job.rule))
         && state.entries.get(&job.id).is_some_and(|e| {
             e.listed && e.target == Target::Codex(job.location.clone())
@@ -252,6 +297,36 @@ fn authorized(state: &State, job: &Dispatch) -> bool {
                             w.is_none_or(|w| w.used_percent < 100.0)
                         }
                     }))
+        })
+}
+
+/// The launcher may have taken time to resolve. Recheck the source, account,
+/// durable reservation and revocations in other processes immediately before
+/// dispatch. Resolution errors do not authorize the default instance.
+async fn still_authorized(db: &AppDatabase, data_dir: &Path, job: &Dispatch) -> bool {
+    let instance = &job.location.instance;
+    let Ok(accounts) = super::checked_accounts(db, data_dir, AgentType::Codex).await else {
+        return false;
+    };
+    if !accounts.iter().any(|account| &account.account == instance) {
+        return false;
+    }
+    let Ok(found) = crate::commands::acp::usage_account_of(db, instance, data_dir).await else {
+        return false;
+    };
+    if found.id != job.id || found.target != Target::Codex(job.location.clone()) {
+        return false;
+    }
+    let Ok(saved) = settings::read(&db.conn).await else { return false };
+    let Ok(book) = read_book(&db.conn).await else { return false };
+    let state = lock();
+    rules(&saved).contains(&job.rule)
+        && book.get(&job.id) == Some(&job.reserved)
+        && authorized(&state, job)
+        && state.entries.get(&job.id).is_some_and(|entry| {
+            !entry.report.fetching && entry.report.retry_at.is_none_or(|until| until <= Utc::now())
+                && entry.codex_reads.latest.as_ref()
+                    .is_some_and(|(read, _)| *read + Duration::seconds(90) > Utc::now())
         })
 }
 
@@ -274,14 +349,15 @@ async fn tick(db: &AppDatabase, emitter: &EventEmitter, data_dir: &Path) -> Resu
         refresh(db, emitter, data_dir, Some(actions.read), true).await;
     }
     for job in actions.send {
-        if !rules(&settings::read(&db.conn).await?).contains(&job.rule)
-            || read_book(&db.conn).await?.get(&job.id) != Some(&job.reserved)
-        {
+        if !authorized(&lock(), &job) {
             continue;
         }
-        let result = send(&job.location, &job.reserved.fingerprint, || {
-            authorized(&lock(), &job)
-        }).await;
+        let result = send(
+            &job.location,
+            &job.reserved.fingerprint,
+            || still_authorized(db, data_dir, &job),
+            || authorized(&lock(), &job),
+        ).await;
         if matches!(result, Outcome::Failed | Outcome::RateLimited) {
             let _guard = WRITER.lock().await;
             let before = lock().wake.clone();
@@ -334,13 +410,70 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn old_grants_belong_only_to_the_default_source() {
+        let entry = Entry::new(super::super::test_codex_found());
+        let Target::Codex(mut location) = entry.target else { unreachable!() };
+        let mut plan = Plan::new("member".into(), &Default::default(), Utc::now());
+        let raw = serde_json::to_string(&plan).unwrap();
+        assert!(!raw.contains("instance"));
+        plan = serde_json::from_str(&raw).unwrap();
+        assert!(same_source(&plan, &location));
+        let other = "codex@work".parse().unwrap();
+        location.instance = other;
+        assert!(!same_source(&plan, &location));
+        plan.instance = Some(location.instance.clone());
+        assert!(same_source(&plan, &location));
+        location.instance = "codex@third".parse().unwrap();
+        assert!(!same_source(&plan, &location));
+    }
+
+    #[test]
+    fn coincident_rules_and_duplicate_homes_reserve_once_per_member() {
+        let at = |second: i64| DateTime::<Utc>::from_timestamp(1_800_000_000 + second, 0).unwrap();
+        let figures = |used: u32, reset| parse_rate_limits(&json!({"rateLimits":{
+            "primary": {"windowDurationMins":300,"usedPercent":used,"resetsAt":at(reset).timestamp()},
+            "secondary": {"windowDurationMins":10080,"usedPercent":used,"resetsAt":at(reset).timestamp()}
+        }}));
+        let mut settings = UsageLimitsSettings::default();
+        let mut state = State::default();
+        let mut book = Book::new();
+        for (home, member) in [("one", "alice"), ("alias", "alice"), ("other", "bob")] {
+            let mut entry = Entry::new(super::super::test_codex_found());
+            let Target::Codex(location) = &mut entry.target else { unreachable!() };
+            location.home.push(home);
+            location.instance = format!("codex@{home}").parse().unwrap();
+            let id = location.report_id();
+            entry.report.id.clone_from(&id);
+            entry.fingerprint = Some(member.to_owned());
+            let new = figures(0, 18_105);
+            entry.report.state = UsageState::Available(new.clone());
+            entry.codex_reads.latest = Some((at(105), new));
+            let mut plan = Plan::new(member.to_owned(), &figures(98, 100), at(0));
+            plan.instance = Some(location.instance.clone());
+            book.insert(id.clone(), plan);
+            state.entries.insert(id.clone(), entry);
+            settings.codex_wake.push(Rule {
+                report_id: id, five_hour: true, weekly: true, daily_at: None,
+            });
+        }
+        state.settings = Some(settings);
+        let actions = evaluate(&state, &mut book, at(105));
+        assert_eq!(actions.send.len(), 2);
+        assert!(actions.send.iter().all(|dispatch| dispatch.requested == [true, true]));
+        assert_ne!(actions.send[0].reserved.fingerprint, actions.send[1].reserved.fingerprint);
+        let mut restored = serde_json::from_str(&serde_json::to_string(&book).unwrap()).unwrap();
+        assert!(evaluate(&state, &mut restored, at(106)).send.is_empty());
+    }
+
+    #[test]
     fn settings_default_off_and_revocation_vetoes_reserved_work() {
         let settings: UsageLimitsSettings = serde_json::from_str("{}").unwrap();
         assert!(rules(&settings).is_empty());
         let mut state = State::default();
         let mut entry = Entry::new(super::super::test_codex_found());
         let Target::Codex(location) = entry.target.clone() else { unreachable!() };
-        let id = entry.report.id.clone();
+        let id = location.report_id();
+        entry.report.id.clone_from(&id);
         let rule = Rule { report_id: id.clone(), five_hour: false, weekly: true, daily_at: None };
         let now = Utc::now();
         let figures = parse_rate_limits(&json!({"rateLimits":{

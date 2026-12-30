@@ -221,7 +221,7 @@ impl DbSessionMessaging {
 
     async fn is_agent_disabled(&self, agent_type: AgentType) -> bool {
         let Ok(rows) = agent_setting_service::list(&self.db.conn).await else {
-            return false;
+            return true;
         };
         rows.into_iter().any(|row| {
             !row.enabled
@@ -230,11 +230,12 @@ impl DbSessionMessaging {
     }
 
     async fn find_live_target_connection(&self, target: &DbConversationSummary) -> Option<String> {
+        let instance = target.agent_instance.clone().unwrap_or_else(|| codeg_protocol::agent::AgentInstanceId::default_for(target.agent_type));
         let fence = self.manager.relocation_fence(&self.db.conn, target.id).await;
         let dir = fence.as_ref().map(|(_, path)| path.as_str());
         let conn_id = match self
             .manager
-            .find_connection_by_conversation_id_in(target.id, dir)
+            .find_connection_by_conversation_id_in(target.id, Some(&instance), dir)
             .await
         {
             Some(id) => id,
@@ -245,7 +246,7 @@ impl DbSessionMessaging {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())?;
                 self.manager
-                    .find_connection_by_external_id_in(ext_id, target.agent_type, dir)
+                    .find_connection_by_external_id_in(ext_id, target.agent_type, Some(&instance), dir)
                     .await?
             }
         };
@@ -279,12 +280,15 @@ impl DbSessionMessaging {
                 "Target connection disappeared before delivery.",
             );
         };
+        if !self.manager.matches_saved_session(conn_id, target).await {
+            return SendSessionMessageOutcome::refused(
+                target_session_id, "target_unavailable",
+                "The session or account changed before delivery. Try again.",
+            );
+        }
         let (turn_in_flight, blocked_on_user) = {
             let s = state_arc.read().await;
-            let blocked = s.pending_permission.is_some()
-                || s.pending_question.is_some()
-                || s.pending_plan_approval.is_some();
-            (s.turn_in_flight, blocked)
+            self.manager.session_action_status(&s)
         };
         if blocked_on_user {
             return SendSessionMessageOutcome::refused(
@@ -773,9 +777,10 @@ impl SessionMessagingAccess for DbSessionMessaging {
             );
         };
 
-        let runtime_env = match crate::commands::acp::build_session_runtime_env(
+        let instance = target.agent_instance.clone().unwrap_or_else(|| codeg_protocol::agent::AgentInstanceId::default_for(target.agent_type));
+        let launch = match crate::commands::acp::resolve_for_spawn(
             &self.db,
-            target.agent_type,
+            &instance,
             Some(&external_id),
             self.data_dir.as_path(),
         )
@@ -794,7 +799,7 @@ impl SessionMessagingAccess for DbSessionMessaging {
         let mut selection = crate::commands::acp::resolve_connect_selection(
             &self.db.conn,
             &self.manager,
-            target.agent_type,
+            &instance,
             Some(target_session_id),
             Some(&external_id),
             None,
@@ -811,12 +816,12 @@ impl SessionMessagingAccess for DbSessionMessaging {
 
         let outcome = match self
             .manager
-            .spawn_agent_for_conversation_outcome(
+            .spawn_agent_for_conversation(
                 LaunchPurpose::Session,
-                target.agent_type,
+                instance,
                 Some(folder.path),
                 Some(external_id),
-                runtime_env,
+                launch,
                 owner_window,
                 emitter,
                 selection.mode_id.clone(),
@@ -836,14 +841,27 @@ impl SessionMessagingAccess for DbSessionMessaging {
             }
         };
 
-        if let Some(err) = outcome.aborted_error {
+        if let Some(err) = outcome.failure {
             return SendSessionMessageOutcome::refused(
                 target_session_id,
                 "spawn_failed",
-                err.to_string(),
+                err.message,
             );
         }
 
+        if !outcome.reused {
+            let Some(state) = self.manager.get_state(&outcome.connection_id).await else {
+                return SendSessionMessageOutcome::refused(
+                    target_session_id, "target_unavailable", "The resumed connection ended.",
+                );
+            };
+            let s = state.read().await;
+            if self.manager.session_action_status(&s).1 {
+                return SendSessionMessageOutcome::refused(
+                    target_session_id, "target_blocked_on_user", "The target needs a user response.",
+                );
+            }
+        }
         if outcome.reused {
             return self
                 .deliver_to_live(&outcome.connection_id, &target, envelope, next_hop, options)
@@ -859,7 +877,7 @@ impl SessionMessagingAccess for DbSessionMessaging {
             let blocks = vec![PromptInputBlock::Text { text: envelope }];
             let disconnect_if_idle = || async {
                 let should_disconnect = match self.manager.get_state(&outcome.connection_id).await {
-                    Some(state_arc) => !state_arc.read().await.turn_in_flight,
+                    Some(state_arc) => self.manager.session_action_status(&*state_arc.read().await) == (false, false),
                     None => false,
                 };
                 if should_disconnect {
@@ -974,7 +992,8 @@ impl SessionMessagingAccess for DbSessionMessaging {
                         let should_disconnect =
                             match self.manager.get_state(&outcome.connection_id).await {
                                 Some(state_arc) => {
-                                    let turn_in_flight = state_arc.read().await.turn_in_flight;
+                                    let active = self.manager.session_action_status(&*state_arc.read().await);
+                                let turn_in_flight = active.0 || active.1;
                                     should_disconnect_after_spawn_send_error(&e, turn_in_flight)
                                 }
                                 None => false,
@@ -1054,7 +1073,8 @@ impl SessionMessagingAccess for DbSessionMessaging {
                     let should_disconnect =
                         match self.manager.get_state(&outcome.connection_id).await {
                             Some(state_arc) => {
-                                let turn_in_flight = state_arc.read().await.turn_in_flight;
+                                let active = self.manager.session_action_status(&*state_arc.read().await);
+                                let turn_in_flight = active.0 || active.1;
                                 should_disconnect_after_spawn_send_error(&e, turn_in_flight)
                             }
                             None => false,
@@ -1469,10 +1489,6 @@ mod tests {
         manager
             .insert_test_connection("live-run", AgentType::Codex, None, EventEmitter::Noop)
             .await;
-        {
-            let state = manager.get_state("live-run").await.expect("state");
-            state.write().await.turn_in_flight = true;
-        }
         let messaging = DbSessionMessaging::new(
             Arc::new(AppDatabase {
                 conn: db.conn.clone(),
@@ -1481,6 +1497,20 @@ mod tests {
             PathBuf::from("/tmp"),
             SessionMessagingRuntimeConfig::new(),
         );
+        let manager = &messaging.manager;
+        let unbound = messaging
+            .deliver_to_live("live-run", &target, "hi".into(), 1, Default::default())
+            .await;
+        assert_eq!(unbound.error_code.as_deref(), Some("target_unavailable"));
+        assert!(messaging.hops.lock().await.records.is_empty());
+        {
+            let state = manager.get_state("live-run").await.expect("state");
+            // An unbound connection is not a valid cross-session target.
+            assert!(!manager.matches_saved_session("live-run", &target).await);
+            let mut live = state.write().await;
+            live.conversation_id = Some(target.id);
+            live.turn_in_flight = true;
+        }
         let outcome = messaging
             .deliver_to_live(
                 "live-run",
@@ -1498,6 +1528,7 @@ mod tests {
             outcome.error_code.as_deref(),
             Some("cannot_change_options_while_running")
         );
+        assert!(messaging.hops.lock().await.records.is_empty());
     }
 
     #[tokio::test]
@@ -1540,6 +1571,15 @@ mod tests {
             messaging.find_live_target_connection(&target).await.as_deref(),
             Some("live-ext")
         );
+
+        assert!(manager.matches_saved_session("live-ext", &target).await);
+        let mut another = target.clone();
+        another.agent_instance = Some("codex@work".parse().unwrap());
+        assert!(!manager.matches_saved_session("live-ext", &another).await);
+        let live = manager.get_state("live-ext").await.unwrap();
+        live.write().await.conversation_id = Some(target.id + 1);
+        assert!(!manager.matches_saved_session("live-ext", &target).await);
+        live.write().await.conversation_id = None;
 
         // Terminal statuses must be ignored so send_message wakes cleanly instead
         // of targeting a dying connection.

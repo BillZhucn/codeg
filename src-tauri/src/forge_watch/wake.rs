@@ -44,10 +44,11 @@ pub async fn deliver_wake_message(
         }
     };
 
+    let instance = target.agent_instance.clone().unwrap_or_else(|| codeg_protocol::agent::AgentInstanceId::default_for(target.agent_type));
     let fence = manager.relocation_fence(&db.conn, target.id).await;
     let dir = fence.as_ref().map(|(_, path)| path.as_str());
     let live_conn = match manager
-        .find_connection_by_conversation_id_in(target.id, dir)
+        .find_connection_by_conversation_id_in(target.id, Some(&instance), dir)
         .await
     {
         Some(id) => Some(id),
@@ -59,7 +60,7 @@ pub async fn deliver_wake_message(
         {
             Some(ext_id) => {
                 manager
-                    .find_connection_by_external_id_in(ext_id, target.agent_type, dir)
+                    .find_connection_by_external_id_in(ext_id, target.agent_type, Some(&instance), dir)
                     .await
             }
             None => None,
@@ -67,13 +68,14 @@ pub async fn deliver_wake_message(
     };
 
     if let Some(conn_id) = live_conn {
+        if !manager.matches_saved_session(&conn_id, &target).await {
+            return WakeOutcome::Deferred;
+        }
         if let Some(state_arc) = manager.get_state(&conn_id).await {
             let (status, turn_in_flight, blocked_on_user) = {
                 let s = state_arc.read().await;
-                let blocked = s.pending_permission.is_some()
-                    || s.pending_question.is_some()
-                    || s.pending_plan_approval.is_some();
-                (s.status.clone(), s.turn_in_flight, blocked)
+                let (running, waiting) = manager.session_action_status(&s);
+                (s.status.clone(), running, waiting)
             };
             if !matches!(status, ConnectionStatus::Disconnected | ConnectionStatus::Error) {
                 if blocked_on_user {
@@ -148,9 +150,9 @@ pub async fn deliver_wake_message(
         return WakeOutcome::Deferred;
     };
 
-    let runtime_env = match crate::commands::acp::build_session_runtime_env(
+    let launch = match crate::commands::acp::resolve_for_spawn(
         db,
-        target.agent_type,
+        &instance,
         Some(&external_id),
         data_dir,
     )
@@ -166,7 +168,7 @@ pub async fn deliver_wake_message(
     let selection = crate::commands::acp::resolve_connect_selection(
         &db.conn,
         manager,
-        target.agent_type,
+        &instance,
         Some(target.id),
         Some(&external_id),
         None,
@@ -175,12 +177,12 @@ pub async fn deliver_wake_message(
     .await;
 
     let outcome = match manager
-        .spawn_agent_for_conversation_outcome(
+        .spawn_agent_for_conversation(
             LaunchPurpose::Session,
-            target.agent_type,
+            instance,
             Some(folder.path),
             Some(external_id),
-            runtime_env,
+            launch,
             "forge-watch".to_string(),
             emitter.clone(),
             selection.mode_id.clone(),
@@ -196,25 +198,21 @@ pub async fn deliver_wake_message(
             return WakeOutcome::Deferred;
         }
     };
-    if let Some(err) = outcome.aborted_error {
-        tracing::warn!("[forge_watch] spawn aborted for session #{conversation_id}: {err}");
+    if let Some(err) = outcome.failure {
+        tracing::warn!("[forge_watch] spawn aborted for session #{conversation_id}: {}", err.message);
         return WakeOutcome::Deferred;
     }
 
-    if outcome.reused {
-        if let Some(state_arc) = manager.get_state(&outcome.connection_id).await {
-            let (turn_in_flight, blocked_on_user) = {
-                let s = state_arc.read().await;
-                let blocked = s.pending_permission.is_some()
-                    || s.pending_question.is_some()
-                    || s.pending_plan_approval.is_some();
-                (s.turn_in_flight, blocked)
-            };
-            if blocked_on_user || turn_in_flight {
-                return WakeOutcome::Deferred;
-            }
-        }
-    } else if let Some(row_id) = selection.row_id {
+    if outcome.reused && !manager.matches_saved_session(&outcome.connection_id, &target).await {
+        return WakeOutcome::Deferred;
+    }
+    let Some(state) = manager.get_state(&outcome.connection_id).await else {
+        return WakeOutcome::Deferred;
+    };
+    if manager.session_action_status(&*state.read().await) != (false, false) {
+        return WakeOutcome::Deferred;
+    }
+    if let Some(row_id) = selection.row_id.filter(|_| !outcome.reused) {
         if let Err(err) = manager
             .bind_selection_conversation(
                 &outcome.connection_id,
@@ -248,7 +246,7 @@ pub async fn deliver_wake_message(
         Err(e) => {
             if !outcome.reused && !matches!(e, AcpError::TurnInProgress) {
                 let should_disconnect = match manager.get_state(&outcome.connection_id).await {
-                    Some(state_arc) => !state_arc.read().await.turn_in_flight,
+                    Some(state_arc) => manager.session_action_status(&*state_arc.read().await) == (false, false),
                     None => false,
                 };
                 if should_disconnect {

@@ -8,26 +8,46 @@ import {
   useState,
 } from "react"
 import { useTranslations } from "next-intl"
+import { sourceArgument } from "@/contexts/acp/connection"
 import { useAcpActions } from "@/contexts/acp-connections-context"
 import { useTaskContext } from "@/contexts/task-context"
 import { useConnection, type UseConnectionReturn } from "@/hooks/use-connection"
 import { isAgentReadyForDraftLaunch } from "@/hooks/use-acp-agents"
-import { extractAppCommandError } from "@/lib/app-error"
+import { extractAppCommandError, toErrorMessage } from "@/lib/app-error"
 import { notify } from "@/lib/notify"
+import { parseSourceError } from "@/lib/source-error"
 import {
   isConnectionBusy,
+  isConnectionGoneError,
   type ConnectionWork,
 } from "@/lib/connection-teardown"
 import { TurnBusyError } from "@/lib/turn-busy"
+import { ConnectionReplacedError } from "@/lib/connection-replaced"
 import { ConversationMovedError } from "@/lib/conversation-moved"
 import { RewindRefusedError } from "@/lib/rewind-refused"
 import {
+  AlreadyContinuedError,
   heldPromptOf,
   PromptDeniedError,
   type HeldPrompt,
 } from "@/lib/extensions/acp-compat"
-import type { PromptBranchEditTarget, PromptRewindTarget } from "@/lib/api"
+import {
+  parseAgentInstanceId,
+  type AgentInstanceId,
+} from "@/lib/agent-contract"
+import type {
+  PromptBranchEditTarget,
+  PromptRewindTarget,
+  PromptSendWatch,
+} from "@/lib/api"
+import { DeliveryUnknownError, isAnswerLost } from "@/lib/prompt-delivery"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import {
+  agentOfNextMessage,
+  refreshConversationSource,
+} from "@/stores/conversation-source-store"
+import { refreshSources } from "@/stores/sources-store"
+import { deliveryOnRecord, stopSending } from "@/stores/unsent-prompts-store"
 import {
   claimDraftConnection,
   hasUnclaimedDraftConnection,
@@ -45,6 +65,12 @@ export const PREVIEW_TAB_CONNECT_DEBOUNCE_MS = 0
 interface UseConnectionLifecycleOptions {
   contextKey: string
   agentType: AgentType
+  /**
+   * The source picked by hand for a draft; `undefined` to have one picked by
+   * the rules. A conversation with a row always runs on the one its row names,
+   * so it matters only until then.
+   */
+  agentInstance?: AgentInstanceId
   isActive: boolean
   /** True while this tab is an unpinned preview tab (delays cold auto-connect). */
   isPreviewTab?: boolean
@@ -75,6 +101,12 @@ interface UseConnectionLifecycleOptions {
    */
   preparing?: boolean
   /**
+   * The agent asks whether it may open the folder, before it opens its
+   * session: that waits for the user, so the status bar has no session coming
+   * up to tell of.
+   */
+  asksTrust?: boolean
+  /**
    * Read at unmount-cleanup time: true when the component is unmounting
    * because the view is being REPARENTED (its tab moved between split groups /
    * an unsplit merged it), not closed. A transient unmount must not
@@ -86,8 +118,9 @@ interface UseConnectionLifecycleOptions {
 
 export interface UseConnectionLifecycleReturn {
   conn: UseConnectionReturn
-  modeLoading: boolean
-  configOptionsLoading: boolean
+  /** A session is on its way that will say what the agent can be set to. */
+  selectorsPending: boolean
+  /** One is there, but isn't ready to be sent to. */
   selectorsLoading: boolean
   autoConnectError: string | null
   handleFocus: (source?: "user" | "programmatic") => void
@@ -108,12 +141,16 @@ export interface UseConnectionLifecycleReturn {
        * Called instead of the error toast when the agent declined the
        * `rewind`: nothing changed and nothing was sent.
        */
-      onRewindRefused?: (reason: string) => void
+      onRewindRefused?: (refusal: RewindRefusedError) => void
       /**
-       * Called when nothing was sent because there was no connection to send
-       * on (a reconnect removed it while the send waited for a setter).
+       * Called when the message certainly wasn't sent, as the connection it was
+       * for is gone: removed by a reconnect while the send waited for a setter,
+       * ended on the backend, or left by its conversation. It can go out once
+       * the conversation is open again. Not for a `rewind`, which fails.
        */
       onNotSent?: () => void
+      /** Called when the message went out. */
+      onAdmitted?: () => void
       /**
        * Called when the backend rejected the send because a turn was already
        * in flight (a second, concurrent prompt). The caller re-queues the
@@ -130,6 +167,13 @@ export interface UseConnectionLifecycleReturn {
        * deterministic failure would otherwise retry forever.
        */
       onSendFailed?: (error: unknown) => void
+      /** The caller shows such a failure itself (the composer's "not sent"
+       *  list), so no toast is raised for it. */
+      showsSendFailure?: boolean
+      /** Called right before the prompt goes to the backend: a failure before
+       *  that means it certainly never left. */
+      onDispatch?: () => void
+      watch?: PromptSendWatch
       /** Send this held prompt's handle instead of `draft` (a queued row an
        *  extension already admitted; plan §7.3). */
       promptHandle?: PromptHandle | null
@@ -145,21 +189,22 @@ export interface UseConnectionLifecycleReturn {
        * prompt: nothing changed, the caller gives the draft back and says why.
        */
       onPromptDenied?: (error: PromptDeniedError) => void
+      /** The message continues a turn that Codeg's closing cut off: it goes
+       *  out only if nobody has continued it yet. */
+      continuesCutOff?: boolean
+      /** Called when somebody had: nothing was sent, and it is no error. */
+      onAlreadyContinued?: () => void
     }
   ) => Promise<void>
   /** `saveAsDefault`: the pick also becomes the new-conversation default —
-   *  only for an explicit pick in a draft (codeg#1179). */
+   *  only for an explicit pick in a draft (codeg#1179). Resolves to `false`
+   *  when no connection of this agent was there to take it. */
   handleSetConfigOption: (
     configId: string,
     valueId: string,
     opts?: { saveAsDefault?: boolean }
-  ) => void
+  ) => Promise<boolean>
   handleCancel: () => void
-  handleRespondPermission: (requestId: string, optionId: string) => void
-  handleRespondPermissionAsync: (
-    requestId: string,
-    optionId: string
-  ) => Promise<boolean | void>
   /**
    * A prompt this surface sent is still being admitted — the extensions'
    * `prompt.before` hooks run before the agent's turn starts, so the
@@ -206,30 +251,65 @@ export function shouldDisconnectOnUnmount(
   return !isConnectionBusy(args)
 }
 
-function normalizeErrorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message
-  return String(error)
-}
-
 function isExpectedConnectError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false
+  if (parseSourceError(error)) return true
   return (error as { alerted?: unknown }).alerted === true
+}
+
+/**
+ * Whether a connect or a message was refused for what the conversation runs
+ * on. The composer says so by what the sources say, not by the error, so they
+ * are read again.
+ */
+function refusedForSource(
+  error: unknown,
+  agentType: AgentType,
+  conversationId: number | undefined
+): boolean {
+  const refused = parseSourceError(error)
+  if (!refused) return false
+  // It may have been about the agent the message was to go to.
+  const to = refused.code === "source_not_switched" ? refused.to : undefined
+  void refreshSources((to && parseAgentInstanceId(to)?.kind) || agentType)
+  if (conversationId !== undefined) {
+    void refreshConversationSource(conversationId)
+  }
+  return true
+}
+
+/**
+ * Whether a message arrived whose sending was stopped before there was an
+ * answer. One that didn't is given back, like one that is stopped while the
+ * backend admits it.
+ */
+async function arrivedBeforeStop(
+  opId: string,
+  failure: unknown
+): Promise<true> {
+  const known = await deliveryOnRecord(opId)
+  if (known === "sent") return true
+  if (known === "not_sent") {
+    throw new PromptDeniedError({ reason: "", cancelled: true })
+  }
+  throw known === "unknown" ? new DeliveryUnknownError() : failure
 }
 
 export function useConnectionLifecycle({
   contextKey,
   agentType,
+  agentInstance,
   isActive,
   isPreviewTab = false,
   workingDir,
   sessionId,
   conversationId,
   preparing = false,
+  asksTrust = false,
   isTransientUnmount,
 }: UseConnectionLifecycleOptions): UseConnectionLifecycleReturn {
   const t = useTranslations("Folder.chat.connectionLifecycle")
-  const { setActiveKey, releaseActiveKey, touchActivity, stageConfigOption } =
-    useAcpActions()
+  const { setActiveKey, releaseActiveKey, touchActivity } = useAcpActions()
   const { addTask, updateTask, removeTask } = useTaskContext()
   const conn = useConnection(contextKey)
   const hasLoadError = Boolean(conn.loadError)
@@ -245,19 +325,14 @@ export function useConnectionLifecycle({
     setMode: connSetMode,
     setConfigOption: connSetConfigOption,
     cancel: connCancel,
-    respondPermission: connRespondPermission,
     modes,
     configOptions,
-    hasCachedSelectors,
   } = conn
   const isInteractiveStatus = status === "connected" || status === "prompting"
   const hasSelectorsData = modes !== null || configOptions !== null
   const effectiveSelectorsReady = selectorsReady || hasSelectorsData
   const selectorTaskIdRef = useRef<string | null>(null)
-  // Visual-only loading indicators for selector chips.
-  // Skip loading indicators when we have cached selectors — even if the
-  // cache contains no modes/configOptions (the agent simply doesn't have
-  // them), we already know what to show and don't need a loading state.
+  // Visual only: whether the selector chips are worth waiting for.
   // `preparing` is the leg BEFORE `connecting`, when the caller is still
   // resolving what to connect to; the selectors are just as unknown there, and
   // leaving it out is what made an opening conversation show a bare composer.
@@ -265,8 +340,6 @@ export function useConnectionLifecycle({
     preparing ||
     status === "connecting" ||
     (isInteractiveStatus && !effectiveSelectorsReady)
-  const modeLoading = !hasCachedSelectors && selectorsPending
-  const configOptionsLoading = !hasCachedSelectors && selectorsPending
   // Gate for send button: block until the backend session is initialized.
   // `selectors_ready` is the backend's word for it, but the session's own
   // modes / config options (which only arrive once `session/*` answered) say
@@ -277,8 +350,22 @@ export function useConnectionLifecycle({
   const [lastAutoConnectError, setLastAutoConnectError] = useState<{
     contextKey: string
     agentType: AgentType
+    agentInstance: AgentInstanceId | undefined
     message: string
   } | null>(null)
+
+  // A conversation with a row runs on what the row names, and its connection
+  // goes along when that is another agent: only a draft connects anew for the
+  // one selected.
+  const hasRow = conversationId !== undefined && conversationId > 0
+  const [connectFor, setConnectFor] = useState({ agentType, agentInstance })
+  if (
+    !hasRow &&
+    (connectFor.agentType !== agentType ||
+      connectFor.agentInstance !== agentInstance)
+  ) {
+    setConnectFor({ agentType, agentInstance })
+  }
 
   // Refs for auto-connect effect, which intentionally avoids volatile
   // dependencies to prevent reconnect loops.
@@ -324,6 +411,10 @@ export function useConnectionLifecycle({
     sessionIdRef.current = sessionId
     conversationIdRef.current = conversationId
   }, [contextKey, connConnect, sessionId, conversationId])
+  const agentRef = useRef({ agentType, agentInstance })
+  useLayoutEffect(() => {
+    agentRef.current = { agentType, agentInstance }
+  }, [agentType, agentInstance])
   const modeIdRef = useRef<string | null>(modes?.current_mode_id ?? null)
   useEffect(() => {
     modeIdRef.current = modes?.current_mode_id ?? null
@@ -372,10 +463,12 @@ export function useConnectionLifecycle({
       previewFlushInFlightRef.current = true
       // The tab's early attempt stays cancellable until the picker and all
       // other auto-connect gates agree the view is ready to take ownership.
+      const source = agentRef.current.agentInstance
       const launch = claimDraftConnection(contextKeyRef.current)
       const attempt =
         launch &&
         launch.agentType === targetAgent &&
+        launch.agentInstance === source &&
         launch.workingDir === targetDir &&
         sessionIdRef.current == null &&
         conversationIdRef.current == null
@@ -384,7 +477,8 @@ export function useConnectionLifecycle({
               targetAgent,
               targetDir,
               sessionIdRef.current,
-              conversationIdRef.current
+              conversationIdRef.current,
+              ...sourceArgument(source)
             )
       attempt
         .then(() => {
@@ -393,11 +487,15 @@ export function useConnectionLifecycle({
           }
         })
         .catch((e: unknown) => {
-          if (!isCancelled?.()) {
+          if (
+            !isCancelled?.() &&
+            !refusedForSource(e, targetAgent, conversationIdRef.current)
+          ) {
             setLastAutoConnectError({
               contextKey: contextKeyRef.current,
               agentType: targetAgent,
-              message: normalizeErrorMessage(e),
+              agentInstance: source,
+              message: toErrorMessage(e),
             })
           }
           if (!isExpectedConnectError(e)) {
@@ -468,22 +566,22 @@ export function useConnectionLifecycle({
     // Same activation boundary as the passive effect. In particular, a
     // status change or the first send binding a row must not start another.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isActive, hasLoadError, workingDir, agentType])
+  }, [isActive, hasLoadError, workingDir, connectFor])
 
   // Auto-connect when tab becomes active and workingDir is available.
-  // Depends on isActive + workingDir + agentType so that connections wait
+  // Depends on isActive + workingDir + connectFor so that connections wait
   // for folder info to load (workingDir transitions from undefined →
-  // folder.path), and so that changing folders or agents on an already-
-  // connected tab triggers a reconnect. Connects immediately (no debounce gap)
-  // so opening a preview tab does not flash preparing -> disconnected ->
-  // connecting before starting the agent handshake.
-  // Status changes must NOT re-trigger this to avoid infinite reconnect loops
-  // on transient errors.
+  // folder.path), and so that changing folders, or a draft's agent or source,
+  // on an already-connected tab triggers a reconnect. The context's connect()
+  // dedups same-param calls and disconnects+reconnects when workingDir, or a
+  // draft's agentType or source, differs. Status changes must NOT re-trigger
+  // this to avoid infinite reconnect loops on transient errors.
   useEffect(() => {
     clearPreviewDebounceTimer()
     if (!isActive || hasLoadError) return
     if (startsOnCommit.current) return
     if (!workingDir) return
+    const { agentType } = agentRef.current
     let cancelled = false
     if (
       PREVIEW_TAB_CONNECT_DEBOUNCE_MS > 0 &&
@@ -519,7 +617,7 @@ export function useConnectionLifecycle({
       clearPreviewDebounceTimer()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isActive, hasLoadError, workingDir, agentType])
+  }, [isActive, hasLoadError, workingDir, connectFor])
 
   // Flush a pending preview debounce once when the user explicitly pins the
   // tab. Pinning while already connecting or connected is a 0-call no-op.
@@ -608,7 +706,7 @@ export function useConnectionLifecycle({
       return
     }
 
-    if (selectorsReady) {
+    if (selectorsReady || asksTrust) {
       clearSelectorTask()
       return
     }
@@ -616,7 +714,7 @@ export function useConnectionLifecycle({
     if (!selectorTaskIdRef.current) {
       const id = `acp-session-init-${Date.now()}`
       selectorTaskIdRef.current = id
-      const agent = getAgentLabel(agentType)
+      const agent = getAgentLabel(connAgentType ?? agentType)
       addTask(
         id,
         t("tasks.initSessionTitle", { agent }),
@@ -627,7 +725,9 @@ export function useConnectionLifecycle({
   }, [
     status,
     selectorsReady,
+    asksTrust,
     agentType,
+    connAgentType,
     addTask,
     updateTask,
     clearSelectorTask,
@@ -725,8 +825,10 @@ export function useConnectionLifecycle({
           agentTypeRef.current,
           workingDirRef.current,
           sessionIdRef.current,
-          conversationIdRef.current
+          conversationIdRef.current,
+          ...sourceArgument(agentRef.current.agentInstance)
         ).catch((e: unknown) => {
+          refusedForSource(e, agentTypeRef.current, conversationIdRef.current)
           if (!isExpectedConnectError(e)) {
             console.error("[ConnLifecycle] connect:", e)
           }
@@ -747,15 +849,18 @@ export function useConnectionLifecycle({
   // connect never rejects to it (its promise resolves at once, and the run
   // that fails comes later), so fall back to what the provider published for
   // this key — the record the toast and the status chip show — as long as it
-  // names the agent this surface wants. `detail ?? title` is the text that
-  // request would have rejected with. Last, an agent that started but quit
-  // before its session came up: no `connect()` failed, and the reason is on
-  // the entry it left behind.
+  // names the agent this surface wants, which only a draft chooses. `detail ??
+  // title` is the text that request would have rejected with. Last, an agent
+  // that started but quit before its session came up: no `connect()` failed,
+  // and the reason is on the entry it left behind.
+  const isAsked = (agent: AgentType) => hasRow || agent === agentType
+  const { connectError } = conn
   const publishedConnectError =
-    conn.connectError?.agentType === agentType ? conn.connectError : null
+    connectError && isAsked(connectError.agentType) ? connectError : null
   const startError =
     (status === "disconnected" || status === "error") &&
-    conn.agentType === agentType &&
+    connAgentType !== null &&
+    isAsked(connAgentType) &&
     !selectorsReady
       ? conn.error
       : null
@@ -763,7 +868,8 @@ export function useConnectionLifecycle({
     status === "connected" || status === "prompting"
       ? null
       : lastAutoConnectError?.contextKey === contextKey &&
-          lastAutoConnectError.agentType === agentType
+          isAsked(lastAutoConnectError.agentType) &&
+          (hasRow || lastAutoConnectError.agentInstance === agentInstance)
         ? lastAutoConnectError.message
         : publishedConnectError
           ? (publishedConnectError.detail ?? publishedConnectError.title)
@@ -781,8 +887,8 @@ export function useConnectionLifecycle({
   // that was lost.
   const [sendsPending, setSendsPending] = useState(0)
 
-  // sendPrompt, connCancel, connRespondPermission are stable (depend
-  // only on actions + contextKey), so these callbacks are effectively stable.
+  // sendPrompt and connCancel are stable (depend only on actions +
+  // contextKey), so these callbacks are effectively stable.
   const handleSend = useCallback(
     (
       draft: PromptDraft,
@@ -793,13 +899,19 @@ export function useConnectionLifecycle({
         clientMessageId?: string | null
         rewind?: PromptRewindTarget | null
         branchEdit?: PromptBranchEditTarget | null
-        onRewindRefused?: (reason: string) => void
+        onRewindRefused?: (refusal: RewindRefusedError) => void
         onNotSent?: () => void
+        onAdmitted?: () => void
         onTurnInProgress?: () => void
         onSendFailed?: (error: unknown) => void
+        showsSendFailure?: boolean
+        onDispatch?: () => void
+        watch?: PromptSendWatch
         promptHandle?: PromptHandle | null
         onRerouted?: (held: HeldPrompt) => void
         onPromptDenied?: (error: PromptDeniedError) => void
+        continuesCutOff?: boolean
+        onAlreadyContinued?: () => void
       }
     ) => {
       touchActivity(contextKey)
@@ -808,33 +920,84 @@ export function useConnectionLifecycle({
       // Counted from when the prompt goes to the backend, not while it waits
       // for a mode or option change: a stop before then would not reach it.
       let dispatched = false
+      const isOver = () => opts?.watch?.isOver?.() ?? false
       const onDispatch = () => {
+        // Its conversation was closed before it could go.
+        if (isOver()) throw new DOMException("Not waited for", "AbortError")
         dispatched = true
+        opts?.onDispatch?.()
         setSendsInFlight((count) => count + 1)
+      }
+      let olderServer = false
+      const watch: PromptSendWatch = {
+        ...opts?.watch,
+        onNoRecord: () => {
+          olderServer = true
+          opts?.watch?.onNoRecord?.()
+        },
       }
       // Returned (handled: it never rejects) so a draft's first send can hold
       // its selector lock until the prompt was acknowledged or failed.
       setSendsPending((count) => count + 1)
       return (async () => {
         try {
+          // An edited message stays with the session it is edited in, and so
+          // does one that goes on with a turn.
+          const stays =
+            Boolean(opts?.rewind || opts?.branchEdit) ||
+            opts?.continuesCutOff === true
+          const id = opts?.conversationId ?? conversationIdRef.current
+          const picked = !stays && id ? agentOfNextMessage(id) : null
+          const goesTo = picked instanceof Promise ? await picked : picked
           const currentModeId = modeIdRef.current
-          if (modeId && modeId !== currentModeId) {
+          // Another agent begins in what was picked with it (`SwitchStart`).
+          if (goesTo === null && modeId && modeId !== currentModeId) {
             await connSetMode(modeId)
             // Optimistically track selected mode to avoid duplicate set_mode
             // calls before CurrentModeUpdate arrives from the agent.
             modeIdRef.current = modeId
           }
-          if (!(await sendPrompt(draft.blocks, { ...opts, onDispatch }))) {
-            opts?.onNotSent?.()
+          const send = {
+            ...opts,
+            onDispatch,
+            watch,
+            ...(goesTo ? { goesTo, workingDir } : {}),
           }
+          let went: boolean
+          try {
+            went = await sendPrompt(draft.blocks, send)
+          } catch (failure) {
+            const opId = opts?.clientMessageId
+            const stopped = opts?.watch?.signal?.aborted && !isOver()
+            if (!stopped || !opId || !isAnswerLost(failure)) throw failure
+            went = await arrivedBeforeStop(opId, failure)
+          }
+          if (isOver()) return
+          if (went) opts?.onAdmitted?.()
+          else opts?.onNotSent?.()
         } finally {
           // Answered (sent, held, refused or failed): no longer admitting.
           if (dispatched) setSendsInFlight((count) => Math.max(0, count - 1))
         }
       })()
-        .catch((e: unknown) => {
+        .catch((failure: unknown) => {
+          if (isOver()) return
+          const connectionLeft =
+            failure instanceof ConnectionReplacedError ||
+            isConnectionGoneError(failure)
+          // Only a server that knows a message by its id is sent one again.
+          const sendsAgain = !olderServer && !opts?.rewind && !opts?.branchEdit
+          if (connectionLeft && sendsAgain && opts?.onNotSent) {
+            opts.onNotSent()
+            return
+          }
+          // Where the conversation went on, nothing is connected any more.
+          const e =
+            failure instanceof ConnectionReplacedError
+              ? new Error(t("errors.connectionFailed"))
+              : failure
           if (e instanceof RewindRefusedError && opts?.onRewindRefused) {
-            opts.onRewindRefused(e.reason)
+            opts.onRewindRefused(e)
             return
           }
           // Admitted, then held for later because a turn was in flight: queue
@@ -847,6 +1010,10 @@ export function useConnectionLifecycle({
           }
           if (e instanceof PromptDeniedError && opts?.onPromptDenied) {
             opts.onPromptDenied(e)
+            return
+          }
+          if (e instanceof AlreadyContinuedError) {
+            opts?.onAlreadyContinued?.()
             return
           }
           if (e instanceof TurnBusyError) {
@@ -878,93 +1045,80 @@ export function useConnectionLifecycle({
             onSendFailed?.(e)
             return
           }
+          if (refusedForSource(e, agentType, conversationIdRef.current)) {
+            onSendFailed?.(e)
+            return
+          }
           console.error("[ConnLifecycle] sendPrompt:", e)
           // The composer already cleared itself (sends are fire-and-forget), so
           // without a toast a failed send — an oversized body 413'd by the
           // server, a hydration failure, a network drop — looks like the message
           // simply vanished. Surface the failure; prefer the structured backend
           // message over a bare stringification.
-          const appError = extractAppCommandError(e)
-          const message =
-            appError?.message ??
-            (e instanceof Error ? e.message : String(e ?? "unknown error"))
-          notify({
-            level: "error",
-            key: `send-failed:${contextKey}`,
-            title: t("errors.sendPromptFailed", { error: message }),
-          })
+          // A caller that shows it itself, with the message, needs no toast.
+          if (!opts?.showsSendFailure) {
+            const appError = extractAppCommandError(e)
+            const message =
+              appError?.message ??
+              (e instanceof Error ? e.message : String(e ?? "unknown error"))
+            notify({
+              level: "error",
+              key: `send-failed:${contextKey}`,
+              title: t("errors.sendPromptFailed", { error: message }),
+            })
+          }
           // Let the caller settle its optimistic state (roll back the phantom
           // user turn, drop out of awaiting_persist so the queue keeps
           // flushing). Runs after the toast so the state rollback can't hide
           // the failure.
           onSendFailed?.(e)
         })
-        .finally(() => {
-          setSendsPending((count) => Math.max(0, count - 1))
-        })
+        .finally(() => setSendsPending((count) => Math.max(0, count - 1)))
     },
-    [connSetMode, sendPrompt, contextKey, touchActivity, t]
+    [
+      agentType,
+      connSetMode,
+      sendPrompt,
+      contextKey,
+      touchActivity,
+      t,
+      workingDir,
+    ]
   )
 
   const handleCancel = useCallback(() => {
     connCancel().catch((e: unknown) =>
       console.error("[ConnLifecycle] cancel:", e)
     )
+    const id = conversationIdRef.current
+    if (id !== undefined) stopSending(id)
   }, [connCancel])
 
   const handleSetConfigOption = useCallback(
     (configId: string, valueId: string, opts?: { saveAsDefault?: boolean }) => {
       // The connection here still belongs to another agent (a draft mid-switch,
-      // or one whose new pick could not connect), or hasn't finished spawning
-      // yet. Stage the edit against the selected agent so it is applied once
-      // that agent connects instead of leaking onto the wrong connection or
-      // being silently dropped.
-      if (connAgentType !== agentType) {
-        stageConfigOption?.(contextKey, agentType, configId, valueId, opts)
-        return
+      // or one whose new pick could not connect), so the options on screen are
+      // the selected agent's remembered ones. Applying the edit would hand the
+      // other agent a value from a list that isn't its own, and file it under
+      // that agent's saved preferences. Not taken, as an edit is when there is
+      // no connection here at all.
+      if (connAgentType != null && connAgentType !== agentType) {
+        return Promise.resolve(false)
       }
       touchActivity(contextKey)
-      connSetConfigOption(configId, valueId, opts).catch((e: unknown) =>
-        console.error("[ConnLifecycle] setConfigOption:", e)
+      return connSetConfigOption(configId, valueId, opts).catch(
+        (e: unknown) => {
+          console.error("[ConnLifecycle] setConfigOption:", e)
+          return true
+        }
       )
     },
-    [
-      agentType,
-      connAgentType,
-      connSetConfigOption,
-      contextKey,
-      stageConfigOption,
-      touchActivity,
-    ]
-  )
-
-  // Handed back, so the card can hold the request in flight and show a
-  // failure on itself (it waits on the promise); still logged here.
-  const handleRespondPermission = useCallback(
-    async (requestId: string, optionId: string): Promise<void> => {
-      touchActivity(contextKey)
-      try {
-        await connRespondPermission(requestId, optionId)
-      } catch (e: unknown) {
-        console.error("[ConnLifecycle] respondPermission:", e)
-        throw e
-      }
-    },
-    [connRespondPermission, contextKey, touchActivity]
-  )
-
-  const handleRespondPermissionAsync = useCallback(
-    (requestId: string, optionId: string) => {
-      touchActivity(contextKey)
-      return connRespondPermission(requestId, optionId)
-    },
-    [connRespondPermission, contextKey, touchActivity]
+    [agentType, connAgentType, connSetConfigOption, contextKey, touchActivity]
   )
 
   return {
     conn,
-    modeLoading,
-    configOptionsLoading,
+    selectorsPending,
     selectorsLoading,
     autoConnectError,
     handleFocus,
@@ -972,8 +1126,6 @@ export function useConnectionLifecycle({
     handleSend,
     handleSetConfigOption,
     handleCancel,
-    handleRespondPermission,
-    handleRespondPermissionAsync,
     admitting,
     sendsPending,
   }

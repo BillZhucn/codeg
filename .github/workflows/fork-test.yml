@@ -187,7 +187,9 @@ jobs:
     if: github.repository != 'spacering-net/codeg' && needs.rust-scope.outputs.run_rust == 'true'
     name: Rust matrix
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # The Windows server runs every library test, including the long forge
+    # scenarios. Leave time for Clippy after a cold build, without reducing coverage.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.mode == 'server' && 90 || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -255,7 +257,9 @@ jobs:
 
       - name: cargo test
         working-directory: src-tauri
-        run: cargo test ${{ matrix.cargo_args }} ${{ (matrix.os == 'windows-latest' && matrix.mode == 'desktop') && '--no-run' || '' }}
+        # Collect independent failures across crates on sync PRs. A failed
+        # test still makes Cargo return a nonzero exit status.
+        run: cargo test ${{ matrix.cargo_args }} ${{ startsWith(github.head_ref, 'fork/sync-upstream-') && '--no-fail-fast' || '' }} ${{ (matrix.os == 'windows-latest' && matrix.mode == 'desktop') && '--no-run' || '' }}
 
       - name: Targeted background disk I/O desktop regression tests
         if: matrix.os == 'ubuntu-22.04' && matrix.mode == 'desktop'

@@ -87,6 +87,8 @@ describe("settings-modal helpers", () => {
     expect(normalizeSettingsAgentType("   ")).toBeNull()
     expect(normalizeSettingsAgentType("Codex")).toBeNull()
     expect(normalizeSettingsAgentType("codex-cli")).toBeNull()
+    expect(normalizeSettingsAgentType("custom:my-tool")).toBe("custom:my-tool")
+    expect(normalizeSettingsAgentType("custom:../foo")).toBeNull()
     expect(normalizeSettingsAgentType("codex?x=1")).toBeNull()
   })
 
@@ -110,12 +112,30 @@ describe("settings-modal helpers", () => {
     expect(getSettingsModalState().agentType).toBeNull()
   })
 
+  it("keeps the requested connection with its agent only", () => {
+    openSettingsModal({ agentType: "codex", source: "codex@work" })
+    expect(getSettingsModalState().source).toBe("codex@work")
+    navigateSettingsModal("/settings/agents?agent=codex&source=codex%40home")
+    expect(getSettingsModalState()).toMatchObject({
+      source: "codex@home",
+      requestId: 2,
+    })
+    navigateSettingsModal(
+      "/settings/agents?agent=claude_code&source=codex%40home"
+    )
+    expect(getSettingsModalState().source).toBeNull()
+    openSettingsModal({ agentType: "codex", source: "codex@work" })
+    closeSettingsModal()
+    expect(getSettingsModalState().source).toBeNull()
+  })
+
   it("tracks open, preserve-on-reopen, agent navigation, and close state", () => {
     openSettingsModal()
     expect(getSettingsModalState()).toEqual({
       open: true,
       href: "/settings/appearance",
       agentType: null,
+      source: null,
       requestId: 1,
     })
 
@@ -124,6 +144,7 @@ describe("settings-modal helpers", () => {
       open: true,
       href: "/settings/version-control",
       agentType: null,
+      source: null,
       requestId: 1,
     })
 
@@ -133,6 +154,7 @@ describe("settings-modal helpers", () => {
       open: true,
       href: "/settings/version-control",
       agentType: null,
+      source: null,
       requestId: 1,
     })
 
@@ -142,6 +164,7 @@ describe("settings-modal helpers", () => {
       open: true,
       href: "/settings/agents",
       agentType: "codex",
+      source: null,
       requestId: 2,
     })
 
@@ -151,6 +174,7 @@ describe("settings-modal helpers", () => {
       open: true,
       href: "/settings/agents",
       agentType: "claude_code",
+      source: null,
       requestId: 3,
     })
 
@@ -160,6 +184,7 @@ describe("settings-modal helpers", () => {
       open: true,
       href: "/settings/system",
       agentType: null,
+      source: null,
       requestId: 3,
     })
 
@@ -169,6 +194,7 @@ describe("settings-modal helpers", () => {
       open: false,
       href: "/settings/system",
       agentType: null,
+      source: null,
       requestId: 3,
     })
   })
@@ -198,6 +224,7 @@ describe("openSettingsWindow integration", () => {
         open: true,
         href: "/settings/agents",
         agentType: "codex",
+        source: null,
         requestId: 1,
       })
       expect(windowOpen).not.toHaveBeenCalled()

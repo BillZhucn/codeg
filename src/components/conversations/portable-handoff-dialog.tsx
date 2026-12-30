@@ -227,7 +227,12 @@ function PortableHandoffDialogBody({
     targetAgent,
     workingDir ?? null,
     open,
-    probeValues
+    probeValues,
+    [],
+    null,
+    // A linked continuation is a newly created, user-started session. Probe
+    // the same source rules the agent will use when its new tab opens.
+    true
   )
   const snapshot = probe.current ? probe.snapshot : null
   const resolvedConfigOptions = useMemo(

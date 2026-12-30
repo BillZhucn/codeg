@@ -15,7 +15,6 @@ import {
   nextHeaderAfter,
   pointerYToTargetIndex,
   RECENT_PAGE_SIZE,
-  reuseSelected,
   reuseSet,
   selectChatConversationsWithReuse,
   selectPinnedWithReuse,
@@ -444,27 +443,6 @@ describe("reuseSet", () => {
     expect(reuseSet(new Set(["a:1"]), new Set(["b:2"]))).toEqual(
       new Set(["b:2"])
     )
-  })
-})
-
-describe("reuseSelected", () => {
-  it("returns the previous ref when it denotes the same conversation", () => {
-    const prev = { id: 1, agentType: "claude_code" }
-    expect(reuseSelected(prev, { id: 1, agentType: "claude_code" })).toBe(prev)
-  })
-
-  it("returns the next value when the selection changed or cleared", () => {
-    const prev = { id: 1, agentType: "claude_code" }
-    expect(reuseSelected(prev, { id: 2, agentType: "claude_code" })).toEqual({
-      id: 2,
-      agentType: "claude_code",
-    })
-    expect(reuseSelected(prev, { id: 1, agentType: "codex" })).toEqual({
-      id: 1,
-      agentType: "codex",
-    })
-    expect(reuseSelected(prev, null)).toBeNull()
-    expect(reuseSelected(null, prev)).toBe(prev)
   })
 })
 
@@ -1694,13 +1672,12 @@ describe("flatIndexOfConversation", () => {
   ]
 
   it("returns the flat index of the matching conversation row", () => {
-    expect(flatIndexOfConversation(rows, 1, "claude_code")).toBe(1)
-    expect(flatIndexOfConversation(rows, 2, "codex")).toBe(2)
+    expect(flatIndexOfConversation(rows, 1)).toBe(1)
+    expect(flatIndexOfConversation(rows, 2)).toBe(2)
   })
 
-  it("requires both id and agent_type to match", () => {
-    expect(flatIndexOfConversation(rows, 2, "claude_code")).toBe(-1)
-    expect(flatIndexOfConversation(rows, 99, "claude_code")).toBe(-1)
+  it("is -1 for a conversation no row shows", () => {
+    expect(flatIndexOfConversation(rows, 99)).toBe(-1)
   })
 
   it("prefers the canonical row over a Recent duplicate above it", () => {
@@ -1718,7 +1695,7 @@ describe("flatIndexOfConversation", () => {
       { kind: "folder", folderId: 10 },
       { kind: "conversation", conversation: conv(1, 10), depth: 0 },
     ]
-    expect(flatIndexOfConversation(withRecentFirst, 1, "claude_code")).toBe(4)
+    expect(flatIndexOfConversation(withRecentFirst, 1)).toBe(4)
   })
 
   it("falls back to the Recent row when it is the only occurrence", () => {
@@ -1734,7 +1711,7 @@ describe("flatIndexOfConversation", () => {
         recent: true,
       },
     ]
-    expect(flatIndexOfConversation(recentOnly, 1, "claude_code")).toBe(2)
+    expect(flatIndexOfConversation(recentOnly, 1)).toBe(2)
   })
 })
 
@@ -2225,6 +2202,15 @@ describe("classifyRecentConversation", () => {
     ).toBe("priorities")
   })
 
+  it("keeps one whose sub-agents still work there, not one with a server", () => {
+    const left = (kind: "agent" | "shell") => ({
+      ...at(1, local(21, 9), "pending_review"),
+      background_work: [{ kind, name: "n" }],
+    })
+    expect(classifyRecentConversation(left("agent"), now)).toBe("priorities")
+    expect(classifyRecentConversation(left("shell"), now)).toBe("today")
+  })
+
   it("dates by local calendar day", () => {
     expect(classifyRecentConversation(at(1, local(21, 0)), now)).toBe("today")
     expect(classifyRecentConversation(at(2, local(20, 23)), now)).toBe(
@@ -2449,7 +2435,7 @@ describe("buildRows — per-folder preview limit", () => {
     const rows = buildRows({
       ...previewBase,
       folderPreviewLimit: 5,
-      activeConversation: { id: 7, agentType: "claude_code" },
+      activeConversation: { id: 7 },
     })
     const convIds = rows
       .filter((r) => r.kind === "conversation")
@@ -2851,6 +2837,44 @@ describe("per-session subtree counts", () => {
         parentByConversationId
       )
     ).toBe(3)
+  })
+
+  it("counts a background child once, even while a source choice and an unread marker overlap", () => {
+    const root = conv(10, 1, {
+      status: "completed",
+      child_count: 1,
+      running_child_count: 1,
+    })
+    const child = conv(11, 1, {
+      parent_id: 10,
+      status: "pending_review",
+      background_work: [{ kind: "agent", name: "worker" }],
+    })
+    const childrenByParent = new Map([[10, [child]]])
+    const attention = new Map([[11, "source" as const]])
+    const now = Date.now()
+    expect(countConversationTreeRunning(root, childrenByParent)).toBe(1)
+    expect(
+      countConversationTreePriority(
+        root,
+        attention,
+        childrenByParent,
+        new Set([10]),
+        new Map([[11, 10]]),
+        new Set([11])
+      )
+    ).toBe(1)
+    expect(classifyRecentConversation(root, now, { childrenByParent })).toBe(
+      "priorities"
+    )
+    expect(
+      classifyActivityConversation(root, null, now, childrenByParent).groupId
+    ).toBe("priorities")
+    const interrupted = new Map([
+      [10, [{ ...child, cut_off_at: "2026-12-29T12:34:00Z" }]],
+    ])
+    expect(countConversationTreeRunning(root, interrupted)).toBe(0)
+    expect(countConversationTreePriority(root, attention, interrupted)).toBe(1)
   })
 
   it("counts priority sessions without double-counting blocked running nodes and counts disjoint unchecked children", () => {
@@ -3429,7 +3453,7 @@ describe("active sub-session peeking", () => {
       [1, [branch, settledSibling]],
       [10, [selectedGrandchild, otherGrandchild]],
     ])
-    const selected = { id: 100, agentType: "claude_code" }
+    const selected = { id: 100 }
     const now = new Date(2026, 11, 19, 15, 0, 0).getTime()
 
     expect(
@@ -3446,7 +3470,7 @@ describe("active sub-session peeking", () => {
     expect(
       buildFolderRows([root], {
         childrenByParent,
-        activeConversation: { id: 999, agentType: "claude_code" },
+        activeConversation: { id: 999 },
       }).map((r) => `${r.conversation.id}@${r.depth}`)
     ).toEqual(["1@1"])
   })
@@ -3476,9 +3500,9 @@ describe("active sub-session peeking", () => {
       [1, [child]],
       [2, [chatChild]],
     ])
-    const selectedFolderChild = { id: 11, agentType: "claude_code" }
-    const selectedChatChild = { id: 21, agentType: "claude_code" }
-    const selectedLeaf = { id: 3, agentType: "claude_code" }
+    const selectedFolderChild = { id: 11 }
+    const selectedChatChild = { id: 21 }
+    const selectedLeaf = { id: 3 }
 
     expect(
       hasSelectedDescendant(
@@ -3597,47 +3621,34 @@ describe("active sub-session peeking", () => {
       [100, 10],
     ])
 
-    expect(resolveRootConversationForId(1, "claude_code", [root])).toEqual({
+    expect(resolveRootConversationForId(1, [root])).toEqual({
       root,
       ancestorIds: [],
     })
     expect(
-      resolveRootConversationForId(
-        100,
-        "claude_code",
-        [root],
-        childrenByParent,
-        new Map()
-      )
+      resolveRootConversationForId(100, [root], childrenByParent, new Map())
     ).toEqual({ root, ancestorIds: [1, 10] })
     expect(
       resolveRootConversationForId(
         100,
-        "claude_code",
         [root],
         new Map(),
         parentByConversationId
       )
     ).toEqual({ root, ancestorIds: [1, 10] })
     expect(
-      resolveRootConversationForId(
-        999,
-        "claude_code",
-        [root],
-        new Map(),
-        new Map()
-      )
+      resolveRootConversationForId(999, [root], new Map(), new Map())
     ).toBeNull()
 
     expect(
       collectSelectedSubtreeParentIds({
-        selectedConversation: { id: 100, agentType: "claude_code" },
+        selectedConversation: { id: 100 },
         childrenByParent,
       })
     ).toEqual(new Set([1, 10]))
     expect(
       collectSelectedSubtreeParentIds({
-        selectedConversation: { id: 100, agentType: "claude_code" },
+        selectedConversation: { id: 100 },
         parentByConversationId,
       })
     ).toEqual(new Set([1, 10]))
@@ -3691,7 +3702,7 @@ describe("active sub-session peeking", () => {
       showRecent: true,
       recentLimit: RECENT_PAGE_SIZE,
       recentGroupingMode: "time",
-      activeConversation: { id: 50, agentType: "claude_code" },
+      activeConversation: { id: 50 },
       currentTime: now,
     })
     expect(
@@ -3719,7 +3730,7 @@ describe("active sub-session peeking", () => {
       recentLimit: RECENT_PAGE_SIZE,
       recentGroupingMode: "time",
       childrenByParent,
-      activeConversation: { id: 51, agentType: "claude_code" },
+      activeConversation: { id: 51 },
       currentTime: now,
     })
     expect(

@@ -26,10 +26,6 @@ import { normalizeMathDelimiters } from "@/components/ai-elements/message"
 import { scrollportComponents } from "@/components/ai-elements/markdown-scrollport"
 import { mermaidComponents } from "@/components/ai-elements/mermaid-block"
 import {
-  GFM_NO_SINGLE_TILDE_OPTIONS,
-  remarkPluginsWithoutSingleTilde,
-} from "@/components/ai-elements/remark-no-single-tilde"
-import {
   useImageZoom,
   ZoomButton,
 } from "@/components/ai-elements/markdown-image-zoom"
@@ -42,6 +38,7 @@ import {
   useOpenUrlTarget,
 } from "@/hooks/use-open-url-target"
 import { isUncPath, normalizeAbsPath } from "@/lib/file-open-target"
+import { markdownGfm } from "@/lib/markdown-gfm"
 import { cn } from "@/lib/utils"
 
 /**
@@ -106,12 +103,7 @@ function joinUnder(base: string, relative: string): string {
  * paragraph of a footnote reads as an indented code block.
  * On a parse failure nothing is masked — the pre-masking behavior.
  */
-const documentParser = unified()
-  .use(remarkParse)
-  .use(remarkGfm, GFM_NO_SINGLE_TILDE_OPTIONS)
-
-const previewRemarkPlugins =
-  remarkPluginsWithoutSingleTilde(defaultRemarkPlugins)
+const documentParser = unified().use(remarkParse).use(remarkGfm, markdownGfm[1])
 
 function maskDocumentCode(content: string): {
   masked: string
@@ -426,6 +418,11 @@ function PreviewImage({
     </ZoomButton>
   )
 }
+
+const previewRemarkPlugins = Object.values({
+  ...defaultRemarkPlugins,
+  gfm: markdownGfm,
+})
 
 // Streamdown's own pipeline, then the mark that leaves a linked image's
 // click to its link.

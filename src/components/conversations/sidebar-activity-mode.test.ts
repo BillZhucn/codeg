@@ -829,7 +829,7 @@ describe("buildActivityRows", () => {
     const rows = buildActivityRows({
       conversations: [parent],
       childrenByParent,
-      activeConversation: { id: 11, agentType: "codex" },
+      activeConversation: { id: 11 },
       currentTime: NOW,
     })
     expect(

@@ -8,22 +8,28 @@
  *   delegation and resumed-delegation rows and the top-right
  *   `SubAgentOverlay`, so they never disagree on what a sub-agent is doing.
  *
- * Pure parsing lives in `@/lib/delegation-card`; this hook adds the two
+ * Pure parsing lives in `@/lib/delegation-card`; this hook adds the four
  * React-state reads it can't do on its own: the live binding
- * (`useDelegatedSubSession`) and whether the child connection is parked on a
- * decision (so the card can badge "waiting").
+ * (`useDelegatedSubSession`), whether the child connection is parked on a
+ * decision (so the card can badge "waiting"), whether it has replied and only
+ * a command it started still runs ("replied"), and until when a usage limit
+ * holds the child.
  */
 
 import { useCallback, useMemo, useState, useSyncExternalStore } from "react"
 
 import { type AgentType } from "@/lib/types"
 import type { ToolCallState } from "@/lib/adapters/ai-elements-adapter"
-import {
-  useConnectionStore,
-  type ConnectionState,
-} from "@/contexts/acp-connections-context"
+import { useOptionalConnectionStore } from "@/contexts/acp-connections-context"
+import { useOptionalDelegation } from "@/contexts/delegation-context"
 import { useDelegatedSubSession } from "@/hooks/use-delegated-sub-session"
-import { blockingPrompts } from "@/lib/blocking-prompts"
+import { usePausedUntil } from "@/hooks/use-paused-until"
+import {
+  selectOpenRequests,
+  selectTimelineView,
+} from "@/stores/conversation-runtime/selectors"
+import type { ConversationRuntimeState } from "@/stores/conversation-runtime/shape"
+import { useConversationRuntimeStore } from "@/stores/conversation-runtime/store"
 import {
   isAffirmedResume,
   parseDelegateTaskId,
@@ -36,6 +42,7 @@ import {
 } from "@/lib/delegation-card"
 import { taskEnding, type StatusReport } from "@/lib/delegation-status"
 import { useChildConversationLiveStatus } from "@/stores/delegated-conversation-status-store"
+import { transcriptBackgroundTasks } from "@/lib/live-runs"
 
 /** The raw inputs a `delegate_to_agent` tool call carries — what the
  *  delegation row reads off its call, and the shape `SubAgentOverlay`
@@ -94,6 +101,9 @@ export interface DelegationCardModel {
   optionSummary: string | null
   status: DelegationCardStatus
   errorCode: string | undefined
+  /** When the sub-agent, stopped by a usage limit, goes on by itself; its
+   *  status is "running" then. */
+  pausedUntil: string | null
   childConversationId: number | null
   childConnectionId: string | null
   /** False when there's no live binding and the input parsed to neither an
@@ -101,29 +111,20 @@ export interface DelegationCardModel {
   hasModel: boolean
 }
 
-/**
- * Subscribe to the child connection's `ConnectionState` (live message,
- * pending permission, etc.) from the shared connections store. Returns
- * `undefined` while no synthetic entry exists yet. Re-renders on every state
- * change via `useSyncExternalStore`.
- */
-function useDelegationChildLive(
-  childConnectionId: string | null
-): ConnectionState | undefined {
-  const store = useConnectionStore()
-  const subscribe = useCallback(
-    (cb: () => void) => {
-      if (!childConnectionId) return () => {}
-      return store.subscribeKey(childConnectionId, cb)
-    },
-    [store, childConnectionId]
-  )
-  const getSnapshot = useCallback(
-    () =>
-      childConnectionId ? store.getConnection(childConnectionId) : undefined,
-    [store, childConnectionId]
-  )
-  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+/** Whether a conversation's agent has ended its turn while a command it
+ *  started still runs. */
+function commandOutlivesReply(
+  runtime: ConversationRuntimeState,
+  conversationId: number
+): boolean {
+  const transcript = runtime.byConversationId.get(conversationId)?.transcript
+  // A history's open item says nothing about now.
+  if (!transcript || transcript.connectionId === null) return false
+  const last = transcript.turns[transcript.turns.length - 1]
+  if (last?.stop_reason !== "end_turn") return false
+  return transcriptBackgroundTasks(
+    selectTimelineView(runtime, conversationId)
+  ).some((task) => task.task_type === "shell" || task.task_type === "monitor")
 }
 
 export function useDelegationCardModel(
@@ -147,11 +148,9 @@ export function useDelegationCardModel(
     [output, errorText]
   )
 
-  // `enabled: false` — the model never fetches the child's persisted detail; it
-  // only needs the live `binding` (agent type, status, child ids). The child's
-  // output is viewed via "查看会话" (SubAgentSessionDialog).
+  // The live binding only (agent type, status, child ids). The child's output
+  // is viewed via "查看会话" (SubAgentSessionDialog).
   const { binding: matchedBinding } = useDelegatedSubSession(parentToolUseId, {
-    enabled: false,
     fallbackTaskId: taskIdHint,
   })
 
@@ -213,22 +212,51 @@ export function useDelegationCardModel(
 
   // Resolution order: live binding → persisted snapshot meta → the broker's
   // ack output (the synthetic-id path that emits no binding/meta).
-  const childConnectionId =
-    binding?.childConnectionId ?? parsedMeta?.childConnectionId ?? null
   const childConversationId =
     binding?.childConversationId ??
     parsedMeta?.childConversationId ??
     toolOutput?.childConversationId ??
     null
 
-  const childLive = useDelegationChildLive(childConnectionId)
-  // Parked on ANY decision — a permission, a question, a plan approval — as
-  // the backend's `blocked_on` and the `get_delegation_status` row count it.
-  // Never badge a detached historical card from subsequent standalone prompts.
   const isDetachedCard = Boolean(binding?.detached || parsedMeta?.detached)
-  const childAwaitingUser = isDetachedCard
-    ? false
-    : blockingPrompts(childLive) != null
+  // Parked on ANY decision — an open request of any kind — as the backend's
+  // `blocked_on` and the `get_delegation_status` row count it.
+  const hasOpenRequest = useConversationRuntimeStore(
+    (runtime) =>
+      childConversationId != null &&
+      selectOpenRequests(runtime, childConversationId).length > 0
+  )
+  const delegations = useOptionalDelegation()
+  const runningChild =
+    childConversationId != null && !isDetachedCard
+      ? delegations?.findByChildConversationId(childConversationId)
+      : undefined
+  const childConnectionId =
+    binding?.childConnectionId ??
+    parsedMeta?.childConnectionId ??
+    runningChild?.childConnectionId ??
+    null
+  const store = useOptionalConnectionStore()
+  const subscribe = useCallback(
+    (notify: () => void) =>
+      store && childConnectionId
+        ? store.subscribeKey(childConnectionId, notify)
+        : () => {},
+    [store, childConnectionId]
+  )
+  const needsAccess = () =>
+    Boolean(
+      store &&
+      childConnectionId &&
+      store.getConnection(childConnectionId)?.pendingComputerAccess
+    )
+  const pendingComputer = useSyncExternalStore(
+    subscribe,
+    needsAccess,
+    needsAccess
+  )
+  const childAwaitingUser =
+    !isDetachedCard && (hasOpenRequest || pendingComputer)
 
   // The assistant the task runs as: the live binding → the call's own
   // `assistant_id` → the broker report → the historical meta. Its name comes
@@ -303,7 +331,7 @@ export function useDelegationCardModel(
   const childContinuedAfterFailure =
     failedMetaKey != null && continuedMetaKey === failedMetaKey
   const ended = useMemo(() => taskEnding(laterReport), [laterReport])
-  const status = resolveDelegationStatus({
+  const resolved = resolveDelegationStatus({
     binding,
     parsedMeta,
     toolOutput,
@@ -315,6 +343,22 @@ export function useDelegationCardModel(
     childLiveStatusSeq: effectiveChildLiveEntry?.seq ?? null,
     childSawRunning: childContinuedAfterFailure,
   })
+  // A restart leaves the record of a child that waits looking canceled, but
+  // it goes on.
+  const pausedUntil = usePausedUntil(
+    isDetachedCard || resolved === "ok" || resolved === "waiting"
+      ? null
+      : childConversationId
+  )
+  const status = pausedUntil ? "running" : resolved
+  const replied = useConversationRuntimeStore(
+    (runtime) =>
+      !isDetachedCard &&
+      status === "running" &&
+      !pausedUntil &&
+      childConversationId != null &&
+      commandOutlivesReply(runtime, childConversationId)
+  )
   // The report is the only source for a call refused before any delegation
   // started (`assistant_not_found`, the companion's local refusals): no
   // binding, no meta.
@@ -348,8 +392,9 @@ export function useDelegationCardModel(
     taskId:
       taskId ?? taskIdHint ?? binding?.taskId ?? parsedMeta?.taskId ?? null,
     optionSummary,
-    status,
+    status: replied ? "replied" : status,
     errorCode,
+    pausedUntil,
     childConversationId,
     childConnectionId,
     // Broker-stamped meta alone is proof enough of a delegation — the

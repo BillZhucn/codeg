@@ -1,3 +1,7 @@
+import {
+  parseAgentInstanceId,
+  type AgentInstanceId,
+} from "@/lib/agent-contract"
 import type { AgentType } from "@/lib/types"
 
 export type SettingsModalHref =
@@ -63,13 +67,25 @@ export function normalizeSettingsAgentType(
   if (!agentType) return null
   const trimmed = agentType.trim()
   if (!trimmed) return null
-  return /^[a-z0-9_]+$/.test(trimmed) ? (trimmed as AgentType) : null
+  return /^(?:[a-z0-9_]+|custom:[a-z0-9][a-z0-9_.-]*)$/.test(trimmed)
+    ? (trimmed as AgentType)
+    : null
+}
+
+function sourceOf(
+  agent: AgentType | null,
+  source?: string | null
+): AgentInstanceId | null {
+  return agent && source && parseAgentInstanceId(source)?.kind === agent
+    ? source
+    : null
 }
 
 export interface SettingsModalState {
   open: boolean
   href: SettingsModalHref
   agentType: AgentType | null
+  source: AgentInstanceId | null
   requestId: number
 }
 
@@ -77,6 +93,7 @@ const INITIAL_STATE: SettingsModalState = {
   open: false,
   href: DEFAULT_SETTINGS_HREF,
   agentType: null,
+  source: null,
   requestId: 0,
 }
 
@@ -95,7 +112,7 @@ export function registerSettingsModalHost(): () => void {
   return () => {
     hostCount = Math.max(0, hostCount - 1)
     if (hostCount === 0 && state.open) {
-      state = { ...state, open: false, agentType: null }
+      state = { ...state, open: false, agentType: null, source: null }
       emit()
     }
   }
@@ -123,6 +140,7 @@ export function isSettingsModalOpen(): boolean {
 export function openSettingsModal(options?: {
   section?: string | null
   agentType?: AgentType | null
+  source?: AgentInstanceId | null
 }): void {
   const hasSection =
     typeof options?.section === "string" && options.section.trim().length > 0
@@ -149,6 +167,7 @@ export function openSettingsModal(options?: {
     open: true,
     href,
     agentType,
+    source: sourceOf(agentType, options?.source),
     requestId: state.requestId + 1,
   }
   emit()
@@ -156,11 +175,14 @@ export function openSettingsModal(options?: {
 
 export function navigateSettingsModal(href: string): void {
   let parsedAgent: string | null = null
+  let source: string | null = null
   const queryIndex = href.indexOf("?")
   if (queryIndex !== -1) {
     const queryAndHash = href.slice(queryIndex + 1)
     const query = queryAndHash.split("#", 1)[0] ?? ""
-    parsedAgent = new URLSearchParams(query).get("agent")
+    const params = new URLSearchParams(query)
+    parsedAgent = params.get("agent")
+    source = params.get("source")
   }
 
   const nextHref = resolveSettingsModalHref(href)
@@ -169,7 +191,12 @@ export function navigateSettingsModal(href: string): void {
       ? normalizeSettingsAgentType(parsedAgent)
       : null
 
-  if (state.href === nextHref && state.agentType === nextAgent) {
+  const nextSource = sourceOf(nextAgent, source)
+  if (
+    state.href === nextHref &&
+    state.agentType === nextAgent &&
+    state.source === nextSource
+  ) {
     return
   }
 
@@ -177,6 +204,7 @@ export function navigateSettingsModal(href: string): void {
     ...state,
     href: nextHref,
     agentType: nextAgent,
+    source: nextSource,
     requestId: nextAgent !== null ? state.requestId + 1 : state.requestId,
   }
   emit()
@@ -184,7 +212,7 @@ export function navigateSettingsModal(href: string): void {
 
 export function closeSettingsModal(): void {
   if (!state.open) return
-  state = { ...state, open: false, agentType: null }
+  state = { ...state, open: false, agentType: null, source: null }
   emit()
 }
 

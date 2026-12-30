@@ -26,9 +26,12 @@ const h = vi.hoisted(() => ({
   historyDelete: vi.fn(),
 }))
 
+vi.mock("@/lib/api/model-providers", () => ({
+  listModelProviders: h.listProviders,
+}))
+
 vi.mock("@/lib/api", () => ({
   modelFingerprintBankStatus: h.bankStatus,
-  listModelProviders: h.listProviders,
   listProviderModels: h.listProviderModels,
   acpListAgents: h.acpListAgents,
   modelFingerprintGenerateChallenges: h.generateChallenges,

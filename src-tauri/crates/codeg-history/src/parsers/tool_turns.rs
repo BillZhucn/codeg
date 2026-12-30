@@ -44,7 +44,7 @@ pub(super) fn group_into_turns(messages: Vec<UnifiedMessage>) -> Vec<MessageTurn
             duration_ms: message.duration_ms,
             model: message.model,
             completed_at: message.completed_at,
-            agent_message_id: None,
+            agent_message_id: message.agent_message_id,
         });
     }
     turns

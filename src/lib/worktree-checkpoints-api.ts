@@ -2,6 +2,7 @@ import { getTransport } from "@/lib/transport"
 
 export interface PreviewWorktreeCheckpointRestoreInput {
   conversationId: number
+  itemId?: string | null
   turnId?: string | null
   agentMessageId?: string | null
   userIndex?: number | null

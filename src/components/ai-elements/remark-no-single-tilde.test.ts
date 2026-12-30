@@ -1,22 +1,18 @@
-import { cjk } from "@streamdown/cjk"
+import { createCjkPlugin } from "@streamdown/cjk"
 import type { Nodes } from "mdast"
 import remarkParse from "remark-parse"
-import { defaultRemarkPlugins, type CjkPlugin } from "streamdown"
+import { defaultRemarkPlugins } from "streamdown"
 import { unified } from "unified"
 import { describe, expect, it } from "vitest"
 
-import {
-  GFM_NO_SINGLE_TILDE_OPTIONS,
-  cjkPluginWithoutSingleTilde,
-  remarkPluginsWithoutSingleTilde,
-} from "./remark-no-single-tilde"
+import { markdownGfm } from "@/lib/markdown-gfm"
 
 function collectNodes(input: string) {
-  const patchedCjk = cjkPluginWithoutSingleTilde(cjk)
+  const patchedCjk = createCjkPlugin({ singleTilde: false })
   const processor = unified()
     .use(remarkParse)
     .use(patchedCjk.remarkPluginsBefore)
-    .use(remarkPluginsWithoutSingleTilde(defaultRemarkPlugins))
+    .use(Object.values({ ...defaultRemarkPlugins, gfm: markdownGfm }))
     .use(patchedCjk.remarkPluginsAfter)
   const tree = processor.runSync(processor.parse(input)) as Nodes
   const deletes: string[] = []
@@ -38,66 +34,6 @@ function collectNodes(input: string) {
   walk(tree)
   return { deletes, links }
 }
-
-describe("remarkPluginsWithoutSingleTilde", () => {
-  it("merges singleTilde: false into tuple gfm options without dropping existing fields", () => {
-    const gfmFn = () => undefined
-    const otherFn = () => undefined
-    const result = remarkPluginsWithoutSingleTilde({
-      gfm: [gfmFn, { tablePipeAlign: false }],
-      codeMeta: otherFn,
-    })
-    expect(result).toEqual([
-      [gfmFn, { tablePipeAlign: false, singleTilde: false }],
-      otherFn,
-    ])
-  })
-
-  it("wraps bare gfm plugin functions and preserves non-gfm entries in order", () => {
-    const first = () => undefined
-    const gfmFn = () => undefined
-    const result = remarkPluginsWithoutSingleTilde({
-      first,
-      gfm: gfmFn,
-    })
-    expect(result).toEqual([first, [gfmFn, GFM_NO_SINGLE_TILDE_OPTIONS]])
-  })
-
-  it("returns an empty list for mocked empty defaultRemarkPlugins", () => {
-    expect(remarkPluginsWithoutSingleTilde({})).toEqual([])
-  })
-})
-
-describe("cjkPluginWithoutSingleTilde", () => {
-  it("wraps remarkPluginsAfter, preserves remarkPluginsBefore, and syncs legacy remarkPlugins", () => {
-    const before = () => undefined
-    const afterA = () => undefined
-    const afterB = () => undefined
-    const plugin: CjkPlugin = {
-      name: "cjk",
-      type: "cjk",
-      remarkPluginsBefore: [before],
-      remarkPluginsAfter: [afterA, [afterB, { custom: true }]],
-      remarkPlugins: [before, afterA, [afterB, { custom: true }]],
-    }
-    const patched = cjkPluginWithoutSingleTilde(plugin)
-    expect(patched.remarkPluginsBefore).toEqual([before])
-    expect(patched.remarkPluginsAfter).toEqual([
-      [afterA, { singleTilde: false }],
-      [afterB, { custom: true, singleTilde: false }],
-    ])
-    expect(patched.remarkPlugins).toEqual([
-      before,
-      [afterA, { singleTilde: false }],
-      [afterB, { custom: true, singleTilde: false }],
-    ])
-  })
-
-  it("returns empty mocked cjk stubs untouched", () => {
-    const stub = {} as CjkPlugin
-    expect(cjkPluginWithoutSingleTilde(stub)).toBe(stub)
-  })
-})
 
 describe("Streamdown remark pipeline with singleTilde disabled", () => {
   it.each([

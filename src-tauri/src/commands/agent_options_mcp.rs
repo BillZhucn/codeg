@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use codeg_protocol::agent::AgentInstanceId;
 use async_trait::async_trait;
 use tokio::sync::Mutex;
 
@@ -39,7 +40,7 @@ struct CachedAgentOptions {
 
 #[derive(Default)]
 struct OptionsCache {
-    entries: HashMap<(AgentType, Option<String>), CachedAgentOptions>,
+    entries: HashMap<(AgentInstanceId, Option<String>), CachedAgentOptions>,
 }
 
 impl OptionsCache {
@@ -50,7 +51,7 @@ impl OptionsCache {
 
     fn get(
         &mut self,
-        key: &(AgentType, Option<String>),
+        key: &(AgentInstanceId, Option<String>),
         now: Instant,
         ttl: Duration,
     ) -> Option<AgentOptionsSnapshot> {
@@ -60,7 +61,7 @@ impl OptionsCache {
 
     fn insert(
         &mut self,
-        key: (AgentType, Option<String>),
+        key: (AgentInstanceId, Option<String>),
         snapshot: AgentOptionsSnapshot,
         now: Instant,
         ttl: Duration,
@@ -150,13 +151,25 @@ impl AgentOptionsAccess for LiveAgentOptionsAccess {
             );
         }
 
-        let defaults = delegation_cfg.agent_defaults.get(&agent_type).cloned();
+        let defaults = delegation_cfg.agent_defaults.get(&agent_type);
+        let fixed = defaults.and_then(|entry| entry.agent_instance.clone());
+        let defaults = defaults.map(|entry| entry.options.clone());
         let model_key = model
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let cache_key = (agent_type, model_key.clone());
+        // A different account can expose different models. Resolve the same
+        // background source as delegation before consulting any cached result.
+        let instance = match crate::commands::acp::probed_instance(
+            &self.db, self.data_dir.as_path(), agent_type, fixed, None, false,
+        ).await {
+            Ok(instance) => instance,
+            Err(e) => return AgentOptionsOutcome::refused(
+                agent_type.as_wire(), "probe_failed", e.to_string(),
+            ),
+        };
+        let cache_key = (instance.clone(), model_key.clone());
 
         if !refresh {
             let now = Instant::now();
@@ -172,7 +185,7 @@ impl AgentOptionsAccess for LiveAgentOptionsAccess {
             }
             if let Some(snapshot) = self
                 .manager
-                .live_options_snapshot(agent_type, model_key.as_deref())
+                .live_options_snapshot(&instance, model_key.as_deref())
                 .await
             {
                 let note = Some(
@@ -196,7 +209,7 @@ impl AgentOptionsAccess for LiveAgentOptionsAccess {
             let mut resolved_pair = if !refresh {
                 let cached_base = {
                     let mut cache = self.cache.lock().await;
-                    cache.get(&(agent_type, None), Instant::now(), CACHE_TTL)
+                    cache.get(&(instance.clone(), None), Instant::now(), CACHE_TTL)
                 };
                 cached_base.and_then(|base| {
                     find_model_option(&base.config_options).and_then(|opt| {
@@ -209,7 +222,7 @@ impl AgentOptionsAccess for LiveAgentOptionsAccess {
                 None
             };
             if resolved_pair.is_none() && !refresh {
-                if let Some(live) = self.manager.live_options_snapshot(agent_type, None).await {
+                if let Some(live) = self.manager.live_options_snapshot(&instance, None).await {
                     resolved_pair = find_model_option(&live.config_options).and_then(|opt| {
                         resolve_option_value(opt, raw_model)
                             .ok()
@@ -239,6 +252,8 @@ impl AgentOptionsAccess for LiveAgentOptionsAccess {
             &self.db,
             self.data_dir.as_path(),
             agent_type,
+            Some(instance.clone()),
+            false,
             None,
             preferred,
         )
@@ -282,6 +297,8 @@ impl AgentOptionsAccess for LiveAgentOptionsAccess {
                             &self.db,
                             self.data_dir.as_path(),
                             agent_type,
+                            Some(instance.clone()),
+                            false,
                             None,
                             retry_preferred,
                         )
@@ -352,9 +369,9 @@ mod tests {
         let mut cache = OptionsCache::default();
         let t0 = Instant::now();
         let snap = AgentOptionsSnapshot::default();
-        let k1 = (AgentType::Codex, None);
-        let k2 = (AgentType::ClaudeCode, None);
-        let k3 = (AgentType::Gemini, None);
+        let k1 = (AgentInstanceId::default_for(AgentType::Codex), None);
+        let k2 = (AgentInstanceId::default_for(AgentType::ClaudeCode), None);
+        let k3 = (AgentInstanceId::default_for(AgentType::Gemini), None);
 
         cache.insert(k1.clone(), snap.clone(), t0, Duration::from_secs(10), 2);
         cache.insert(
@@ -365,6 +382,9 @@ mod tests {
             2,
         );
         assert!(cache.get(&k1, t0 + Duration::from_secs(2), Duration::from_secs(10)).is_some());
+
+        let work = ("codex@work".parse::<AgentInstanceId>().unwrap(), None);
+        assert!(cache.get(&work, t0 + Duration::from_secs(2), Duration::from_secs(10)).is_none());
 
         // Inserting a 3rd entry evicts the oldest (k1).
         cache.insert(

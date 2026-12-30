@@ -23,6 +23,13 @@ let capturedChangeHandler: ((change: ConversationChange) => void) | null = null
 
 const mockAttach = vi.fn()
 const mockDetach = vi.fn()
+// Each binding's release, by the key and conversation it bound.
+const mockUnbinds = new Map<string, ReturnType<typeof vi.fn>>()
+const mockBind = vi.fn((contextKey: string, conversationId: number) => {
+  const unbind = vi.fn()
+  mockUnbinds.set(`${contextKey}:${conversationId}`, unbind)
+  return unbind
+})
 
 vi.mock("@/lib/platform", () => ({
   subscribe: async (
@@ -40,6 +47,7 @@ vi.mock("@/contexts/acp-connections-context", () => ({
   useAcpActions: () => ({
     attachDelegationChild: mockAttach,
     detachDelegationChild: mockDetach,
+    bindTranscriptView: mockBind,
   }),
   useAcpEvent: (handler: CapturedHandler) => {
     capturedHandler = handler
@@ -117,6 +125,8 @@ describe("DelegationProvider", () => {
     resetDelegatedConversationStatusStore()
     mockAttach.mockReset()
     mockDetach.mockReset()
+    mockBind.mockClear()
+    mockUnbinds.clear()
   })
 
   afterEach(() => {
@@ -663,5 +673,78 @@ describe("DelegationProvider", () => {
       expect(screen.getByTestId("status")).toHaveTextContent("err")
       expect(screen.getByTestId("error-code")).toHaveTextContent(errorCode)
     }
+  })
+  // A child's open requests live in its transcript, which loads only into a
+  // conversation bound to its connection. Bound by the provider itself, so a
+  // child parked on a request reaches the delegation rows with no view of
+  // its conversation mounted.
+  it("binds a started child's transcript to its conversation before attaching it", async () => {
+    renderProvider()
+    await awaitHandlerCaptured()
+    dispatch({
+      type: "delegation_started",
+      parent_connection_id: "p1",
+      parent_tool_use_id: "pt-1",
+      child_connection_id: "c1",
+      child_conversation_id: 99,
+      agent_type: "codex",
+    } as unknown as EventEnvelope)
+    // Under the child's own connection id, its context key.
+    expect(mockBind).toHaveBeenCalledWith("c1", 99)
+    expect(mockBind.mock.invocationCallOrder[0]).toBeLessThan(
+      mockAttach.mock.invocationCallOrder[0]
+    )
+  })
+
+  it("releases the binding when the child is detached, not before", async () => {
+    renderProvider()
+    await awaitHandlerCaptured()
+    dispatch({
+      type: "delegation_started",
+      parent_connection_id: "p1",
+      parent_tool_use_id: "pt-1",
+      child_connection_id: "c1",
+      child_conversation_id: 99,
+      agent_type: "codex",
+    } as unknown as EventEnvelope)
+    vi.useFakeTimers()
+    dispatch({
+      type: "delegation_completed",
+      parent_connection_id: "p1",
+      parent_tool_use_id: "pt-1",
+      child_connection_id: "c1",
+      child_conversation_id: 99,
+      agent_type: "codex",
+      result: { kind: "ok", duration_ms: 100 },
+    } as unknown as EventEnvelope)
+    const unbind = mockUnbinds.get("c1:99")!
+    expect(unbind).not.toHaveBeenCalled()
+    act(() => {
+      vi.advanceTimersByTime(2_000)
+    })
+    expect(unbind).toHaveBeenCalledTimes(1)
+    expect(mockDetach).toHaveBeenCalledWith("c1")
+  })
+
+  it("rebinds once on a replayed start, and releases every binding on unmount", async () => {
+    const view = renderProvider()
+    await awaitHandlerCaptured()
+    const started = {
+      type: "delegation_started",
+      parent_connection_id: "p1",
+      parent_tool_use_id: "pt-1",
+      child_connection_id: "c1",
+      child_conversation_id: 99,
+      agent_type: "codex",
+    } as unknown as EventEnvelope
+    dispatch(started)
+    const first = mockUnbinds.get("c1:99")!
+    dispatch(started)
+    // The earlier binding went before the new one was made.
+    expect(first).toHaveBeenCalledTimes(1)
+    expect(mockBind).toHaveBeenCalledTimes(2)
+    const second = mockUnbinds.get("c1:99")!
+    view.unmount()
+    expect(second).toHaveBeenCalledTimes(1)
   })
 })

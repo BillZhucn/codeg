@@ -122,10 +122,10 @@ function MatchingMessages({
       </div>
       <CommandList className={listClass}>
         <CommandGroup>
-          {matches.map((match) => (
+          {matches.map((match, i) => (
             <CommandItem
-              key={match.turn_index}
-              value={`turn-${match.turn_index}`}
+              key={`${match.turn_id}:${i}`}
+              value={`turn-${i}`}
               onSelect={() => select(row, match)}
             >
               <Excerpt match={match} />

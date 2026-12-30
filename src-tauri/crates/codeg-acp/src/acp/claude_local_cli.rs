@@ -1,11 +1,5 @@
-//! Local Claude Code CLI reuse & update-check helpers.
-//!
-//! `claude-agent-acp` runs the Claude Code binary bundled in its own
-//! `@anthropic-ai/claude-agent-sdk` dependency by default, which can lag behind
-//! newly released models by a patch version or two. Setting
-//! `CLAUDE_CODE_EXECUTABLE` points the adapter at the user's locally installed
-//! `claude` CLI instead (requires Claude Code >= 2.1.327 for stdin MCP and
-//! settings delivery).
+//! Local Claude Code inspection and update helpers. Native launches use the
+//! configured program. The legacy variable readers also handle older settings.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -42,6 +36,7 @@ pub enum ClaudeLocalCliSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClaudeLocalCliConfigOrigin {
+    Program,
     AgentEnv,
     SettingsFile,
     ProcessEnv,
@@ -58,6 +53,7 @@ pub enum ClaudeLocalCliInstallKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaudeLocalCliStatus {
+    pub managed: bool,
     pub detected_path: Option<String>,
     pub configured_path: Option<String>,
     pub config_origin: ClaudeLocalCliConfigOrigin,

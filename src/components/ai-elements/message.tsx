@@ -32,6 +32,7 @@ import { markdownLinkComponents } from "./markdown-link"
 import { messageBlockComponents, useAssistantReply } from "./json-render-pre"
 import { useChatHtmlEnabled } from "@/lib/chat-html-prefs"
 import { createChatHtmlProcessor } from "@/lib/chat-html-markdown"
+import { markdownGfm } from "@/lib/markdown-gfm"
 import { scrollportComponents } from "./markdown-scrollport"
 import { maskLiteralSpans } from "./markdown-mask"
 import { normalizeInlineDollarMath } from "./inline-dollar-math"
@@ -46,7 +47,6 @@ import { rehypeListDirection } from "./rehype-list-direction"
 import { markdownLocalImageComponents } from "./markdown-local-image"
 import { markdownImageComponents } from "./markdown-image-zoom"
 import { rehypeLinkedImages } from "./rehype-linked-images"
-import { remarkPluginsWithoutSingleTilde } from "./remark-no-single-tilde"
 import { MATH_FENCE_PAD, useStreamdownPlugins } from "./streamdown-plugins"
 
 export type MessageProps = HTMLAttributes<HTMLDivElement> & {
@@ -483,7 +483,7 @@ function containerPrefixEnd(
 }
 
 const remarkPlugins = [
-  ...remarkPluginsWithoutSingleTilde(defaultRemarkPlugins),
+  ...Object.values({ ...defaultRemarkPlugins, gfm: markdownGfm }),
   // Before remarkRewriteFileUriLinks, which reshapes a drive path's url.
   remarkRestoreWindowsPaths,
   remarkLocalImages,

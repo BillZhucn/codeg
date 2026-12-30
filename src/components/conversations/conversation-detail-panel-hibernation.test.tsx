@@ -13,10 +13,12 @@ import type {
   ConnectionStoreApi,
 } from "@/contexts/acp-connections-context"
 import { shouldDisconnectOnUnmount } from "@/hooks/use-connection-lifecycle"
+import { useMessageQueue } from "@/hooks/use-message-queue"
 import {
-  discardRetainedMessageQueue,
-  useMessageQueue,
-} from "@/hooks/use-message-queue"
+  resetUnsentPrompts,
+  selectUnsent,
+  useUnsentPromptsStore,
+} from "@/stores/unsent-prompts-store"
 import {
   buildConversationDraftStorageKey,
   setLiveComposerContent,
@@ -29,7 +31,8 @@ import type {
   PromptDraft,
 } from "@/lib/types"
 import {
-  getTimelineTurns,
+  transcriptFromSnapshot,
+  selectTimelineView,
   resetConversationRuntimeStore,
   useConversationRuntimeStore,
   type ConversationRuntimeSession,
@@ -43,6 +46,12 @@ const testState = vi.hoisted(() => ({
     async () => {}
   ),
   connect: vi.fn(async () => {}),
+  send: vi.fn(async () => true),
+  refusedForSource: vi.fn(() => false),
+  post: null as ((draft: PromptDraft) => unknown) | null,
+  inject: null as unknown,
+  picked: null as AgentType | null,
+  firstSend: undefined as unknown,
   useConnectionLifecycleDisconnectCalls: [] as string[],
   scrollRef: { current: null as HTMLDivElement | null },
   stopScroll: vi.fn(),
@@ -115,6 +124,7 @@ function createMockConnection(
     promptCapabilities: { image: false, audio: false, embedded_context: false },
     supportsFork: false,
     supportsRewind: false,
+    rewindsFiles: false,
     supportsBranchEdit: false,
     selectorsReady: true,
     sessionId: `sess-${tabId}`,
@@ -124,13 +134,8 @@ function createMockConnection(
     usage: null,
     promptSuggestion: null,
     remoteControl: null,
-    liveMessage: null,
-    pendingPermission: null,
     pendingUserMessage: null,
     steeredMessageIds: [],
-    pendingQuestion: null,
-    pendingAskQuestion: null,
-    pendingPlanApproval: null,
     claudeApiRetry: null,
     sessionFailures: [],
     toolApprovals: new Map(),
@@ -163,7 +168,61 @@ const mockConnectionStore: ConnectionStoreApi = {
   },
 }
 
+// This harness has a single ready source and no settings overlay. The
+// connection lifecycle, event intake, queue and hibernation remain real.
+vi.mock("@/components/chat/source-menu/use-agent-switch", () => ({
+  useAgentSwitch: ({ rowAgent }: { rowAgent: AgentType }) => ({
+    sessionAgent: rowAgent,
+    composerAgent: testState.picked ?? rowAgent,
+    nextAgent: null,
+    pending: testState.picked ? { agent: testState.picked } : null,
+    held: false,
+    picker: null,
+    openSettings: () => {},
+    trackSend: () => () => {},
+  }),
+}))
+vi.mock("@/lib/api/conversation-stop", () => ({
+  getConversationStop: async () => null,
+  listConversationStops: async () => [],
+}))
+vi.mock("@/components/chat/source-needed", () => ({
+  useSourceNeeded: () => ({}),
+}))
+vi.mock("@/components/chat/source-menu", () => ({
+  useComposerSource: () => ({
+    held: false,
+    sessionHeld: false,
+    source: null,
+    preview: null,
+    menu: {},
+  }),
+  useSourceRefusal: () => testState.refusedForSource,
+  connectionOnOtherSource: () => false,
+}))
+vi.mock("@/components/chat/composer/composer-readiness", () => ({
+  useComposerReadiness: () => ({
+    blocked: false,
+    agentMissing: false,
+    guided: false,
+  }),
+  useComposerTrustNotice: () => null,
+}))
+vi.mock("@/components/chat/composer/use-composer-settings", () => ({
+  useComposerSettings: () => ({
+    modes: null,
+    configOptions: [],
+    selectedModeId: null,
+    promptCapabilities: { image: false, audio: false, embedded_context: false },
+    loading: false,
+    holding: false,
+    changeOption: () => {},
+    changeMode: () => {},
+  }),
+}))
+
 vi.mock("next-intl", () => ({
+  useFormatter: () => ({ dateTime: () => "" }),
   useTranslations: () =>
     Object.assign((key: string) => key, { rich: (k: string) => k }),
   useLocale: () => "en",
@@ -176,7 +235,7 @@ const stableAcpActions = vi.hoisted(() => ({
   connect: testState.connect,
   disconnect: testState.disconnect,
   disconnectIfIdle: testState.disconnectIfIdle,
-  registerLiveMessageSink: () => () => {},
+  bindTranscriptView: () => () => {},
   registerSessionFailureActions: () => () => {},
   dismissSessionFailures: vi.fn(),
   answerQuestion: vi.fn(),
@@ -202,7 +261,6 @@ vi.mock("@/contexts/acp-connections-context", async (importOriginal) => {
         }
       }, [handler])
     },
-    getCachedSelectors: () => null,
   }
 })
 
@@ -226,20 +284,20 @@ vi.mock("@/hooks/use-connection", () => ({
         testState.useConnectionLifecycleDisconnectCalls.push(contextKey)
         await testState.disconnect(contextKey)
       },
-      sendPrompt: vi.fn(async () => true),
+      sendPrompt: testState.send,
       setMode: vi.fn(async () => {}),
       setConfigOption: vi.fn(async () => {}),
       cancel: vi.fn(async () => {}),
-      respondPermission: vi.fn(async () => {}),
       setComposerMode: vi.fn(async () => {}),
-      hasCachedSelectors: true,
+      connectedWorkingDir: conn?.workingDir ?? null,
       connectError: null,
     }
   },
 }))
 
 vi.mock("@/hooks/use-acp-agents", () => ({
-  useAcpAgents: () => ({ agents: [] }),
+  isAgentReadyForDraftLaunch: () => false,
+  useAcpAgents: () => ({ agents: [], fresh: true }),
 }))
 
 vi.mock("@/hooks/use-conversation-detail", () => ({
@@ -263,9 +321,11 @@ vi.mock("@/hooks/use-conversation-detail", () => ({
   },
 }))
 
-vi.mock("@/hooks/use-out-of-turn-content-notice", () => ({
-  useOutOfTurnContentNotice: () => {},
+vi.mock("@/components/agents/agent-guide", () => ({ AgentGuide: () => null }))
+vi.mock("@/lib/extensions/experimental", () => ({
+  useExtensionsEnabled: () => false,
 }))
+vi.mock("@/components/welcome-stage", () => ({ WelcomeStage: () => null }))
 
 vi.mock("@/hooks/use-goal-actions", () => ({
   useAdvertisedGoalActions: () => [],
@@ -319,6 +379,7 @@ vi.mock("@/contexts/task-context", () => ({
 vi.mock("@/lib/api", () => ({
   acpGetConversationBranches: vi.fn(async () => ({ switchers: [] })),
   getFolderConversation: vi.fn(),
+  stripUploadedImagePayloads: (blocks: unknown[]) => blocks,
 }))
 
 vi.mock("@/contexts/sidebar-context", () => ({
@@ -353,6 +414,7 @@ vi.mock("@/hooks/use-appearance", () => ({
 }))
 
 vi.mock("@/lib/platform", () => ({
+  subscribe: async () => () => {},
   isDesktop: () => false,
   onTransportReconnect: (cb: () => void) => {
     testState.reconnectCallbacks.add(cb)
@@ -376,6 +438,9 @@ vi.mock("@/lib/use-export-labels", () => ({
 
 vi.mock("@/components/chat/conversation-shell", () => ({
   ConversationShell: ({
+    onSend,
+    injectContent,
+    firstSendState,
     children,
     lazyMountComposer,
     attachmentTabId,
@@ -387,8 +452,14 @@ vi.mock("@/components/chat/conversation-shell", () => ({
     attachmentTabId?: string | null
     hideInput?: boolean
     status?: string | null
+    onSend: (draft: PromptDraft) => unknown
+    injectContent?: unknown
+    firstSendState?: unknown
   }) => {
     if (attachmentTabId) {
+      testState.firstSend = firstSendState
+      testState.post = onSend
+      testState.inject = injectContent
       testState.tabViewMounts.add(attachmentTabId)
       testState.tabViewLazyProps.set(
         attachmentTabId,
@@ -616,24 +687,15 @@ function makeRuntimeSession(
     detailLoading: false,
     detailError: null,
     acpLoadError: null,
-    localTurns: [],
-    backgroundTurns: [],
-    pendingBackgroundSettlements: [],
-    pendingCancelledTurnReports: null,
+    transcript: null,
+    transcriptLoading: false,
+    transcriptError: null,
     optimisticTurns: [],
-    liveMessage: null,
     syncState: "idle",
     activeTurnToken: null,
-    lastTurnOwned: false,
-    liveOwnsActiveTurn: false,
-    delegationKickoffText: null,
     sessionStats: null,
-    historyAssistantBaseline: null,
-    batchBoundaryIndex: null,
-    batchBoundaryPrefixHash: null,
     loadingOlderTurns: false,
     olderTurnsPrependEpoch: 0,
-    pendingOutOfTurnContent: false,
     pendingCleanup: false,
     ...over,
   }
@@ -641,6 +703,7 @@ function makeRuntimeSession(
 
 function resetAll() {
   cleanup()
+  resetUnsentPrompts()
   resetConversationRuntimeStore()
   clearTabScrollCache()
   clearRetainedSessionFeedback()
@@ -650,6 +713,12 @@ function resetAll() {
   testState.isMobile = false
   testState.attention = new Map()
   testState.attentionListeners.clear()
+  testState.send.mockReset()
+  testState.refusedForSource.mockReset()
+  testState.picked = null
+  testState.firstSend = undefined
+  testState.post = null
+  testState.inject = null
   testState.connect.mockClear()
   testState.disconnect.mockClear()
   testState.disconnectIfIdle.mockClear()
@@ -674,7 +743,6 @@ function resetAll() {
   testState.reconnectCallbacks.clear()
   vi.mocked(getFolderConversation).mockReset()
   for (let i = 1; i <= 12; i++) {
-    discardRetainedMessageQueue(`tab-${i}`)
     setLiveComposerContent(
       buildConversationDraftStorageKey(i),
       "test-composer",
@@ -744,8 +812,8 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
       makeTab("tab-4", 4), // prompting ACP connection
       makeTab("tab-5", 5), // connecting ACP connection
       makeTab("tab-6", 6), // viewer ACP connection
-      makeTab("tab-7", 7), // pendingPermission ACP connection
-      makeTab("tab-8", 8), // runtime session active turns (liveMessage)
+      makeTab("tab-7", 7), // open request
+      makeTab("tab-8", 8), // runtime session active transcript turns
       makeTab("tab-9", 9), // runtime session awaiting_persist
       makeTab("tab-10", 10), // retained message queue
       makeTab("tab-11", 11), // editing retained message queue
@@ -773,28 +841,36 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
       "tab-6",
       createMockConnection("tab-6", { status: "connected", isViewer: true })
     )
-    testState.connections.set(
-      "tab-7",
-      createMockConnection("tab-7", {
-        status: "connected",
-        pendingPermission: {
-          request_id: "perm-1",
-          tool_call: {},
-          options: [],
-        } as unknown as ConnectionState["pendingPermission"],
-      })
-    )
-
     const runtimeSessions = new Map<number, ConversationRuntimeSession>([
+      [
+        7,
+        makeRuntimeSession(7, {
+          transcript: transcriptFromSnapshot(
+            {
+              seq: 2,
+              session: {},
+              open_requests: [
+                {
+                  type: "approval",
+                  request_id: "perm-1",
+                  response_route: "live",
+                  title: "Allow?",
+                  subject: "tool",
+                  options: [],
+                },
+              ],
+            },
+            "conn-tab-7"
+          ),
+        }),
+      ],
       [
         8,
         makeRuntimeSession(8, {
-          liveMessage: {
-            id: "lm-8",
-            role: "assistant",
-            content: [],
-            startedAt: 0,
-          },
+          transcript: transcriptFromSnapshot(
+            { seq: 3, session: {}, turns: [{ turn_id: "live", attempt: 1 }] },
+            "conn-tab-8"
+          ),
         }),
       ],
       [9, makeRuntimeSession(9, { syncState: "awaiting_persist" })],
@@ -802,10 +878,10 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
 
     // Populate retained queue (tab-10) and editing retained queue (tab-11) via real hook.
     const { result: q10, unmount: unmount10 } = renderHook(() =>
-      useMessageQueue({ retainKey: "tab-10", retainOnUnmount: () => true })
+      useMessageQueue(10)
     )
     const { result: q11, unmount: unmount11 } = renderHook(() =>
-      useMessageQueue({ retainKey: "tab-11", retainOnUnmount: () => true })
+      useMessageQueue(11)
     )
     const sampleDraft: PromptDraft = {
       blocks: [{ type: "text", text: "queued" }],
@@ -1343,8 +1419,24 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
 
     useConversationRuntimeStore.setState({
       byConversationId: new Map([
-        [6, makeRuntimeSession(6, { pendingOutOfTurnContent: false })],
-        [8, makeRuntimeSession(8, { pendingOutOfTurnContent: false })],
+        [
+          6,
+          makeRuntimeSession(6, {
+            transcript: transcriptFromSnapshot(
+              { seq: 0, session: {} },
+              "conn-tab-6"
+            ),
+          }),
+        ],
+        [
+          8,
+          makeRuntimeSession(8, {
+            transcript: transcriptFromSnapshot(
+              { seq: 0, session: {} },
+              "conn-tab-8"
+            ),
+          }),
+        ],
       ]),
     })
     useAppWorkspaceStore.setState({
@@ -1375,52 +1467,36 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
     expect(screen.queryByTestId("shell-tab-6")).toBeNull()
     expect(screen.queryByTestId("shell-tab-8")).toBeNull()
 
-    const emit = (envelope: EventEnvelope) => {
-      act(() => {
-        for (const handler of testState.acpEventHandlers) {
-          handler(envelope)
-        }
-      })
-    }
-
-    // Whitespace-only delta must not raise the notice.
-    emit({
-      seq: 1,
-      connection_id: "conn-tab-6",
-      type: "content_delta",
-      text: "   \n  ",
-    } as EventEnvelope)
-    expect(
-      useConversationRuntimeStore.getState().byConversationId.get(6)
-        ?.pendingOutOfTurnContent
-    ).toBe(false)
-
-    // Non-empty autonomous delta on codex marks pendingOutOfTurnContent while staying hibernated.
-    emit({
-      seq: 2,
-      connection_id: "conn-tab-6",
-      type: "content_delta",
-      text: "Autonomous goal update",
-    } as EventEnvelope)
-    expect(
-      useConversationRuntimeStore.getState().byConversationId.get(6)
-        ?.pendingOutOfTurnContent
-    ).toBe(true)
+    // The native feed updates the transcript even with its React view gone.
+    const add = (id: number, text: string) =>
+      act(() =>
+        useConversationRuntimeStore
+          .getState()
+          .actions.applyAgentEvents(id, `conn-tab-${id}`, [
+            {
+              seq: 1,
+              event: {
+                type: "item.upsert",
+                item: {
+                  type: "assistant_text",
+                  status: "completed",
+                  id: "update",
+                  text,
+                },
+              },
+            },
+          ])
+      )
+    add(6, "Autonomous goal update")
     expect(screen.queryByTestId("shell-tab-6")).toBeNull()
-
-    // Agents with a transcript overlay (claude_code) must not raise the notice.
-    emit({
-      seq: 3,
-      connection_id: "conn-tab-8",
-      type: "content_delta",
-      text: "Background watcher owns this",
-    } as EventEnvelope)
-    expect(
-      useConversationRuntimeStore.getState().byConversationId.get(8)
-        ?.pendingOutOfTurnContent
-    ).toBe(false)
-
-    // Waking tab-6 preserves the pendingOutOfTurnContent flag on its session.
+    add(8, "Background task")
+    expect(screen.queryByTestId("shell-tab-8")).toBeNull()
+    const items = (id: number) =>
+      useConversationRuntimeStore.getState().byConversationId.get(id)
+        ?.transcript?.items
+    expect(items(6)).toMatchObject([{ text: "Autonomous goal update" }])
+    expect(items(8)).toMatchObject([{ text: "Background task" }])
+    // Waking the tab must not throw away the feed the user was away for.
     act(() => {
       useTabStore.setState({
         activeTabId: "tab-6",
@@ -1428,10 +1504,7 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
       })
     })
     expect(screen.getByTestId("shell-tab-6")).toBeInTheDocument()
-    expect(
-      useConversationRuntimeStore.getState().byConversationId.get(6)
-        ?.pendingOutOfTurnContent
-    ).toBe(true)
+    expect(items(6)).toMatchObject([{ text: "Autonomous goal update" }])
   })
 
   it("wakes a hibernated tab when its retained connection becomes busy", () => {
@@ -1477,6 +1550,34 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
       })
     })
     expect(screen.queryByTestId("shell-tab-6")).toBeNull()
+
+    // A request can arrive in the transcript before any ACP event. The
+    // global attention bridge should wake a different, formerly idle tab.
+    act(() => {
+      useConversationRuntimeStore.getState().actions.setTranscript(
+        8,
+        transcriptFromSnapshot(
+          {
+            seq: 2,
+            session: {},
+            open_requests: [
+              {
+                type: "approval",
+                request_id: "approval",
+                response_route: "live",
+                subject: "tool",
+                title: "Run?",
+                options: [],
+              },
+            ],
+          },
+          "conn-tab-8"
+        )
+      )
+      testState.attention = new Map([[8, "permission"]])
+      for (const listener of testState.attentionListeners) listener()
+    })
+    expect(screen.getByTestId("shell-tab-8")).toBeInTheDocument()
 
     // Connection flips to prompting and emits an event -> tab-6 wakes up immediately.
     testState.connections.set(
@@ -1731,6 +1832,103 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
     }
   })
 
+  it("does not wait for a disconnected agent after the user chooses another", () => {
+    const tab = makeTab("tab-switch", 42)
+    testState.picked = "codex"
+    testState.connections.set(
+      tab.id,
+      createMockConnection(tab.id, {
+        sessionId: null,
+        selectorsReady: false,
+        status: "disconnected",
+      })
+    )
+    useAppWorkspaceStore.setState({
+      folders: [{ id: 1, name: "repo", path: "/repo" } as never],
+      allFolders: [{ id: 1, name: "repo", path: "/repo" } as never],
+      conversations: [
+        {
+          id: 42,
+          folder_id: 1,
+          agent_type: "claude_code",
+          external_id: "ext-42",
+          title: "Test",
+          status: "completed",
+          message_count: 1,
+        } as never,
+      ],
+    })
+    useTabStore.setState({
+      rawTabs: [tab],
+      tabs: [tab],
+      activeTabId: tab.id,
+      groupLayout: singleGroupLayout("g-main"),
+      groupOf: {},
+      groupSelection: { "g-main": tab.id },
+      tileByGroup: {},
+      groupViews: {},
+    })
+    render(<ConversationDetailPanel />)
+    expect(screen.getByTestId("shell-tab-switch")).toHaveAttribute(
+      "data-status",
+      "connected"
+    )
+    expect(testState.firstSend).toBeUndefined()
+  })
+
+  it.each([true, false])(
+    "has one owner for a failed send (source refused: %s)",
+    async (sourceRefused) => {
+      const tab = makeTab("tab-send", 42)
+      testState.connections.set(tab.id, createMockConnection(tab.id))
+      useAppWorkspaceStore.setState({
+        folders: [{ id: 1, name: "repo", path: "/repo" } as never],
+        allFolders: [{ id: 1, name: "repo", path: "/repo" } as never],
+        conversations: [
+          {
+            id: 42,
+            folder_id: 1,
+            agent_type: "claude_code",
+            external_id: "ext-42",
+            title: "Test",
+            status: "completed",
+            message_count: 1,
+          } as never,
+        ],
+      })
+      useTabStore.setState({
+        rawTabs: [tab],
+        tabs: [tab],
+        activeTabId: tab.id,
+        groupLayout: singleGroupLayout("g-main"),
+        groupOf: {},
+        groupSelection: { "g-main": tab.id },
+        tileByGroup: {},
+        groupViews: {},
+      })
+      const draft: PromptDraft = {
+        blocks: [{ type: "text", text: "send me once" }],
+        displayText: "send me once",
+      }
+      testState.refusedForSource.mockReturnValue(sourceRefused)
+      testState.send.mockRejectedValueOnce(new Error("Could not send"))
+      render(<ConversationDetailPanel />)
+      await act(async () => {
+        await testState.post!(draft)
+      })
+      expect(testState.send).toHaveBeenCalledTimes(1)
+      const pending = selectUnsent(useUnsentPromptsStore.getState(), 42)
+      if (sourceRefused) {
+        expect(testState.inject).toEqual({ handBack: draft.blocks })
+        expect(pending).toHaveLength(0)
+      } else {
+        expect(testState.inject).toBeNull()
+        expect(pending).toHaveLength(1)
+        expect(pending[0].draft).toEqual(draft)
+      }
+    }
+  )
+
   it("auto-attaches an active visible tab with attachOnly when attention reports permission or status becomes in_progress", () => {
     const tab = makeTab("tab-perm", 42)
     testState.connections.set(
@@ -1778,6 +1976,7 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
       "/repo",
       "sess-tab-perm",
       42,
+      undefined,
       { attachOnly: true }
     )
 
@@ -1809,11 +2008,12 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
       "/repo",
       "sess-tab-perm",
       42,
+      undefined,
       { attachOnly: true }
     )
   })
 
-  it("mirrors pendingUserMessage across a mid-turn detail refetch that clears optimisticTurns", () => {
+  it("shows a viewer prompt once across a mid-turn detail refetch", () => {
     const tab = makeTab("tab-live-msg", 271)
     testState.connections.set(
       tab.id,
@@ -1841,17 +2041,38 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
       groupViews: {},
     })
 
+    const showPrompt = () =>
+      useConversationRuntimeStore.getState().actions.setTranscript(
+        271,
+        transcriptFromSnapshot(
+          {
+            seq: 1,
+            session: {},
+            items: [
+              {
+                type: "user_message",
+                id: "item-271",
+                op_id: "msg-271",
+                source: "prompt",
+                status: "completed",
+                content: [{ type: "text", text: "from #271" }],
+              },
+            ],
+          },
+          "conn-tab-live-msg"
+        )
+      )
+    showPrompt()
     render(<ConversationDetailPanel />)
-
-    expect(
-      useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(271)
-        ?.optimisticTurns.some((t) => t.id === "msg-271")
-    ).toBe(true)
-
-    // Mid-turn settled detail without the new prompt clears optimisticTurns;
-    // the detail dependency re-mirrors conn.pendingUserMessage immediately.
+    const onscreen = () =>
+      selectTimelineView(useConversationRuntimeStore.getState(), 271).flatMap(
+        (turn) =>
+          turn.items.filter(
+            (item) => item.type === "user_message" && item.op_id === "msg-271"
+          )
+      )
+    expect(onscreen()).toHaveLength(1)
+    // Supplementary row details must not own or replace a live transcript.
     act(() => {
       const prev = useConversationRuntimeStore
         .getState()
@@ -1875,12 +2096,7 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
       setTestDetailOverride(271, nextDetail)
     })
 
-    expect(
-      useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(271)
-        ?.optimisticTurns.some((t) => t.id === "msg-271")
-    ).toBe(true)
+    expect(onscreen()).toHaveLength(1)
     testState.detailOverrides.delete(271)
   })
 
@@ -1926,6 +2142,7 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
       "/repo",
       undefined,
       271,
+      undefined,
       { attachOnly: true }
     )
 
@@ -1948,259 +2165,26 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
       "/repo",
       "sess-tab-right",
       271,
+      undefined,
       { attachOnly: true }
     )
   })
 
-  // Start with one local round that the next disk snapshot already contains.
-  // Keep each recovery trigger in its own test, after the panel is mounted.
-  function mountWithPersistedRound(cid: number, tabId: string) {
-    const tab = makeTab(tabId, cid)
-    const baseTs = (secs: number) =>
-      new Date(1_700_000_000_000 + secs * 1000).toISOString()
-    const initialDetail = {
-      summary: {
-        id: cid,
-        folder_id: 1,
-        agent_type: "antigravity",
-        external_id: `ext-${cid}`,
-        status: "pending_review",
-      },
-      turns: [
-        {
-          id: "agy-0-user",
-          role: "user",
-          blocks: [{ type: "text", text: "first question" }],
-          timestamp: baseTs(0),
-        },
-        {
-          id: "agy-0",
-          role: "assistant",
-          blocks: [{ type: "text", text: "first answer" }],
-          timestamp: baseTs(1),
-        },
-      ],
-      turns_offset: 0,
-      turns_total: 2,
-    } as unknown as DbConversationDetail
-    const reloadedDetail = {
-      ...initialDetail,
-      turns: [
-        ...initialDetail.turns,
-        {
-          id: "agy-2-user",
-          role: "user",
-          blocks: [{ type: "text", text: "second question" }],
-          timestamp: baseTs(2),
-        },
-        {
-          id: "agy-1",
-          role: "assistant",
-          blocks: [{ type: "text", text: "second answer" }],
-          timestamp: baseTs(3),
-        },
-      ],
-      turns_total: 4,
-    } as unknown as DbConversationDetail
-
-    vi.mocked(getFolderConversation).mockResolvedValueOnce(reloadedDetail)
-    setTestConnection(
-      tab.id,
-      createMockConnection(tab.id, {
-        agentType: "antigravity",
-        status: "connected",
-      })
-    )
-    useConversationRuntimeStore.setState({
-      byConversationId: new Map([
-        [
-          cid,
-          makeRuntimeSession(cid, {
-            detail: initialDetail,
-            localTurns: [
-              {
-                id: "opt-1",
-                role: "user",
-                blocks: [{ type: "text", text: "second question" }],
-                timestamp: baseTs(2),
-              },
-              {
-                id: "live-1",
-                role: "assistant",
-                blocks: [{ type: "text", text: "second answer" }],
-                timestamp: baseTs(3),
-              },
-            ],
-            batchBoundaryIndex: 2,
-          }),
-        ],
-      ]),
-    })
-    setTestDetailOverride(cid, initialDetail)
-    useAppWorkspaceStore.setState({
-      folders: [{ id: 1, name: "repo", path: "/repo" } as never],
-      allFolders: [{ id: 1, name: "repo", path: "/repo" } as never],
-      conversations: [],
-    })
-    useTabStore.setState({
-      rawTabs: [tab],
-      tabs: [tab],
-      activeTabId: tab.id,
-      groupLayout: singleGroupLayout("g-main"),
-      groupOf: {},
-      groupSelection: { "g-main": tab.id },
-      tileByGroup: {},
-      groupViews: {},
-    })
-
-    render(<ConversationDetailPanel />)
-    return tab
-  }
-
-  it("retires covered localTurns on transport reconnect without duplicating the round", async () => {
-    const cid = 280
-    mountWithPersistedRound(cid, "tab-reconnect")
-    expect(testState.reconnectCallbacks.size).toBeGreaterThan(0)
-
-    await act(async () => {
-      for (const cb of testState.reconnectCallbacks) cb()
-      await Promise.resolve()
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-
-    expect(getFolderConversation).toHaveBeenCalledWith(cid, { tailTurns: 120 })
-    expect(
-      useConversationRuntimeStore.getState().byConversationId.get(cid)
-        ?.localTurns
-    ).toEqual([])
-    expect(getTimelineTurns(cid).map((e) => e.turn.id)).toEqual([
-      "agy-0-user",
-      "agy-0",
-      "agy-2-user",
-      "agy-1",
-    ])
-  })
-
-  it("retires covered localTurns when connStatus drops from connected to null", async () => {
-    const cid = 281
-    const tab = mountWithPersistedRound(cid, "tab-drop")
-
-    await act(async () => {
+  // Live and history now both use a TranscriptSnapshot. A connection that
+  // disappears may be followed by a cold re-open; a lost send stays visible
+  // only while its dispatch isn't in that new snapshot.
+  it.each(["reconnect", "reopen", "recovery"] as const)(
+    "keeps one copy of an admitted round after %s",
+    async (trigger) => {
+      const cid = 280
+      const tab = makeTab("tab-round", cid, "antigravity")
       setTestConnection(
         tab.id,
         createMockConnection(tab.id, {
           agentType: "antigravity",
-          status: null as unknown as ConnectionState["status"],
+          status: "connected",
         })
       )
-    })
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-
-    expect(getFolderConversation).toHaveBeenCalledWith(cid, { tailTurns: 120 })
-    expect(
-      useConversationRuntimeStore.getState().byConversationId.get(cid)
-        ?.localTurns
-    ).toEqual([])
-    expect(getTimelineTurns(cid).map((e) => e.turn.id)).toEqual([
-      "agy-0-user",
-      "agy-0",
-      "agy-2-user",
-      "agy-1",
-    ])
-  })
-
-  it("retires covered localTurns after awaiting_persist self-heal refetch", async () => {
-    vi.useFakeTimers()
-    try {
-      const cid = 282
-      const tab = makeTab("tab-heal", cid)
-      const baseTs = (secs: number) =>
-        new Date(1_700_000_000_000 + secs * 1000).toISOString()
-      const initialDetail = {
-        summary: {
-          id: cid,
-          folder_id: 1,
-          agent_type: "antigravity",
-          external_id: `ext-${cid}`,
-          status: "in_progress",
-        },
-        turns: [
-          {
-            id: "agy-0-user",
-            role: "user",
-            blocks: [{ type: "text", text: "first question" }],
-            timestamp: baseTs(0),
-          },
-          {
-            id: "agy-0",
-            role: "assistant",
-            blocks: [{ type: "text", text: "first answer" }],
-            timestamp: baseTs(1),
-          },
-        ],
-        turns_offset: 0,
-        turns_total: 2,
-      } as unknown as DbConversationDetail
-      const reloadedDetail = {
-        ...initialDetail,
-        turns: [
-          ...initialDetail.turns,
-          {
-            id: "agy-2-user",
-            role: "user",
-            blocks: [{ type: "text", text: "heal question" }],
-            timestamp: baseTs(2),
-          },
-          {
-            id: "agy-1",
-            role: "assistant",
-            blocks: [{ type: "text", text: "heal answer" }],
-            timestamp: baseTs(3),
-          },
-        ],
-        turns_total: 4,
-      } as unknown as DbConversationDetail
-
-      vi.mocked(getFolderConversation).mockResolvedValueOnce(reloadedDetail)
-      setTestConnection(
-        tab.id,
-        createMockConnection(tab.id, {
-          agentType: "antigravity",
-          status: "disconnected",
-        })
-      )
-      useConversationRuntimeStore.setState({
-        byConversationId: new Map([
-          [
-            cid,
-            makeRuntimeSession(cid, {
-              detail: initialDetail,
-              optimisticTurns: [
-                {
-                  id: "opt-heal",
-                  role: "user",
-                  blocks: [{ type: "text", text: "heal question" }],
-                  timestamp: baseTs(2),
-                },
-              ],
-              liveMessage: {
-                id: "live-heal",
-                role: "assistant",
-                content: [{ type: "text", text: "heal answer" }],
-                startedAt: 1_700_000_003_000,
-              },
-              syncState: "awaiting_persist",
-              batchBoundaryIndex: 2,
-            }),
-          ],
-        ]),
-      })
-      setTestDetailOverride(cid, initialDetail)
       useAppWorkspaceStore.setState({
         folders: [{ id: 1, name: "repo", path: "/repo" } as never],
         allFolders: [{ id: 1, name: "repo", path: "/repo" } as never],
@@ -2216,30 +2200,67 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
         tileByGroup: {},
         groupViews: {},
       })
-
+      const actions = useConversationRuntimeStore.getState().actions
+      actions.appendOptimisticTurn(
+        cid,
+        {
+          id: "opt-1",
+          timestamp: "2026-12-23T17:00:00Z",
+          blocks: [{ type: "text", text: "second question" }],
+          role: "user",
+        },
+        "token"
+      )
       render(<ConversationDetailPanel />)
-
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(1_600)
-      })
-
-      expect(getFolderConversation).toHaveBeenCalledWith(cid, {
-        tailTurns: 120,
-      })
       expect(
         useConversationRuntimeStore.getState().byConversationId.get(cid)
-          ?.localTurns
-      ).toEqual([])
-      expect(getTimelineTurns(cid).map((e) => e.turn.id)).toEqual([
-        "agy-0-user",
-        "agy-0",
-        "agy-2-user",
-        "agy-1",
-      ])
-    } finally {
-      vi.useRealTimers()
+          ?.syncState
+      ).toBe("awaiting_persist")
+      await act(async () => {
+        if (trigger === "reconnect")
+          for (const cb of testState.reconnectCallbacks) cb()
+        else if (trigger === "reopen") setTestConnection(tab.id, undefined)
+        else
+          setTestConnection(
+            tab.id,
+            createMockConnection(tab.id, { status: "disconnected" })
+          )
+        const copy = transcriptFromSnapshot(
+          {
+            seq: 5,
+            session: {},
+            turns: [{ turn_id: "t", attempt: 1, stop_reason: "end_turn" }],
+            items: [
+              {
+                id: "agy-2-user",
+                type: "user_message",
+                source: "prompt",
+                status: "completed",
+                content: [{ type: "text", text: "second question" }],
+                op_id: "opt-1",
+              },
+              {
+                id: "agy-1",
+                type: "assistant_text",
+                status: "completed",
+                text: "second answer",
+              },
+            ],
+          },
+          trigger === "reconnect" ? "conn-tab-round" : null
+        )
+        actions.setTranscript(cid, copy)
+      })
+      const state = useConversationRuntimeStore.getState()
+      expect(state.byConversationId.get(cid)?.optimisticTurns).toEqual([])
+      expect(state.byConversationId.get(cid)?.syncState).toBe("idle")
+      expect(
+        selectTimelineView(state, cid).flatMap((view) =>
+          view.items.map((item) => item.id)
+        )
+      ).toEqual(["agy-2-user", "agy-1"])
     }
-  })
+  )
 })
 
 describe("ConversationTabView welcome layout (desktop vs mobileUi)", () => {

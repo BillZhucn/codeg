@@ -478,7 +478,9 @@ describe("useConnectionLifecycle preview tab immediate connect", () => {
       ),
       "utf8"
     )
-    expect(panel).toContain("isActive: isActive && canAutoConnect,")
+    expect(panel).toContain(
+      "isActive: isActive && canAutoConnect && !sessionHeld,"
+    )
     expect(panel).toContain("isPreviewTab,")
     expect(panel).not.toContain("allowOfflineCompose")
     expect(

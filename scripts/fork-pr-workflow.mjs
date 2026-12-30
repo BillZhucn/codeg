@@ -72,6 +72,7 @@ export const ACP_BUMP_AGENT_ALLOWED_FILES = {
   antigravity: [
     ACP_BUMP_REGISTRY_FILE,
     "src-tauri/crates/codeg-acp/src/acp/latest_release.rs",
+    "src-tauri/crates/codeg-core/src/agents/catalog/data/antigravity.json",
   ],
   codex: [
     ACP_BUMP_REGISTRY_FILE,
@@ -205,6 +206,24 @@ function checkFilePaths(file, pred) {
   return pred(filename) && (!prev || pred(prev))
 }
 
+// A sync always needs review. A partial file list can never establish an
+// exemption. Avoid downloading patches for thousands of files on every poll.
+function needsFullReview(pr) {
+  return (
+    UPSTREAM_SYNC_BRANCH_RE.test(pr?.head?.ref ?? "") ||
+    pr?.changed_files > 3000
+  )
+}
+
+function reviewPolicyFiles(pr, prNumber, ctx) {
+  if (needsFullReview(pr)) return null
+  const files = ghPaginateArray(
+    `repos/${FORK_FULL_REPO}/pulls/${prNumber}/files`,
+    ctx
+  )
+  return files
+}
+
 export function classifyPrReviewPolicy(pr, files) {
   const standard = {
     tier: "standard",
@@ -212,7 +231,12 @@ export function classifyPrReviewPolicy(pr, files) {
     maxCodexRounds: DEFAULT_MAX_CODEX_ROUNDS,
     reason: "default_standard",
   }
-  if (!Array.isArray(files) || files.length === 0) {
+  if (
+    needsFullReview(pr) ||
+    !Array.isArray(files) ||
+    files.length === 0 ||
+    (Number.isInteger(pr?.changed_files) && pr.changed_files !== files.length)
+  ) {
     return standard
   }
   for (const file of files) {
@@ -1867,10 +1891,7 @@ export function pollPrSnapshot(prNumber, ctx) {
     `repos/${FORK_FULL_REPO}/pulls/${prNumber}/comments`,
     ctx
   )
-  const files = ghPaginateArray(
-    `repos/${FORK_FULL_REPO}/pulls/${prNumber}/files`,
-    ctx
-  )
+  const files = reviewPolicyFiles(pr, prNumber, ctx)
   const gql = fetchGraphqlPrData(prNumber, ctx)
 
   const snapshot = {
@@ -2386,10 +2407,7 @@ function handleReview(args, deps) {
     )
   }
   const headSha = pr.head?.sha ?? null
-  const files = ghPaginateArray(
-    `repos/${FORK_FULL_REPO}/pulls/${prNumber}/files`,
-    ctx
-  )
+  const files = reviewPolicyFiles(pr, prNumber, ctx)
   const comments = ghPaginateArray(
     `repos/${FORK_FULL_REPO}/issues/${prNumber}/comments`,
     ctx

@@ -7,15 +7,15 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { useLayoutEffect, useMemo, useState, type ReactNode } from "react"
 import { expect, it, vi } from "vitest"
-import type { LiveMessage } from "@/contexts/acp-connections-context"
+import type { Item } from "@/lib/agent-contract"
 import type { AgentType, PromptDraft } from "@/lib/types"
-import { createMessageTurnAdapter } from "@/lib/adapters/ai-elements-adapter"
+import { createTimelineAdapter } from "@/lib/adapters/ai-elements-adapter"
 import { buildActivity } from "@/lib/activity/build-activity"
 import { MOCKUP_ADAPTER_TEXT } from "@/lib/activity/__fixtures__/mockup-turn"
 import {
-  getTimelineTurns,
+  transcriptFromSnapshot,
   resetConversationRuntimeStore,
-  selectTimelineTurns,
+  selectTimelineView,
   useConversationRuntimeStore,
 } from "@/stores/conversation-runtime-store"
 import { resetAppWorkspaceStore } from "@/stores/app-workspace-store"
@@ -119,13 +119,19 @@ vi.mock("@/contexts/task-context", () => ({
   useTaskContext: () => ({ addTask: noop, updateTask: noop, removeTask: noop }),
 }))
 vi.mock("@/contexts/acp-connections-context", () => ({
-  getCachedSelectors: () => null,
-  useConnectionStore: () => ({ getConnection: () => null }),
+  useAcpEvent: () => {},
+  useOptionalConnectionStore: () => null,
+  useConnectionStore: () => ({
+    getConnection: () => null,
+    getConnectPending: () => undefined,
+    getAttention: () => new Map(),
+    subscribeAttention: () => noop,
+  }),
   useAcpActions: () => ({
     setActiveKey: noop,
     releaseActiveKey: noop,
     registerLiveSurfaceKeys: noop,
-    registerLiveMessageSink: () => noop,
+    bindTranscriptView: () => noop,
     touchActivity: noop,
   }),
 }))
@@ -154,10 +160,12 @@ vi.mock("@/lib/api", () => ({
       parentConversationId: parent,
     }
   },
+  stripUploadedImagePayloads: (blocks: unknown[]) => blocks,
   listConversationSummaries: async () => [],
   listAllConversations: async () => [],
 }))
 vi.mock("@/lib/platform", () => ({
+  isDesktop: () => false,
   subscribe: async () => noop,
   onTransportReconnect: () => noop,
 }))
@@ -167,7 +175,64 @@ vi.mock("@/hooks/use-feedback-enabled", () => ({
 vi.mock("@/lib/extensions/experimental", () => ({
   useExtensionsEnabled: () => false,
 }))
-vi.mock("next-intl", () => ({ useTranslations: () => (key: string) => key }))
+
+// This harness has a single ready source and no settings overlay. The
+// connection lifecycle, event intake, queue and hibernation remain real.
+vi.mock("@/components/chat/source-menu/use-agent-switch", () => ({
+  useAgentSwitch: ({ rowAgent }: { rowAgent: AgentType }) => ({
+    sessionAgent: rowAgent,
+    composerAgent: rowAgent,
+    nextAgent: null,
+    pending: null,
+    held: false,
+    picker: null,
+    openSettings: () => {},
+    trackSend: () => () => {},
+  }),
+}))
+vi.mock("@/lib/api/conversation-stop", () => ({
+  getConversationStop: async () => null,
+  listConversationStops: async () => [],
+}))
+vi.mock("@/components/chat/source-needed", () => ({
+  useSourceNeeded: () => ({}),
+}))
+vi.mock("@/components/chat/source-menu", () => ({
+  useComposerSource: () => ({
+    held: false,
+    sessionHeld: false,
+    source: null,
+    preview: null,
+    menu: {},
+  }),
+  useSourceRefusal: () => () => {},
+  connectionOnOtherSource: () => false,
+}))
+vi.mock("@/components/chat/composer/composer-readiness", () => ({
+  useComposerReadiness: () => ({
+    blocked: false,
+    agentMissing: false,
+    guided: false,
+  }),
+  useComposerTrustNotice: () => null,
+}))
+vi.mock("@/components/chat/composer/use-composer-settings", () => ({
+  useComposerSettings: () => ({
+    modes: null,
+    configOptions: [],
+    selectedModeId: null,
+    promptCapabilities: { image: false, audio: false, embedded_context: false },
+    loading: false,
+    holding: false,
+    changeOption: () => {},
+    changeMode: () => {},
+  }),
+}))
+
+vi.mock("next-intl", () => ({
+  useFormatter: () => ({ dateTime: () => "" }),
+  useTranslations: () => (key: string) => key,
+}))
 vi.mock("@/hooks/use-ask-conversations", () => ({
   useLinkedConversations: () => [],
 }))
@@ -208,33 +273,33 @@ function Composer({
 
 function Timeline({ conversationId }: { conversationId: number }) {
   const turns = useConversationRuntimeStore((s) =>
-    selectTimelineTurns(s, conversationId)
+    selectTimelineView(s, conversationId)
   )
-  const [adapter] = useState(createMessageTurnAdapter)
-  const live = new Set<number>()
-  turns.forEach((item, i) => {
-    if (item.phase === "streaming") live.add(i)
-  })
-  const messages = adapter.adapt(
-    turns.map((item) => item.turn),
-    MOCKUP_ADAPTER_TEXT,
-    live
+  const [adapter] = useState(createTimelineAdapter)
+  const messages = turns.flatMap((view) =>
+    adapter
+      .adapt(view, { text: MOCKUP_ADAPTER_TEXT })
+      .map((turn) => ({ turn, live: view.live }))
   )
   return (
     <section>
-      {messages.map((turn, i) => (
+      {messages.map(({ turn, live }) => (
         <p
           key={turn.id}
-          data-turn={turn.id}
+          data-turn={turn.opId ?? turn.id}
           data-tools={
             turn.role === "assistant"
-              ? buildActivity(turn.content, { isStreaming: live.has(i) }).steps
-                  .length
+              ? buildActivity(turn.content, { isStreaming: live }).steps.length
               : undefined
           }
           ref={(node) => {
-            if (node && turn.role === "user" && !trace.mounted.has(turn.id)) {
-              trace.mounted.set(turn.id, performance.now())
+            const dispatchId = turn.opId ?? turn.id
+            if (
+              node &&
+              turn.role === "user" &&
+              !trace.mounted.has(dispatchId)
+            ) {
+              trace.mounted.set(dispatchId, performance.now())
             }
           }}
         >
@@ -256,37 +321,53 @@ vi.mock("@/components/message/message-list-view", () => ({
 // Prepare the payloads outside the clock. Each background conversation has
 // completed 16 tools and is still receiving its reply one batch at a time.
 function workload(ids: number[]) {
-  const tools = ids.map((id) =>
-    Array.from({ length: 16 }, (_, n): LiveMessage["content"][number] => ({
-      type: "tool_call",
-      info: {
-        tool_call_id: `call-${id}-${n}`,
+  const { setTranscript, applyAgentEvents } =
+    useConversationRuntimeStore.getState().actions
+  for (const id of ids) {
+    const turn_id = `turn-${id}`
+    const tools = Array.from(
+      { length: 16 },
+      (_, n): Item => ({
+        type: "tool_call",
+        id: `call-${id}-${n}`,
+        status: "completed",
+        canonical: "shell",
+        turn_id,
+        name: "Bash",
         title: "Test",
         kind: "execute",
-        status: "completed",
-        content: "passed\n".repeat(256),
-        raw_input: '{"command":"pnpm test"}',
-        raw_output_chunks: [],
-        raw_output_total_bytes: 0,
-        locations: null,
-        meta: { claudeCode: { toolName: "Bash" } },
-        images: [],
-      },
-    }))
-  )
-  const frames = Array.from({ length: 4 }, (_, sequence) =>
+        output: "passed\n".repeat(256),
+        input: { command: "pnpm test" },
+      })
+    )
+    setTranscript(
+      id,
+      transcriptFromSnapshot(
+        { seq: 0, session: {}, turns: [{ turn_id, attempt: 1 }], items: tools },
+        `stream-${id}`
+      )
+    )
+  }
+  const frames = Array.from({ length: 4 }, (_, i) =>
     ids.map(
-      (id, i): LiveMessage => ({
-        id: `stream-${id}`,
-        role: "assistant",
-        startedAt: 1700000000000,
-        content: [...tools[i], { type: "text", text: `end-${sequence}` }],
+      (id): Item => ({
+        id: `text-${id}`,
+        turn_id: `turn-${id}`,
+        type: "assistant_text",
+        status: "in_progress",
+        text: `end-${i}`,
       })
     )
   )
-  const { setLiveMessage } = useConversationRuntimeStore.getState().actions
-  return (sequence: number) =>
-    ids.forEach((id, i) => setLiveMessage(id, frames[sequence][i], true))
+  let seq = 0
+  return (sequence: number) => {
+    seq++
+    ids.forEach((id, i) =>
+      applyAgentEvents(id, `stream-${id}`, [
+        { seq, event: { type: "item.upsert", item: frames[sequence][i] } },
+      ])
+    )
+  }
 }
 
 function summarize(ms: number[]) {
@@ -310,16 +391,17 @@ bench("checks reuse across simultaneous streams", () => {
   for (const streams of [5, 8, 9, 10]) {
     const ids = Array.from({ length: streams }, (_, i) => i + 1)
     const frame = workload(ids)
-    const adapters = ids.map(() => createMessageTurnAdapter())
+    const adapters = ids.map(() => createTimelineAdapter())
     const read = (id: number, i: number) => {
-      const turns = getTimelineTurns(id).map((item) => item.turn)
-      const [message] = adapters[i].adapt(
-        turns,
-        MOCKUP_ADAPTER_TEXT,
-        new Set([0])
+      const turns = selectTimelineView(
+        useConversationRuntimeStore.getState(),
+        id
       )
+      const [message] = adapters[i].adapt(turns[0], {
+        text: MOCKUP_ADAPTER_TEXT,
+      })
       return {
-        block: turns[0].blocks[0],
+        block: turns[0].items[0],
         activity: buildActivity(message.content, { isStreaming: true }),
       }
     }
@@ -474,8 +556,13 @@ bench(
           streams
         )
         for (let i = 1; i <= streams; i++) {
-          expect(getTimelineTurns(i).at(-1)?.turn.blocks.at(-1)).toMatchObject({
-            type: "text",
+          const views = selectTimelineView(
+            useConversationRuntimeStore.getState(),
+            i
+          )
+          const items = views[views.length - 1].items
+          expect(items[items.length - 1]).toMatchObject({
+            type: "assistant_text",
             text: expect.stringContaining(`end-${sequence}`),
           })
         }

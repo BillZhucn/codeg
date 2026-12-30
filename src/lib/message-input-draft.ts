@@ -115,6 +115,8 @@ function normalizeDraftQuotes(
 let idlePersistHandle: number | null = null
 let persistenceListenersBound = false
 
+// Draft keys carry conversation, assistant and tab ids, which mean nothing to
+// another backend: a remote window stores its drafts apart.
 function storageKeyForDraftKey(draftKey: string): string {
   return `${STORAGE_PREFIX}:${draftKey}`
 }
@@ -291,7 +293,8 @@ export function resetLegacyDraftAdoptionForTests(): void {
 /**
  * Drop persisted per-tab drafts whose tab no longer exists — a crash (or an
  * older build) can leave keys behind that nothing will ever clear. Scheduled on
- * idle and run once per launch by the tab store, right after hydration.
+ * idle and run once per launch by the tab store, right after hydration. Only
+ * this window's backend's: the tabs of the others aren't known here.
  *
  * The live set is a THUNK, read when the sweep actually runs: idle can land well
  * after the call, and a draft created in between (post-hydration recovery, the
@@ -559,13 +562,14 @@ export function setLiveComposerContent(
   composerId: string,
   hasContent: boolean
 ): void {
-  const composers = liveComposerContent.get(draftKey) ?? new Set<string>()
+  const scopedKey = draftScope() + draftKey
+  const composers = liveComposerContent.get(scopedKey) ?? new Set<string>()
   if (hasContent) composers.add(composerId)
   else composers.delete(composerId)
-  if (composers.size > 0) liveComposerContent.set(draftKey, composers)
-  else liveComposerContent.delete(draftKey)
+  if (composers.size > 0) liveComposerContent.set(scopedKey, composers)
+  else liveComposerContent.delete(scopedKey)
 }
 
 export function hasLiveComposerContent(draftKey: string): boolean {
-  return liveComposerContent.has(draftKey)
+  return liveComposerContent.has(draftScope() + draftKey)
 }

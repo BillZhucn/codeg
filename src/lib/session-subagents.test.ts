@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest"
-import type { AdaptedContentPart } from "@/lib/adapters/ai-elements-adapter"
+import { earlierTurnsOf } from "@/lib/adapters/timeline-turns"
+import {
+  adaptTimelineTurn,
+  type AdaptedContentPart,
+} from "@/lib/adapters/ai-elements-adapter"
 import { COLLAB_OP_KEY } from "@/lib/collab-tool"
 import { indexOutlineSubAgents } from "@/components/message/message-nav-entries"
 import {
@@ -781,5 +785,93 @@ describe("Antigravity WIP workflow and swarm transcript extractors", () => {
         },
       ],
     })
+  })
+})
+
+describe("native transcript projection", () => {
+  const text = {
+    attachedResources: "Files",
+    toolCallFailed: "Failed",
+    pageHandoffName: () => "",
+  }
+  const turn = { turn_id: "t", attempt: 1 }
+  const base = { turn_id: "t", status: "completed" as const }
+  it("retains a workflow fan-out and ignores unrelated driver metadata", () => {
+    const [message] = adaptTimelineTurn(
+      {
+        turn,
+        key: "t",
+        live: false,
+        items: [
+          {
+            ...base,
+            type: "tool_call",
+            id: "wf",
+            name: "run_workflow",
+            canonical: "other",
+            extra: {
+              antigravityWorkflowAgents: [
+                { childSessionId: AGY_WF_1, role: "audit" },
+                { childSessionId: AGY_WF_2, role: "read" },
+              ],
+              "codeg.delegation": { childConversationId: 1 },
+              unrelated: "do not copy",
+            },
+          },
+        ],
+      },
+      { text }
+    )
+    expect(
+      extractPartsSubAgents(message.content, "antigravity").map((i) =>
+        i.kind === "agentSession" ? i.sessionId : null
+      )
+    ).toEqual([AGY_WF_1, AGY_WF_2])
+    expect(JSON.stringify(message)).not.toContain("do not copy")
+    expect(JSON.stringify(message)).not.toContain("codeg.delegation")
+  })
+  it("opens an earlier native child on its own account after a switch", () => {
+    const earlier = earlierTurnsOf(
+      {
+        seq: 1,
+        turns: [turn],
+        items: [
+          {
+            ...base,
+            type: "user_message",
+            source: "prompt",
+            id: "u",
+            content: [{ type: "text", text: "check" }],
+          },
+          {
+            ...base,
+            type: "subagent",
+            id: "sg",
+            agent: "research",
+            child_session_id: "child-1",
+          },
+          {
+            ...base,
+            type: "segment_boundary",
+            id: "switch",
+            from_instance: "grok@work",
+            to_instance: "codex",
+            method: "fresh_with_handoff",
+            reason: "manual",
+          },
+        ],
+      },
+      text
+    )
+    const rows = indexOutlineSubAgents(
+      earlier.turns,
+      "codex",
+      earlier.turnIndexById,
+      earlier.sourceById,
+      "codex"
+    )
+    expect(rows).toMatchObject([
+      { agentType: "grok", sessionId: "child-1", instance: "grok@work" },
+    ])
   })
 })

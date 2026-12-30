@@ -2864,3 +2864,18 @@ test("CLI subprocess smoke tests for --help and rejected subcommands", () => {
     )
   }
 })
+
+test("sync and incomplete GitHub file lists cannot qualify for review exemptions", () => {
+  const docs = [{ filename: "docs/fork-maintenance.md", status: "modified" }]
+  for (const pr of [
+    { head: { ref: "fork/sync-upstream-v0.61.0" } },
+    { changed_files: 3472 },
+    { changed_files: 2 },
+  ]) {
+    assert.equal(classifyPrReviewPolicy(pr, docs).codexRequired, true)
+  }
+  assert.equal(
+    classifyPrReviewPolicy({ changed_files: 1 }, docs).codexRequired,
+    false
+  )
+})

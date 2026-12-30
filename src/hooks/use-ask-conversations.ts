@@ -6,6 +6,7 @@ import {
   listCheckConversations,
   listDelegatedConversations,
 } from "@/lib/api"
+import { withStatus } from "@/lib/conversation-outcome"
 import { onTransportReconnect, subscribe } from "@/lib/platform"
 import { useDelegatedConversationStatusStore } from "@/stores/delegated-conversation-status-store"
 import {
@@ -79,7 +80,7 @@ export function applyAskConversationChange(
   }
   if (rows[index].status === change.status) return rows
   const next = rows.slice()
-  next[index] = { ...rows[index], status: change.status }
+  next[index] = withStatus(rows[index], change.status)
   return next
 }
 

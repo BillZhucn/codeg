@@ -2,10 +2,8 @@ import { setFlagsFromString } from "node:v8"
 import { runInNewContext } from "node:vm"
 import { describe, expect, it, vi } from "vitest"
 
-import {
-  adaptMessageTurn,
-  type AdaptedContentPart,
-} from "@/lib/adapters/ai-elements-adapter"
+import { type AdaptedContentPart } from "@/lib/adapters/ai-elements-adapter"
+import { adaptLegacyTurn } from "@/lib/adapters/__fixtures__/legacy-turn"
 import type { MessageTurn } from "@/lib/types"
 import {
   MOCKUP_ADAPTER_TEXT,
@@ -43,7 +41,7 @@ function rows(items: ActivityItem[]): string[] {
 
 describe("folded activity", () => {
   it("keeps exact counts and failure recovery without caching incomplete rows", () => {
-    const parts = adaptMessageTurn(
+    const parts = adaptLegacyTurn(
       MOCKUP_ASSISTANT_TURN,
       MOCKUP_ADAPTER_TEXT
     ).content
@@ -60,7 +58,7 @@ describe("folded activity", () => {
   })
 
   it("preserves exit status, retry identities, edits, and the jump target", () => {
-    const parts = adaptMessageTurn(
+    const parts = adaptLegacyTurn(
       {
         id: "fold-failed",
         role: "assistant",
@@ -110,7 +108,7 @@ describe("folded activity", () => {
 })
 
 describe("buildActivity on the reference turn", () => {
-  const parts = adaptMessageTurn(
+  const parts = adaptLegacyTurn(
     MOCKUP_ASSISTANT_TURN,
     MOCKUP_ADAPTER_TEXT
   ).content
@@ -176,7 +174,7 @@ describe("buildActivity on the reference turn", () => {
       ],
     }
     const later = buildActivity(
-      adaptMessageTurn(turn, MOCKUP_ADAPTER_TEXT).content,
+      adaptLegacyTurn(turn, MOCKUP_ADAPTER_TEXT).content,
       { isStreaming: false }
     )
     expect(rows(later.items)).toEqual([
@@ -227,7 +225,7 @@ describe("buildActivity on the reference turn", () => {
       ],
     }
     const model = buildActivity(
-      adaptMessageTurn(turn, MOCKUP_ADAPTER_TEXT).content,
+      adaptLegacyTurn(turn, MOCKUP_ADAPTER_TEXT).content,
       { isStreaming: false }
     )
     const pollsOf = (id: string) => {
@@ -286,7 +284,7 @@ describe("buildActivity on the reference turn", () => {
         ],
       }
       const model = buildActivity(
-        adaptMessageTurn(turn, MOCKUP_ADAPTER_TEXT).content,
+        adaptLegacyTurn(turn, MOCKUP_ADAPTER_TEXT).content,
         { isStreaming: false }
       )
       const pollsOf = (id: string) => {
@@ -419,7 +417,7 @@ describe("buildActivity on a live turn", () => {
   })
 
   it("reports the running command and keeps every call visible", () => {
-    const parts = adaptMessageTurn(
+    const parts = adaptLegacyTurn(
       MOCKUP_LIVE_TURN,
       MOCKUP_ADAPTER_TEXT,
       true,
@@ -458,7 +456,7 @@ describe("buildActivity on a reply rebuilt from fresh parts", () => {
   // A reply that streams is adapted afresh on every token: new part objects
   // that read the same as the ones before.
   const fresh = () =>
-    adaptMessageTurn(MOCKUP_ASSISTANT_TURN, MOCKUP_ADAPTER_TEXT).content
+    adaptLegacyTurn(MOCKUP_ASSISTANT_TURN, MOCKUP_ADAPTER_TEXT).content
 
   it("keeps every step and row whose content did not change", () => {
     const before = buildActivity(fresh(), { isStreaming: true })
@@ -496,7 +494,7 @@ describe("buildActivity on a reply rebuilt from fresh parts", () => {
 
   it("redraws a group a call joins, and keeps the rows before it", () => {
     const live = (extra: MessageTurn["blocks"]) =>
-      adaptMessageTurn(
+      adaptLegacyTurn(
         { ...MOCKUP_LIVE_TURN, blocks: [...MOCKUP_LIVE_TURN.blocks, ...extra] },
         MOCKUP_ADAPTER_TEXT,
         true
@@ -538,7 +536,7 @@ describe("buildActivity on a reply rebuilt from fresh parts", () => {
       blocks: [...blocks, ...more],
     })
     const build = (more: MessageTurn["blocks"]) =>
-      buildActivity(adaptMessageTurn(turn(more), MOCKUP_ADAPTER_TEXT).content, {
+      buildActivity(adaptLegacyTurn(turn(more), MOCKUP_ADAPTER_TEXT).content, {
         isStreaming: true,
       })
     const laterPolls = (model: ReturnType<typeof build>) => {

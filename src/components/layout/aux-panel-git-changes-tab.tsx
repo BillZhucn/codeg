@@ -39,6 +39,7 @@ import {
   fileTreeRowIndentStyle,
   useFileTreeDepth,
 } from "@/components/ai-elements/file-tree"
+import { sourceOfTab } from "@/components/chat/source-menu/source-state"
 import { CommitFileTreeRowContent } from "@/components/layout/commit-file-tree-row"
 import { Button } from "@/components/ui/button"
 import { ScrollArea } from "@/components/ui/scroll-area"
@@ -87,6 +88,7 @@ import {
 import { joinFsPath } from "@/lib/path-utils"
 import { emitAttachFileToSession } from "@/lib/session-attachment-events"
 import type { GitStatusEntry } from "@/lib/types"
+import { agentPickOf } from "@/lib/agent-pick"
 import { toErrorMessage } from "@/lib/app-error"
 import {
   AlertDialog,
@@ -533,12 +535,6 @@ export function GitChangesTab() {
     const activeTab = s.tabs.find((tab) => tab.id === s.activeTabId)
     return activeTab && activeTab.kind === "conversation" ? activeTab.id : null
   })
-  // Who writes a generated commit message when its settings name no agent:
-  // the agent of the session in front of the user.
-  const activeAgentType = useTabStore((s) => {
-    const activeTab = s.tabs.find((tab) => tab.id === s.activeTabId)
-    return activeTab?.kind === "conversation" ? activeTab.agentType : null
-  })
   const { openFilePreview, openWorkingTreeDiff } = useWorkspaceActions()
   const tabActive = useAuxTabActive("changes")
   const workspaceState = useWorkspaceStateStore(
@@ -975,10 +971,21 @@ export function GitChangesTab() {
 
   const generateFor = useCallback(
     async (files: string[]) => {
+      // Capture the active session and source together at the click. A title
+      // update shouldn't rebuild the file tree or a stale render choose the CLI.
+      const { tabs, activeTabId } = useTabStore.getState()
+      const activeSessionTab = tabs.find(
+        (tab) => tab.id === activeTabId && tab.kind === "conversation"
+      )
       const generated = await generateCommitMessage({
         files,
         draft: commitMessage,
-        fallbackAgent: activeAgentType,
+        fallbackAgent: activeSessionTab
+          ? agentPickOf(
+              activeSessionTab.agentType,
+              sourceOfTab(activeSessionTab)
+            )
+          : null,
       })
       if (generated === null) return
       setCommitMessage(generated.message)
@@ -991,13 +998,7 @@ export function GitChangesTab() {
       }
       await commitFiles(generated.message, files)
     },
-    [
-      activeAgentType,
-      commitFiles,
-      commitMessage,
-      generateCommitMessage,
-      tGenerate,
-    ]
+    [commitFiles, commitMessage, generateCommitMessage, tGenerate]
   )
   const handleGenerate = useCallback(() => {
     // Untracked files are offered first: the message describes, and the

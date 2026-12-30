@@ -79,6 +79,8 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/i
 const STABLE_SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)$/
 const HTTP_TIMEOUT_MS = 20_000
 
+const AGY_CATALOG =
+  "src-tauri/crates/codeg-core/src/agents/catalog/data/antigravity.json"
 const REGISTRY_REL_PATH = "src-tauri/crates/codeg-core/src/acp/registry.rs"
 const LATEST_RELEASE_REL_PATH =
   "src-tauri/crates/codeg-acp/src/acp/latest_release.rs"
@@ -233,6 +235,21 @@ export function parsePinnedRegistry(registryRsText) {
     }
   }
 
+  // Since 0.61 the app runs both CLIs directly. Their compatibility
+  // manifest, not an old bridge package, governs the managed copy.
+  const codexNative =
+    /AgentType::Codex => AcpAgentMeta \{[^}]*distribution: AgentDistribution::Native \{ cmd: "codex" \}/.test(
+      registryRsText
+    )
+  const claudeNative =
+    /AgentType::ClaudeCode => AcpAgentMeta \{[^}]*distribution: AgentDistribution::Native \{ cmd: "claude" \}/.test(
+      registryRsText
+    )
+  if (codexNative || claudeNative) {
+    if (!(codexNative && claudeNative))
+      throw new Error("Incomplete native registry")
+    return { antigravity: { version: agyVerMatch[1], platforms } }
+  }
   const codexNestedMatch = registryRsText.match(
     /pub\s+const\s+CODEX_NESTED_VERSION_FALLBACK:\s*&str\s*=\s*"([^"]+)";/
   )
@@ -419,9 +436,9 @@ export async function runCheck({
 } = {}) {
   const registryPath = path.join(repoRoot, REGISTRY_REL_PATH)
   const pinned = parsePinnedRegistry(readUtf8NoBom(registryPath))
-  const selected = agent === "all" ? VALID_AGENTS : [agent]
+  const selected = agent === "all" ? Object.keys(pinned) : [agent]
   for (const name of selected) {
-    if (!VALID_AGENTS.includes(name)) {
+    if (!VALID_AGENTS.includes(name) || !Object.hasOwn(pinned, name)) {
       throw new Error(`Unsupported agent: ${name}`)
     }
   }
@@ -2002,6 +2019,8 @@ export async function runSmokeCommand({
     ? JSON.parse(readUtf8NoBom(path.resolve(checkFile)))
     : null
   const entry = checkReport?.agents?.[agent] ?? null
+  if (!Object.hasOwn(pinned, agent))
+    throw new Error("Native CLI: no ACP smoke target")
   const baselineVersion = baselineOverride ?? pinned[agent].version
   const candidateVersion =
     candidateOverride ?? entry?.latestVersion ?? baselineVersion
@@ -2307,6 +2326,8 @@ export function applyBumpToRepo({
   const registryAbs = path.join(repoRoot, REGISTRY_REL_PATH)
   let registryText = readUtf8NoBom(registryAbs)
   const pinned = parsePinnedRegistry(registryText)
+  if (!Object.hasOwn(pinned, agent))
+    throw new Error("Native CLI: no ACP pin to change")
   const currentPinned = normalizeVersion(pinned[agent].version)
   if (entry.pinnedVersion !== undefined && entry.pinnedVersion !== null) {
     const expectedPinned = normalizeVersion(entry.pinnedVersion)
@@ -2406,11 +2427,22 @@ export function applyBumpToRepo({
       }
     }
 
+    const catalogPath = path.join(repoRoot, AGY_CATALOG)
+    const catalog = readUtf8NoBom(catalogPath)
+    if (JSON.parse(catalog).tested_version !== oldVer)
+      throw new Error("Stale Antigravity catalog")
+    const updatedCatalog = replaceExactOnce(
+      catalog,
+      /("tested_version":\s*)"[^"]+"/,
+      (_, key) => key + JSON.stringify(latestVersion),
+      "Antigravity tested version"
+    )
     if (!dryRun) {
+      writeUtf8NoBom(catalogPath, updatedCatalog)
       writeUtf8NoBom(registryAbs, registryText)
       writeUtf8NoBom(latestAbs, latestText)
     }
-    changedFiles.push(REGISTRY_REL_PATH, LATEST_RELEASE_REL_PATH)
+    changedFiles.push(REGISTRY_REL_PATH, LATEST_RELEASE_REL_PATH, AGY_CATALOG)
   } else {
     const meta = AGENT_METADATA[agent]
     const oldVer = pinned[agent].version

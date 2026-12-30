@@ -1,3 +1,8 @@
+import {
+  parseAgentInstanceId,
+  type AgentInstanceId,
+} from "@/lib/agent-contract"
+import type { EarlierTurns } from "@/lib/adapters/timeline-turns"
 import type { MessageNavEntry } from "@/components/message/conversation-message-nav"
 import { normalizeSlashPath } from "@/lib/file-path-display"
 import {
@@ -6,6 +11,7 @@ import {
 } from "@/lib/session-files"
 import {
   EMPTY_SUB_AGENT_ITEMS,
+  childOnSource,
   extractOutlineTurnSubAgents,
   subAgentItemKey,
   type SessionSubAgentItem,
@@ -32,7 +38,7 @@ export interface MessageNavEntriesInput {
    * available: the window covers everything, the server predates the outline,
    * or it is still loading or failed.
    */
-  earlierTurns: readonly MessageTurn[] | null
+  earlier: EarlierTurns | null
   /** User messages above the loaded window, listed or not. */
   earlierUserCount: number
   /** The loaded timeline's turns, in order. */
@@ -44,6 +50,7 @@ export interface MessageNavEntriesInput {
   /** Conversation's agent type, enabling inline sub-agent extraction on the
    *  outline turns above the loaded window. */
   agentType?: AgentType
+  outlineSource?: AgentInstanceId
 }
 
 const NO_SUB_AGENTS: readonly SessionSubAgentItem[] = EMPTY_SUB_AGENT_ITEMS
@@ -126,6 +133,8 @@ function outlineTurnSubAgents(
 
 /** What `buildMessageNavEntries` reads off the outline, once per outline. */
 interface OutlineIndex {
+  positions?: ReadonlyMap<string, number>
+  sources?: EarlierTurns["sourceById"]
   /** Each user message's global turn index. */
   turnIndexById: ReadonlyMap<string, number>
   /** The sub-agents of each user message, by its turn id. */
@@ -149,19 +158,27 @@ const outlineIndexCache = new WeakMap<
 
 export function indexOutlineSubAgents(
   turns: readonly MessageTurn[],
-  agentType?: AgentType
+  agentType?: AgentType,
+  positions?: ReadonlyMap<string, number>,
+  sources?: EarlierTurns["sourceById"],
+  outlineSource?: AgentInstanceId
 ): readonly SessionSubAgentItem[] {
-  return indexOutline(turns, agentType).allSubAgents
+  return indexOutline(turns, agentType, positions, sources, outlineSource)
+    .allSubAgents
 }
 
 function indexOutline(
   turns: readonly MessageTurn[],
-  agentType?: AgentType
+  agentType?: AgentType,
+  positions?: ReadonlyMap<string, number>,
+  sources?: EarlierTurns["sourceById"],
+  outlineSource?: AgentInstanceId
 ): OutlineIndex {
-  const agentKey = agentType ?? ""
+  const agentKey = outlineSource ?? agentType ?? ""
   let byAgent = outlineIndexCache.get(turns)
   const cached = byAgent?.get(agentKey)
-  if (cached) return cached
+  if (cached && cached.positions === positions && cached.sources === sources)
+    return cached
   const turnIndexById = new Map<string, number>()
   const subAgentsByUserTurnId = new Map<string, SessionSubAgentItem[]>()
   const allSubAgents: SessionSubAgentItem[] = []
@@ -170,20 +187,25 @@ function indexOutline(
   for (let i = 0; i < turns.length; i++) {
     const turn = turns[i]
     if (turn.role === "user") {
-      turnIndexById.set(turn.id, i)
+      const position = positions?.get(turn.id) ?? i
+      turnIndexById.set(turn.id, position)
       current = turn.id
-      currentTurnIndex = i
+      currentTurnIndex = position
       continue
     }
     if (turn.role !== "assistant" || current == null) continue
-    const rawItems = outlineTurnSubAgents(turn, agentType)
+    const source = sources?.get(turn.id) ?? outlineSource
+    const rawItems = outlineTurnSubAgents(
+      turn,
+      (source && parseAgentInstanceId(source)?.kind) ?? agentType
+    )
     if (rawItems.length === 0) continue
     const userTurnId = current
     const userTurnIndex = currentTurnIndex
     const items = rawItems.map((item) =>
       item.kind === "inlineAgent"
         ? { ...item, turnId: userTurnId, turnIndex: userTurnIndex }
-        : item
+        : childOnSource(item, source)
     )
     allSubAgents.push(...items)
     let list = subAgentsByUserTurnId.get(userTurnId)
@@ -194,6 +216,8 @@ function indexOutline(
     list.push(...items)
   }
   const index: OutlineIndex = {
+    positions,
+    sources,
     turnIndexById,
     subAgentsByUserTurnId,
     allSubAgents: allSubAgents.length > 0 ? allSubAgents : NO_SUB_AGENTS,
@@ -345,17 +369,25 @@ function sentAtOf(timestamp: string | undefined): number | null {
  * last time keeps its entry object (see `roundChangesCache`).
  */
 export function buildMessageNavEntries({
-  earlierTurns,
+  earlier,
   earlierUserCount,
   loadedTurns,
   threadIndexByTurnId,
   loadedSubAgents,
   agentType,
+  outlineSource,
 }: MessageNavEntriesInput): MessageNavEntry[] {
+  const earlierTurns = earlier?.turns
   const hasEarlier = earlierTurns != null && earlierTurns.length > 0
   const turns = hasEarlier ? [...earlierTurns, ...loadedTurns] : loadedTurns
   const outline = hasEarlier
-    ? indexOutline(earlierTurns, agentType)
+    ? indexOutline(
+        earlierTurns,
+        agentType,
+        earlier?.turnIndexById,
+        earlier?.sourceById,
+        outlineSource
+      )
     : EMPTY_OUTLINE_INDEX
 
   const entries: MessageNavEntry[] = []

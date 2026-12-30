@@ -4,9 +4,10 @@ import { describe, expect, it } from "vitest"
 
 import enMessages from "@/i18n/messages/en.json"
 import {
-  adaptMessageTurn,
+  adaptTimelineTurn,
   type AdaptedContentPart,
 } from "@/lib/adapters/ai-elements-adapter"
+import { adaptLegacyTurn } from "@/lib/adapters/__fixtures__/legacy-turn"
 
 import { ContentPartsRenderer } from "./content-parts-renderer"
 import {
@@ -27,7 +28,7 @@ function group(parts: AdaptedContentPart[]): ResolvedMessageGroup {
 
 describe("a failed turn's line", () => {
   it("adapts a turn_error block into a turn-error part", () => {
-    const adapted = adaptMessageTurn(
+    const adapted = adaptLegacyTurn(
       {
         id: "turn-3",
         role: "system",
@@ -46,24 +47,32 @@ describe("a failed turn's line", () => {
   })
 
   it("preserves optional turn_error details when present", () => {
-    const adapted = adaptMessageTurn(
+    const [adapted] = adaptTimelineTurn(
       {
-        id: "turn-3d",
-        role: "system",
-        blocks: [
+        key: "t",
+        turn: { turn_id: "t", attempt: 1 },
+        live: false,
+        items: [
           {
-            type: "turn_error",
-            message: "Agent execution error: Output retries exhausted",
-            details:
-              "Model: gemini-flash-worker-agy\nStop reason: STOP_REASON_ERROR (13)",
+            id: "turn-3d",
+            turn_id: "t",
+            type: "error",
+            status: "failed",
+            failure: {
+              class: "other",
+              message: "Agent execution error: Output retries exhausted",
+              details:
+                "  Model: gemini-flash-worker-agy\nStop reason: STOP_REASON_ERROR (13)  ",
+            },
           },
         ],
-        timestamp: "2026-10-10T00:00:00Z",
       },
       {
-        attachedResources: "Attached resources",
-        toolCallFailed: "Tool failed",
-        pageHandoffName: () => "",
+        text: {
+          attachedResources: "Attached resources",
+          toolCallFailed: "Tool failed",
+          pageHandoffName: () => "",
+        },
       }
     )
     expect(adapted.content).toEqual([

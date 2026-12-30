@@ -22,7 +22,9 @@ import {
   type FileWorkspaceTab,
 } from "@/contexts/workspace-context"
 import { useLinkedConversations } from "@/hooks/use-ask-conversations"
+import type { AgentInstanceId } from "@/lib/agent-contract"
 import { createAskConversation } from "@/lib/api"
+import { conversationOutcome } from "@/lib/conversation-outcome"
 import { formatConversationTitle } from "@/lib/conversation-title"
 import type { AgentType, ConversationStatus } from "@/lib/types"
 import { cn } from "@/lib/utils"
@@ -188,7 +190,7 @@ const KeptAskTabView = memo(function KeptAskTabView({
     kind,
     conversationId,
     parentConversationId,
-    agentType,
+    agentType: initialAgent,
     folderId,
     workingDir,
   } = tab.ask
@@ -209,6 +211,7 @@ const KeptAskTabView = memo(function KeptAskTabView({
       : null
   )
   const summary = listed ?? unlinked ?? null
+  const agentType = summary?.agent_type ?? initialAgent
   const status = summary?.status as ConversationStatus | undefined
   const title = formatConversationTitle(summary?.title || tab.title)
   const runFolderId = summary?.folder_id ?? folderId
@@ -232,7 +235,11 @@ const KeptAskTabView = memo(function KeptAskTabView({
   )
 
   const createDraftConversation = useCallback(
-    async (agent: AgentType, seed: string | undefined) => {
+    async (
+      agent: AgentType,
+      seed: string | undefined,
+      agentInstance?: AgentInstanceId
+    ) => {
       if (parentConversationId == null) {
         throw new Error("missing parent conversation for draft ask tab")
       }
@@ -240,7 +247,8 @@ const KeptAskTabView = memo(function KeptAskTabView({
         parentConversationId,
         runFolderId,
         agent,
-        seed
+        seed,
+        agentInstance
       )
       updateAskTabCreated?.(
         tab.id,
@@ -286,6 +294,7 @@ const KeptAskTabView = memo(function KeptAskTabView({
           {status && (
             <ConversationStatusDot
               status={status}
+              stopped={!!summary && conversationOutcome(summary) === "stopped"}
               size="sm"
               className={cn(
                 status === "in_progress" && "motion-safe:animate-pulse"

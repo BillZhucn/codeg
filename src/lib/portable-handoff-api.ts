@@ -3,11 +3,11 @@ import { isTurnInProgressRejection, TurnBusyError } from "@/lib/turn-busy"
 import type { AgentType, FolderDetail } from "@/lib/types"
 
 export function makeConversationTabId(
-  folderId: number,
-  agentType: AgentType,
+  _folderId: number,
+  _agentType: AgentType,
   conversationId: number
 ): string {
-  return `conv-${folderId}-${agentType}-${conversationId}`
+  return `conv-${conversationId}`
 }
 
 export interface ConversationHandoffLinkInfo {

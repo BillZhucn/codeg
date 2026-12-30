@@ -5,6 +5,7 @@
 //! fingerprint a report's data belongs to is kept beside it, in the service.
 
 use chrono::{DateTime, Utc};
+use codeg_protocol::agent::AgentInstanceId;
 use serde::{Deserialize, Serialize};
 
 use crate::models::agent::AgentType;
@@ -15,8 +16,7 @@ use crate::models::agent::AgentType;
 pub enum RefreshMode {
     /// On the page's interval while someone is looking.
     Auto,
-    /// Only when the user presses refresh (Antigravity: every read refreshes
-    /// the quota on Google's side).
+    /// Only when the user presses refresh.
     Manual,
 }
 
@@ -38,6 +38,10 @@ pub struct UsageReport {
     pub codex_wake_status: Option<CodexWakeStatus>,
     /// The agents that use this credential location.
     pub agents: Vec<AgentType>,
+    /// The sources whose credential this is: more than one when two lead to
+    /// the same. A source no report names has no known usage.
+    #[serde(default)]
+    pub sources: Vec<AgentInstanceId>,
     pub state: UsageState,
     /// Last attempt, successful or not.
     pub checked_at: Option<DateTime<Utc>>,
@@ -269,7 +273,8 @@ pub enum UsageProblem {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NotApplicable {
-    /// Its env sends it through an API key or a gateway (`var` names it).
+    /// Its env sends it through an API key or a gateway (`var` names it), or
+    /// a file of its CLI does (`var` is the file).
     ApiKey { var: String },
     /// Bound to a model provider codeg has no balance endpoint for.
     ProviderWithoutBalance { provider_name: String },
@@ -333,7 +338,7 @@ pub struct UsageLimitsSettings {
     pub codex_wake: Vec<CodexWakeRule>,
     /// Master switch.
     pub enabled: bool,
-    /// Auto-refresh interval (5 / 10 / 15 / 30). Claude never goes below 15.
+    /// Auto-refresh interval (5 / 10 / 15 / 30). Claude never goes below 30.
     pub interval_mins: u32,
     /// Agents whose credentials are not to be read.
     pub disabled_agents: Vec<AgentType>,
