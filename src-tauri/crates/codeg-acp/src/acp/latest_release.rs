@@ -784,9 +784,9 @@ mod tests {
             panic!("Antigravity's pinned release is looked up on GitHub");
         };
         assert_eq!(repo, "google-antigravity/antigravity-cli");
-        assert_eq!(pin, "1.6.5");
+        assert_eq!(pin, "1.6.6");
         assert!(pinned_url.starts_with(
-            "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.5/"
+            "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.6/"
         ));
         assert_eq!(
             github_latest_url(repo),
@@ -848,15 +848,15 @@ mod tests {
         };
         // Built from THIS platform's pinned URL, so the test holds on every
         // target; the version is one no pin reaches.
-        let next = apply_custom_version_to_url(pinned_url, pin, "1.6.6");
-        let other = "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.6/agy_cli_other_platform.zip";
+        let next = apply_custom_version_to_url(pinned_url, pin, "1.6.7");
+        let other = "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.7/agy_cli_other_platform.zip";
         assert_eq!(
-            github_offer(pin, pinned_url, &github_release("1.6.6", &[other, &next])),
-            offer("1.6.6")
+            github_offer(pin, pinned_url, &github_release("1.6.7", &[other, &next])),
+            offer("1.6.7")
         );
         // The release lacks this platform's archive: Custom install would 404.
         assert_eq!(
-            github_offer(pin, pinned_url, &github_release("1.6.6", &[other])),
+            github_offer(pin, pinned_url, &github_release("1.6.7", &[other])),
             None
         );
         // Not newer than the pin.
@@ -866,14 +866,14 @@ mod tests {
         );
         // A tag that is not the version in the asset's path.
         assert_eq!(
-            github_offer(pin, pinned_url, &github_release("1.6.7", &[&next])),
+            github_offer(pin, pinned_url, &github_release("1.6.8", &[&next])),
             None
         );
         // Drafts and prereleases are never offered.
-        let mut pre = github_release("1.6.6", &[&next]);
+        let mut pre = github_release("1.6.7", &[&next]);
         pre.prerelease = true;
         assert_eq!(github_offer(pin, pinned_url, &pre), None);
-        let mut draft = github_release("1.6.6", &[&next]);
+        let mut draft = github_release("1.6.7", &[&next]);
         draft.draft = true;
         assert_eq!(github_offer(pin, pinned_url, &draft), None);
     }
