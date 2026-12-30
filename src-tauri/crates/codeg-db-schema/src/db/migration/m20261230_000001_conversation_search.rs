@@ -3,8 +3,9 @@
 //!
 //! What the assistants' search held of conversations moves here. An agent's
 //! CLI may have deleted the transcript it was read from since, so that text
-//! can be the only copy: it is moved in the transaction that deletes it. The
-//! conversations sub-agents ran in are not kept.
+//! can be the only copy: it is moved in the transaction that deletes it. Keep
+//! existing delegate messages for the fork's explicit deep search. This does
+//! not widen the background reader, quick search or assistant history scope.
 //!
 //! Safe to run again, for the reasons `m20261125_000001_personal_agent`
 //! gives: one transaction, and every step changes nothing the second time
@@ -126,7 +127,7 @@ async fn move_conversations(txn: &DatabaseTransaction) -> Result<(), DbErr> {
             "SELECT d.ref_id, d.part, d.role, d.body, d.at FROM personal_agent_history_doc d \
              JOIN conversation c ON c.id = d.ref_id \
              WHERE d.source = 'session' AND d.role <> 'title' AND c.deleted_at IS NULL \
-             AND c.kind IN ('regular', 'chat', 'ask') ORDER BY d.ref_id, d.id"
+             AND c.kind IN ('regular', 'chat', 'ask', 'delegate') ORDER BY d.ref_id, d.id"
                 .to_owned(),
         ))
         .await?;
@@ -219,6 +220,7 @@ mod tests {
             (2, "delegate", "NULL"),
             (3, "regular", "'2026-12-01T00:00:00Z'"),
             (4, "ask", "NULL"),
+            (5, "delegate", "'2026-12-01T00:00:00Z'"),
         ] {
             conn.execute_unprepared(&format!(
                 "INSERT INTO conversation (id, folder_id, agent_type, status, kind, \
@@ -239,6 +241,7 @@ mod tests {
             ("session", 2, "0:turn-0", "prompt", "a sub-agent's"),
             ("session", 3, "0:turn-0", "owner", "a deleted one's"),
             ("session", 4, "0:turn-0", "owner", "on the side"),
+            ("session", 5, "0:turn-0", "agent", "deleted delegate"),
             ("timeline", 9, "body", "owner", "the quarterly invoice"),
         ] {
             conn.execute_raw(Statement::from_sql_and_values(
@@ -277,6 +280,7 @@ mod tests {
                 [
                     format!("1 old:0:turn-0 user {at}"),
                     format!("1 old:1:turn-1 agent {at}"),
+                    format!("2 old:0:turn-0 user {at}"),
                     format!("4 old:0:turn-0 user {at}"),
                 ],
                 "run {run}"

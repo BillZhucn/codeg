@@ -535,6 +535,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deep_search_can_recover_a_migrated_delegate_without_indexing_it_again() {
+        use crate::db::service::conversation_search_service as store;
+        use sea_orm::ConnectionTrait;
+
+        let db = fresh_in_memory_db().await;
+        let conn = &db.conn;
+        let folder = folder_service::add_folder(conn, "/tmp/delegate-history").await.unwrap();
+        let parent = conversation_service::create(conn, folder.id, AgentType::Codex, None, None).await.unwrap();
+        let child = conversation_service::create(conn, folder.id, AgentType::Codex, None, None).await.unwrap();
+        conn.execute_unprepared(&format!(
+            "UPDATE conversation SET kind = 'delegate', parent_id = {} WHERE id = {}; \
+             INSERT INTO conversation_search_doc (conversation_id, item_id, role, body, at) \
+             VALUES ({}, 'old:4:child', 'agent', 'retained delegate', 1)",
+            parent.id, child.id, child.id
+        )).await.unwrap();
+        assert!(store::begin_read(conn, child.id).await.unwrap().is_none());
+        let page = || {
+            let mut page = request("retained", Scope::Assistant);
+            page.conversation_ids = vec![child.id];
+            page.cache_only = false;
+            page
+        };
+        let result = search_conversation_page_core(conn, page()).await.unwrap();
+        assert_eq!(result.hits[0].matches[0].turn_index, 4);
+        folder_service::soft_delete_folder(conn, folder.id).await.unwrap();
+        assert!(search_conversation_page_core(conn, page()).await.unwrap().hits.is_empty());
+    }
+
+    #[tokio::test]
     async fn cached_pages_recheck_visibility_and_never_read_on_miss() {
         let db = fresh_in_memory_db().await;
         let conn = &db.conn;
