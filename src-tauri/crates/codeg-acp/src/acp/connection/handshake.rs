@@ -160,6 +160,22 @@ pub(super) fn build_client_capabilities(
     client_capabilities
 }
 
+/// Race a delayed, single notice against the already running request.
+async fn sign_in_with_notice<T>(
+    request: impl std::future::Future<Output = T>,
+    notice: impl std::future::Future<Output = ()>,
+) -> T {
+    tokio::pin!(request);
+    tokio::select! {
+        biased;
+        answer = &mut request => answer,
+        () = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
+            notice.await;
+            request.await
+        }
+    }
+}
+
 /// Run the `authenticate` the agent's dialect asks for between `initialize`
 /// and the first session request ([`crate::acp::dialect::AcpDialect::handshake_auth`]).
 ///
@@ -173,32 +189,51 @@ pub(super) async fn sign_in_for_dialect(
     handshake: &CancellationToken,
     agent_type: AgentType,
     auth: crate::acp::dialect::HandshakeAuth,
+    state: &Arc<RwLock<SessionState>>,
+    emitter: &EventEmitter,
 ) -> Result<(), agent_client_protocol::Error> {
     let crate::acp::dialect::HandshakeAuth {
+        notice,
         method_id,
         timeout,
         required,
     } = auth;
     let started = std::time::Instant::now();
-    let outcome = unless_cancelled(
-        handshake,
-        tokio::time::timeout(
-            timeout,
-            cx.send_request_to(Agent, AuthenticateRequest::new(method_id.clone()))
-                .block_task(),
-        ),
-    )
-    .await?;
+    let request = tokio::time::timeout(
+        timeout,
+        cx.send_request_to(Agent, AuthenticateRequest::new(method_id.clone()))
+            .block_task(),
+    );
+    let outcome = match notice {
+        None => unless_cancelled(handshake, request).await?,
+        Some((title, instructions)) => {
+            let show = async {
+                emit_with_state(
+                    state,
+                    emitter,
+                    AcpEvent::SessionNotice {
+                        notice: crate::acp::ext_launch::session_notice(
+                            "info", title.to_owned(), Some(instructions.to_owned()),
+                        ),
+                    },
+                ).await;
+            };
+            unless_cancelled(handshake, sign_in_with_notice(request, show)).await?
+        }
+    };
     match outcome {
         Ok(Ok(_)) => tracing::info!(target: "codeg_lib::acp::connection",
             "[ACP][{agent_type}] authenticated with {method_id} in {:?}",
             started.elapsed()
         ),
-        Ok(Err(e)) if required => {
+        Ok(Err(mut e)) if required => {
             tracing::warn!(target: "codeg_lib::acp::connection",
                 "[ACP][{agent_type}] {method_id} authenticate failed after {:?}: {e}",
                 started.elapsed()
             );
+            if let Some((_, instructions)) = notice {
+                e.message = format!("{} — {instructions}", e.message);
+            }
             return Err(e);
         }
         Ok(Err(e)) => tracing::warn!(target: "codeg_lib::acp::connection",
@@ -210,10 +245,15 @@ pub(super) async fn sign_in_for_dialect(
             tracing::warn!(target: "codeg_lib::acp::connection",
                 "[ACP][{agent_type}] {method_id} authenticate timed out after {timeout:?}"
             );
-            return Err(agent_client_protocol::Error::internal_error().data(format!(
+            let mut reason = format!(
                 "{agent_type} did not finish signing in with {method_id} within {} s",
                 timeout.as_secs()
-            )));
+            );
+            if let Some((_, instructions)) = notice {
+                reason.push_str(". ");
+                reason.push_str(instructions);
+            }
+            return Err(agent_client_protocol::Error::internal_error().data(reason));
         }
         Err(_) => tracing::warn!(target: "codeg_lib::acp::connection",
             "[ACP][{agent_type}] {method_id} authenticate timed out after {timeout:?}; opening \
@@ -295,4 +335,34 @@ pub(super) fn antigravity_skip_cancels_turn(
     agent_info: Option<&agent_client_protocol::schema::v1::Implementation>,
 ) -> bool {
     agent_info.is_some_and(|info| version_at_least(info.version.trim(), "1.5.1"))
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::time::sleep;
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_slow_sign_in_raises_the_notice_and_cancellation_stops_it() {
+        let mut notices = 0;
+        sign_in_with_notice(std::future::ready(()), async { notices += 1 }).await;
+        assert_eq!(notices, 0);
+
+        let began = tokio::time::Instant::now();
+        sign_in_with_notice(sleep(Duration::from_secs(5)), async {
+            assert_eq!(began.elapsed(), Duration::from_secs(2));
+            notices += 1;
+        }).await;
+        assert_eq!(notices, 1);
+        assert_eq!(began.elapsed(), Duration::from_secs(5));
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(unless_cancelled(
+            &cancel,
+            sign_in_with_notice(std::future::pending::<()>(), async { notices += 1 }),
+        ).await.is_err());
+        assert_eq!(notices, 1);
+    }
 }

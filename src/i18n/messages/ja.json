@@ -1475,7 +1475,7 @@
         "installedVersion": "ローカル CLI v{version}",
         "updateAvailable": "更新あり: v{version}",
         "upToDate": "最新です（v{version}）",
-        "minVersionWarning": "stdin 経由の MCP/設定受け渡しには Claude Code v{min} 以降が必要です。先にローカル CLI を更新してください。",
+        "minVersionWarning": "Claude Code v{min} 以降が必要です。セッションを開始するには、ローカル CLI を更新してください。",
         "checkUpdates": "更新を確認",
         "updateButton": "ローカル CLI を更新（v{version}）",
         "updateButtonPlain": "ローカル CLI を更新",

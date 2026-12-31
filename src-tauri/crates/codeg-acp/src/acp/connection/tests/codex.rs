@@ -870,3 +870,21 @@ async fn active_writer_succeeds_if_lock_clears_within_short_budget() {
     assert_eq!(res.expect("second attempt succeeds"), 2);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_recent_local_writer_may_take_longer_than_an_external_one() {
+    let start = tokio::time::Instant::now();
+    let deadline = start + AGENT_STARTUP_RETRY_BUDGET;
+    let mut calls = 0;
+    let answer = retry_session_establishment_with_deadlines(
+        &CancellationToken::new(), deadline, deadline, || {
+            calls += 1;
+            let attempt = calls;
+            async move {
+                if attempt < 4 { Err(codex_active_writer_error()) } else { Ok(()) }
+            }
+        },
+    ).await.unwrap();
+    assert!(answer.is_ok());
+    assert!(start.elapsed() > CODEX_EXTERNAL_BUSY_RETRY_BUDGET);
+}

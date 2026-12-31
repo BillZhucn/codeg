@@ -50,7 +50,9 @@ use codeg_protocol::acp::chat_authoring::{
     NewAutomationSpec, NewWorkTaskSpec, MAX_PROMPT_CHARS, MAX_TITLE_CHARS,
     MAX_WORK_TASK_ATTACHMENTS,
 };
-use codeg_protocol::acp::delegation::assistants::{roster_for_schema, AssistantRosterEntry};
+use codeg_protocol::acp::delegation::assistants::{
+    roster_for_schema, roster_line, AssistantRosterEntry,
+};
 use codeg_protocol::acp::delegation::transport::{
     client_ask_round_trip, client_agent_options_round_trip, client_browser_act_round_trip, client_browser_capture_round_trip,
     client_browser_console_round_trip, client_browser_eval_round_trip,
@@ -119,6 +121,10 @@ async fn send_broker_cancel(socket_path: &str, req: &BrokerCancelRequest) {
 /// a single embedded copy — no runtime file IO, no version skew with the
 /// broker's [`codeg_protocol::acp::delegation::types::DelegationRequest`].
 pub const TOOL_SCHEMA_JSON: &str = include_str!("tool_schema.json");
+
+/// Leave headroom below the eager tool budget of Antigravity, including
+/// runtime additions (assistant roster, account names and result schema).
+const TOOL_LIST_CAP_BYTES: usize = 56_000;
 
 #[derive(Debug, Deserialize)]
 pub struct JsonRpcRequest {
@@ -837,9 +843,6 @@ pub async fn dispatch_stdio_line(
             remove_disabled_agents_from_delegate_enum(&mut tools, &ctx.disabled_agents);
             append_custom_agents_to_delegate_enum(&mut tools, &ctx.custom_agents);
             append_agent_instances_to_delegate_enum(&mut tools, &ctx.agent_instances);
-            if ctx.features.allows_tool("delegate_to_agent") {
-                offer_assistants_in_delegate_schema(ctx, &mut tools).await;
-            }
             // Not in the embedded schema: its input schema is the run's own.
             if ctx.features.result {
                 if let (Some(schema), Some(list)) = (
@@ -858,6 +861,10 @@ pub async fn dispatch_stdio_line(
                 if let Some(list) = tools.as_array_mut() {
                     list.extend(extension_tools);
                 }
+            }
+            // Fit the optional roster last, once all required schemas are known.
+            if ctx.features.allows_tool("delegate_to_agent") {
+                offer_assistants_in_delegate_schema(ctx, &mut tools).await;
             }
             // Move the selected definitions into the reply without serializing
             // the whole Value tree into a second Value.
@@ -1123,13 +1130,9 @@ fn describe_assistants_in_delegate_schema(
         }
     }
     if bots {
-        let mut bot_description = BOT_DESCRIPTION.to_string();
-        if let Some(roster) = roster {
-            bot_description.push_str(&roster_for_schema(roster));
-        }
         properties.insert(
             "bot".to_string(),
-            json!({ "type": "string", "description": bot_description }),
+            json!({ "type": "string", "description": BOT_DESCRIPTION }),
         );
         properties.insert(
             "assistant_id".to_string(),
@@ -1142,16 +1145,12 @@ fn describe_assistants_in_delegate_schema(
     } else {
         // A listener from before the owner's assistants: its roster is of
         // its own assistants, by id.
-        let mut id_description = ASSISTANT_ID_DESCRIPTION.to_string();
-        if let Some(roster) = roster {
-            id_description.push_str(&roster_for_schema(roster));
-        }
         properties.insert(
             "assistant_id".to_string(),
             json!({
                 "type": "integer",
                 "minimum": 1,
-                "description": id_description,
+                "description": ASSISTANT_ID_DESCRIPTION,
             }),
         );
     }
@@ -1166,6 +1165,77 @@ fn describe_assistants_in_delegate_schema(
             description.push_str(sentence);
         }
     }
+    if let Some(roster) = roster {
+        let room = TOOL_LIST_CAP_BYTES.saturating_sub(json_bytes(tools));
+        let hint = roster_hint(roster, room);
+        let path = if bots {
+            "/inputSchema/properties/bot/description"
+        } else {
+            "/inputSchema/properties/assistant_id/description"
+        };
+        if let Some(Value::String(description)) = tools
+            .as_array_mut()
+            .and_then(|list| list.iter_mut().find(|t| t["name"] == "delegate_to_agent"))
+            .and_then(|t| t.pointer_mut(path))
+        {
+            description.push_str(&hint);
+        }
+    }
+}
+
+/// Count wire bytes, including JSON escaping, without allocating another
+/// copy of all tool definitions. Used only when a roster is available.
+fn json_bytes(value: &impl Serialize) -> usize {
+    #[derive(Default)]
+    struct Count(usize);
+
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut count = Count::default();
+    if serde_json::to_writer(&mut count, value).is_ok() {
+        count.0
+    } else {
+        usize::MAX
+    }
+}
+
+/// Prefer the full roster, then whole names and ids without biographies.
+/// Only this optional hint may shrink. Never truncate a uid, remove a tool
+/// or alter a caller's result schema to make the list fit.
+fn roster_hint(roster: &[AssistantRosterEntry], room: usize) -> String {
+    // The description's enclosing quotes have already been counted.
+    let cost = |text: &str| json_bytes(&text).saturating_sub(2);
+    let full = roster_for_schema(roster);
+    if cost(&full) <= room {
+        return full;
+    }
+    let mut hint = String::from(" Startup roster (may be partial, valid unlisted ids accepted):");
+    let Some(mut left) = room.checked_sub(cost(&hint)) else {
+        return String::new();
+    };
+    let prefix_len = hint.len();
+    for entry in roster {
+        let line = roster_line(entry, false);
+        let Some(remaining) = left.checked_sub(cost(&line) + 2) else {
+            continue;
+        };
+        hint.push_str(if hint.len() == prefix_len { " " } else { ", " });
+        hint.push_str(&line);
+        left = remaining;
+    }
+    if hint.len() == prefix_len {
+        hint.clear();
+    }
+    hint
 }
 
 /// A `delegate_to_agent` call the companion answers itself, as a failed task
@@ -9746,6 +9816,73 @@ mod tests {
         .contains("expect[0]"));
     }
 
+    #[test]
+    fn dynamic_tool_list_leaves_room_for_the_roster_and_the_result_schema() {
+        use codeg_protocol::models::agent::AgentType;
+
+        let features = CompanionFeatures::parse(Some(concat!(
+            "delegation,feedback,ask,sessions,session_messaging,forge_watch,",
+            "automations,taskboard,tasks,personal_agent,",
+            "browser,browser_eval,computer,computer_launch,computer_clipboard"
+        )));
+        let mut tools = embedded_tools(features).unwrap();
+        offer_for_on_ask(&mut tools);
+        append_custom_agents_to_delegate_enum(
+            &mut tools,
+            &["custom-review".into(), "custom-builder".into()],
+        );
+        append_agent_instances_to_delegate_enum(
+            &mut tools,
+            &["codex@work=metered".into(), "claude_code@team".into()],
+        );
+        let result = submit_result_tool(json!({
+            "type": "object", "required": ["summary"],
+            "properties": {"summary": {"type": "string"}, "score": {"type": "integer"}}
+        }));
+        tools.as_array_mut().unwrap().push(result.clone());
+        let roster: Vec<_> = (0..8)
+            .map(|i| AssistantRosterEntry {
+                id: i + 1,
+                uid: format!("uid-{i}"),
+                name: format!("Reviewer {i}"),
+                description: "\u{5ba1}".repeat(160),
+                agent_type: AgentType::Codex,
+            })
+            .collect();
+        let listed = |roster: &[AssistantRosterEntry]| {
+            let mut list = tools.clone();
+            describe_assistants_in_delegate_schema(&mut list, Some(roster), true);
+            let bytes = serde_json::to_vec(&list).unwrap().len();
+            assert_eq!(json_bytes(&list), bytes);
+            assert!(bytes <= TOOL_LIST_CAP_BYTES, "dynamic tools: {bytes} bytes");
+            let all = list.as_array().unwrap();
+            assert_eq!(all.len(), tools.as_array().unwrap().len());
+            assert_eq!(all.last(), Some(&result));
+            let delegate = all.iter().find(|t| t["name"] == "delegate_to_agent").unwrap();
+            let properties = &delegate["inputSchema"]["properties"];
+            assert!(properties["agent_type"]["description"].as_str().unwrap().contains("codex@work"));
+            assert!(properties["assistant_id"].is_object());
+            properties["bot"]["description"].as_str().unwrap().to_string()
+        };
+
+        // A normal team keeps the full descriptions, including multi-byte text.
+        assert_eq!(
+            listed(&roster[..4]),
+            format!("{BOT_DESCRIPTION}{}", roster_for_schema(&roster[..4]))
+        );
+        let compact = listed(&roster);
+        for entry in &roster {
+            assert!(compact.contains(&roster_line(entry, false)));
+        }
+        assert!(!compact.contains(&roster[0].description));
+        // JSON escapes are larger than the source. Never cut an identifier in half.
+        let mut escaped = roster.clone();
+        escaped[0].name = "\n".repeat(1600);
+        let shortened = listed(&escaped);
+        assert!(!shortened.contains("uid-0"));
+        assert!(shortened.contains("uid-7"));
+    }
+
     /// Antigravity (`agy acp` 1.5.20) loads every MCP tool eagerly into one
     /// budget — a little over 58 KB of tool JSON — and silently drops the
     /// largest tools once a session goes over it: issue #1363's assistant lost
@@ -9755,7 +9892,6 @@ mod tests {
     /// Over the cap: say less in the descriptions, don't raise it.
     #[tokio::test]
     async fn the_tool_list_fits_antigravitys_eager_budget() {
-        const CAP_BYTES: usize = 56_000;
         let features = CompanionFeatures::parse(Some(concat!(
             "delegation,feedback,ask,sessions,session_messaging,forge_watch,",
             "automations,taskboard,tasks,personal_agent,",
@@ -9779,7 +9915,7 @@ mod tests {
                 .map(|t| serde_json::to_vec(t).unwrap().len())
                 .sum();
             eprintln!("{source}: {} tools, {total} bytes", tools.len());
-            assert!(total <= CAP_BYTES, "{source}: {total} bytes, over {CAP_BYTES}");
+            assert!(total <= TOOL_LIST_CAP_BYTES, "{source}: {total} bytes, over {TOOL_LIST_CAP_BYTES}");
         }
     }
 

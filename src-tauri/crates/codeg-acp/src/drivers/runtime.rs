@@ -120,11 +120,27 @@ impl NativeClis {
     /// `sdk_not_installed` and, below the version floor,
     /// `agent_runtime_outdated`.
     pub async fn locate(&self, instance: &AgentInstanceId) -> Result<LocatedCli, AcpError> {
+        let settings = load_binary_settings(&self.db.conn, instance).await;
+        let detection = self.detect(instance, &settings).await?;
+        let Some(chosen) = detection.chosen.as_ref() else {
+            return Err(nothing_usable(instance.kind(), &detection));
+        };
+        let located = LocatedCli::from(chosen);
+        lock(&self.located).insert(located.program.clone(), located.clone());
+        Ok(located)
+    }
+
+    /// Detection and launch must resolve the same copy. Keep the original
+    /// wrapper path and rejected candidates available for manual updates.
+    pub(crate) async fn detect(
+        &self,
+        instance: &AgentInstanceId,
+        settings: &crate::readiness::BinarySettings,
+    ) -> Result<Detection, AcpError> {
         let kind = instance.kind();
         let Some(cli) = Cli::from_agent_type(kind) else {
             return Err(not_installed(kind));
         };
-        let settings = load_binary_settings(&self.db.conn, instance).await;
         let Some(host) = HostEnv::from_process(login_shell_path().await) else {
             return Err(AcpError::PlatformNotSupported(format!(
                 "{} has no build for this computer",
@@ -141,12 +157,7 @@ impl NativeClis {
             cwd: None,
         })
         .await;
-        let Some(chosen) = detection.chosen.as_ref() else {
-            return Err(nothing_usable(kind, &detection));
-        };
-        let located = LocatedCli::from(chosen);
-        lock(&self.located).insert(located.program.clone(), located.clone());
-        Ok(located)
+        Ok(detection)
     }
 
     /// The located copy `program` is.

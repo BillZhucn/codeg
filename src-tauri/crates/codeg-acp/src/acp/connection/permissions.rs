@@ -1894,6 +1894,24 @@ pub(super) async fn drain_permissions_locked<R: PermissionResponder>(
     publish_waiting(queue, state).await;
 }
 
+/// Wait off the dispatch loop. Withdrawal wins a tie so no answered card
+/// is rendered for a response the agent will never receive. Retire only the
+/// registered request, never the next one on the same connection.
+async fn bridge_answer<T>(
+    answer: oneshot::Receiver<T>,
+    withdrawn: impl std::future::Future<Output = ()>,
+    retire: impl std::future::Future<Output = ()>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = withdrawn => {
+            retire.await;
+            None
+        }
+        result = answer => result.ok(),
+    }
+}
+
 /// Bridge grok's native `_x.ai/ask_user_question` ext request into codeg's
 /// interactive question card. Grok blocks on the reply, so codeg registers the
 /// questions through the shared [`crate::acp::question::SessionQuestionAccess`] —
@@ -1953,9 +1971,17 @@ pub(super) async fn handle_grok_ask_user_question(
     // free — then reply to grok's blocked ext request.
     let state = Arc::clone(state);
     let emitter = emitter.clone();
+    let cancellation = responder.cancellation();
+    let access = Arc::clone(questions);
+    let connection_id = connection_id.to_owned();
     tokio::spawn(async move {
-        match registered.answer_rx.await {
-            Ok(outcome) => {
+        let answered = bridge_answer(
+            registered.answer_rx,
+            cancellation.cancelled(),
+            access.cancel_question(&connection_id, &registered.question_id),
+        ).await;
+        match answered {
+            Some(outcome) => {
                 // Surface the answered "提问回答" capsule in-stream — the codeg-mcp
                 // ask parity grok's native tool never emits into the ACP stream (it
                 // resolves the answer over THIS ext round-trip). Emit BEFORE
@@ -1992,7 +2018,7 @@ pub(super) async fn handle_grok_ask_user_question(
             }
             // Sender dropped: the ask was canceled or the connection tore down —
             // nothing to render; let grok fall back via skip_interview.
-            Err(_) => {
+            None => {
                 let _ = responder.respond(crate::acp::question::grok_ext_skip_response());
             }
         }
@@ -2677,16 +2703,24 @@ pub(super) async fn handle_grok_exit_plan_mode(
     // dispatch loop free — then reply to grok's blocked ext request. The manager's
     // `answer_plan_approval` / teardown emit `PlanApprovalResolved` to clear the
     // card; this task only unblocks grok.
+    let cancellation = responder.cancellation();
+    let access = Arc::clone(access);
+    let connection_id = connection_id.to_owned();
     tokio::spawn(async move {
-        match registered.answer_rx.await {
-            Ok(answer) => {
+        let answered = bridge_answer(
+            registered.answer_rx,
+            cancellation.cancelled(),
+            access.cancel_plan_approval(&connection_id, &registered.approval_id),
+        ).await;
+        match answered {
+            Some(answer) => {
                 let _ = responder.respond(
                     crate::acp::plan_approval::build_grok_exit_plan_response(&answer),
                 );
             }
             // Sender dropped: the approval was canceled or the connection tore
             // down — reply disconnect so grok keeps plan mode active.
-            Err(_) => {
+            None => {
                 let _ = responder
                     .respond(crate::acp::plan_approval::grok_exit_plan_disconnect_response());
             }
@@ -2777,9 +2811,17 @@ pub(super) async fn handle_cursor_ask_question(
     };
     let state = Arc::clone(state);
     let emitter = emitter.clone();
+    let cancellation = responder.cancellation();
+    let access = Arc::clone(questions);
+    let connection_id = connection_id.to_owned();
     tokio::spawn(async move {
-        match registered.answer_rx.await {
-            Ok(outcome) => {
+        let answered = bridge_answer(
+            registered.answer_rx,
+            cancellation.cancelled(),
+            access.cancel_question(&connection_id, &registered.question_id),
+        ).await;
+        match answered {
+            Some(outcome) => {
                 if let Some(tool_call_id) = tool_call_id {
                     emit_with_state(
                         &state,
@@ -2808,7 +2850,7 @@ pub(super) async fn handle_cursor_ask_question(
                     &parsed, &outcome,
                 ));
             }
-            Err(_) => {
+            None => {
                 let _ = responder.respond(crate::acp::cursor_ext::cursor_ask_skip_response());
             }
         }
@@ -2847,14 +2889,22 @@ pub(super) async fn handle_cursor_create_plan(
         let _ = responder.respond(crate::acp::cursor_ext::cursor_create_plan_disconnect_response());
         return;
     };
+    let cancellation = responder.cancellation();
+    let access = Arc::clone(access);
+    let connection_id = connection_id.to_owned();
     tokio::spawn(async move {
-        match registered.answer_rx.await {
-            Ok(answer) => {
+        let answered = bridge_answer(
+            registered.answer_rx,
+            cancellation.cancelled(),
+            access.cancel_plan_approval(&connection_id, &registered.approval_id),
+        ).await;
+        match answered {
+            Some(answer) => {
                 let _ = responder.respond(
                     crate::acp::cursor_ext::build_cursor_create_plan_response(&answer),
                 );
             }
-            Err(_) => {
+            None => {
                 let _ = responder
                     .respond(crate::acp::cursor_ext::cursor_create_plan_disconnect_response());
             }
@@ -3671,8 +3721,8 @@ pub(super) fn hoist_request_permission_meta(
 }
 
 /// Whether this `tool_call_update` is Antigravity closing a question whose
-/// answered card the bridge recorded, and so must be dropped. Consumes the
-/// record.
+/// answered card the bridge recorded, and so must be dropped. Only a
+/// terminal frame consumes the record; progress can arrive after our reply.
 ///
 /// Measured against antigravity-acp 1.4.1, 1.4.3, 1.4.4, 1.4.5, 1.5.0 and
 /// 1.5.2: each question opens a `tool_call` (`interaction_<hex>`, titled with
@@ -3693,12 +3743,25 @@ pub(super) fn hoist_request_permission_meta(
 pub(super) async fn take_antigravity_answered_close(
     state: &Arc<RwLock<SessionState>>,
     tool_call_id: &str,
+    status: Option<&agent_client_protocol::schema::v1::ToolCallStatus>,
 ) -> bool {
     if !crate::acp::question::is_antigravity_interaction_id(tool_call_id) {
         return false;
     }
-    let mut s = state.write().await;
-    s.antigravity_interactions && s.antigravity_answered_interactions.remove(tool_call_id)
+    if closes_answered_card(status) {
+        let mut s = state.write().await;
+        s.antigravity_interactions && s.antigravity_answered_interactions.remove(tool_call_id)
+    } else {
+        let s = state.read().await;
+        s.antigravity_interactions && s.antigravity_answered_interactions.contains(tool_call_id)
+    }
+}
+
+fn closes_answered_card(
+    status: Option<&agent_client_protocol::schema::v1::ToolCallStatus>,
+) -> bool {
+    use agent_client_protocol::schema::v1::ToolCallStatus;
+    matches!(status, Some(ToolCallStatus::Completed | ToolCallStatus::Failed))
 }
 
 /// Drop trailing `tool_call_update` frames emitted by `agy acp` after an
@@ -3718,13 +3781,7 @@ pub(super) async fn suppress_antigravity_answered_elicitation_update(
     {
         return false;
     }
-    if matches!(
-        status,
-        Some(
-            agent_client_protocol::schema::v1::ToolCallStatus::Completed
-                | agent_client_protocol::schema::v1::ToolCallStatus::Failed
-        )
-    ) {
+    if closes_answered_card(status) {
         state
             .write()
             .await
@@ -3796,4 +3853,35 @@ pub(super) async fn record_qoder_ask_reply(
         .await
         .qoder_ask_replies
         .insert(tool_call_id.to_string(), content);
+}
+
+#[cfg(test)]
+mod bridge_cancellation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn withdrawal_wins_even_as_an_answer_arrives() {
+        let (tx, rx) = oneshot::channel();
+        tx.send("answer").unwrap();
+        let mut retired = false;
+        let result = bridge_answer(rx, std::future::ready(()), async { retired = true }).await;
+        assert!(retired);
+        assert_eq!(result, None);
+    }
+
+    #[tokio::test]
+    async fn answered_or_disconnected_cards_do_not_trigger_a_late_withdrawal() {
+        for answered in [true, false] {
+            let (tx, rx) = oneshot::channel();
+            if answered {
+                tx.send("answer").unwrap();
+            } else {
+                drop(tx);
+            }
+            let result = bridge_answer(rx, std::future::pending(), async {
+                panic!("already settled");
+            }).await;
+            assert_eq!(result, answered.then_some("answer"));
+        }
+    }
 }

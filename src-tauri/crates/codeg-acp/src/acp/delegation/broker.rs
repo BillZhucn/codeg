@@ -3266,6 +3266,14 @@ impl DelegationBroker {
                 &req.options,
             );
         }
+        // The native drivers decide whether to prefer Auto at startup.
+        // Carry an explicit mode through to that decision, including "default".
+        // Per-call validation still runs before admitting the first prompt.
+        if matches!(req.agent_type, AgentType::ClaudeCode | AgentType::Codex) {
+            if let Some(mode) = req.options.mode.as_ref().or_else(|| req.options.config_options.get("mode")) {
+                preferred_mode_id = Some(mode.clone());
+            }
+        }
         // Checkpoint #1 (opportunistic): if a parent cancel already landed
         // during the claim/depth phase, bail before spawning a child the parent
         // has abandoned. No child exists yet, so there's nothing to tear down.
@@ -13128,7 +13136,7 @@ mod tests {
         let ack = broker.start_delegation(req).await;
         assert_eq!(ack.status, TaskStatus::Running);
         let spawn = mock.spawn_args.lock().await[0].clone();
-        assert!(spawn.preferred_mode_id.is_none());
+        assert_eq!(spawn.preferred_mode_id.as_deref(), Some("plan"));
         assert!(!spawn.preferred_config_values.contains_key("model"));
         assert_eq!(
             spawn.preferred_config_values.get("sandbox").map(String::as_str),
@@ -13139,6 +13147,34 @@ mod tests {
             Some("gpt-5.5")
         );
         assert!(ack.message.unwrap().contains("model=gpt-5.5"));
+    }
+
+    #[tokio::test]
+    async fn native_delegation_keeps_explicit_modes_while_opening() {
+        for kind in [AgentType::ClaudeCode, AgentType::Codex] {
+            for nested in [false, true] {
+                let mock = Arc::new(MockSpawner::new());
+                mock.queue_spawn(Ok("child".into())).await;
+                mock.queue_send(Ok(99)).await;
+                let broker = DelegationBroker::new(
+                    mock.clone() as Arc<dyn ConnectionSpawner>, shallow_lookup(),
+                );
+                enable_delegation(&broker).await;
+                let mut req = DelegationRequest { agent_type: kind, ..request(1, "pt-mode") };
+                let mode = if kind == AgentType::ClaudeCode { "default" } else { "read-only" };
+                if nested {
+                    req.options.config_options.insert("mode".into(), mode.into());
+                } else {
+                    req.options.mode = Some(mode.into());
+                }
+                let ack = broker.start_delegation(req).await;
+                assert_eq!(ack.status, TaskStatus::Running);
+                let spawn = mock.spawn_args.lock().await[0].clone();
+                assert_eq!(spawn.preferred_mode_id.as_deref(), Some(mode));
+                assert!(!spawn.preferred_config_values.contains_key("mode"));
+                assert_eq!(mock.override_args.lock().await.len(), 1);
+            }
+        }
     }
 
     #[tokio::test]

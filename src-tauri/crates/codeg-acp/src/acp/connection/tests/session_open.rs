@@ -329,3 +329,21 @@ fn untyped_new_session_carries_the_typed_request_payload() {
     assert_eq!(untyped.method(), "session/new");
     assert_eq!(untyped.params(), &expected);
 }
+
+#[tokio::test(start_paused = true)]
+async fn preference_steps_have_independent_timeouts_and_honor_handshake_cancellation() {
+    use std::time::Duration;
+    let began = tokio::time::Instant::now();
+    let handshake = CancellationToken::new();
+    let replayed = unless_cancelled(&handshake, async {
+        for _ in 0..2 {
+            replay_step(tokio::time::sleep(Duration::from_secs(10))).await?;
+        }
+        Some(())
+    }).await.unwrap();
+    assert!(replayed.is_some());
+    assert!(began.elapsed() > SESSION_PREF_REPLAY_TIMEOUT);
+    handshake.cancel();
+    let never = replay_step(std::future::pending::<()>());
+    assert!(unless_cancelled(&handshake, never).await.is_err());
+}

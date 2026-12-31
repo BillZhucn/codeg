@@ -267,7 +267,8 @@ fn the_handshake_signs_in_with_the_advertised_method_it_was_seeded_with() {
         Antigravity.handshake_auth(&state, &["gemini-api-key", "oauth-personal"]),
         Some(HandshakeAuth {
             method_id: "oauth-personal".to_string(),
-            timeout: Duration::from_secs(crate::acp::antigravity_login::LOGIN_EXPIRES_SECS),
+            notice: Some(GOOGLE_SIGN_IN_NOTICE),
+            timeout: Duration::from_secs(if cfg!(feature = "tauri-runtime") { 300 } else { 8 }),
             required: true,
         }),
         "Google sign-in may run the browser flow, and must not fall through"
@@ -278,11 +279,19 @@ fn the_handshake_signs_in_with_the_advertised_method_it_was_seeded_with() {
         "a method the agent did not offer is not sent"
     );
 
+    state.antigravity_gateway_bound = true;
+    let switch = Antigravity.handshake_auth(&state, &["oauth-personal"]).unwrap();
+    assert!(switch.required);
+    assert!(switch.notice.is_none());
+    assert_eq!(switch.timeout, Duration::from_secs(15));
+    state.antigravity_gateway_bound = false;
+
     state.antigravity_auth_method = Some("gemini-api-key");
     assert_eq!(
         Antigravity.handshake_auth(&state, &["oauth-personal", "gemini-api-key"]),
         Some(HandshakeAuth {
             method_id: "gemini-api-key".to_string(),
+            notice: None,
             timeout: ANTIGRAVITY_HANDSHAKE_AUTH_TIMEOUT,
             required: false,
         })

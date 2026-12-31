@@ -83,6 +83,8 @@ impl SessionEvents for SessionEmitter<'_> {
 /// A connection's side of [`DialectHost`]: its agent, its session state and
 /// the emitter its events go out on.
 pub(super) struct ConnectionHost<'a> {
+    /// Present only while establishing selectors, including after a fork.
+    pub(super) replay: Option<&'a SelectorReplay>,
     pub(super) cx: &'a ConnectionTo<Agent>,
     pub(super) state: &'a SharedState,
     pub(super) emitter: &'a EventEmitter,
@@ -94,7 +96,23 @@ impl AgentRequests for ConnectionHost<'_> {
         method: &'a str,
         params: serde_json::Value,
     ) -> BoxFuture<'a, Result<serde_json::Value, agent_client_protocol::Error>> {
-        self.cx.request(method, params)
+        let request = self.cx.request(method, params);
+        let Some(replay) = self.replay else {
+            return request;
+        };
+        Box::pin(async move {
+            match replay_step(request).await {
+                Some(result) => result,
+                None => {
+                    let source_model = method == "session/set_model"
+                        && self.state.read().await.launch_provider.is_some();
+                    replay.timed_out(method == "session/set_mode" || source_model);
+                    Err(agent_client_protocol::util::internal_error(
+                        format!("Timed out replaying {method}"),
+                    ))
+                }
+            }
+        })
     }
 }
 
@@ -147,6 +165,7 @@ impl DialectHost for ConnectionHost<'_> {
                 source.preferred_config_values,
                 source.models,
                 source.initial_config_options.to_vec(),
+                self.replay,
             )
             .await
         })
@@ -234,6 +253,58 @@ mod tests {
             .cloned()
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_optional_preference_keeps_the_reported_value_and_skips_the_rest() {
+        use agent_client_protocol::schema::v1::SetSessionConfigOptionResponse;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let (client_end, agent_end) = agent_client_protocol::Channel::duplex();
+        let agent = tokio::spawn(
+            Agent
+                .builder()
+                .on_receive_request(
+                    async move |_req: SetSessionConfigOptionRequest,
+                                responder: Responder<SetSessionConfigOptionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        seen.fetch_add(1, Ordering::Relaxed);
+                        tokio::time::sleep(SESSION_PREF_REPLAY_TIMEOUT * 2).await;
+                        responder.respond(SetSessionConfigOptionResponse::new(effort_options("low")))
+                    },
+                    on_receive_request!(),
+                )
+                .connect_with(agent_end, async |_cx: ConnectionTo<Client>| {
+                    std::future::pending::<Result<(), agent_client_protocol::Error>>().await
+                }),
+        );
+        let state: SharedState = Arc::new(RwLock::new(SessionState::new(
+            "slow".into(), AgentType::Gemini, None, "main".into(), None,
+        )));
+        Client.builder().connect_with(client_end, async move |cx: ConnectionTo<Agent>| {
+            let replay = SelectorReplay::default();
+            let host = ConnectionHost {
+                replay: Some(&replay), cx: &cx, state: &state, emitter: &EventEmitter::Noop,
+            };
+            let prefs = BTreeMap::from([
+                ("effort".to_string(), "low".to_string()),
+                ("temperature".to_string(), "high".to_string()),
+            ]);
+            let options = effort_options("medium");
+            let replayed = host.replay_preferences(SelectorSource {
+                session_id: "s1", meta: None, models: None, modes: None,
+                preferred_mode_id: None,
+                preferred_config_values: &prefs,
+                initial_config_options: &options,
+            }).await;
+            replay.check()?;
+            host.emit_options(replayed).await;
+            assert_eq!(shown_effort(&state).await.as_deref(), Some("medium"));
+            assert!(state.read().await.asserted_config_values.is_empty());
+            Ok(())
+        }).await.expect("optional timeout is recoverable");
+        agent.abort();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
     /// What a dialect does through its host is what the connection does itself:
     /// the preferences are replayed and an option is set with
     /// `session/set_config_option`, the answered list goes on screen, and an
@@ -284,6 +355,7 @@ mod tests {
             .builder()
             .connect_with(client_end, async move |cx: ConnectionTo<Agent>| {
                 let host = ConnectionHost {
+                    replay: None,
                     cx: &cx,
                     state: &host_state,
                     emitter: &EventEmitter::Noop,

@@ -1019,6 +1019,52 @@ fn remove_name(object: &mut Object, key: &str, name: &str) -> bool {
     list.len() != before
 }
 
+/// A CLI can report "default" both when no mode was chosen and when the
+/// user or an administrator explicitly selected that mode. Do not change
+/// the latter, or a setting we cannot read. Uses the same paths as trust.
+pub(crate) fn allows_default_auto(launch: &ResolvedLaunch, cwd: &Path) -> bool {
+    // This check uses only the settings locations. It reads neither Codeg
+    // data nor the trust decisions in the CLI's global config.
+    let host = ClaudeTrustHost::from_process(Path::new(""), Arc::new(|_| None));
+    mode_unconfigured(&host, launch, cwd)
+}
+
+fn mode_unconfigured(host: &ClaudeTrustHost, launch: &ResolvedLaunch, cwd: &Path) -> bool {
+    if launch.args.iter().any(|arg| {
+        matches!(arg.split('=').next(), Some("--permission-mode" | "--settings" | "--dangerously-skip-permissions"))
+    }) {
+        return false;
+    }
+    let (Ok(location), Ok(folder)) = (locate(host, launch), resolve_folder(host, launch, cwd)) else {
+        return false;
+    };
+    let mut files = vec![
+        user_settings(&location),
+        project_settings(&folder.cwd),
+        local_settings(&folder.store),
+    ];
+    if let Some(overlay) = folder.overlay() {
+        files.push(local_settings(overlay));
+    }
+    if folder.cwd != folder.root {
+        files.push(project_settings(&folder.root));
+        if folder.store != folder.root {
+            files.push(local_settings(&folder.root));
+        }
+    }
+    if let Some(managed) = &host.managed_settings_file {
+        files.push(managed.clone());
+    }
+    files.into_iter().all(|file| match read_object(&file) {
+        Ok(None) => true,
+        Ok(Some((settings, _))) => match settings.get("permissions") {
+            None => true,
+            Some(permissions) => permissions.as_object().is_some_and(|table| !table.contains_key("defaultMode")),
+        },
+        Err(_) => false,
+    })
+}
+
 fn user_settings(location: &Location) -> PathBuf {
     location.config_dir.join("settings.json")
 }
@@ -2120,6 +2166,32 @@ mod tests {
             );
             (main, worktree)
         }
+    }
+
+    #[test]
+    fn explicit_default_and_unreadable_policy_prevent_an_automatic_mode_change() {
+        let fixture = Fixture::new();
+        let mut host = fixture.host(None);
+        let mut launch = fixture.launch();
+        let project = fixture.dir("repo");
+        let managed = fixture.root.join("managed-settings.json");
+        host.managed_settings_file = Some(managed.clone());
+        assert!(mode_unconfigured(&host, &launch, &project));
+        for path in [
+            user_settings(&locate(&host, &launch).unwrap()),
+            project_settings(&project),
+            local_settings(&project),
+            managed,
+        ] {
+            write(&path, r#"{"permissions":{"defaultMode":"default"}}"#);
+            assert!(!mode_unconfigured(&host, &launch, &project));
+            write(&path, "{");
+            assert!(!mode_unconfigured(&host, &launch, &project));
+            write(&path, r#"{"permissions":{"allow":[]}}"#);
+            assert!(mode_unconfigured(&host, &launch, &project));
+        }
+        launch.args = vec!["--permission-mode=default".to_string()];
+        assert!(!mode_unconfigured(&host, &launch, &project));
     }
 
     fn launch_with(env: &[(&str, &str)], config_dir: &Path) -> ResolvedLaunch {

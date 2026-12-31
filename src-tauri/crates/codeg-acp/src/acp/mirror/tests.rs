@@ -718,12 +718,24 @@ fn rule_preview_keeps_the_requested_arguments_and_review_without_results() {
     let req = serde_json::json!({
         "toolCallId": "run1", "rawInput": {"command": "git status"},
         "rawOutput": "not for this card", "content": ["image"],
-        "_meta": {"codeg": {"highRiskGuard": {"reason": "ask"}}, "unrelated": 1}
+        "_meta": {
+            "codeg": {"highRiskGuard": {"reason": "ask"}}, "unrelated": 1,
+            "terminal_info": {"terminal_id": "term_1", "cwd": "/repo/nested", "env": {"A":"B"}}
+        }
     });
     let preview = super::approval_rule_input(&req);
     assert_eq!(preview["rawInput"], req["rawInput"]);
     assert_eq!(preview["_meta"]["codeg"], req["_meta"]["codeg"]);
+    assert_eq!(preview["_meta"]["terminal_info"], json!({"cwd": "/repo/nested"}));
     assert!(preview["_meta"].get("unrelated").is_none());
     assert!(preview.get("rawOutput").is_none());
     assert!(preview.get("content").is_none());
+}
+
+#[test]
+fn rule_preview_omits_empty_or_invalid_terminal_cwd() {
+    for cwd in [json!(null), json!({ "path": "/other" }), json!("   ")] {
+        let call = json!({ "_meta": { "terminal_info": { "cwd": cwd, "terminal_id": "t" } } });
+        assert!(super::approval_rule_input(&call).get("_meta").is_none());
+    }
 }

@@ -1475,7 +1475,7 @@
         "installedVersion": "CLI locale v{version}",
         "updateAvailable": "Mise à jour disponible : v{version}",
         "upToDate": "À jour (v{version})",
-        "minVersionWarning": "Nécessite Claude Code v{min} ou plus récent pour MCP/réglages via stdin. Mettez d'abord à jour votre CLI locale.",
+        "minVersionWarning": "Claude Code v{min} ou une version ultérieure est nécessaire. Mettez à jour la CLI locale pour démarrer une session.",
         "checkUpdates": "Vérifier les mises à jour",
         "updateButton": "Mettre à jour la CLI locale (v{version})",
         "updateButtonPlain": "Mettre à jour la CLI locale",

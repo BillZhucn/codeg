@@ -1475,7 +1475,7 @@
         "installedVersion": "本机 CLI v{version}",
         "updateAvailable": "发现新版本：v{version}",
         "upToDate": "已是最新（v{version}）",
-        "minVersionWarning": "需要 Claude Code v{min} 或更高版本以支持 stdin MCP/配置传入，请先更新本机 CLI。",
+        "minVersionWarning": "需要 Claude Code v{min} 或更高版本。请更新本机 CLI 后再启动会话。",
         "checkUpdates": "检查更新",
         "updateButton": "更新本机 CLI（v{version}）",
         "updateButtonPlain": "更新本机 CLI",

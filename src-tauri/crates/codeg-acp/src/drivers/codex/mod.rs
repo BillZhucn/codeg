@@ -2743,6 +2743,7 @@ impl Inner {
         OptionSources {
             models,
             config,
+            requirements_read: matches!(&requirements, Ok(Ok(_))),
             requirements: requirements
                 .ok()
                 .and_then(Result::ok)
@@ -2768,7 +2769,7 @@ impl Inner {
     /// and what is said there of approvals is sent with the thread. When this
     /// fails the one read before stays, but for its approvals: that the user
     /// wants to be asked nothing elsewhere doesn't hold here.
-    async fn read_config_in(&self, cwd: &Path) -> Result<(), DriverError> {
+    async fn read_config_in(&self, cwd: &Path) -> Result<bool, DriverError> {
         let params = ConfigReadParams {
             cwd: Some(cwd.to_string_lossy().into_owned()),
             ..ConfigReadParams::default()
@@ -2776,12 +2777,13 @@ impl Inner {
         let read = self.guarded(self.read_config(params)).await;
         let read = read.ok_or(DriverError::Closed)?;
         let mut state = self.state();
-        if read.is_some() {
+        let current = read.is_some();
+        if current {
             state.sources.config = read;
         } else if let Some(before) = &mut state.sources.config {
             before.config.remove("approval_policy");
         }
-        Ok(())
+        Ok(current)
     }
 
     /// `model/list`, every page, hidden models included; `None` when the
@@ -3263,7 +3265,7 @@ impl AgentDriver for CodexDriver {
             // Codex never saves a trust for it in the user's config.
             open.trust = TrustDecision::Unattended;
         }
-        inner.read_config_in(&open.cwd).await?;
+        let project_read = inner.read_config_in(&open.cwd).await?;
         let (initial, mut config, _) = inner.prepare(&open);
         if one_shot {
             let state = inner.state();
@@ -3286,6 +3288,11 @@ impl AgentDriver for CodexDriver {
         {
             let state = inner.state();
             state.overrides.thread_start(&state.sources, &mut params);
+            if project_read && !one_shot && open.segment == "s0"
+                && !open.initial_options.iter().any(|option| option.id == options::MODE)
+            {
+                options::prefer_auto_review(&state.sources, &mut params);
+            }
         }
         let started = inner
             .call_ok(inner.transport.call::<ThreadStart>(&params))

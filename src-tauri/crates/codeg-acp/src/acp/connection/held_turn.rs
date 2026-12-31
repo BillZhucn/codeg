@@ -196,8 +196,11 @@ impl HeldTurn<'_> {
             emit_with_state(self.state, self.emitter, event.clone()).await;
         }
         let model = current_session_model_id(self.state).await;
+        let transcript = TranscriptTarget::for_owner(
+            self.agent_type, &self.state.read().await.owner_window_label,
+        );
         record_turn_end(
-            self.agent_type,
+            transcript,
             &held.session_id,
             &held.stop_reason,
             held.started_at_ms,

@@ -366,14 +366,8 @@ pub(super) fn parse_session_setup_timeout_message(raw: &str) -> Option<String> {
 pub(super) const CODEX_EXTERNAL_BUSY_RETRY_BUDGET: std::time::Duration =
     std::time::Duration::from_millis(1_000);
 
-/// Selector replay terminates with the connection's handshake. A hung reply
-/// cannot prevent the queued first prompt from ever seeing a result.
-pub(super) async fn replay_unless_cancelled<T>(
-    handshake: &CancellationToken,
-    step: impl std::future::Future<Output = T>,
-) -> Result<T, agent_client_protocol::Error> {
-    unless_cancelled(handshake, tokio::time::timeout(SESSION_PREF_REPLAY_TIMEOUT, step)).await?
-        .map_err(|_| agent_client_protocol::util::internal_error(
-            format_session_setup_timeout_sentinel("initial_options", SESSION_PREF_REPLAY_TIMEOUT),
-        ))
+/// Bound each preference request independently. The handshake token still
+/// cancels the entire sequence, including all waits between requests.
+pub(super) async fn replay_step<T>(step: impl std::future::Future<Output = T>) -> Option<T> {
+    tokio::time::timeout(SESSION_PREF_REPLAY_TIMEOUT, step).await.ok()
 }

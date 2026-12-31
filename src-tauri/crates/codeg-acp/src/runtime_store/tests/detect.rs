@@ -76,6 +76,19 @@ fn shown(path: &Path) -> String {
 }
 
 #[tokio::test]
+async fn an_old_user_cli_can_be_inspected_but_is_never_selected_to_launch() {
+    let f = fixture();
+    let path = f.path("old/claude");
+    script(&path, "2.1.270 (Claude Code)");
+    let detection = f.run(Cli::Claude, SourceSetting::Auto, &CatalogCompat, path.to_str(), None).await;
+    assert!(detection.chosen.is_none());
+    let mine = detection.inspectable().expect("still available for a manual update");
+    assert_eq!(mine.path, path);
+    assert_eq!(mine.version, "2.1.270");
+    assert_eq!(detection.update_command().as_deref(), Some("claude update"));
+}
+
+#[tokio::test]
 async fn the_first_usable_candidate_wins_in_detection_order() {
     let mut f = fixture();
     let cli = Cli::Claude;

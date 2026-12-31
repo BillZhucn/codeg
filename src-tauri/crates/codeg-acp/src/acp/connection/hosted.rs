@@ -1235,7 +1235,8 @@ pub(crate) async fn spawn_hosted_connection(
                 && one_shot.is_none()
                 && matches!(launch.purpose, Some(crate::acp::ext_launch::LaunchPurpose::Session
                     | crate::acp::ext_launch::LaunchPurpose::Probe))
-                && !host.initial_options.iter().any(|option| option.id == "mode");
+                && !host.initial_options.iter().any(|option| option.id == "mode")
+                && crate::trust::claude::allows_default_auto(&host.launch, &host.cwd);
             host.mcp_servers = mcp_servers;
             host.instructions = instructions;
             host.trust = asks_trust;

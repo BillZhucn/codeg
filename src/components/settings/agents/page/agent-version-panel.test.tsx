@@ -510,7 +510,15 @@ describe("the local Claude Code copy", () => {
   const row = rowOf(agent, {
     readiness: { ...ready("claude_code"), source: { origin: "mine", path } },
   })
+  const updateTarget = {
+    path,
+    program: path,
+    installKind: "native" as const,
+    npmPrefix: null,
+    version: "2.1.300",
+  }
   const status: ClaudeLocalCliStatus = {
+    updateTarget,
     detectedPath: path,
     configuredPath: path,
     configOrigin: "program",
@@ -520,8 +528,8 @@ describe("the local Claude Code copy", () => {
     installedVersion: "2.1.300",
     latestVersion: "2.1.359",
     updateAvailable: true,
-    minSupportedVersion: "2.1.320",
-    meetsMinVersion: false,
+    minSupportedVersion: "2.1.280",
+    meetsMinVersion: true,
     installKind: "native",
   }
 
@@ -539,12 +547,14 @@ describe("the local Claude Code copy", () => {
       name: "Update local CLI (v2.1.359)",
     })
     expect(acpInspectClaudeLocalCli).toHaveBeenCalledTimes(1)
-    expect(
-      screen.getByText(/Requires Claude Code v2.1.320/)
-    ).toBeInTheDocument()
+    expect(screen.queryByText(/Requires Claude Code/)).not.toBeInTheDocument()
     fireEvent.click(update)
     expect(calls.onCheckFix).toHaveBeenCalledWith(
-      expect.objectContaining({ kind: "upgrade_system", payload: path })
+      expect.objectContaining({
+        kind: "upgrade_system",
+        payload: path,
+        claudeTarget: updateTarget,
+      })
     )
     press("Check updates")
     expect(await screen.findByText("Up to date (v2.1.359)")).toBeInTheDocument()
@@ -552,6 +562,85 @@ describe("the local Claude Code copy", () => {
       screen.queryByRole("button", { name: /Update local CLI/ })
     ).not.toBeInTheDocument()
   })
+  it.each(["cmd", "bat"])(
+    "checks the selected .%s launcher while confirming its real npm executable",
+    async (ext) => {
+      const launcher = "C:\\npm\\claude." + ext
+      const target = {
+        ...updateTarget,
+        path: launcher,
+        program:
+          "C:\\npm\\node_modules\\@anthropic-ai\\claude-code\\claude.exe",
+        installKind: "npm" as const,
+        npmPrefix: "C:\\npm",
+      }
+      vi.mocked(acpInspectClaudeLocalCli).mockResolvedValueOnce({
+        ...status,
+        effectivePath: launcher,
+        updateTarget: target,
+        installKind: "npm",
+      })
+      show({
+        row: rowOf(agent, {
+          readiness: {
+            ...ready("claude_code"),
+            source: { origin: "mine", path: launcher },
+          },
+        }),
+      })
+      fireEvent.click(
+        await screen.findByRole("button", { name: /Update local CLI/ })
+      )
+      expect(calls.onCheckFix).toHaveBeenCalledWith(
+        expect.objectContaining({ payload: launcher, claudeTarget: target })
+      )
+    }
+  )
+
+  it("offers a manual update for a below-floor user program that cannot be launched", async () => {
+    const version = "2.1.270"
+    const target = { ...updateTarget, version }
+    vi.mocked(acpInspectClaudeLocalCli).mockResolvedValueOnce({
+      ...status,
+      installedVersion: version,
+      updateTarget: target,
+      meetsMinVersion: false,
+    })
+    show({
+      row: rowOf(agent, {
+        ...state({ type: "too_old" }),
+        version,
+        readiness: readinessFor("claude_code", "blocked", {
+          source: undefined,
+          fix: "update_mine",
+          version,
+          min_version: "2.1.280",
+          update_command: "claude update",
+        }),
+      }),
+    })
+    expect(
+      await screen.findByText(/Requires Claude Code v2.1.280/)
+    ).toBeInTheDocument()
+    fireEvent.click(button("Update local CLI (v2.1.359)"))
+    expect(calls.onCheckFix).toHaveBeenCalledWith(
+      expect.objectContaining({ payload: path, claudeTarget: target })
+    )
+  })
+
+  it("does not update a local installation with an unverified package owner", async () => {
+    vi.mocked(acpInspectClaudeLocalCli).mockResolvedValueOnce({
+      ...status,
+      updateTarget: null,
+      installKind: null,
+    })
+    show({ row })
+    expect(await screen.findByText("Local CLI v2.1.300")).toBeInTheDocument()
+    expect(
+      screen.queryByRole("button", { name: /Update local CLI/ })
+    ).not.toBeInTheDocument()
+  })
+
   it("never offers the local updater for Codeg's own copy or a changed program", async () => {
     const managed = rowOf(agent, {
       readiness: { ...ready("claude_code"), source: { origin: "codeg", path } },

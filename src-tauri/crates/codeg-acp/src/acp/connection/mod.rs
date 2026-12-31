@@ -562,6 +562,7 @@ pub async fn spawn_agent_connection(
     connection_id: String,
     working_dir: Option<String>,
     session_id: Option<String>,
+    local_writer: bool,
     resolved: codeg_protocol::agent::ResolvedLaunch,
     owner_window_label: String,
     emitter: EventEmitter,
@@ -608,6 +609,7 @@ pub async fn spawn_agent_connection(
         &mut seed,
     );
     initial_state.start_failure = std::mem::take(&mut seed.start_failure);
+    initial_state.opening_acp_session = session_id.clone().map(|id| (id, local_writer));
     // Shared cell that receives the agent process's OS pid the instant it
     // spawns, and 0 once it is gone. Stored on the `AgentConnection` so the
     // shutdown path can `kill_tree` the process tree synchronously. 0 = not
@@ -903,6 +905,7 @@ async fn run_connection(
         let s = state.read().await;
         (s.owner_window_label.clone(), s.ext_host_tools.clone())
     };
+    let transcript = TranscriptTarget::for_owner(agent_type, &owner_window_label);
     let terminal_runtime = Arc::new(
         TerminalRuntime::with_base_env(terminal_base_env)
             .with_default_cwd(Some(cwd.clone()))
@@ -1488,7 +1491,9 @@ async fn run_connection(
                 .collect();
             let dialect_auth = dialect.handshake_auth(&*state.read().await, &advertised_auth);
             if let Some(auth) = dialect_auth {
-                sign_in_for_dialect(&cx, &handshake, agent_type, auth).await?;
+                sign_in_for_dialect(
+                    &cx, &handshake, agent_type, auth, &state, &emitter_clone,
+                ).await?;
             }
             // After the sign-in, so the status asked for is the one it left.
             state.write().await.standard.capabilities = standard_capabilities;
@@ -1854,7 +1859,15 @@ async fn run_connection(
             // chain below (see `retry_session_establishment_with_deadlines`).
             let start = tokio::time::Instant::now();
             let startup_deadline = start + HANDSHAKE_STARTUP_RETRY_BUDGET;
-            let active_writer_deadline = startup_deadline.min(start + CODEX_EXTERNAL_BUSY_RETRY_BUDGET);
+            // A process swap has its own close fence. The original spawn's
+            // hint must not follow it to another account or session.
+            let local_writer = !swapped_in && state.read().await.opening_acp_session
+                .as_ref().is_some_and(|(id, local)| *local && Some(id) == session_id.as_ref());
+            let active_writer_deadline = if local_writer {
+                startup_deadline
+            } else {
+                startup_deadline.min(start + CODEX_EXTERNAL_BUSY_RETRY_BUDGET)
+            };
 
             // An option probe asks `session/options` and needs no session.
             if session_id.is_none()
@@ -1931,7 +1944,7 @@ async fn run_connection(
                             // notification (e.g. an early AvailableCommandsUpdate)
                             // is consumed and forwarded by run_conversation_loop.
 
-                            record_transcript_header(agent_type, &sid, &cwd.to_string_lossy());
+                            record_transcript_header(transcript, &sid, &cwd.to_string_lossy());
                             emit_with_state(
                                 &state,
                                 &emitter_clone,
@@ -1941,7 +1954,7 @@ async fn run_connection(
                             )
                             .await;
                             emit_session_modes(&state, &emitter_clone, session.modes()).await;
-                            replay_unless_cancelled(
+                            unless_cancelled(
                                 &handshake,
                                 apply_and_emit_session_config_options(
                                     &cx,
@@ -2103,7 +2116,7 @@ async fn run_connection(
                         // so capture it instead of discarding it. When codeg
                         // already recorded the session live, the replay is a
                         // duplicate and stays drained.
-                        let hydrate_from_replay = transcript_dir_for(agent_type).is_some_and(|dir| {
+                        let hydrate_from_replay = transcript.dir.is_some_and(|dir| {
                             !crate::acp_transcript::has_recorded_history(dir, &sid)
                         });
                         if hydrate_from_replay {
@@ -2116,7 +2129,7 @@ async fn run_connection(
                         // so writing it after the drain would leave a hydrated
                         // transcript permanently headerless (no cwd, no start
                         // time, hence no folder in the conversation list).
-                        record_transcript_header(agent_type, &sid, &cwd.to_string_lossy());
+                        record_transcript_header(transcript, &sid, &cwd.to_string_lossy());
                         let mut drained = 0u32;
                         // Cleared if the writer ever stalls: from then on the
                         // drain still runs to completion (the session is not
@@ -2185,7 +2198,7 @@ async fn run_connection(
                                 .if_notification(async |notif: SessionNotification| {
                                     if recording {
                                         recording = record_hydrated_update(
-                                            agent_type,
+                                            transcript,
                                             &sid,
                                             &notif.update,
                                         )
@@ -2251,7 +2264,7 @@ async fn run_connection(
                         )
                         .await;
                         emit_session_modes(&state, &emitter_clone, session.modes()).await;
-                        replay_unless_cancelled(
+                        unless_cancelled(
                             &handshake,
                             apply_and_emit_session_config_options(
                                 &cx,
@@ -2506,7 +2519,7 @@ async fn run_connection(
                         // guard can read an empty chain and split this
                         // conversation into a permanent duplicate.
                         record_transcript_header_continuing(
-                            agent_type,
+                            transcript,
                             &fallback_sid,
                             &cwd.to_string_lossy(),
                             Some(sid.as_str()),
@@ -2521,7 +2534,7 @@ async fn run_connection(
                         )
                         .await;
                         emit_session_modes(&state, &emitter_clone, session.modes()).await;
-                        replay_unless_cancelled(
+                        unless_cancelled(
                             &handshake,
                             apply_and_emit_session_config_options(
                                 &cx,
@@ -2609,7 +2622,7 @@ async fn run_connection(
                 };
                 state.write().await.standard.fresh_session = true;
                 let mut session = AgentSession::attach(&cx, new_resp)?;
-                record_transcript_header(agent_type, &sid, &cwd.to_string_lossy());
+                record_transcript_header(transcript, &sid, &cwd.to_string_lossy());
                 emit_with_state(
                     &state,
                     &emitter_clone,
@@ -2631,7 +2644,7 @@ async fn run_connection(
                     preferred_mode_id,
                     preferred_config_values,
                 );
-                replay_unless_cancelled(
+                unless_cancelled(
                     &handshake,
                     apply_and_emit_session_config_options(
                         &cx,
@@ -2783,7 +2796,10 @@ async fn run_conversation_loop(
     stderr_tail: &Arc<StderrTail>,
 ) -> Result<Option<ForkExitInfo>, agent_client_protocol::Error> {
     // The conversation's saved turns come before its next one.
-    let mirror = state.read().await.mirror.clone();
+    let (mirror, transcript) = {
+        let s = state.read().await;
+        (s.mirror.clone(), TranscriptTarget::for_owner(agent_type, &s.owner_window_label))
+    };
     if let Some(mirror) = &mirror {
         mirror.history_read().await;
     }
@@ -3123,7 +3139,7 @@ async fn run_conversation_loop(
                                     // of a turn whose response won the turn
                                     // loop's select. No-op for every other agent.
                                     if prompted {
-                                        record_transcript_update(agent_type, &notif.session_id.0, &notif.update);
+                                        record_transcript_update(transcript, &notif.session_id.0, &notif.update);
                                     }
                                     emit_conversation_update(&st, &h, agent_type, notif.update, cwd_opt, &mut raw_output_cache, &mut cb_state).await;
                                     Ok(())
@@ -3164,7 +3180,7 @@ async fn run_conversation_loop(
                     if let Some(began_at_ms) = agent_turn_began_at_ms.take() {
                         if let Some((usage, _)) = tokens.finish_turn() {
                             record_turn_end(
-                                agent_type,
+                                transcript,
                                 &agent_turn_session_id,
                                 "end_turn",
                                 began_at_ms,
@@ -3424,7 +3440,7 @@ async fn run_conversation_loop(
                 // this conversation as transcript-less (see `record_prompt`).
                 // One that is sent again is recorded already.
                 if !sent_before {
-                    record_prompt(agent_type, &sid.0, &prompt_blocks).await;
+                    record_prompt(transcript, &sid.0, &prompt_blocks).await;
                 }
                 // Drain a native reply that finished between the last poll and
                 // this user prompt before handing the foreground to the wire.
@@ -3471,7 +3487,7 @@ async fn run_conversation_loop(
                     )
                     .await;
                     record_turn_end(
-                        agent_type,
+                        transcript,
                         &sid.0,
                         "rejected",
                         turn_started_at_ms,
@@ -3643,7 +3659,7 @@ async fn run_conversation_loop(
                                 Err(e) => return Err(defer_to_connection_report(e).await),
                             };
                             if let Some(id) = mid_turn.echoed_id(&dispatch, &sid) {
-                                mid_turn.acknowledge(id, agent_type, &sid).await;
+                                mid_turn.acknowledge(id, transcript, &sid).await;
                                 continue;
                             }
                             let h = emitter.clone();
@@ -3831,6 +3847,7 @@ async fn run_conversation_loop(
                                         // see `handle_turn_notification`.
                                         handle_turn_notification(
                                             notif,
+                                            transcript,
                                             agent_type,
                                             &st,
                                             &h,
@@ -3865,7 +3882,7 @@ async fn run_conversation_loop(
                             }
                         }
                         Some(completion) = mid_turn.next(), if !mid_turn.is_empty() && in_flight.is_none() => {
-                            if let Some(event) = mid_turn.settle(completion, agent_type, &sid).await {
+                            if let Some(event) = mid_turn.settle(completion, transcript, &sid).await {
                                 emit_with_state(state, emitter, event).await;
                             }
                         }
@@ -4148,7 +4165,7 @@ async fn run_conversation_loop(
                                         None => current_session_model_id(state).await,
                                     };
                                     record_turn_end(
-                                        agent_type,
+                                        transcript,
                                         &sid.0,
                                         reason_str,
                                         turn_started_at_ms,
@@ -4465,7 +4482,7 @@ async fn run_conversation_loop(
                                 note_turn_succeeded(state).await;
                             }
                             record_turn_end(
-                                agent_type,
+                                transcript,
                                 &sid.0,
                                 reason_str,
                                 turn_started_at_ms,
@@ -4702,10 +4719,11 @@ async fn run_conversation_loop(
                                     }
                                     if let Some(NativeSteering::MidTurnPrompt(adapter)) = native_steering {
                                         let submission = mid_turn_prompts::Submission { blocks, extension_frames, reply, recorded };
-                                        mid_turn.send(adapter, &cx, &sid, submission, agent_type).await;
+                                        mid_turn.send(adapter, &cx, &sid, submission, transcript).await;
                                         continue;
                                     }
                                     in_flight = Some(dispatch::steer(
+                                        transcript,
                                         cx.clone(),
                                         sid.clone(),
                                         blocks,
@@ -4901,7 +4919,7 @@ async fn run_conversation_loop(
                                     let drain = mid_turn.drain_cancelled(
                                         Arc::clone(state),
                                         emitter.clone(),
-                                        agent_type,
+                                        transcript,
                                         sid.clone(),
                                     );
                                     tokio::spawn(async move {

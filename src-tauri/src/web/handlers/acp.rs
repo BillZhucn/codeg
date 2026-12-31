@@ -1661,6 +1661,7 @@ pub async fn acp_inspect_claude_local_cli(
 #[serde(rename_all = "camelCase")]
 pub struct AcpUpdateClaudeLocalCliParams {
     pub task_id: String,
+    pub expected: crate::acp::claude_local_cli::ClaudeUpdateTarget,
 }
 
 pub async fn acp_update_claude_local_cli(
@@ -1669,7 +1670,7 @@ pub async fn acp_update_claude_local_cli(
 ) -> Result<Json<crate::acp::claude_local_cli::ClaudeLocalCliStatus>, AppCommandError> {
     let emitter = state.emitter.clone();
     let result =
-        acp_commands::acp_update_claude_local_cli_core(params.task_id, &state.db, &emitter)
+        acp_commands::acp_update_claude_local_cli_core(params.task_id, params.expected, &state.db, &emitter)
             .await
             .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
     Ok(Json(result))

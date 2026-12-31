@@ -8056,7 +8056,17 @@ export type ClaudeLocalCliConfigOrigin =
   | "none"
 export type ClaudeLocalCliInstallKind = "native" | "npm"
 
+/** Server-observed identity of a particular user installation. */
+export interface ClaudeUpdateTarget {
+  path: string
+  program: string
+  version: string
+  installKind: ClaudeLocalCliInstallKind
+  npmPrefix: string | null
+}
+
 export interface ClaudeLocalCliStatus {
+  updateTarget: ClaudeUpdateTarget | null
   managed: boolean
   detectedPath: string | null
   configuredPath: string | null

@@ -501,25 +501,28 @@ mod tests {
         let state = fresh_state();
         let mut told = state.read().await.in_process_stream().subscribe();
         let said = Some("The model is overloaded");
-        // The severity and title of a record told during the turn, how the
+        // The severity, title and details of a record told during the turn, how the
         // turn ends, what its end says.
         let cases = [
-            (Some(("error", "The model is overloaded")), "end_turn", said),
-            (Some(("error", "The model is overloaded")), "rejected", said),
-            (Some(("error", "")), "end_turn", Some("Claude Code failed this turn.")),
+            (Some(("error", "The model is overloaded", None)), "end_turn", said),
+            (Some(("error", "The model is overloaded", None)), "rejected", said),
+            // A blank title preserves the same diagnostic as the live snapshot.
+            (Some(("error", "", None)), "end_turn", Some("Agent turn failed (service)")),
+            (Some(("error", "   ", Some(" The provider timed out "))), "end_turn", Some("The provider timed out")),
             // The user's doing, and one with an `Error` of its own.
-            (Some(("error", "The model is overloaded")), "cancelled", None),
-            (Some(("error", "The model is overloaded")), "max_tokens", None),
+            (Some(("error", "The model is overloaded", None)), "cancelled", None),
+            (Some(("error", "The model is overloaded", None)), "max_tokens", None),
             // A retry that went through, and a turn after a failed one.
-            (Some(("warning", "Reconnecting")), "end_turn", None),
+            (Some(("warning", "Reconnecting", None)), "end_turn", None),
             (None, "end_turn", None),
         ];
         for (turn, (record, stop_reason, says)) in cases.into_iter().enumerate() {
             state.write().await.turn_in_flight = true;
-            if let Some((severity, title)) = record {
+            if let Some((severity, title, details)) = record {
                 let failure = serde_json::json!({ "type": "session_failure", "record": {
                     "id": format!("f{turn}"), "revision": 1, "category": "service",
                     "severity": severity, "title": title,
+                    "details": details,
                 }});
                 let failure = serde_json::from_value(failure).expect("a failure");
                 emit_with_state(&state, &EventEmitter::Noop, failure).await;

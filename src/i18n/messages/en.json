@@ -1475,7 +1475,7 @@
         "installedVersion": "Local CLI v{version}",
         "updateAvailable": "Update available: v{version}",
         "upToDate": "Up to date (v{version})",
-        "minVersionWarning": "Requires Claude Code v{min} or newer for stdin MCP/settings delivery. Please update your local CLI first.",
+        "minVersionWarning": "Requires Claude Code v{min} or later. Update the local CLI to start a session.",
         "checkUpdates": "Check updates",
         "updateButton": "Update local CLI (v{version})",
         "updateButtonPlain": "Update local CLI",

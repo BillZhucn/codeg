@@ -391,7 +391,11 @@ async fn a_method_the_agent_does_not_know_is_offered_no_more() {
             let (reply, steered) = oneshot::channel();
             let (release, recorded) = oneshot::channel();
             drop(release);
+            let transcript = crate::acp::connection::transcript::TranscriptTarget::for_owner(
+                agent_type, &loop_state.read().await.owner_window_label,
+            );
             dispatch::steer(
+                transcript,
                 cx.clone(),
                 sid.clone(),
                 vec![PromptInputBlock::Text {

@@ -293,6 +293,9 @@ pub struct SessionState {
     pub connection_id: String,
     pub conversation_id: Option<i32>,
     pub external_id: Option<String>,
+    /// Initial ACP resume target and whether a same-account local process
+    /// may still be writing it. The actual session id always takes priority.
+    pub(crate) opening_acp_session: Option<(String, bool)>,
     /// Wall-clock instant `external_id` last CHANGED value (SessionStarted
     /// for a new/loaded/forked session). The transcript watcher uses this as
     /// its re-arm epoch: records appended to the (forked) transcript between
@@ -572,6 +575,9 @@ pub struct SessionState {
     ///
     /// 仅后端内部使用，不序列化。
     pub antigravity_auth_method: Option<&'static str>,
+    /// A gateway changes the cached method non-interactively, even though
+    /// it uses the same method id as the Google browser sign-in.
+    pub antigravity_gateway_bound: bool,
     /// The usage-limits report this Claude or Codex session's own rate-limit
     /// figures go to, and the login it started on
     /// (`usage_limits::claude_binding` / `codex_binding`). Set shortly after
@@ -1280,6 +1286,7 @@ impl SessionState {
             connection_id,
             conversation_id: None,
             external_id: None,
+            opening_acp_session: None,
             external_id_changed_at: None,
             agent_type,
             standard: Default::default(),
@@ -1319,6 +1326,7 @@ impl SessionState {
             from_elsewhere: false,
             trae_pat_sign_in: false,
             antigravity_auth_method: None,
+            antigravity_gateway_bound: false,
             usage_limits_binding: None,
             prompt_capabilities: None,
             fork_supported: false,

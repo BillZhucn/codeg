@@ -30,10 +30,23 @@ pub(crate) mod tools;
 #[cfg(test)]
 mod tests;
 
-/// How long the handshake waits for an API-key `authenticate`. Google sign-in
-/// may run the CLI's own browser flow, so it gets the browser-free sign-in's
-/// time limit instead ([`crate::acp::antigravity_login::LOGIN_EXPIRES_SECS`]).
-pub(crate) const ANTIGRAVITY_HANDSHAKE_AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Switching the cached method on a gateway needs no browser. The CLI
+/// acknowledges that switch without a Google credential (launch.rs).
+pub(crate) const ANTIGRAVITY_HANDSHAKE_AUTH_TIMEOUT: Duration = Duration::from_secs(15);
+const GOOGLE_SIGN_IN_TIMEOUT: Duration = if cfg!(feature = "tauri-runtime") {
+    Duration::from_secs(crate::acp::antigravity_login::LOGIN_EXPIRES_SECS)
+} else {
+    // Allow a cached credential refresh on a server, not a browser login.
+    Duration::from_secs(8)
+};
+const GOOGLE_SIGN_IN_NOTICE: (&str, &str) = (
+    "Waiting for Antigravity Google sign-in",
+    if cfg!(feature = "tauri-runtime") {
+        "Complete Google sign-in in your browser, or use the paste-code flow in Agent Settings → Antigravity → Sign in if no browser opened."
+    } else {
+        "Use the paste-code flow in Agent Settings → Antigravity → Sign in, or run agy acp --login on the server host."
+    },
+);
 
 pub struct Antigravity;
 
@@ -88,6 +101,7 @@ impl AcpDialect for Antigravity {
     /// readback, which a custom agent does not share (its history is codeg's
     /// own transcript).
     fn seed_session_state(&self, spawn: &Spawn<'_>, state: &mut SessionState) -> bool {
+        state.antigravity_gateway_bound = launch::antigravity_gateway_bound(spawn.knob_env);
         state.antigravity_auth_method =
             launch::antigravity_handshake_auth_method_for_env(spawn.knob_env);
         if !spawn.agent.is_custom() {
@@ -136,13 +150,17 @@ impl AcpDialect for Antigravity {
             return None;
         }
         let google = method == "oauth-personal";
+        let interactive = google && !state.antigravity_gateway_bound;
         Some(HandshakeAuth {
             method_id: method.to_string(),
-            timeout: if google {
-                Duration::from_secs(crate::acp::antigravity_login::LOGIN_EXPIRES_SECS)
+            notice: interactive.then_some(GOOGLE_SIGN_IN_NOTICE),
+            timeout: if interactive {
+                GOOGLE_SIGN_IN_TIMEOUT
             } else {
                 ANTIGRAVITY_HANDSHAKE_AUTH_TIMEOUT
             },
+            // Even a non-interactive gateway switch must not fall through
+            // to the wrong cached login when the switch failed.
             required: google,
         })
     }

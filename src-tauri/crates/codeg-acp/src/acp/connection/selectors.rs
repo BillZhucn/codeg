@@ -476,17 +476,48 @@ pub(super) async fn set_config_option_for_agent(
     config_id: String,
     value_id: String,
 ) -> Result<SetterOutcome, agent_client_protocol::Error> {
-    let host = ConnectionHost {
-        cx,
-        state,
-        emitter,
-    };
+    let host = ConnectionHost { cx, state, emitter, replay: None };
     if let Some(set) =
         dialect_for(agent_type).set_config_option(&host, &session_id.0, &config_id, &value_id)
     {
         return set.await;
     }
     set_session_config_option(cx, session_id, state, emitter, config_id, value_id).await
+}
+
+/// An optional preference timing out leaves the reported choices intact.
+/// Never send a prompt on an unconfirmed permission mode or explicit source.
+#[derive(Default)]
+pub(super) struct SelectorReplay {
+    refused: AtomicBool,
+}
+
+impl SelectorReplay {
+    pub(super) fn timed_out(&self, required: bool) {
+        if required {
+            self.refused.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn check(&self) -> Result<(), agent_client_protocol::Error> {
+        if self.refused.load(Ordering::Relaxed) {
+            return Err(agent_client_protocol::util::internal_error(
+                "A required permission or source setting timed out. No message was sent.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn requires_confirmation(id: &str, options: &[SessionConfigOption]) -> bool {
+    let key = id.to_ascii_lowercase();
+    if matches!(key.as_str(), "reasoning_effort" | "thought_level" | "effort") {
+        return false;
+    }
+    matches!(key.as_str(), "mode" | "provider" | "account" | "source")
+        || ["permission", "approval", "sandbox", "auto_approve", "autoapprove"]
+            .iter().any(|word| key.contains(*word))
+        || options.iter().any(|option| option.id.to_string() == id && is_mode_config_option(option))
 }
 
 /// Emit the composer's session config-option selectors: the dialect's own
@@ -521,11 +552,8 @@ pub(super) async fn apply_and_emit_session_config_options(
     // `apply_preferred_session_options`. See `SessionState::asserted_config_values`.
     state.write().await.asserted_config_values.clear();
     let dialect = dialect_for(agent_type);
-    let host = ConnectionHost {
-        cx,
-        state,
-        emitter,
-    };
+    let replay = SelectorReplay::default();
+    let host = ConnectionHost { cx, state, emitter, replay: Some(&replay) };
     let source = SelectorSource {
         session_id: &session.session_id().0,
         meta: session_meta,
@@ -537,6 +565,7 @@ pub(super) async fn apply_and_emit_session_config_options(
     };
     if let Some(establish) = dialect.establish_selectors(&host, source) {
         establish.await;
+        replay.check()?;
         let refusal = {
             let s = state.read().await;
             dialect.source_refusal(&s, Ok(s.config_options.as_deref().unwrap_or_default()))
@@ -586,8 +615,10 @@ pub(super) async fn apply_and_emit_session_config_options(
         preferred_config_values,
         session_models,
         initial_config_options,
+        Some(&replay),
     )
     .await;
+    replay.check()?;
     let settled = map_session_config_options(&updated);
     let refusal = dialect.source_refusal(&*state.read().await, Ok(&settled));
     if let Some(message) = refusal {
@@ -634,7 +665,7 @@ async fn ask_for_models(
         for model in models {
             let value = SessionConfigOptionValue::value_id(model.clone());
             let id = MODEL_OPTION_ID.to_string();
-            let set = set_session_config_option_inner(cx, session_id, id, value).await;
+            let set = replay_step(set_session_config_option_inner(cx, session_id, id, value)).await?;
             match set {
                 Ok(options) if offers_model(&map_session_config_options(&options), model) => {
                     return Some(options);
@@ -1109,6 +1140,7 @@ pub(super) async fn apply_preferred_session_options(
     preferred_config_values: &BTreeMap<String, String>,
     session_models: Option<&serde_json::Value>,
     initial_config_options: Vec<SessionConfigOption>,
+    replay: Option<&SelectorReplay>,
 ) -> Vec<SessionConfigOption> {
     let mut options = initial_config_options;
     // Ids this launch must not replay a saved preference for — see
@@ -1155,16 +1187,23 @@ pub(super) async fn apply_preferred_session_options(
                  the agent no longer offers that mode"
             );
         } else if needs_apply {
-            match set_session_mode(cx, session_id, state, emitter, pref_mode.to_string()).await {
+            let mode = set_session_mode(cx, session_id, state, emitter, pref_mode.to_string());
+            match replay_step(mode).await {
                 // The list emitted below was read before the switch, and an
                 // agent need not push a fresh one for it (Antigravity 1.5.2
                 // answers `set_mode` with `{}`): point its mode selector at the
                 // mode, or the screen shows the old one and the session's mode
                 // follows that selector back (`SessionState`).
-                Ok(()) => point_mode_options_at(&mut options, pref_mode),
-                Err(e) => tracing::error!(target: "codeg_lib::acp::connection", 
+                Some(Ok(())) => point_mode_options_at(&mut options, pref_mode),
+                Some(Err(e)) => tracing::error!(target: "codeg_lib::acp::connection",
                     "[ACP] failed to apply preferred mode '{pref_mode}' on connect: {e}"
                 ),
+                None => {
+                    if let Some(replay) = replay {
+                        replay.timed_out(true);
+                    }
+                    return options;
+                }
             }
         }
     }
@@ -1181,7 +1220,8 @@ pub(super) async fn apply_preferred_session_options(
     // session, and is not set a second time (see `prepare_initial_options`).
     let sent = std::mem::take(&mut state.write().await.standard.sent_options);
     let mut model_not_set: Option<&String> = None;
-    for (config_id, value_id) in ordered {
+    let mut ordered = ordered.into_iter();
+    while let Some((config_id, value_id)) = ordered.next() {
         if never_replayed(config_id) {
             tracing::info!(target: "codeg_lib::acp::connection", 
                 "[ACP] skipping preferred config '{config_id}'='{value_id}' on connect: \
@@ -1245,9 +1285,28 @@ pub(super) async fn apply_preferred_session_options(
         let is_boolean =
             advertised.is_some_and(|o| matches!(o.kind, SessionConfigKind::Boolean(_)));
         let value = encode_config_option_value(is_boolean, value_id);
-        match set_session_config_option_inner(cx, session_id, config_id.clone(), value).await {
-            Ok(updated) => options = updated,
-            Err(e) => {
+        let set = set_session_config_option_inner(cx, session_id, config_id.clone(), value);
+        match replay_step(set).await {
+            Some(Ok(updated)) => options = updated,
+            None => {
+                tracing::warn!(target: "codeg_lib::acp::connection",
+                    "[ACP] timed out replaying '{config_id}'; keeping confirmed selectors"
+                );
+                if let Some(replay) = replay {
+                    let source_model = (config_id == "model"
+                        || advertised.is_some_and(is_model_config_option))
+                        && state.read().await.launch_provider.is_some();
+                    let required = source_model || std::iter::once(config_id)
+                        .chain(ordered.map(|(id, _)| id))
+                        .any(|id| !never_replayed(id) && requires_confirmation(id, &options));
+                    replay.timed_out(required);
+                }
+                if set_anyway {
+                    model_not_set = Some(config_id);
+                }
+                break;
+            }
+            Some(Err(e)) => {
                 tracing::error!(target: "codeg_lib::acp::connection", 
                     "[ACP] failed to apply preferred config '{config_id}'='{value_id}' \
                      on connect: {e}"
@@ -1328,4 +1387,24 @@ pub(super) async fn take_asserted_config_drift(
         .into_iter()
         .map(|(config_id, value_id)| (config_id.clone(), value_id.clone()))
         .collect()
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+
+    #[test]
+    fn a_skipped_permission_or_source_is_never_assumed_to_have_landed() {
+        let replay = SelectorReplay::default();
+        for id in ["effort", "reasoning_effort", "thought_level"] {
+            replay.timed_out(requires_confirmation(id, &[]));
+        }
+        assert!(replay.check().is_ok());
+        for id in ["mode", "permissions", "approval_policy", "provider", "sandbox"] {
+            assert!(requires_confirmation(id, &[]));
+        }
+        replay.timed_out(true);
+        replay.timed_out(false);
+        assert!(replay.check().is_err());
+    }
 }

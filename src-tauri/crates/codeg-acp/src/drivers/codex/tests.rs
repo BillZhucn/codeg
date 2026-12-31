@@ -762,6 +762,7 @@ async fn a_one_shot_thread_is_ephemeral_and_has_no_mcp_server_or_environment() {
 
     let start = params_of(&rig.fake, "thread/start").await;
     assert_eq!(start["ephemeral"], true);
+    assert!(start.get("approvalsReviewer").is_none());
     assert_eq!(start["environments"], json!([]));
     assert!(start.get("approvalPolicy").is_some(), "{start}");
     let config = &start["config"];
@@ -921,6 +922,11 @@ async fn a_projects_own_approval_policy_goes_with_its_threads() {
         let params = params_of(&rig.fake, method).await;
         assert_eq!(params["approvalPolicy"], "on-request", "{method}: {params}");
         assert!(params.get("sandbox").is_none(), "{method}: {params}");
+        if method == "thread/start" {
+            assert_eq!(params["approvalsReviewer"], "auto_review");
+        } else {
+            assert!(params.get("approvalsReviewer").is_none());
+        }
     }
 }
 
@@ -943,6 +949,7 @@ async fn a_project_whose_settings_cant_be_read_asks_before_it_acts() {
     rig.driver.new_session(FENCE, open_session()).await.expect("opened");
     let params = params_of(&rig.fake, "thread/start").await;
     assert_eq!(params["approvalPolicy"], "on-request", "{params}");
+    assert!(params.get("approvalsReviewer").is_none());
 }
 
 /// Codex takes any name for a model and fails at the turn. One that the user's

@@ -1475,7 +1475,7 @@
         "installedVersion": "로컬 CLI v{version}",
         "updateAvailable": "업데이트 가능: v{version}",
         "upToDate": "최신 버전입니다 (v{version})",
-        "minVersionWarning": "stdin MCP/설정 전달을 위해 Claude Code v{min} 이상이 필요합니다. 먼저 로컬 CLI를 업데이트하세요.",
+        "minVersionWarning": "Claude Code v{min} 이상이 필요합니다. 세션을 시작하려면 로컬 CLI를 업데이트하세요.",
         "checkUpdates": "업데이트 확인",
         "updateButton": "로컬 CLI 업데이트 (v{version})",
         "updateButtonPlain": "로컬 CLI 업데이트",

@@ -192,6 +192,7 @@ import type {
   AcpAgentStatus,
   AgentLatestRelease,
   ClaudeLocalCliStatus,
+  ClaudeUpdateTarget,
   AgentDiagnosticsReport,
   GrokStructuredConfig,
   CodexSandboxStructuredConfig,
@@ -1176,11 +1177,12 @@ export async function acpInspectClaudeLocalCli(
 }
 
 export async function acpUpdateClaudeLocalCli(
-  taskId: string
+  taskId: string,
+  expected: ClaudeUpdateTarget
 ): Promise<ClaudeLocalCliStatus> {
   return getTransport().call(
     "acp_update_claude_local_cli",
-    { taskId },
+    { taskId, expected },
     { timeoutMs: 16 * 60_000 }
   )
 }

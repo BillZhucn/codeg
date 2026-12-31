@@ -130,6 +130,7 @@ impl AcpDialect for Trae {
 pub fn pat_sign_in(pat_configured: bool, advertised: &[&str]) -> Option<HandshakeAuth> {
     let method = crate::acp::trae::TRAE_PAT_AUTH_METHOD;
     (pat_configured && advertised.contains(&method)).then(|| HandshakeAuth {
+        notice: None,
         method_id: method.to_string(),
         timeout: TRAE_PAT_SIGN_IN_TIMEOUT,
         required: false,
@@ -465,6 +466,7 @@ mod tests {
         assert_eq!(
             Trae.handshake_auth(&state, &advertised(&init)),
             Some(HandshakeAuth {
+                notice: None,
                 method_id: "trae-tob-pat".to_string(),
                 timeout: TRAE_PAT_SIGN_IN_TIMEOUT,
                 required: false,

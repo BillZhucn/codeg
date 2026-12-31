@@ -104,6 +104,7 @@ pub struct OptionSources {
     pub config: Option<ConfigReadResponse>,
     /// `configRequirements/read`.
     pub requirements: Option<ConfigRequirements>,
+    pub requirements_read: bool,
     /// `collaborationMode/list`; empty on a server without it.
     pub collaboration_modes: Vec<CollaborationModeMask>,
     /// The thread's settings as Codex reported them; `None` before a thread.
@@ -738,6 +739,38 @@ fn mode_option(sources: &OptionSources, overrides: &Overrides) -> ConfigOption {
         disabled_reason: None,
         model_levels: BTreeMap::new(),
     }
+}
+
+/// Personal #63. Ask the server to review eligible approvals, without
+/// granting workspace access, changing the approval policy, or replacing
+/// an explicit choice. The caller restricts this to fresh sessions with
+/// a successful project config read. A failed requirements read is not
+/// equivalent to a successful read returning no restrictions.
+pub(super) fn prefer_auto_review(sources: &OptionSources, params: &mut ThreadStartParams) {
+    let Some(read) = &sources.config else { return };
+    if !sources.requirements_read
+        || params.approvals_reviewer.is_some()
+        || params.permissions.is_some()
+        || params.sandbox.is_some()
+        || params.approval_policy != Some(AskForApproval::OnRequest)
+        || !preset_allowed(&Mode::AutoReview, sources.requirements.as_ref())
+    {
+        return;
+    }
+    for key in ["approvals_reviewer", "default_permissions", "profile", "approval_policy", "sandbox_mode"] {
+        // A per-thread -c wins over the earlier config/read. Never guess
+        // what an explicit profile, custom policy or sandbox means here.
+        if params.config.as_ref().is_some_and(|config| config.contains_key(key)) {
+            return;
+        }
+        if let Some(value) = read.config.get(key).filter(|v| !v.is_null()) {
+            match (key, value.as_str()) {
+                ("sandbox_mode", Some("workspace-write")) | ("approval_policy", Some("on-request")) => {}
+                _ => return,
+            }
+        }
+    }
+    params.approvals_reviewer = Some(ApprovalsReviewer::AutoReview);
 }
 
 /// The modes the requirements allow, presets first, then named profiles.
@@ -1748,6 +1781,43 @@ mod tests {
 
         // codex-acp's old switch is converted at the cut-over, not here.
         assert!(apply(&mut overrides, SPEED, &text("on")).is_err());
+    }
+
+    #[test]
+    fn review_defaults_preserve_configuration_and_require_authority() {
+        let mut sources = sources();
+        let mut start = ThreadStartParams {
+            approval_policy: Some(AskForApproval::OnRequest),
+            ..Default::default()
+        };
+        prefer_auto_review(&sources, &mut start);
+        assert!(start.approvals_reviewer.is_none(), "requirements unavailable");
+        sources.requirements_read = true;
+        sources.requirements = Some(requirements(json!({"allowedApprovalsReviewers":["user"]})));
+        prefer_auto_review(&sources, &mut start);
+        assert!(start.approvals_reviewer.is_none());
+        sources.requirements = None;
+        for (key, value) in [
+            ("approvals_reviewer", "user"),
+            ("sandbox_mode", "read-only"),
+            ("sandbox_mode", "danger-full-access"),
+            ("default_permissions", "team"),
+            ("profile", "private"),
+            ("approval_policy", "untrusted"),
+        ] {
+            sources.config.as_mut().unwrap().config.insert(key.into(), json!(value));
+            prefer_auto_review(&sources, &mut start);
+            assert!(start.approvals_reviewer.is_none(), "{key}");
+            sources.config.as_mut().unwrap().config.remove(key);
+        }
+        start.config = Some(Map::from_iter([("approvals_reviewer".into(), json!("user"))]));
+        prefer_auto_review(&sources, &mut start);
+        assert!(start.approvals_reviewer.is_none());
+        start.config = None;
+        prefer_auto_review(&sources, &mut start);
+        assert_eq!(start.approvals_reviewer, Some(ApprovalsReviewer::AutoReview));
+        assert_eq!(start.approval_policy, Some(AskForApproval::OnRequest));
+        assert!(start.sandbox.is_none() && start.permissions.is_none());
     }
 
     #[test]

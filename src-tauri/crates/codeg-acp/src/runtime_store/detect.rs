@@ -136,14 +136,6 @@ impl Resolved {
     }
 }
 
-/// The user's copy the "update mine" command is for: the one chosen, else
-/// the first one that ran but was too old or broken.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct MineCopy {
-    method: InstallMethod,
-    version: String,
-}
-
 /// What [`detect`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Detection {
@@ -152,15 +144,23 @@ pub struct Detection {
     /// `None` when nothing usable was found (readiness: not installed, too
     /// old, broken, …, per the candidates).
     pub chosen: Option<Resolved>,
-    mine: Option<MineCopy>,
+    rejected_mine: Option<Box<Resolved>>,
 }
 
 impl Detection {
+    /// The selected copy for inspection. An old or broken user installation
+    /// is still updatable when no launchable program was selected. Never
+    /// feed this fallback into the launcher or prefer it over Codeg's copy.
+    pub(crate) fn inspectable(&self) -> Option<&Resolved> {
+        self.chosen.as_ref().or(self.rejected_mine.as_deref())
+    }
+
     /// The command that updates the user's own copy; `None` when there is
     /// none or it updates elsewhere.
     pub fn update_command(&self) -> Option<String> {
-        let mine = self.mine.as_ref()?;
-        reminder::update_command(self.cli, &mine.method, Some(&mine.version))
+        let mine = self.chosen.as_ref().filter(|copy| !copy.is_managed())
+            .or(self.rejected_mine.as_deref())?;
+        reminder::update_command(self.cli, mine.install_method.as_ref()?, Some(&mine.version))
     }
 
     pub fn diagnostics(&self, last_install_log: Option<String>) -> AgentDiagnostics {
@@ -334,7 +334,7 @@ pub async fn detect(request: &DetectRequest<'_>) -> Detection {
         candidates: Vec::new(),
         seen: Vec::new(),
         chosen: None,
-        mine: None,
+        rejected_mine: None,
     };
     if let Some(explicit) = explicit_candidate(request) {
         run.consider(explicit, CliOrigin::Explicit).await;
@@ -380,7 +380,7 @@ struct Run<'r, 'a> {
     /// Real paths seen, with the path each was first found under.
     seen: Vec<(PathBuf, PathBuf)>,
     chosen: Option<Resolved>,
-    mine: Option<MineCopy>,
+    rejected_mine: Option<Box<Resolved>>,
 }
 
 impl Run<'_, '_> {
@@ -389,7 +389,7 @@ impl Run<'_, '_> {
             cli: self.request.cli,
             candidates: self.candidates,
             chosen: self.chosen,
-            mine: self.mine,
+            rejected_mine: self.rejected_mine,
         }
     }
 
@@ -474,11 +474,18 @@ impl Run<'_, '_> {
         };
         let method = install_method(cli, &real);
         if let Some((verdict, detail)) = rejection(cli, &version, request.compat) {
-            if self.mine.is_none() {
-                self.mine = Some(MineCopy {
-                    method,
+            if self.rejected_mine.is_none() {
+                self.rejected_mine = Some(Box::new(Resolved {
+                    cli,
+                    program: startable.program,
+                    env: startable.env,
                     version: version.clone(),
-                });
+                    origin,
+                    path: found.clone(),
+                    real_path: real,
+                    install_method: Some(method),
+                    cwd_sensitive,
+                }));
             }
             self.push(&found, Some(version), origin, verdict, Some(detail));
             return;
@@ -486,10 +493,6 @@ impl Run<'_, '_> {
         let detail = cwd_sensitive
             .then(|| "a per-folder shim: the version can differ by folder".to_owned());
         self.push(&found, Some(version.clone()), origin, CliVerdict::Used, detail);
-        self.mine = Some(MineCopy {
-            method: method.clone(),
-            version: version.clone(),
-        });
         self.chosen = Some(Resolved {
             cli,
             program: startable.program,

@@ -50,6 +50,7 @@ pub(super) fn echoes_operation(update: &SessionUpdate, op_id: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_turn_notification(
     notif: SessionNotification,
+    transcript: TranscriptTarget,
     agent_type: AgentType,
     state: &Arc<RwLock<SessionState>>,
     emitter: &EventEmitter,
@@ -65,7 +66,7 @@ pub(super) async fn handle_turn_notification(
         track_terminal_tool_calls(&notif.update, tracked_terminal_tool_calls);
     probe.note_update(agent_type, &notif.update);
     // Custom agents have no store of their own to parse later.
-    record_transcript_update(agent_type, &session_id.0, &notif.update);
+    record_transcript_update(transcript, &session_id.0, &notif.update);
     emit_conversation_update(
         state,
         emitter,
@@ -651,7 +652,9 @@ pub(super) async fn emit_conversation_update(
             // The closing "Response received" frame of an Antigravity question
             // would overwrite the answered card the bridge recorded (see
             // `take_antigravity_answered_close`).
-            if take_antigravity_answered_close(state, &tool_call_id).await {
+            if take_antigravity_answered_close(state, &tool_call_id, tcu.fields.status.as_ref())
+                .await
+            {
                 return;
             }
             // Trailing `in_progress` / `completed` frames after an answered

@@ -27,7 +27,12 @@ import type {
 import { acpDeleteCustomAgent } from "@/lib/api"
 import { openUrl } from "@/lib/platform"
 import { hasSignIn, keyIsOurs, sourceLabelOf } from "@/lib/source-label"
-import { customAgentId, type AcpAgentInfo, type AgentType } from "@/lib/types"
+import {
+  customAgentId,
+  type AcpAgentInfo,
+  type AgentType,
+  type ClaudeUpdateTarget,
+} from "@/lib/types"
 import { refreshSources } from "@/stores/sources-store"
 
 import type { UpgradeAll } from "../agent-settings-parts"
@@ -75,7 +80,7 @@ type Asked =
   | { type: "install_version"; agent: AcpAgentInfo }
   | { type: "install_latest"; agent: AcpAgentInfo; version: string }
   /** The user's own copy, updated by the program it came from. */
-  | { type: "own_update"; agent: AcpAgentInfo }
+  | { type: "own_update"; agent: AcpAgentInfo; target?: ClaudeUpdateTarget }
 
 export interface AgentActions {
   /** Does what a row's button says. */
@@ -343,8 +348,18 @@ export function useAgentActions({
           agent,
           version: wanted.payload,
         })
-      case "upgrade_system":
-        return setAsked({ type: "own_update", agent })
+      case "upgrade_system": {
+        const target =
+          "claudeTarget" in wanted ? wanted.claudeTarget : undefined
+        if (
+          agent.agent_type === "claude_code" &&
+          agent.distribution_type === "native" &&
+          !target
+        ) {
+          return recheck(agent.agent_type)
+        }
+        return setAsked({ type: "own_update", agent, target })
+      }
       case "manage_opencode_plugins":
         return plugins.show(true)
       case "retry_connection":
@@ -466,10 +481,15 @@ export function useAgentActions({
           asked={asked}
           onChange={change}
           onClose={close}
-          onOwnUpdate={(agent) => {
+          onOwnUpdate={(agent, target) => {
             // What it prints is there.
             open(agent.agent_type, "version")
-            change(agent, "upgrade_system")
+            if (target) {
+              if (!taken())
+                void installer.run(agent, "upgrade_system", undefined, target)
+            } else {
+              change(agent, "upgrade_system")
+            }
           }}
           onDelete={async (agent) => {
             const id = customAgentId(agent.agent_type)
@@ -577,7 +597,7 @@ function Question({
     kind: RunningActionKind,
     version?: string
   ) => void
-  onOwnUpdate: (agent: AcpAgentInfo) => void
+  onOwnUpdate: (agent: AcpAgentInfo, target?: ClaudeUpdateTarget) => void
   onDelete: (agent: AcpAgentInfo) => Promise<void>
   onClose: () => void
 }) {
@@ -614,9 +634,26 @@ function Question({
       return (
         <ConfirmDialog
           title={t("dialogs.ownUpdateTitle", { name })}
-          description={t("dialogs.ownUpdateDescription", { name })}
+          description={
+            <>
+              {t("dialogs.ownUpdateDescription", { name })}
+              {asked.target ? (
+                <span className="mt-2 block break-all font-mono text-xs">
+                  {asked.target.path} · v{asked.target.version}
+                  {asked.target.program !== asked.target.path ? (
+                    <span className="block">{asked.target.program}</span>
+                  ) : null}
+                  {asked.target.npmPrefix ? (
+                    <span className="block">
+                      npm --prefix {asked.target.npmPrefix}
+                    </span>
+                  ) : null}
+                </span>
+              ) : null}
+            </>
+          }
           confirm={t("list.action.update")}
-          onConfirm={() => onOwnUpdate(agent)}
+          onConfirm={() => onOwnUpdate(agent, asked.target)}
           onClose={onClose}
         />
       )

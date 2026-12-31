@@ -5,6 +5,7 @@ import type {
   AcpAgentInfo,
   AgentLatestRelease,
   CheckStatus,
+  ClaudeUpdateTarget,
   FixAction,
   PreflightResult,
 } from "@/lib/types"
@@ -51,6 +52,7 @@ export type UiFixAction =
         // Payload is the version to install, not the agent type.
         | "upgrade_latest"
       payload: string
+      claudeTarget?: ClaudeUpdateTarget
       // When true, the fix renders as a greyed-out button (e.g. the uvx
       // agent-install action while the uv runtime isn't ready yet).
       disabled?: boolean

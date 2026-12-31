@@ -2166,6 +2166,67 @@ fn options_sent(driver: &FakeDriver) -> Vec<(String, OptionValue)> {
         .collect()
 }
 
+fn claude_mode() -> ConfigOption {
+    let mut mode = option("mode", OptionApply::Live);
+    mode.category = OptionCategory::Mode;
+    mode.value_source = ValueSource::Reported;
+    mode.kind = OptionKind::Select {
+        value: Some("default".to_owned()),
+        choices: ["default", "auto"].into_iter().map(|id| codeg_protocol::agent::ConfigChoice {
+            value: id.to_owned(),
+            name: id.to_owned(),
+            description: None,
+            model_id: None,
+            context_window: None,
+        }).collect(),
+    };
+    mode
+}
+
+#[tokio::test]
+async fn the_first_visible_mode_is_settled_and_only_confirmed_auto_is_replayed() {
+    for (outcome, expected, replay) in [
+        (DriverSetterOutcome::Confirmed { current: OptionValue::String("auto".into()) }, "auto", true),
+        (DriverSetterOutcome::Accepted, "auto", false),
+        (DriverSetterOutcome::Refused { message: "policy".into() }, "default", false),
+    ] {
+        let (h, mut wire) = harness(every_capability());
+        let mut launch = h.launch();
+        launch.prefer_auto = true;
+        h.factory.offer(vec![claude_mode()]);
+        h.factory.prepare_next(move |driver| driver.push_setter_outcome(outcome));
+
+        let host = h.shell.host(launch);
+        let test = async {
+            let first = h.factory.driver(0).await;
+            opened(&h.shell).await;
+            assert_eq!(options_sent(&first), vec![("mode".into(), OptionValue::String("auto".into()))]);
+            h.shell.reconnect(Reconnect::default()).await.expect("reconnected");
+            let second = h.factory.driver(1).await;
+            h.tx.send(ConnectionCommand::Disconnect).await.unwrap();
+            second
+        };
+        let (result, second) = tokio::join!(host, test);
+        result.expect("clean shutdown");
+        let events = wire.events();
+        let first_mode = events.iter().find_map(|event| match event {
+            AgentEvent::SessionPatch { patch } if patch.capabilities.is_some() => {
+                patch.options.as_ref()?.iter().find(|o| o.id == "mode")
+            }
+            _ => None,
+        }).expect("initial catalog");
+        assert!(matches!(&first_mode.kind, OptionKind::Select { value: Some(mode), .. } if mode == expected));
+        let commands = second.commands();
+        let FakeCommand::ResumeSession(resumed) = &commands[1] else {
+            panic!("expected resume")
+        };
+        assert_eq!(resumed.open.initial_options.contains(&InitialOption {
+            id: "mode".to_owned(), value: OptionValue::String("auto".to_owned()),
+        }), replay);
+        assert!(options_sent(&second).is_empty());
+    }
+}
+
 #[tokio::test]
 async fn option_changes_follow_the_options_apply_rule() {
     let (h, _wire) = harness(every_capability());

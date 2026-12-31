@@ -14,7 +14,7 @@ import {
   acpUpdateSystemAgent,
   acpUpdateClaudeLocalCli,
 } from "@/lib/api"
-import type { AcpAgentInfo } from "@/lib/types"
+import type { AcpAgentInfo, ClaudeUpdateTarget } from "@/lib/types"
 
 import type { RunningActionKind } from "./checks"
 import { agentInfo } from "./test-fixtures"
@@ -63,8 +63,9 @@ function start() {
   const run = (
     agent: AcpAgentInfo,
     kind: RunningActionKind,
-    version?: string
-  ) => act(() => result.current.run(agent, kind, version))
+    version?: string,
+    target?: ClaudeUpdateTarget
+  ) => act(() => result.current.run(agent, kind, version, target))
   return { result, follow, update, onDone, run }
 }
 
@@ -89,7 +90,15 @@ describe("what an agent's package can be asked", () => {
 describe("useInstaller", () => {
   it("updates the user's Claude CLI in the same tracked queue, then refreshes readiness", async () => {
     const { run, onDone, follow, update } = start()
+    const expected: ClaudeUpdateTarget = {
+      path: "/bin/claude",
+      program: "/bin/claude",
+      version: "2.1.280",
+      npmPrefix: null,
+      installKind: "native",
+    }
     vi.mocked(acpUpdateClaudeLocalCli).mockResolvedValue({
+      updateTarget: { ...expected, version: "2.1.355" },
       detectedPath: "/bin/claude",
       configuredPath: null,
       managed: false,
@@ -105,7 +114,13 @@ describe("useInstaller", () => {
     })
     await run(
       agentInfo({ agent_type: "claude_code", distribution_type: "native" }),
-      "upgrade_system"
+      "upgrade_system",
+      undefined,
+      expected
+    )
+    expect(acpUpdateClaudeLocalCli).toHaveBeenCalledWith(
+      expect.any(String),
+      expected
     )
     expect(follow).toHaveBeenCalledWith(
       vi.mocked(acpUpdateClaudeLocalCli).mock.lastCall?.[0],
@@ -117,6 +132,21 @@ describe("useInstaller", () => {
       installed_version: "2.1.355",
     })
     expect(onDone).toHaveBeenCalledWith("claude_code")
+  })
+
+  it("does not issue a Claude update without the confirmed installation", async () => {
+    const { run } = start()
+    const log = vi.spyOn(console, "error").mockImplementation(() => {})
+    try {
+      await run(
+        agentInfo({ agent_type: "claude_code", distribution_type: "native" }),
+        "upgrade_system"
+      )
+      expect(acpUpdateClaudeLocalCli).not.toHaveBeenCalled()
+      expect(acpUpdateSystemAgent).not.toHaveBeenCalled()
+    } finally {
+      log.mockRestore()
+    }
   })
 
   it("installs the recommended version, and starts afresh on an upgrade", async () => {

@@ -13,11 +13,31 @@ pub(super) fn transcript_dir_for(agent_type: AgentType) -> Option<&'static str> 
         .then(|| registry::registry_id_for(agent_type))
 }
 
+/// Resolve recording once per loop. A one-shot session must not create or
+/// append to a transcript, even if its adapter reuses a real chat's id.
+/// Carry this value into the turn, late replies and cancelled steering tasks.
+#[derive(Clone, Copy)]
+pub(super) struct TranscriptTarget {
+    agent: AgentType,
+    pub(super) dir: Option<&'static str>,
+}
+
+impl TranscriptTarget {
+    pub(super) fn for_owner(agent: AgentType, owner: &str) -> Self {
+        let dir = if crate::acp::one_shot::is_one_shot_owner(owner) {
+            None
+        } else {
+            transcript_dir_for(agent)
+        };
+        Self { agent, dir }
+    }
+}
+
 /// Ensure a Codeg-owned transcript exists with its header. No-op for agents
 /// with native stores, and idempotent per session (a reconnect keeps the original
 /// header, so the session's original cwd/start time survive).
-pub(super) fn record_transcript_header(agent_type: AgentType, session_id: &str, cwd: &str) {
-    drop(queue_transcript_header(agent_type, session_id, cwd, None));
+pub(super) fn record_transcript_header(target: TranscriptTarget, session_id: &str, cwd: &str) {
+    drop(queue_transcript_header(target, session_id, cwd, None));
 }
 
 /// [`record_transcript_header`] for a session that carries an existing
@@ -28,12 +48,12 @@ pub(super) fn record_transcript_header(agent_type: AgentType, session_id: &str, 
 /// are and this header links back to them, so the reader still sees one
 /// history. See [`crate::acp_transcript::TranscriptHeader::continues_from`].
 pub(super) async fn record_transcript_header_continuing(
-    agent_type: AgentType,
+    target: TranscriptTarget,
     session_id: &str,
     cwd: &str,
     continues_from: Option<&str>,
 ) {
-    let Some(ack) = queue_transcript_header(agent_type, session_id, cwd, continues_from) else {
+    let Some(ack) = queue_transcript_header(target, session_id, cwd, continues_from) else {
         return;
     };
     // Wait for the link to be DURABLE before returning, so it is on disk before
@@ -61,14 +81,14 @@ pub(super) async fn record_transcript_header_continuing(
 /// Build and enqueue the header write. `None` for agents with their own store
 /// (nothing is recorded); otherwise the writer's completion ack.
 pub(super) fn queue_transcript_header(
-    agent_type: AgentType,
+    target: TranscriptTarget,
     session_id: &str,
     cwd: &str,
     continues_from: Option<&str>,
 ) -> Option<tokio::sync::oneshot::Receiver<()>> {
-    let dir = transcript_dir_for(agent_type)?;
+    let dir = target.dir?;
     let mut header = crate::acp_transcript::TranscriptHeader::new(
-        &agent_type.as_wire(),
+        &target.agent.as_wire(),
         session_id,
         cwd,
         crate::acp_transcript::now_epoch_ms(),
@@ -94,8 +114,8 @@ pub(super) fn queue_transcript_header(
 /// end, which is the other place codeg waits). A prompt happens once per turn,
 /// so closing it costs one disk write per turn — nothing the user can perceive,
 /// against a failure that is permanent and silent.
-pub(super) async fn record_prompt(agent_type: AgentType, session_id: &str, blocks: &[ContentBlock]) {
-    let Some(dir) = transcript_dir_for(agent_type) else {
+pub(super) async fn record_prompt(target: TranscriptTarget, session_id: &str, blocks: &[ContentBlock]) {
+    let Some(dir) = target.dir else {
         return;
     };
     let Ok(payload) = serde_json::to_value(blocks) else {
@@ -119,8 +139,8 @@ pub(super) async fn record_prompt(agent_type: AgentType, session_id: &str, block
 /// hold it: the reply to the steer would glue onto the reply before it, and the
 /// message would vanish once the conversation is reopened. Recorded as the
 /// prompt it is, marked so the reader knows the turn did not start there.
-pub(super) async fn record_steer(agent_type: AgentType, session_id: &str, blocks: &[ContentBlock]) {
-    let Some(dir) = transcript_dir_for(agent_type) else {
+pub(super) async fn record_steer(target: TranscriptTarget, session_id: &str, blocks: &[ContentBlock]) {
+    let Some(dir) = target.dir else {
         return;
     };
     let Ok(payload) = serde_json::to_value(blocks) else {
@@ -134,12 +154,12 @@ pub(super) async fn record_steer(agent_type: AgentType, session_id: &str, blocks
 /// early receipt (the Antigravity CLI), paired with [`record_steer_rejected`]
 /// via `steer_id`. No-op for agents with their own store.
 pub(super) async fn record_provisional_steer(
-    agent_type: AgentType,
+    target: TranscriptTarget,
     session_id: &str,
     steer_id: &str,
     blocks: &[ContentBlock],
 ) {
-    let Some(dir) = transcript_dir_for(agent_type) else {
+    let Some(dir) = target.dir else {
         return;
     };
     let Ok(payload) = serde_json::to_value(blocks) else {
@@ -151,8 +171,8 @@ pub(super) async fn record_provisional_steer(
 
 /// Retract a provisional steered message recorded by [`record_provisional_steer`]
 /// after the adapter rejected its RPC. No-op for agents with their own store.
-pub(super) async fn record_steer_rejected(agent_type: AgentType, session_id: &str, steer_id: &str) {
-    let Some(dir) = transcript_dir_for(agent_type) else {
+pub(super) async fn record_steer_rejected(target: TranscriptTarget, session_id: &str, steer_id: &str) {
+    let Some(dir) = target.dir else {
         return;
     };
     let ack = crate::acp_transcript::record_steer_rejected(dir, session_id, steer_id);
@@ -167,14 +187,14 @@ pub(super) async fn record_steer_rejected(agent_type: AgentType, session_id: &st
 /// read before the final lines were flushed. The bound means a stalled writer
 /// delays nothing more than this.
 pub(super) async fn record_turn_end(
-    agent_type: AgentType,
+    target: TranscriptTarget,
     session_id: &str,
     stop_reason: &str,
     started_at_ms: u64,
     model: Option<String>,
     usage: Option<&agent_client_protocol::schema::v1::Usage>,
 ) {
-    let Some(dir) = transcript_dir_for(agent_type) else {
+    let Some(dir) = target.dir else {
         return;
     };
     let now = crate::acp_transcript::now_epoch_ms();
@@ -211,11 +231,11 @@ pub(super) async fn record_turn_end(
 /// the filter cannot drift from the reader it exists to serve), or an
 /// unserializable payload.
 pub(super) fn queue_transcript_update(
-    agent_type: AgentType,
+    target: TranscriptTarget,
     session_id: &str,
     update: &SessionUpdate,
 ) -> Option<tokio::sync::oneshot::Receiver<()>> {
-    let dir = transcript_dir_for(agent_type)?;
+    let dir = target.dir?;
     if !crate::parsers::acp_native::is_recorded_update(update) {
         return None;
     }
@@ -232,8 +252,8 @@ pub(super) fn queue_transcript_update(
 ///
 /// The ack is dropped: streamed chunks must never make the live read loop wait.
 /// Turn boundaries are the only place the live path bound-waits.
-pub(super) fn record_transcript_update(agent_type: AgentType, session_id: &str, update: &SessionUpdate) {
-    drop(queue_transcript_update(agent_type, session_id, update));
+pub(super) fn record_transcript_update(target: TranscriptTarget, session_id: &str, update: &SessionUpdate) {
+    drop(queue_transcript_update(target, session_id, update));
 }
 
 /// How long one hydrated line may take to land before hydration gives up on
@@ -260,11 +280,11 @@ pub(super) const HYDRATION_ACK_TIMEOUT: std::time::Duration = std::time::Duratio
 /// stops cleanly at a point" — which is what a prefix-honest reader can work
 /// with.
 pub(super) async fn record_hydrated_update(
-    agent_type: AgentType,
+    target: TranscriptTarget,
     session_id: &str,
     update: &SessionUpdate,
 ) -> bool {
-    let Some(ack) = queue_transcript_update(agent_type, session_id, update) else {
+    let Some(ack) = queue_transcript_update(target, session_id, update) else {
         return true;
     };
     match tokio::time::timeout(HYDRATION_ACK_TIMEOUT, ack).await {
@@ -278,5 +298,33 @@ pub(super) async fn record_hydrated_update(
             );
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_shots_never_open_a_codeg_recording_even_for_a_recorded_agent() {
+        for kind in [
+            AgentType::Custom("example"),
+            AgentType::Trae,
+            AgentType::CommandCode,
+            AgentType::MiniMaxCode,
+        ] {
+            let chat = TranscriptTarget::for_owner(kind, "main");
+            assert!(chat.dir.is_some(), "{kind}");
+            let hidden = TranscriptTarget::for_owner(kind, crate::acp::one_shot::OWNER_LABEL);
+            assert!(hidden.dir.is_none(), "{kind}");
+            assert!(queue_transcript_header(hidden, "shared", "/project", None).is_none());
+            let chunk = serde_json::from_value(serde_json::json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "temporary" }
+            })).unwrap();
+            assert!(crate::parsers::acp_native::is_recorded_update(&chunk));
+            assert!(queue_transcript_update(hidden, "shared", &chunk).is_none());
+        }
+        assert!(TranscriptTarget::for_owner(AgentType::Codex, "main").dir.is_none());
     }
 }

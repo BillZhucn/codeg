@@ -689,6 +689,26 @@ struct Inbox {
     reloads: mpsc::UnboundedReceiver<ReloadReply>,
 }
 
+/// Auto is a preference only for a fresh session whose CLI offers it.
+/// A mode applied at launch or pinned by policy always wins.
+fn offers_auto(options: &[ConfigOption]) -> bool {
+    options.iter().any(|option| {
+        option.id == "mode" && option.disabled_reason.is_none()
+            && matches!(option.value_source, ValueSource::Default | ValueSource::Reported)
+            && matches!(&option.kind, OptionKind::Select { value: Some(current), choices }
+                if current == "default" && choices.iter().any(|choice| choice.value == "auto"))
+    })
+}
+
+fn reflect_opening_mode(options: &mut [ConfigOption], mode: String, source: ValueSource) {
+    if let Some(option) = options.iter_mut().find(|option| option.id == "mode") {
+        if let OptionKind::Select { value, .. } = &mut option.kind {
+            *value = Some(mode);
+            option.value_source = source;
+        }
+    }
+}
+
 struct Host<'a> {
     shell: &'a ConnectionShell,
     factory: Arc<dyn DriverFactory>,
@@ -1024,11 +1044,36 @@ impl<'a> Host<'a> {
             shell.connection_id(),
             if opens_new { "opened" } else { "reopened" }
         );
-        let options = if opened.options.is_empty() {
+        let mut options = if opened.options.is_empty() {
             init.options
         } else {
             opened.options
         };
+        // A session patch with capabilities opens both readiness gates:
+        // probes can read the native snapshot directly, and the feed wakes
+        // callers waiting for SelectorsReady. Settle the preference first.
+        if prefer_auto && offers_auto(&options) {
+            let apply = driver.set_option(fence, "mode", OptionValue::String("auto".into()));
+            match during(shell, &self.state, self.live.as_ref(), apply).await? {
+                Ok(DriverSetterOutcome::Confirmed { current: OptionValue::String(mode) }) => {
+                    if mode == "auto" {
+                        // This generation chose Auto. Only this host carries
+                        // it across restarts; never change the user's settings.
+                        self.picked.insert("mode".to_owned());
+                    }
+                    reflect_opening_mode(&mut options, mode, ValueSource::Applied);
+                }
+                Ok(DriverSetterOutcome::Accepted) => {
+                    // Accepted is not confirmation. A later report remains
+                    // authoritative, and an unconfirmed choice is not replayed.
+                    reflect_opening_mode(&mut options, "auto".to_owned(), ValueSource::Dispatched);
+                }
+                Ok(_) | Err(_) => {
+                    tracing::debug!(target: "codeg_lib::driver::shell::host",
+                        "the driver did not apply the optional Auto preference");
+                }
+            }
+        }
         shell.published.emit(
             fence,
             AgentEvent::SessionPatch {
@@ -1041,18 +1086,6 @@ impl<'a> Host<'a> {
             },
         );
         shell.published.fed().await;
-        // The model tells us whether it supports Auto only after initialize.
-        // Never upgrade an explicit mode, a resumed session, or a restart.
-        if prefer_auto && self.options().iter().any(|option| {
-            option.id == "mode" && option.disabled_reason.is_none()
-                && matches!(option.value_source, ValueSource::Default | ValueSource::Reported)
-                && matches!(&option.kind, OptionKind::Select { value: Some(current), choices }
-                    if current == "default" && choices.iter().any(|choice| choice.value == "auto"))
-        }) {
-            let apply = driver.set_option(fence, "mode", OptionValue::String("auto".into()));
-            let _outcome = during(shell, &self.state, self.live.as_ref(), apply).await?;
-            shell.published.fed().await;
-        }
         Ok(opened.initial_options)
     }
 

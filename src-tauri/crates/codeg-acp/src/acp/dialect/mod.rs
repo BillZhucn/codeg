@@ -386,6 +386,9 @@ pub struct ClientCapabilityExtras {
 /// An `authenticate` to run between `initialize` and the first session request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandshakeAuth {
+    /// A sign-in that can wait on the person. Show a delayed notice and
+    /// keep the recovery instructions on a failure or timeout.
+    pub notice: Option<(&'static str, &'static str)>,
     pub method_id: String,
     pub timeout: std::time::Duration,
     /// A failure (or timeout) fails the handshake instead of being logged and

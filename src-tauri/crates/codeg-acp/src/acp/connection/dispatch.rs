@@ -162,6 +162,7 @@ pub(super) fn goal_control<'a>(
 /// turn is published before the reply that follows its echo.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn steer<'a>(
+    transcript: TranscriptTarget,
     cx: ConnectionTo<Agent>,
     sid: SessionId,
     blocks: Vec<PromptInputBlock>,
@@ -176,6 +177,7 @@ pub(super) fn steer<'a>(
         let wire_blocks =
             crate::acp::prompt_admission::steer_wire_blocks(&blocks, extension_frames);
         let host = ConnectionHost {
+            replay: None,
             cx: &cx,
             state,
             emitter,
@@ -203,7 +205,7 @@ pub(super) fn steer<'a>(
             // the encoding it went out in, and before the reply, so every
             // frame this loop takes in from here on lands after it.
             record_steer(
-                agent_type,
+                transcript,
                 &sid.0,
                 &map_prompt_blocks(wire_blocks.to_vec()),
             )
@@ -232,6 +234,7 @@ pub(super) fn rewind<'a>(
     };
     Box::pin(async move {
         let host = ConnectionHost {
+            replay: None,
             cx: &cx,
             state,
             emitter,
@@ -303,6 +306,7 @@ pub(super) fn fork<'a>(
             crate::acp::ext_launch::InstructionsDelivery::default()
         };
         let host = ConnectionHost {
+            replay: None,
             cx: &cx,
             state,
             emitter,

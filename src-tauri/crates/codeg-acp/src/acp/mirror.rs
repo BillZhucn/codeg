@@ -983,6 +983,11 @@ fn approval_rule_input(call: &Value) -> Value {
     }
     let mut review = serde_json::Map::new();
     if let Some(meta) = call.get("_meta") {
+        // Relative paths in a command are resolved from its terminal, which
+        // can differ from the workspace. No other terminal fields are needed.
+        if let Some(cwd) = text_at(meta, &["terminal_info", "cwd"]) {
+            review.insert("terminal_info".into(), serde_json::json!({ "cwd": cwd }));
+        }
         for key in ["codeg", "antigravity", "permission", "prompt", "toolName", "toolSummary"] {
             if let Some(value) = meta.get(key) {
                 review.insert(key.to_owned(), value.clone());

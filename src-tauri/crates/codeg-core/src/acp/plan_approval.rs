@@ -145,6 +145,10 @@ pub trait SessionPlanApprovalAccess: Send + Sync {
         plan_markdown: String,
     ) -> Option<RegisteredPlanApproval>;
 
+    /// Retire exactly the request withdrawn by its agent. A late withdrawal
+    /// after a user answer must not cancel a newer request on this connection.
+    async fn cancel_plan_approval(&self, parent_connection_id: &str, approval_id: &str);
+
     /// Cancel every pending plan approval parked on a connection that is tearing
     /// down. Called from the `run_connection` cleanup guard so a pending approval
     /// — and the ext handler task parked on it — is reclaimed synchronously on

@@ -1024,6 +1024,8 @@ impl crate::acp::plan_approval::SessionPlanApprovalAccess for TestNoPlanApproval
         None
     }
 
+    async fn cancel_plan_approval(&self, _parent_connection_id: &str, _approval_id: &str) {}
+
     async fn cancel_plan_approvals_by_parent(&self, _parent_connection_id: &str) {}
 }
 
@@ -1377,6 +1379,8 @@ impl crate::acp::plan_approval::SessionPlanApprovalAccess for RecordingAsks {
     ) -> Option<crate::acp::plan_approval::RegisteredPlanApproval> {
         None
     }
+
+    async fn cancel_plan_approval(&self, _parent_connection_id: &str, _approval_id: &str) {}
 
     async fn cancel_plan_approvals_by_parent(&self, parent_connection_id: &str) {
         self.plan_approvals

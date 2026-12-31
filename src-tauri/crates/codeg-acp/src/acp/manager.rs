@@ -609,7 +609,8 @@ async fn wait_for_session_started(
 
 /// A connection that has left the map while its process may still be running.
 struct DrainingChild {
-    agent: AgentType,
+    instance: AgentInstanceId,
+    session_id: Option<String>,
     /// The connection's live pid cell. `on_spawn` publishes the pid and
     /// `on_exit` zeroes it on a real reap.
     pid: Arc<std::sync::atomic::AtomicU32>,
@@ -2025,10 +2026,15 @@ impl ConnectionManager {
             })
             .await?
         } else {
+            let local_writer = match session_id.as_deref() {
+                Some(id) => self.local_acp_writer(&instance, id).await,
+                None => false,
+            };
             spawn_agent_connection(
                 connection_id.clone(),
                 working_dir,
                 session_id,
+                local_writer,
                 launch,
                 owner_window_label,
                 emitter,
@@ -6425,13 +6431,39 @@ impl ConnectionManager {
         }
     }
 
+    /// Give a local ACP process time to let go of a session. A similarly
+    /// named session on another account is not evidence of a local writer.
+    /// This only affects retries of the structured thread_active_writer error.
+    async fn local_acp_writer(&self, instance: &AgentInstanceId, session_id: &str) -> bool {
+        let connections = self.connections.lock().await;
+        for conn in connections.values().filter(|c| c.instance() == instance) {
+            if let Ok(state) = conn.state.try_read() {
+                let opening = state.opening_acp_session.as_ref().map(|(id, _)| id.as_str());
+                if state.external_id.as_deref().or(opening) == Some(session_id) {
+                    return true;
+                }
+            }
+        }
+        self.draining.lock().await.iter().any(|child| {
+            &child.instance == instance
+                && child.session_id.as_deref() == Some(session_id)
+                && (child.pid.load(std::sync::atomic::Ordering::SeqCst) != 0
+                    || child.parked_at.elapsed() < CLOSING_WAIT)
+        })
+    }
+
     /// Remember a connection's child until it is provably finished. Call while
     /// holding the connections lock, immediately after removing the entry.
     async fn park_draining(&self, conn: &AgentConnection) {
         let mut draining = self.draining.lock().await;
         prune_reaped(&mut draining);
+        // Never block a teardown holding the connections map on a writer.
+        let session_id = conn.state.try_read().ok().and_then(|s| {
+            s.external_id.clone().or_else(|| s.opening_acp_session.as_ref().map(|(id, _)| id.clone()))
+        });
         draining.push(DrainingChild {
-            agent: conn.agent_type,
+            instance: conn.instance().clone(),
+            session_id,
             pid: conn.child_pid.clone(),
             hosted: hosted::of(&conn.id).map(|_| conn.id.clone()),
             parked_at: std::time::Instant::now(),
@@ -6461,7 +6493,7 @@ impl ConnectionManager {
         }
         let mut draining = self.draining.lock().await;
         prune_reaped(&mut draining);
-        names.extend(draining.iter().map(|c| c.agent.to_string()));
+        names.extend(draining.iter().map(|c| c.instance.kind().to_string()));
         names.sort();
         names.dedup();
         names
@@ -7931,7 +7963,7 @@ impl ConnectionManager {
             prune_reaped(&mut draining);
             draining
                 .iter()
-                .filter(|c| c.agent == agent_type)
+                .filter(|c| c.instance.kind() == agent_type)
                 .map(|c| c.pid.clone())
                 .collect()
         };
@@ -9960,11 +9992,16 @@ impl ConnectionManager {
     /// plan mode active, re-surfaces on reconnect); the `PlanApprovalResolved`
     /// broadcast clears the card. Mirrors [`Self::cancel_questions_by_parent`].
     pub async fn cancel_plan_approvals_by_parent(&self, conn_id: &str) {
+        self.withdraw_plan_approvals(conn_id, None).await;
+    }
+
+    async fn withdraw_plan_approvals(&self, conn_id: &str, only: Option<&str>) {
         let drained: Vec<(String, crate::acp::types::AnswerResolution)> = {
             let mut reg = self.pending_plan_approvals.lock().await;
             let ids: Vec<String> = reg
                 .iter()
-                .filter(|(_, e)| e.parent_connection_id == conn_id)
+                .filter(|(id, e)| e.parent_connection_id == conn_id
+                    && only.is_none_or(|requested| id.as_str() == requested))
                 .map(|(id, _)| id.clone())
                 .collect();
             ids.into_iter()
@@ -11332,6 +11369,12 @@ impl SessionPlanApprovalAccess for ConnectionManagerPlanApprovalLookup {
             .await
     }
 
+    async fn cancel_plan_approval(&self, parent_connection_id: &str, approval_id: &str) {
+        self.manager
+            .withdraw_plan_approvals(parent_connection_id, Some(approval_id))
+            .await
+    }
+
     async fn cancel_plan_approvals_by_parent(&self, parent_connection_id: &str) {
         self.manager
             .cancel_plan_approvals_by_parent(parent_connection_id)
@@ -12026,6 +12069,29 @@ mod tests {
             mgr.disconnect_by_agent_type(AgentType::Antigravity).await,
             0
         );
+    }
+
+    #[tokio::test]
+    async fn only_the_same_account_and_session_get_the_local_writer_budget() {
+        let manager = ConnectionManager::new();
+        let instance = AgentInstanceId::default_for(AgentType::Codex);
+        let other: AgentInstanceId = "codex@work".parse().unwrap();
+        assert!(!manager.local_acp_writer(&instance, "external").await);
+        let _rx = manager.insert_test_connection_on(
+            "writer", instance.clone(), None, EventEmitter::Noop,
+        ).await;
+        let state = manager.get_state("writer").await.unwrap();
+        state.write().await.opening_acp_session = Some(("local".to_string(), false));
+        assert!(manager.local_acp_writer(&instance, "local").await);
+        state.write().await.external_id = Some("moved".to_string());
+        assert!(!manager.local_acp_writer(&instance, "local").await);
+        manager.disconnect("writer").await.unwrap();
+        assert!(manager.local_acp_writer(&instance, "moved").await);
+        assert!(!manager.local_acp_writer(&other, "moved").await);
+        assert!(!manager.local_acp_writer(&instance, "external").await);
+        manager.draining.lock().await[0].parked_at =
+            std::time::Instant::now() - CLOSING_WAIT * 2;
+        assert!(!manager.local_acp_writer(&instance, "moved").await);
     }
 
     /// A pid of zero means BOTH "reaped" and "not spawned yet", so a
@@ -18574,6 +18640,24 @@ mod tests {
             .register_plan_approval("pa2", "c2".into(), "plan2".into())
             .await
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn late_plan_withdrawal_cannot_retire_the_next_approval() {
+        let mgr = ConnectionManager::new();
+        mgr.insert_test_connection("pa", AgentType::Grok, None, EventEmitter::Noop)
+            .await;
+        let first = mgr.register_plan_approval("pa", "t1".into(), "one".into()).await.unwrap();
+        mgr.withdraw_plan_approvals("pa", Some(&first.approval_id)).await;
+        assert!(first.answer_rx.await.is_err());
+        let second = mgr.register_plan_approval("pa", "t2".into(), "two".into()).await.unwrap();
+        mgr.withdraw_plan_approvals("pa", Some(&first.approval_id)).await;
+        mgr.withdraw_plan_approvals("other", Some(&second.approval_id)).await;
+        let state = mgr.get_state("pa").await.unwrap();
+        assert!(state.read().await.pending_plan_approval.is_some());
+        mgr.withdraw_plan_approvals("pa", Some(&second.approval_id)).await;
+        assert!(second.answer_rx.await.is_err());
+        assert!(state.read().await.pending_plan_approval.is_none());
     }
 
     #[tokio::test]

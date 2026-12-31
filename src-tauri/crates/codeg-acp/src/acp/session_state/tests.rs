@@ -3944,6 +3944,7 @@ fn blank_title_terminal_failure_records_category_fallback_and_resets_next_turn()
             echoed_text: None,
         },
     });
+    assert_eq!(s.turn_failure.take().as_deref(), Some("Agent turn failed (limit)"));
     s.apply_event(&AcpEvent::TurnComplete {
         agents_at_work: false,
         failure: None,
@@ -3980,6 +3981,7 @@ fn blank_title_terminal_failure_records_category_fallback_and_resets_next_turn()
             echoed_text: None,
         },
     });
+    assert!(s.turn_failure.is_none());
     s.apply_event(&AcpEvent::ContentDelta {
         text: "recovered".into(),
         parent_tool_use_id: None,
@@ -3995,4 +3997,34 @@ fn blank_title_terminal_failure_records_category_fallback_and_resets_next_turn()
     });
     assert_eq!(s.last_turn_error, None);
     assert_eq!(s.last_assistant_text.as_deref(), Some("recovered"));
+}
+
+#[test]
+fn turn_completion_and_live_snapshot_share_the_failure_summary() {
+    for (title, category, details, expected) in [
+        (" Title ", "limit", "More", "Title"),
+        ("", "limit", " Details ", "Details"),
+        ("  ", " limit ", " ", "Agent turn failed (limit)"),
+        ("", "", "", "Agent turn failed"),
+    ] {
+        let mut state = fresh_state();
+        state.turn_in_flight = true;
+        state.apply_event(&AcpEvent::SessionFailure {
+            record: SessionFailureRecord {
+                id: "failure".into(),
+                revision: 1,
+                category: category.into(),
+                severity: "error".into(),
+                title: title.into(),
+                details: Some(details.into()),
+                actions: Vec::new(),
+                resolved: false,
+                echoed_in_reply: false,
+                echoed_text: None,
+            },
+        });
+        let live = state.live_message.as_ref().unwrap();
+        assert_eq!(live.turn_error.as_deref(), Some(expected));
+        assert_eq!(state.turn_failure.as_deref(), Some(expected));
+    }
 }

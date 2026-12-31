@@ -1011,7 +1011,7 @@ impl SessionState {
                     // category as a fallback for the delegation broker.
                     let title = record.title.trim();
                     let turn_open = self.turn_in_flight || self.agent_initiated_turn;
-                    if record.severity == "error" && turn_open && !record.resolved {
+                    if record.severity != "warning" && turn_open && !record.resolved {
                         let details = record
                             .details
                             .as_deref()
@@ -1028,12 +1028,14 @@ impl SessionState {
                         } else {
                             "Agent turn failed".to_string()
                         };
-                        let live = self.ensure_live_message();
-                        live.turn_error = Some(failure_reason);
-                        live.turn_error_details = details;
-                    }
-                    if record.severity != "warning" && !record.resolved && turn_open {
-                        self.turn_failure = Some(title.to_string());
+                        if record.severity == "error" {
+                            let live = self.ensure_live_message();
+                            live.turn_error = Some(failure_reason.clone());
+                            live.turn_error_details = details;
+                        }
+                        // emit takes this before applying TurnComplete. Use the
+                        // same fallback as the snapshot for a titleless error.
+                        self.turn_failure = Some(failure_reason);
                     }
                     self.session_failures
                         .insert(record.id.clone(), record.clone());

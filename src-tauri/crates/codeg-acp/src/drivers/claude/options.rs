@@ -314,6 +314,13 @@ struct Persona {
 }
 
 impl Persona {
+    // The Codex plugin installs this helper for its own recovery workflow.
+    // Keep it in the CLI roster so a saved choice survives a reconnect.
+    fn is_rescue(&self) -> bool {
+        self.name.eq_ignore_ascii_case("codex:codex-rescue")
+            || self.name.eq_ignore_ascii_case("codex-rescue")
+    }
+
     fn read(entry: &Value) -> Option<Self> {
         let text = |key: &str| {
             entry
@@ -719,16 +726,24 @@ impl Options {
         }
         let offered = {
             let state = lock(&self.state);
-            state
-                .catalog()
-                .into_iter()
-                .find(|option| option.id == id)
-                .map(|option| match option.kind {
-                    OptionKind::Select { choices, .. } => {
-                        choices.iter().any(|choice| choice.value == value)
-                    }
-                    OptionKind::Boolean { .. } => false,
+            if id == AGENT_OPTION_ID {
+                // A saved persona is restored before it can be the current
+                // selection in the picker. Still require a CLI-listed name.
+                (!state.agents.is_empty()).then(|| {
+                    value == DEFAULT_CHOICE || state.agents.iter().any(|agent| agent.name == value)
                 })
+            } else {
+                state
+                    .catalog()
+                    .into_iter()
+                    .find(|option| option.id == id)
+                    .map(|option| match option.kind {
+                        OptionKind::Select { choices, .. } => {
+                            choices.iter().any(|choice| choice.value == value)
+                        }
+                        OptionKind::Boolean { .. } => false,
+                    })
+            }
         };
         match offered {
             None => return Err(DriverError::Unsupported { op: "set_option" }),
@@ -1292,8 +1307,8 @@ impl OptionState {
         if self.model_runs_ultracode() && !self.workflows_off {
             options.push(self.ultracode_option());
         }
-        if !self.agents.is_empty() {
-            options.push(self.agent_option());
+        if let Some(agent) = self.agent_option() {
+            options.push(agent);
         }
         options
     }
@@ -1328,7 +1343,14 @@ impl OptionState {
         option
     }
 
-    fn agent_option(&self) -> ConfigOption {
+    fn agent_option(&self) -> Option<ConfigOption> {
+        let mut visible = self
+            .agents
+            .iter()
+            .filter(|agent| !agent.is_rescue() || self.agent.is(&agent.name))
+            .peekable();
+        // An empty menu of just "Default" is not a setting.
+        visible.peek()?;
         let standard = choice(
             DEFAULT_CHOICE,
             "Default",
@@ -1336,9 +1358,7 @@ impl OptionState {
         );
         let choices = std::iter::once(standard)
             .chain(
-                self.agents
-                    .iter()
-                    .map(|agent| choice(&agent.name, &agent.name, agent.description.as_deref())),
+                visible.map(|agent| choice(&agent.name, &agent.name, agent.description.as_deref())),
             )
             .collect();
         let mut option = select(
@@ -1349,7 +1369,7 @@ impl OptionState {
             choices,
         );
         option.description = Some("Main-thread agent persona".to_string());
-        option
+        Some(option)
     }
 
     fn mode_option(&self) -> ConfigOption {
@@ -2268,6 +2288,45 @@ mod tests {
         let sent = rig.sent("apply_flag_settings");
         assert_eq!(sent[0]["settings"], json!({ "agent": "reviewer" }));
         assert_eq!(sent[1]["settings"], json!({ "agent": null }));
+        rig.transport.close().await;
+    }
+
+    #[tokio::test]
+    async fn rescue_is_hidden_except_while_a_saved_selection_is_active() {
+        let rig = setter_rig(cli(json!({})));
+        let mut payload = recorded_initialize();
+        let rescue = "codex:codex-rescue";
+        payload["agents"] = json!([
+            { "name": rescue },
+            { "name": " CODEX-RESCUE " },
+        ]);
+        rig.options.on_initialize(&initialize_response(payload));
+        let catalog = || rig.options.catalog();
+        assert!(!catalog().iter().any(|option| option.id == AGENT_OPTION_ID));
+
+        let result = rig
+            .options
+            .apply_initial(&rig.control, &[initial(AGENT_OPTION_ID, rescue)], None)
+            .await;
+        assert_eq!(result[0].outcome, InitialOptionOutcome::Confirmed);
+        let options = catalog();
+        let agent = option(&options, AGENT_OPTION_ID);
+        assert_eq!(value(agent), Some(rescue));
+        assert_eq!(choices(agent), [DEFAULT_CHOICE, rescue]);
+
+        rig.options.plugins_reloaded(&json!({
+            "agents": [{"name": rescue}, {"name": "reviewer"}, {"name": "codex-rescue"}],
+        }));
+        assert_eq!(
+            choices(option(&catalog(), AGENT_OPTION_ID)),
+            [DEFAULT_CHOICE, rescue, "reviewer"]
+        );
+        rig.set(AGENT_OPTION_ID, "reviewer").await.unwrap();
+        assert_eq!(
+            choices(option(&catalog(), AGENT_OPTION_ID)),
+            [DEFAULT_CHOICE, "reviewer"]
+        );
+        assert!(rig.set(AGENT_OPTION_ID, "unknown").await.is_err());
         rig.transport.close().await;
     }
 

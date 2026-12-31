@@ -253,7 +253,8 @@ pub(super) async fn handle_fork_or_exit(
     // A fork is a new session id, hence a new transcript file. Its history
     // starts empty and accumulates from the fork point — the pre-fork turns
     // stay in the parent's transcript, which is what forking means.
-    record_transcript_header(agent_type, &new_sid, cwd_string);
+    let transcript = TranscriptTarget::for_owner(agent_type, &state.read().await.owner_window_label);
+    record_transcript_header(transcript, &new_sid, cwd_string);
     emit_with_state(
         state,
         emitter,

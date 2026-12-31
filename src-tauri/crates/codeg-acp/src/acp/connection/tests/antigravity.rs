@@ -2676,6 +2676,26 @@ async fn antigravity_interaction_frames_do_not_overwrite_the_bridged_card() {
                 outcome,
             )
             .await;
+            if matches!(agent_type, AgentType::Antigravity | AgentType::Custom(_)) {
+                // Neither a late progress event nor a patch with no status
+                // may unprotect the answer before the real close arrives.
+                let patch = serde_json::from_value(serde_json::json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": id,
+                    "rawOutput": "intermediate"
+                })).unwrap();
+                for update in [
+                    closing("pending", "queued"),
+                    closing("in_progress", "working"),
+                    patch,
+                ] {
+                    emit_conversation_update(
+                        &state, &EventEmitter::Noop, agent_type, update, None,
+                        &mut cache, &mut cb,
+                    ).await;
+                    assert!(state.read().await.antigravity_answered_interactions.contains(id));
+                }
+            }
         }
         emit_conversation_update(
             &state,

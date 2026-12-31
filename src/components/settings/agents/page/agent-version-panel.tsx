@@ -137,6 +137,14 @@ export function AgentVersionPanel({
   const textOf = useProgramText()
   const { agent, newer, program, queued, readiness, settled } = row
   const there = settled?.type !== "not_installed"
+  // A below-floor installation has a version but no runnable source.
+  // Inspection can still identify its launcher for an explicit update.
+  const localPath =
+    readiness?.source?.origin === "mine" ? readiness.source.path : null
+  const rejectedVersion =
+    !readiness?.source && settled?.type === "too_old"
+      ? readiness?.version
+      : null
   // The first look says that it is one; later ones only where they were asked
   // for, not after everything that was done.
   const looking = row.busy || checking
@@ -210,11 +218,11 @@ export function AgentVersionPanel({
           />
           {agent.agent_type === "claude_code" &&
           agent.distribution_type === "native" &&
-          readiness?.source?.origin === "mine" &&
-          readiness.source.path ? (
+          (localPath || rejectedVersion) ? (
             <LocalClaudeVersion
-              key={readiness.source.path}
-              path={readiness.source.path}
+              key={localPath || rejectedVersion}
+              path={localPath ?? null}
+              rejectedVersion={rejectedVersion ?? null}
               doing={doing}
               onCheckFix={onCheckFix}
             />
@@ -252,9 +260,13 @@ export function AgentVersionPanel({
  * installed, and never apply a stale lookup to a different program. */
 function LocalClaudeVersion({
   path,
+  rejectedVersion,
   doing,
   onCheckFix,
-}: { path: string } & Pick<AgentVersionPanelProps, "doing" | "onCheckFix">) {
+}: {
+  path: string | null
+  rejectedVersion: string | null
+} & Pick<AgentVersionPanelProps, "doing" | "onCheckFix">) {
   const t = useTranslations("AcpAgentSettings")
   const [attempt, setAttempt] = useState(0)
   const [read, setRead] = useState<{
@@ -283,7 +295,16 @@ function LocalClaudeVersion({
   const loading = read?.attempt !== attempt
   const status = read?.status
   const local =
-    status && !status.managed && status.effectivePath === path ? status : null
+    status &&
+    !status.managed &&
+    (path
+      ? status.effectivePath === path
+      : status.meetsMinVersion === false &&
+        status.installedVersion === rejectedVersion)
+      ? status
+      : null
+  const target = local?.updateTarget
+  const displayedPath = local?.effectivePath ?? path
   const update = local?.latestVersion
     ? t("claude.localCli.updateButton", { version: local.latestVersion })
     : t("claude.localCli.updateButtonPlain")
@@ -308,7 +329,8 @@ function LocalClaudeVersion({
             {t("claude.localCli.checkUpdates")}
           </Action>
           {local &&
-          local.installKind &&
+          target &&
+          target.path === displayedPath &&
           (local.updateAvailable || !local.latestVersion) ? (
             <Action
               icon={ArrowUp}
@@ -318,7 +340,8 @@ function LocalClaudeVersion({
                 onCheckFix({
                   kind: "upgrade_system",
                   label: update,
-                  payload: path,
+                  payload: target.path,
+                  claudeTarget: target,
                 })
               }
             >
@@ -328,7 +351,11 @@ function LocalClaudeVersion({
         </Buttons>
       }
     >
-      <Line>{t("claude.localCli.detectedPathHint", { path })}</Line>
+      {displayedPath ? (
+        <Line>
+          {t("claude.localCli.detectedPathHint", { path: displayedPath })}
+        </Line>
+      ) : null}
       {loading && !doing ? <Line>{t("claude.localCli.checking")}</Line> : null}
       {!loading && read?.error ? (
         <Line className="text-destructive">{read.error}</Line>

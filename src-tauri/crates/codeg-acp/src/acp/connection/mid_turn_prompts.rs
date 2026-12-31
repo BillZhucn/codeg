@@ -28,7 +28,7 @@ use crate::acp::error::AcpError;
 use crate::acp::feedback::{FeedbackStatus, MidTurnAdapter};
 use crate::acp::types::{AcpEvent, ConnectionStatus};
 use crate::acp::types::PromptInputBlock;
-use crate::models::AgentType;
+use super::TranscriptTarget;
 
 const CLIENT_MESSAGE_ID: &str = "cognition.ai/clientMessageId";
 
@@ -128,7 +128,7 @@ impl MidTurnPrompts {
         cx: &ConnectionTo<Agent>,
         sid: &SessionId,
         submission: Submission,
-        agent_type: AgentType,
+        transcript: TranscriptTarget,
     ) {
         let wire = crate::acp::prompt_admission::steer_wire_blocks(
             &submission.blocks,
@@ -155,7 +155,7 @@ impl MidTurnPrompts {
                 let note_id = submission
                     .publish(
                         SteerOutcome::Submitted,
-                        agent_type,
+                        transcript,
                         sid,
                         Some(&steer_id),
                     )
@@ -206,12 +206,12 @@ impl MidTurnPrompts {
     pub(super) async fn acknowledge(
         &mut self,
         id: &str,
-        agent_type: AgentType,
+        transcript: TranscriptTarget,
         sid: &SessionId,
     ) {
         if let Some(submission) = self.submissions.get_mut(id).and_then(Option::take) {
             submission
-                .publish(SteerOutcome::Injected, agent_type, sid, None)
+                .publish(SteerOutcome::Injected, transcript, sid, None)
                 .await;
         }
     }
@@ -223,14 +223,14 @@ impl MidTurnPrompts {
             receipt,
             response,
         }: Completion,
-        agent_type: AgentType,
+        transcript: TranscriptTarget,
         sid: &SessionId,
     ) -> Option<AcpEvent> {
         let mut event = None;
         match receipt {
             Receipt::Submitted { note_id, steer_id } => {
                 if response.is_err() {
-                    record_steer_rejected(agent_type, &sid.0, &steer_id).await;
+                    record_steer_rejected(transcript, &sid.0, &steer_id).await;
                 }
                 event = note_id.and_then(|id| submitted_settlement(id, &response));
                 if response.is_err() {
@@ -252,7 +252,7 @@ impl MidTurnPrompts {
                         return None;
                     }
                     submission
-                        .publish(SteerOutcome::Injected, agent_type, sid, None)
+                        .publish(SteerOutcome::Injected, transcript, sid, None)
                         .await;
                 }
             }
@@ -291,7 +291,7 @@ impl MidTurnPrompts {
         mut self,
         state: Arc<RwLock<SessionState>>,
         emitter: EventEmitter,
-        agent_type: AgentType,
+        transcript: TranscriptTarget,
         sid: SessionId,
     ) {
         for submission in self.submissions.drain().filter_map(|(_, s)| s) {
@@ -309,7 +309,7 @@ impl MidTurnPrompts {
         {
             if let Receipt::Submitted { note_id, steer_id } = receipt {
                 if response.is_err() {
-                    record_steer_rejected(agent_type, &sid.0, &steer_id).await;
+                    record_steer_rejected(transcript, &sid.0, &steer_id).await;
                 }
                 if let Some(id) = note_id {
                     let still_sent = |s: &SessionState| {
@@ -352,15 +352,15 @@ impl Submission {
     async fn publish(
         self,
         outcome: SteerOutcome,
-        agent_type: AgentType,
+        transcript: TranscriptTarget,
         sid: &SessionId,
         provisional_steer_id: Option<&str>,
     ) -> Option<String> {
         let mapped = map_prompt_blocks(self.blocks);
         if let Some(steer_id) = provisional_steer_id {
-            record_provisional_steer(agent_type, &sid.0, steer_id, &mapped).await;
+            record_provisional_steer(transcript, &sid.0, steer_id, &mapped).await;
         } else {
-            record_steer(agent_type, &sid.0, &mapped).await;
+            record_steer(transcript, &sid.0, &mapped).await;
         }
         let _ = self.reply.send(Ok(outcome));
         // Publish the user turn before processing the reply that follows its echo.

@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+use crate::runtime_store::{Cli, InstallMethod, Resolved};
 
 use crate::acp::latest_release::is_strictly_newer;
 use crate::acp::remote_registry;
@@ -13,10 +15,6 @@ use crate::commands::acp::{sanitize_custom_version, NPM_OFFICIAL_REGISTRY};
 /// Environment variable read by `@agentclientprotocol/claude-agent-acp` to
 /// override its bundled Claude Code CLI binary.
 pub const CLAUDE_CODE_EXECUTABLE_VAR: &str = "CLAUDE_CODE_EXECUTABLE";
-
-/// Minimum local Claude Code CLI version supporting stdin MCP servers and
-/// settings delivery with `claude-agent-acp` 0.118.0+.
-pub const MIN_SUPPORTED_CLAUDE_CLI_VERSION: &str = "2.1.327";
 
 /// Anthropic's native Claude Code release channel pointer (plain text).
 pub const CLAUDE_CODE_RELEASES_LATEST_URL: &str =
@@ -43,16 +41,29 @@ pub enum ClaudeLocalCliConfigOrigin {
     None,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClaudeLocalCliInstallKind {
     Native,
     Npm,
 }
 
+/// What the user confirmed. The server always recomputes this from its own
+/// detection and uses the server's copy, never client paths, for the update.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeUpdateTarget {
+    pub path: String,
+    pub program: String,
+    pub version: String,
+    pub install_kind: ClaudeLocalCliInstallKind,
+    pub npm_prefix: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaudeLocalCliStatus {
+    pub update_target: Option<ClaudeUpdateTarget>,
     pub managed: bool,
     pub detected_path: Option<String>,
     pub configured_path: Option<String>,
@@ -98,8 +109,7 @@ pub fn evaluate_versions(installed: Option<&str>, latest: Option<&str>) -> (bool
         (Some(cur), Some(lat)) => is_strictly_newer(lat, cur),
         _ => false,
     };
-    let meets_min_version =
-        installed.map(|cur| !is_strictly_newer(MIN_SUPPORTED_CLAUDE_CLI_VERSION, cur));
+    let meets_min_version = installed.map(|version| Cli::Claude.meets_floor(version));
     (update_available, meets_min_version)
 }
 
@@ -108,7 +118,7 @@ pub fn detect_install_kind(path: &Path) -> ClaudeLocalCliInstallKind {
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         if matches!(
             ext.to_ascii_lowercase().as_str(),
-            "cmd" | "ps1" | "js" | "mjs" | "cjs"
+            "cmd" | "bat" | "ps1" | "js" | "mjs" | "cjs"
         ) {
             return ClaudeLocalCliInstallKind::Npm;
         }
@@ -235,12 +245,58 @@ fn infer_windows_global_shim_prefix(path: &Path) -> Option<PathBuf> {
             for comp in &comps[..i] {
                 prefix.push(comp.as_os_str());
             }
-            if prefix.join("claude.cmd").is_file() || prefix.join("claude.ps1").is_file() {
+            if ["claude.cmd", "claude.bat", "claude.ps1"]
+                .iter()
+                .any(|shim| prefix.join(shim).is_file())
+            {
                 return Some(prefix);
             }
         }
     }
     None
+}
+
+/// Resolve the user-selected wrapper, its program and its package owner
+/// together. A neighboring npm tree is not proof that it owns this program.
+pub(crate) fn update_target(copy: &Resolved, managed: bool) -> Option<ClaudeUpdateTarget> {
+    if managed || copy.is_managed() || copy.cwd_sensitive || copy.cli != Cli::Claude {
+        return None;
+    }
+    if matches!(copy.install_method.as_ref(), Some(
+        InstallMethod::Homebrew { .. } | InstallMethod::Winget | InstallMethod::Nix | InstallMethod::DesktopApp
+    )) {
+        return None;
+    }
+    let program = crate::paths::simplify_verbatim_path(&copy.program.canonicalize().ok()?);
+    let method = crate::runtime_store::install_method(Cli::Claude, &program);
+    if matches!(method, InstallMethod::Homebrew { .. } | InstallMethod::Winget | InstallMethod::Nix) {
+        return None;
+    }
+    let npm_owned = detect_install_kind(&program) == ClaudeLocalCliInstallKind::Npm
+        || copy.install_method == Some(InstallMethod::Npm);
+    let (install_kind, npm_prefix) = if npm_owned {
+        // Start with the original path: a Windows .cmd/.bat often points
+        // directly to a platform-specific .exe inside the global package.
+        let prefix = infer_npm_global_prefix_on_disk(&copy.path)
+            .or_else(|| infer_npm_global_prefix_on_disk(&program))?;
+        let prefix = crate::paths::simplify_verbatim_path(&prefix.canonicalize().ok()?);
+        if ![prefix.join("node_modules"), prefix.join("lib").join("node_modules")]
+            .iter()
+            .any(|root| program.starts_with(root.join("@anthropic-ai").join("claude-code")))
+        {
+            return None;
+        }
+        (ClaudeLocalCliInstallKind::Npm, Some(prefix.to_str()?.to_owned()))
+    } else {
+        (ClaudeLocalCliInstallKind::Native, None)
+    };
+    Some(ClaudeUpdateTarget {
+        path: copy.path.to_str()?.to_owned(),
+        program: program.to_str()?.to_owned(),
+        version: copy.version.clone(),
+        install_kind,
+        npm_prefix,
+    })
 }
 
 fn find_non_blank_var_ci(map: &BTreeMap<String, String>, name: &str) -> Option<String> {
@@ -399,8 +455,10 @@ mod tests {
         );
         assert_eq!(
             evaluate_versions(Some("2.1.326"), Some("2.1.354")),
-            (true, Some(false))
+            (true, Some(true))
         );
+        assert_eq!(evaluate_versions(Some("2.1.280"), None), (false, Some(true)));
+        assert_eq!(evaluate_versions(Some("2.1.279"), None), (false, Some(false)));
         assert_eq!(evaluate_versions(None, Some("2.1.354")), (false, None));
         assert_eq!(evaluate_versions(Some("2.1.354"), None), (false, Some(true)));
     }
@@ -425,6 +483,44 @@ mod tests {
             )),
             ClaudeLocalCliInstallKind::Npm
         );
+    }
+
+    #[test]
+    fn wrapper_and_target_are_preserved_without_guessing_the_package_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("node_modules/@anthropic-ai/claude-code");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let exe = pkg.join("claude.exe");
+        std::fs::write(&exe, []).unwrap();
+        let mut copy = Resolved {
+            cli: Cli::Claude,
+            program: exe.clone(),
+            env: vec![],
+            version: "2.1.270".to_owned(),
+            origin: crate::runtime_store::CliOrigin::Explicit,
+            path: dir.path().join("claude.cmd"),
+            real_path: dir.path().join("claude.cmd"),
+            install_method: Some(InstallMethod::Unknown),
+            cwd_sensitive: false,
+        };
+        for wrapper in ["claude.cmd", "claude.bat"] {
+            copy.path = dir.path().join(wrapper);
+            std::fs::write(&copy.path, "placeholder").unwrap();
+            let target = update_target(&copy, false).unwrap();
+            assert_eq!(target.path, copy.path.to_str().unwrap());
+            assert_ne!(target.path, target.program);
+            assert_eq!(target.install_kind, ClaudeLocalCliInstallKind::Npm);
+            assert!(target.npm_prefix.is_some());
+            assert!(update_target(&copy, true).is_none());
+        }
+        let foreign = dir.path().join("node_modules/other/claude.exe");
+        std::fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+        std::fs::write(&foreign, []).unwrap();
+        copy.program = foreign;
+        assert!(update_target(&copy, false).is_none());
+        copy.program = dir.path().join("standalone.exe");
+        std::fs::write(&copy.program, []).unwrap();
+        assert_eq!(update_target(&copy, false).unwrap().install_kind, ClaudeLocalCliInstallKind::Native);
     }
 
     #[test]

@@ -18,7 +18,7 @@ import {
   acpUpdateClaudeLocalCli,
 } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
-import type { AcpAgentInfo, AgentType } from "@/lib/types"
+import type { AcpAgentInfo, AgentType, ClaudeUpdateTarget } from "@/lib/types"
 import { randomUUID } from "@/lib/utils"
 
 import type { RunningActionKind } from "./checks"
@@ -32,7 +32,8 @@ export interface AgentInstaller {
   run: (
     agent: AcpAgentInfo,
     kind: RunningActionKind,
-    version?: string
+    version?: string,
+    claudeTarget?: ClaudeUpdateTarget
   ) => Promise<void>
 }
 
@@ -61,7 +62,8 @@ async function carryOut(
   agent: AcpAgentInfo,
   kind: RunningActionKind,
   version: string | null,
-  taskId: string
+  taskId: string,
+  claudeTarget?: ClaudeUpdateTarget
 ): Promise<string | null | undefined> {
   const { agent_type: agentType, registry_version: recommended } = agent
   switch (kind) {
@@ -70,7 +72,10 @@ async function carryOut(
       return undefined
     case "upgrade_system":
       if (agentType === "claude_code" && agent.distribution_type === "native") {
-        return (await acpUpdateClaudeLocalCli(taskId)).installedVersion
+        if (!claudeTarget)
+          throw new Error("Confirm the Claude Code installation first.")
+        return (await acpUpdateClaudeLocalCli(taskId, claudeTarget))
+          .installedVersion
       }
       return acpUpdateSystemAgent(agentType, taskId)
     case "uninstall_binary":
@@ -116,7 +121,12 @@ export function useInstaller({
   const busy = useRef(false)
 
   const run = useCallback(
-    async (agent: AcpAgentInfo, kind: RunningActionKind, version?: string) => {
+    async (
+      agent: AcpAgentInfo,
+      kind: RunningActionKind,
+      version?: string,
+      claudeTarget?: ClaudeUpdateTarget
+    ) => {
       if (busy.current) return
       busy.current = true
       const { agent_type: agentType, installed_version: before } = agent
@@ -132,7 +142,13 @@ export function useInstaller({
       try {
         const taskId = randomUUID()
         await follow(taskId, agentType)
-        let now = await carryOut(agent, kind, version ?? null, taskId)
+        let now = await carryOut(
+          agent,
+          kind,
+          version ?? null,
+          taskId,
+          claudeTarget
+        )
         await onDone(agentType)
         if (now === undefined) now = await acpDetectAgentLocalVersion(agentType)
         if (kind === "install_uv") {
