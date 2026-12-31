@@ -666,6 +666,31 @@ describe("UsageLimitsPanel", () => {
     })
   })
 
+  it("explains a blocked proxy without showing account or network secrets", async () => {
+    const user = userEvent.setup()
+    const failed: UsageLimitsSnapshot = {
+      ...snapshot,
+      reports: [
+        {
+          ...snapshot.reports[0],
+          codex_wake_status: "failed",
+          codex_wake_failure: "proxy",
+        },
+      ],
+    }
+    h.snapshot.mockResolvedValue(failed)
+    h.refresh.mockResolvedValue(failed)
+    render(withIntl(<UsageLimitsPanel />))
+    await user.click(
+      await screen.findByRole("button", { name: "Limit settings" })
+    )
+    const dialog = within(await screen.findByRole("dialog"))
+    expect(
+      dialog.getByText(en.UsageLimits.wake.failure.proxy)
+    ).toBeInTheDocument()
+    expect(dialog.queryByText(/alice@example.com/)).toBeNull()
+  })
+
   it("prevents unsupported wake-ups and still lets a disconnected account opt out", async () => {
     const user = userEvent.setup()
     const rule = {

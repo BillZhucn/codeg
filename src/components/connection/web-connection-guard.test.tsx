@@ -230,11 +230,11 @@ describe("a refusal", () => {
 })
 
 describe("what the browser knows of the network", () => {
-  it("has the link checked at once", () => {
+  it("leaves browser wakeups to the transport", () => {
     renderGuard()
     window.dispatchEvent(new Event("online"))
     window.dispatchEvent(new Event("offline"))
     document.dispatchEvent(new Event("visibilitychange"))
-    expect(store.nudge).toHaveBeenCalledTimes(3)
+    expect(store.nudge).not.toHaveBeenCalled()
   })
 })

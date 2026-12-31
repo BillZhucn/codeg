@@ -14894,6 +14894,13 @@
       "daily": "Täglich um",
       "afterReset": "Nach jeder Zurücksetzung",
       "weekly": "Nach dem wöchentlichen Zurücksetzen",
+      "failure": {
+        "proxy": "Prüfe Proxy-Adresse und Ausnahmen. Für die Aktivierung werden Proxys mit Anmeldung nicht unterstützt.",
+        "launcher": "Prüfe, ob sich die offizielle Codex CLI starten lässt.",
+        "authorization": "Aktualisiere das Konto und prüfe die Berechtigungen und Limits.",
+        "rejected": "Prüfe deine Codex-Anmeldung und die Netzwerkverbindung.",
+        "rate_limited": "Codex hat ein Nutzungslimit gemeldet. Prüfe die Rücksetzzeiten."
+      },
       "status": {
         "ready": "Bereit",
         "waiting": "Geplant",

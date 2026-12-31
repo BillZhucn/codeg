@@ -60,6 +60,8 @@ import type {
   PromptReroute,
 } from "@/lib/types"
 import { randomUUID } from "@/lib/utils"
+import { useConversationRuntimeStore } from "@/stores/conversation-runtime/store"
+import { visiblePromptIdsOf } from "@/stores/conversation-runtime/transcript"
 
 /** A note resent as an ordinary prompt of its own text: nothing is held for
  *  it (`handle: null`), the way every resend went before extensions. */
@@ -186,21 +188,13 @@ export interface UseSessionFeedbackArgs {
   /** Tab/surface key used to mark unsettled or failed feedback notes that
    *  must exempt this tab from LRU hibernation while recoverable in memory. */
   retainKey?: string
+  /** The view's runtime key, including a draft that has since acquired a row. */
+  runtimeConversationId?: number
   connectionId: string | null
   connStatus: ConnectionStatus | null
   /** Whether the live-feedback feature is enabled (global setting). */
   enabled: boolean
-  /**
-   * Note ids the live transcript adopted as mid-turn user turns
-   * (`ConnectionState.steeredMessageIds`). Their strips are dropped: the note
-   * IS the message now, and showing both would print it twice.
-   *
-   * Taken from the connection rather than derived here on purpose. The
-   * transcript can only adopt a note while a turn is actually running, and a
-   * note submitted on the closing edge of one may miss that window; letting
-   * this hook guess would eventually guess the other way from the reducer and
-   * leave a message showing in neither place.
-   */
+  /** Notes adopted while this client was listening to the live connection. */
   steeredMessageIds?: readonly string[]
   /** Authoritative snapshot revision + feedback fields forwarded from
    *  `useConnection` so reconnects reconcile consumed or cleared notes. */
@@ -291,6 +285,7 @@ export interface UseSessionFeedback {
 
 export function useSessionFeedback({
   retainKey,
+  runtimeConversationId,
   connectionId,
   connStatus,
   enabled,
@@ -965,17 +960,36 @@ export function useSessionFeedback({
     Boolean(connectionId) && (toolAvailable || nativeSteering)
   const canSubmit = enabled && steerAvailable && isPrompting
   const channel: "native" | "pull" = nativeSteering ? "native" : "pull"
-  // Drop the notes the transcript is already rendering as user turns. Kept as
-  // a derivation rather than a filter on `setNotes` so a note stays recoverable
-  // as a strip if the transcript never took it.
+  // An attach can miss the live adoption event. The session snapshot and
+  // the transcript may land in either order. Use the dispatch ID, never a
+  // text or time match: two steers can say the same thing, or only carry an
+  // image. Leave a failed or waiting note recoverable.
+  const visiblePromptIds = useConversationRuntimeStore((state) => {
+    if (
+      !isPrompting ||
+      !connectionId ||
+      runtimeConversationId == null ||
+      !notes.length
+    )
+      return null
+    const transcript = state.byConversationId.get(
+      runtimeConversationId
+    )?.transcript
+    return transcript?.connectionId === connectionId
+      ? visiblePromptIdsOf(transcript.items)
+      : null
+  })
   const unadoptedNotes = useMemo(() => {
-    if (!steeredMessageIds || steeredMessageIds.length === 0) return notes
+    if (!steeredMessageIds?.length && !visiblePromptIds?.size) return notes
     const adopted = new Set(steeredMessageIds)
     const remaining = notes.filter(
-      (n) => n.status === "failed" || !adopted.has(n.id)
+      (n) =>
+        n.status === "failed" ||
+        n.status === "pending" ||
+        (!adopted.has(n.id) && !visiblePromptIds?.has(n.id))
     )
     return remaining.length === notes.length ? notes : remaining
-  }, [notes, steeredMessageIds])
+  }, [notes, steeredMessageIds, visiblePromptIds])
   // Past the turn, only an UNREAD note still has something to offer: a
   // delivered one was read and retires with the turn it steered. The unread
   // ones stay up in the expired form — the list used to require `isPrompting`

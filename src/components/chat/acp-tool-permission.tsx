@@ -692,6 +692,7 @@ export function AcpToolPermission({
     blurFocusedDescendant(rejectDrawerRef.current)
     rejectNoteInFlightRef.current = true
     setSubmittingRejectNote(true)
+    response.record(currentRequestId, "idle")
     try {
       await onRejectWithNote(
         permission.request_id,
@@ -707,8 +708,12 @@ export function AcpToolPermission({
           includeContext: rejectIncludeContext,
         })
       }
-    } catch {
-      // Preserve draft and keep drawer open so the user can retry.
+    } catch (error) {
+      // The draft stays editable. A host refusal already has a specific message.
+      response.record(
+        currentRequestId,
+        error instanceof PermissionAnswerRefusedError ? "idle" : "failed"
+      )
     } finally {
       rejectNoteInFlightRef.current = false
       setSubmittingRejectNote(false)

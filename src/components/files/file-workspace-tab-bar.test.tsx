@@ -531,6 +531,71 @@ describe("FileWorkspaceTabBar — session groups & quick close", () => {
     ])
   })
 
+  it("keeps files together after the same session changes agent and its old tab is gone", async () => {
+    const current: TabItem = {
+      id: "new-tab",
+      kind: "conversation",
+      conversationId: 101,
+      agentType: "claude_code",
+      folderId: 1,
+      title: "Fresh title",
+      isPinned: true,
+    }
+    useTabStore.setState({
+      tabs: [current],
+      rawTabs: [current],
+      activeTabId: current.id,
+    })
+    useAppWorkspaceStore.setState({
+      conversations: [
+        {
+          id: 101,
+          folder_id: 1,
+          agent_type: "claude_code",
+          title: "Fresh title",
+        } as never,
+      ],
+    })
+    mocks.fileTabs = [
+      {
+        ...fileTab("/repo/old.ts"),
+        openedByTabId: "retired-tab",
+        openedByConversationId: 101,
+        openedByAgentType: "codex",
+        openedBySessionTitle: "Old title",
+      },
+      {
+        ...fileTab("/repo/new.ts"),
+        openedByTabId: current.id,
+        openedByConversationId: 101,
+        openedByAgentType: "claude_code",
+      },
+      {
+        ...fileTab("/repo/other.ts"),
+        openedByConversationId: 102,
+        openedByAgentType: "codex",
+        openedBySessionTitle: "Other",
+      },
+    ]
+    renderStrip()
+    await act(async () => {
+      screen.getByTestId("file-tabs-group-trigger").click()
+    })
+    const groups = screen.getAllByTestId("file-session-group")
+    expect(groups).toHaveLength(2)
+    expect(groups[0]).toHaveTextContent("Fresh title")
+    expect(groups[0]).toHaveTextContent("Current")
+    expect(groups[0]).toHaveTextContent("old.ts")
+    expect(groups[0]).toHaveTextContent("new.ts")
+    await act(async () => {
+      screen.getAllByTestId("close-file-session-group")[0].click()
+    })
+    expect(mocks.closeFileTabsByIds).toHaveBeenCalledWith([
+      "file:/repo/old.ts",
+      "file:/repo/new.ts",
+    ])
+  })
+
   it("keeps restored session tab groups intact and ignores unrelated workspace conversation updates", async () => {
     const convA: TabItem = {
       id: "tab-a",

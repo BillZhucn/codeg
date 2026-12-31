@@ -1,4 +1,17 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+
+const backend = vi.hoisted(() => ({
+  id: null as number | null,
+  address: "",
+  relay: false,
+}))
+vi.mock("@/lib/transport", () => ({
+  getActiveRemoteConnectionId: () => backend.id,
+  getServerBaseUrl: () => backend.address,
+}))
+vi.mock("@/lib/relay/embedded", () => ({
+  isRelayEmbedded: () => backend.relay,
+}))
 import {
   followStoredUncheckedResults,
   getUncheckedStatusMutationSeq,
@@ -35,6 +48,9 @@ function makeSummary(
 }
 
 beforeEach(() => {
+  backend.id = null
+  backend.address = ""
+  backend.relay = false
   localStorage.clear()
   resetConversationUncheckedStore({ clearPredicate: true })
 })
@@ -152,6 +168,71 @@ describe("conversation-unchecked-store", () => {
     expect(useConversationUncheckedStore.getState().uncheckedIds.has(7)).toBe(
       false
     )
+  })
+
+  it("keeps checked results apart when the same remote ID changes address", () => {
+    expect(uncheckedStorageKey()).toBe("workspace:unchecked-results:v1:local")
+    backend.id = 7
+    backend.address = "https://example.test/one"
+    const key = uncheckedStorageKey()
+    localStorage.setItem("workspace:unchecked-results:v1:remote-7", "[10]")
+    localStorage.setItem(key, "[11]")
+    backend.address = "https://example.test/two"
+    expect(uncheckedStorageKey()).not.toBe(key)
+    const store = useConversationUncheckedStore.getState()
+    store.hydrate()
+    followStoredUncheckedResults(
+      new StorageEvent("storage", { key, newValue: "[12]" })
+    )
+    expect(useConversationUncheckedStore.getState().uncheckedIds.size).toBe(0)
+    backend.address = "https://example.test/one"
+    store.hydrate()
+    expect([...useConversationUncheckedStore.getState().uncheckedIds]).toEqual([
+      11,
+    ])
+    expect(
+      localStorage.getItem("workspace:unchecked-results:v1:remote-7")
+    ).toBe("[10]")
+  })
+
+  it.each([
+    "not a URL",
+    "https://account:secret@example.test",
+    "https://example.test?token=secret",
+    "https://example.test/#secret",
+  ])("keeps unverified remote endpoints in memory only (%s)", (address) => {
+    backend.id = 7
+    backend.address = address
+    expect(uncheckedStorageKey()).toBe("")
+    const store = useConversationUncheckedStore.getState()
+    store.observeConversationUpsert(makeSummary(8, { status: "in_progress" }))
+    store.observeStatusTransition(8, "pending_review")
+    expect([...useConversationUncheckedStore.getState().uncheckedIds]).toEqual([
+      8,
+    ])
+    expect(localStorage.length).toBe(0)
+  })
+
+  it("keeps embedded relay results in memory without touching a shared origin", () => {
+    backend.relay = true
+    const local = "workspace:unchecked-results:v1:local"
+    localStorage.setItem(local, "[77]")
+    const store = useConversationUncheckedStore.getState()
+    store.hydrate()
+    expect([...useConversationUncheckedStore.getState().uncheckedIds]).toEqual(
+      []
+    )
+    store.observeConversationUpsert(makeSummary(11, { status: "in_progress" }))
+    store.observeStatusTransition(11, "pending_review")
+    followStoredUncheckedResults(
+      new StorageEvent("storage", { key: local, newValue: "[88]" })
+    )
+    expect([...useConversationUncheckedStore.getState().uncheckedIds]).toEqual([
+      11,
+    ])
+    store.markChecked(11)
+    expect(localStorage.length).toBe(1)
+    expect(localStorage.getItem(local)).toBe("[77]")
   })
 
   it("hydrates from localStorage and syncs via StorageEvent", () => {

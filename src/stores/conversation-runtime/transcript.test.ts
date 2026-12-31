@@ -38,6 +38,7 @@ import {
   sessionsOf,
   sessionStartsOf,
   transcriptFromSnapshot,
+  visiblePromptIdsOf,
   turnOfItem,
   type ClientTranscript,
 } from "@/stores/conversation-runtime/transcript"
@@ -507,6 +508,34 @@ describe("replaceItems", () => {
 // ---- items -----------------------------------------------------------------
 
 describe("item.upsert", () => {
+  it("keeps the displayed dispatch set stable through output and invalidates it when an id changes", () => {
+    const initial = run([
+      { type: "item.upsert", item: user("u", null, "dispatch") },
+      { type: "item.upsert", item: text("a", null, "in_progress", "") },
+    ])
+    const ids = visiblePromptIdsOf(initial.items)
+    const streamed = run(
+      [
+        {
+          type: "item.append_text",
+          item_id: "a",
+          channel: "text",
+          from: 0,
+          text: "new text",
+        },
+      ],
+      initial
+    )
+    expect(visiblePromptIdsOf(streamed.items)).toBe(ids)
+    const changed = run(
+      [{ type: "item.upsert", item: user("u", null, "rewritten") }],
+      streamed
+    )
+    expect([...visiblePromptIdsOf(changed.items)]).toEqual(["rewritten"])
+    const reset = run([{ type: "thread.reset" }], changed)
+    expect(visiblePromptIdsOf(reset.items).size).toBe(0)
+  })
+
   it("appends new items in order and replaces known ones in place", () => {
     const t = run([
       upsert(text("a", null, "in_progress", "one")),

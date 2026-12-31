@@ -251,6 +251,7 @@ impl Entry {
                 account_label: None,
                 plan_label: None,
                 codex_wake_status: None,
+                codex_wake_failure: None,
                 agents: found.agents,
                 sources: found.sources,
                 state: UsageState::NotFetched,
@@ -434,6 +435,9 @@ pub(in crate::usage_limits) fn snapshot_of(state: &mut State) -> UsageLimitsSnap
                 for report in &mut reports {
                     report.next_read_at = next_read_at;
                     report.codex_wake_status = wake::status(state, entry);
+                    if report.codex_wake_status == Some(super::model::CodexWakeStatus::Failed) {
+                        report.codex_wake_failure = state.wake.get(&entry.report.id).and_then(|p| p.failure);
+                    }
                 }
                 reports
             })

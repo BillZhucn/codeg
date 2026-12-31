@@ -25,7 +25,7 @@ use std::sync::Arc;
 use axum_test::TestServer;
 use codeg_lib::app_state::AppState;
 use codeg_lib::db::test_helpers::fresh_in_memory_db;
-use codeg_lib::web::router::build_router;
+use codeg_lib::web::router::{build_router, LARGE_JSON_BODY_LIMIT};
 use codeg_lib::web::shutdown::ShutdownSignal;
 use serde_json::{json, Value};
 
@@ -54,6 +54,25 @@ async fn build_test_server() -> (TestServer, tempfile::TempDir, tempfile::TempDi
 // ────────────────────────────────────────────────────────────────────────────
 // Auth matrix
 // ────────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn network_prompts_allow_the_full_rich_message_budget_and_no_more() {
+    let (server, _data, _static) = build_test_server().await;
+    // A valid JSON object without the required blocks. A 422 proves it made
+    // it through body extraction, without ever dispatching a prompt.
+    let overhead = r#"{"padding":""}"#.len();
+    for (size, expected) in [
+        (LARGE_JSON_BODY_LIMIT, 422),
+        (LARGE_JSON_BODY_LIMIT + 1, 413),
+    ] {
+        let response = server
+            .post("/api/acp_send_prompt")
+            .add_header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .json(&json!({ "padding": "a".repeat(size - overhead) }))
+            .await;
+        assert_eq!(response.status_code(), expected, "{size} bytes");
+    }
+}
 
 #[tokio::test]
 async fn protected_endpoint_rejects_missing_token() {

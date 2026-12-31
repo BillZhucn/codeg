@@ -14894,6 +14894,13 @@
       "daily": "Daily at",
       "afterReset": "After every reset",
       "weekly": "After the weekly reset",
+      "failure": {
+        "proxy": "Check the proxy address and bypass list. Authenticated proxies are not supported for wake-ups.",
+        "launcher": "Verify that the official Codex CLI is available.",
+        "authorization": "Refresh the account and check its wake permissions and limits.",
+        "rejected": "Check your Codex login and network connection.",
+        "rate_limited": "Codex reported a usage limit. Check the reset times."
+      },
       "status": {
         "ready": "Ready",
         "waiting": "Scheduled",

@@ -14894,6 +14894,13 @@
       "daily": "Chaque jour à",
       "afterReset": "Après chaque réinitialisation",
       "weekly": "Après la réinitialisation hebdomadaire",
+      "failure": {
+        "proxy": "Vérifiez l’adresse du proxy et les exceptions. Le réveil ne prend pas en charge les proxys avec authentification.",
+        "launcher": "Vérifiez que la CLI officielle de Codex peut démarrer.",
+        "authorization": "Actualisez le compte et vérifiez ses autorisations de réveil et ses limites.",
+        "rejected": "Vérifiez votre connexion à Codex et au réseau.",
+        "rate_limited": "Codex a signalé une limite d’utilisation. Vérifiez les heures de réinitialisation."
+      },
       "status": {
         "ready": "Disponible",
         "waiting": "Planifié",

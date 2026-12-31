@@ -4,7 +4,9 @@ use chrono::{DateTime, Duration, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::reset::{stable, window, GRACE, IDS, JITTER};
-use crate::usage_limits::model::{CodexWakeRule as Rule, CodexWakeStatus as Status, UsageFigures};
+use crate::usage_limits::model::{
+    CodexWakeFailure as Failure, CodexWakeRule as Rule, CodexWakeStatus as Status, UsageFigures,
+};
 
 type Time = DateTime<Utc>;
 
@@ -39,6 +41,8 @@ pub(super) struct Plan {
     last_daily: Option<NaiveDate>,
     checking: [Option<Verification>; 2],
     pub(super) status: Status,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) failure: Option<Failure>,
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -101,6 +105,7 @@ impl Plan {
             last_daily: None,
             checking: [None, None],
             status: Status::Waiting,
+            failure: None,
         }
     }
 
@@ -266,6 +271,7 @@ impl Plan {
 
     pub(super) fn reserve(&mut self, requested: [bool; 2], now: Time) {
         self.status = Status::Checking;
+        self.failure = None;
         for (i, send) in requested.into_iter().enumerate() {
             if send {
                 self.checking[i] = Some(Verification {
@@ -277,20 +283,27 @@ impl Plan {
         }
     }
 
-    pub(super) fn failed(&mut self, requested: [bool; 2], retry: bool, now: Time) {
+    pub(super) fn failed(
+        &mut self,
+        requested: [bool; 2],
+        retrying: [bool; 2],
+        failure: Failure,
+        now: Time,
+    ) {
         self.status = Status::Failed;
+        self.failure = Some(failure);
         for (i, send) in requested.into_iter().enumerate() {
             if send {
                 self.checking[i] = None;
-                if retry {
+                if failure == Failure::RateLimited && !retrying[i] {
                     self.clocks[i].retry = Some(now + Duration::minutes(1));
                 }
             }
         }
     }
 
-    pub(super) fn retrying(&self) -> bool {
-        self.clocks.iter().any(|clock| clock.retry.is_some())
+    pub(super) fn retrying(&self) -> [bool; 2] {
+        self.clocks.map(|clock| clock.retry.is_some())
     }
 }
 
@@ -430,14 +443,14 @@ mod tests {
         let d = plan.step(&rule, time(165), Some((time(165), &new)), None);
         assert_eq!(d.send, [false, true]);
         plan.reserve(d.send, time(165));
-        plan.failed(d.send, true, time(165));
-        assert!(plan.retrying());
+        plan.failed(d.send, [false; 2], Failure::RateLimited, time(165));
+        assert_eq!(plan.retrying(), [false, true]);
         assert!(plan.step(&rule, time(225), Some((time(165), &new)), None).read);
         let retry = plan.step(&rule, time(226), Some((time(226), &new)), None);
         assert_eq!(retry.send, [false, true]);
         plan.reserve(retry.send, time(226));
-        plan.failed(retry.send, false, time(226));
-        assert!(!plan.retrying());
+        plan.failed(retry.send, [false, true], Failure::RateLimited, time(226));
+        assert_eq!(plan.retrying(), [false; 2]);
         let once = plan.step(&rule, time(300), Some((time(300), &new)), None);
         assert_eq!(once.send, [false; 2]);
     }

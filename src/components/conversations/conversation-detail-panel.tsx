@@ -4100,43 +4100,15 @@ export const ConversationTabView = memo(function ConversationTabView({
     },
     [mqEnqueue, selectedModeId]
   )
-  const adoptedOrPersistedSteerIds = useMemo(() => {
-    const base = conn.steeredMessageIds
-    const snapNotes = conn.snapshotFeedback
-    const turns = detail?.turns
-    if (!snapNotes || snapNotes.length === 0 || !turns || turns.length === 0) {
-      return base
-    }
-    let extra: string[] | null = null
-    const baseSet = base.length > 0 ? new Set(base) : null
-    for (const note of snapNotes) {
-      if (note.status !== "sent" && note.status !== "delivered") continue
-      if (baseSet?.has(note.id)) continue
-      const noteText = note.text.split(/\s+/).filter(Boolean).join(" ")
-      if (!noteText) continue
-      const noteTs = Date.parse(note.created_at)
-      if (!Number.isFinite(noteTs)) continue
-      const matched = turns.some((turn) => {
-        if (turn.role !== "user") return false
-        const turnTs = Date.parse(turn.timestamp)
-        if (!Number.isFinite(turnTs) || turnTs < noteTs - 5_000) return false
-        return userTurnText(turn) === noteText
-      })
-      if (matched) {
-        if (!extra) extra = []
-        extra.push(note.id)
-      }
-    }
-    return extra ? [...base, ...extra] : base
-  }, [conn.steeredMessageIds, conn.snapshotFeedback, detail?.turns])
   const feedback = useSessionFeedback({
+    runtimeConversationId: effectiveConversationId,
     retainKey: tabId,
     connectionId: conn.connectionId,
     connStatus,
     enabled: feedbackEnabled,
     // Notes the transcript adopted as mid-turn user turns show as messages,
     // not as strips above the composer.
-    steeredMessageIds: adoptedOrPersistedSteerIds,
+    steeredMessageIds: conn.steeredMessageIds,
     snapshotSyncRev: conn.snapshotSyncRev,
     snapshotFeedback: conn.snapshotFeedback,
     snapshotFeedbackToolAvailable: conn.snapshotFeedbackToolAvailable,

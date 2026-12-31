@@ -1153,6 +1153,12 @@ export function MessageInput({
     updateQuotedItems,
   ])
 
+  // Leaving a tab also cancels an explicit focus, even when no automatic
+  // focus was scheduled (a turn in progress, or a coarse pointer).
+  useLayoutEffect(() => {
+    if (!isActive) editorRef.current?.cancelProgrammaticFocus()
+  }, [isActive])
+
   // Focus the composer the moment the editor exists and this tab is active, so
   // the caret lands as soon as the chat opens — without waiting for the ACP
   // connection to come up. The editor is always editable (RichComposer receives
@@ -1185,10 +1191,9 @@ export function MessageInput({
     if (finding?.contains(containerRef.current)) return
     const handle = editorRef.current
     handle?.focusProgrammatic("auto")
-    // Dropped if the tab goes inactive or a turn starts before the frame runs.
-    // A tiled group keeps that composer on screen, where it would take the caret.
+    // A user action may have replaced this frame before a turn started.
     return () => {
-      handle?.cancelProgrammaticFocus()
+      handle?.cancelProgrammaticFocus("auto")
     }
   }, [isActive, effectiveComposerReady, isPrompting])
 

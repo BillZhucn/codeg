@@ -5832,13 +5832,14 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       }
       // Resolves whether the prompt went out: `false` when there is no
       // connection to send it on (a reconnect removed it meanwhile).
-      if (!conn) {
+      const notSent = () => {
         // An edited message must know it did not go out: its caller would
         // otherwise cut the view for a rewind that never happened.
         if (opts?.rewind || opts?.branchEdit)
           throw new Error("The connection is gone; try again")
         return false
       }
+      if (!conn) return notSent()
       lastActivityRef.current.set(contextKey, Date.now())
       // `acpPrompt`'s contract (rejections included), plus the held prompt
       // a rerouted send carries (`heldPromptOf`) and a handle to send.
@@ -5854,11 +5855,15 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           conn.promptCapabilities,
           contextKey
         )
+        // Nothing has left the composer yet. Let its queue retry the
+        // original draft, never the stale connection's prepared blocks.
+        const current = storeRef.current.connections.get(contextKey)
         if (
-          storeRef.current.connections.get(contextKey)?.connectionId !==
-          conn.connectionId
+          current?.connectionId !== conn.connectionId ||
+          current.status === "disconnected" ||
+          current.status === "error"
         )
-          throw new Error("The connection is gone; try again")
+          return notSent()
       }
       const options = { ...send.options, watch: opts?.watch }
       const call = opts?.goesTo

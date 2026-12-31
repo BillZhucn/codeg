@@ -337,7 +337,6 @@ export class WebTransport implements Transport {
   private lastWsRxAt = 0
   private wsPingTimer: ReturnType<typeof setInterval> | null = null
   private wsSilenceTimer: ReturnType<typeof setTimeout> | null = null
-  private wakeupAckTimer: ReturnType<typeof setTimeout> | null = null
   private lastRecoveryFiredAt = 0
   private laggedRecoveryTimer: ReturnType<typeof setTimeout> | null = null
   private lifecycleListenersBound = false
@@ -364,31 +363,15 @@ export class WebTransport implements Transport {
     }
   }
 
-  private readonly handleWakeupSignal = () => {
-    if (this.destroyed || isRelayEmbedded()) return
-    if (this.link.state === "reconnecting") {
-      this.reconnectNow()
-      return
-    }
-    if (this.wsOpen && this.ws && this.ws.readyState === WS_OPEN) {
-      const quietMs = Date.now() - this.lastWsRxAt
-      if (quietMs > WS_WAKEUP_QUIET_MS) {
-        if (!this.sendWsFrame(WS_CLIENT_PING_FRAME)) {
-          this.handleWsSilenceTimeout()
-          return
-        }
-        if (this.wakeupAckTimer === null) {
-          const baselineRxAt = this.lastWsRxAt
-          this.wakeupAckTimer = setTimeout(() => {
-            this.wakeupAckTimer = null
-            if (this.destroyed || !this.wsOpen) return
-            if (this.lastWsRxAt <= baselineRxAt) {
-              this.handleWsSilenceTimeout()
-            }
-          }, WS_WAKEUP_ACK_TIMEOUT_MS)
-        }
-      }
-    }
+  private readonly handleWakeupSignal = () => this.nudge()
+
+  private readonly handlePageShow = () => {
+    // A first pageshow need not probe a socket that just opened.
+    if (
+      this.link.state === "reconnecting" ||
+      Date.now() - this.lastWsRxAt > WS_WAKEUP_QUIET_MS
+    )
+      this.nudge()
   }
 
   constructor(
@@ -793,7 +776,11 @@ export class WebTransport implements Transport {
     const { state } = this.link
     if (state === "unauthorized" || state === "proxyUnauthorized") return
     if (this.ws && this.ws.readyState === WS_OPEN) {
-      this.checkAlive(SUSPECT_WAIT_MS)
+      // Foreground, network and native wakeups often arrive together. The
+      // same probe owns the grace period whichever event arrived first.
+      const quiet =
+        !isRelayEmbedded() && Date.now() - this.lastWsRxAt > WS_WAKEUP_QUIET_MS
+      this.checkAlive(quiet ? WS_WAKEUP_ACK_TIMEOUT_MS : SUSPECT_WAIT_MS)
       return
     }
     if (state !== "reconnecting" && !this.ws) return
@@ -806,9 +793,13 @@ export class WebTransport implements Transport {
   /** Asks the server for a sign of life; without any frame for `waitMs`
    *  (longer on a slow link) the socket is given up and a new one made. */
   private checkAlive(waitMs: number): void {
-    if (this.aliveTimer !== null || this.wakeupAckTimer !== null) return
+    if (this.aliveTimer !== null) return
     const ws = this.ws
-    if (!ws || !this.sendWsFrame(WS_CLIENT_PING_FRAME)) return
+    if (!ws) return
+    if (!this.sendWsFrame(WS_CLIENT_PING_FRAME)) {
+      this.handleWsSilenceTimeout()
+      return
+    }
     const seen = this.framesSeen
     const asked = Date.now()
     this.pingedAt ??= asked
@@ -819,6 +810,11 @@ export class WebTransport implements Transport {
     this.aliveTimer = setTimeout(() => {
       this.aliveTimer = null
       if (this.ws !== ws || this.framesSeen !== seen) return
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState === "hidden"
+      )
+        return
       if (Date.now() - asked > wait + TIMER_SLACK_MS) {
         this.checkAlive(waitMs)
         return
@@ -986,13 +982,15 @@ export class WebTransport implements Transport {
   }
 
   private bindLifecycleListeners() {
-    if (this.lifecycleListenersBound || this.destroyed || isRelayEmbedded()) {
+    if (this.lifecycleListenersBound || this.destroyed) {
       return
     }
     if (typeof window === "undefined") return
     this.lifecycleListenersBound = true
     window.addEventListener("online", this.handleWakeupSignal)
-    window.addEventListener("pageshow", this.handleWakeupSignal)
+    window.addEventListener("offline", this.handleWakeupSignal)
+    if (!isRelayEmbedded())
+      window.addEventListener("pageshow", this.handlePageShow)
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", this.handleVisibilityChange)
     }
@@ -1003,7 +1001,8 @@ export class WebTransport implements Transport {
     this.lifecycleListenersBound = false
     if (typeof window !== "undefined") {
       window.removeEventListener("online", this.handleWakeupSignal)
-      window.removeEventListener("pageshow", this.handleWakeupSignal)
+      window.removeEventListener("offline", this.handleWakeupSignal)
+      window.removeEventListener("pageshow", this.handlePageShow)
     }
     if (typeof document !== "undefined") {
       document.removeEventListener(
@@ -1023,10 +1022,6 @@ export class WebTransport implements Transport {
       clearTimeout(this.wsSilenceTimer)
       this.wsSilenceTimer = null
     }
-    if (this.wakeupAckTimer !== null) {
-      clearTimeout(this.wakeupAckTimer)
-      this.wakeupAckTimer = null
-    }
     if (this.aliveTimer !== null) {
       clearTimeout(this.aliveTimer)
       this.aliveTimer = null
@@ -1035,10 +1030,6 @@ export class WebTransport implements Transport {
 
   private recordInboundActivity() {
     this.lastWsRxAt = Date.now()
-    if (this.wakeupAckTimer !== null) {
-      clearTimeout(this.wakeupAckTimer)
-      this.wakeupAckTimer = null
-    }
     if (this.aliveTimer !== null) {
       clearTimeout(this.aliveTimer)
       this.aliveTimer = null
@@ -1049,6 +1040,8 @@ export class WebTransport implements Transport {
       }
       this.wsSilenceTimer = setTimeout(() => {
         this.wsSilenceTimer = null
+        // A foreground probe already owns the response deadline.
+        if (this.aliveTimer !== null) return
         // iOS freezes background timers and suspends socket reads while the
         // tab is hidden. Defer teardown until `handleWakeupSignal()` probes on
         // return to `"visible"` so brief lock/app-switch pauses do not churn.
@@ -1068,7 +1061,7 @@ export class WebTransport implements Transport {
     if (isRelayEmbedded()) return
     this.recordInboundActivity()
     this.wsPingTimer = setInterval(() => {
-      if (this.destroyed || !this.wsOpen) return
+      if (this.destroyed || !this.wsOpen || this.aliveTimer !== null) return
       if (!this.sendWsFrame(WS_CLIENT_PING_FRAME)) {
         this.handleWsSilenceTimeout()
       }

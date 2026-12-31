@@ -26,6 +26,7 @@ import {
   recordManualAntigravityApproval,
   resetAntigravityRuleFrequencyForTests,
 } from "@/lib/antigravity-rule-frequency"
+import { PermissionAnswerRefusedError } from "@/lib/extensions/acp-compat"
 import { copyTextToClipboard } from "@/lib/utils"
 import {
   AcpToolPermission as PermissionDialog,
@@ -1466,6 +1467,10 @@ describe("PermissionDialog", () => {
         "Try another approach"
       )
     })
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      enMessages.Folder.chat.permissionDialog.respondFailed
+    )
+    expect(screen.getByRole("button", { name: "Reject & Send" })).toBeEnabled()
     expect(textarea).toHaveValue("Try another approach")
 
     // Switching to another queued permission resets the drawer.
@@ -1479,11 +1484,53 @@ describe("PermissionDialog", () => {
         />
       </NextIntlClientProvider>
     )
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
     expect(
       screen.queryByPlaceholderText(
         "Explain why you rejected this or tell the agent what to do instead…"
       )
     ).toBeNull()
+  })
+
+  it("keeps a refused note for retry without duplicating a host warning", async () => {
+    const onRejectWithNote = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new PermissionAnswerRefusedError("handled by host")
+      )
+      .mockResolvedValueOnce(undefined)
+    renderWithIntl(
+      <PermissionDialog
+        permission={{
+          request_id: "req-retry",
+          tool_call: {
+            kind: "execute",
+            title: "Run command",
+            rawInput: { command: "echo hi" },
+          },
+          options: baseOptions,
+        }}
+        onRespond={() => {}}
+        onRejectWithNote={onRejectWithNote}
+        agentType="codex"
+      />
+    )
+    fireEvent.click(screen.getByRole("button", { name: "Reject with note" }))
+    const textarea = screen.getByPlaceholderText(
+      "Explain why you rejected this or tell the agent what to do instead…"
+    )
+    fireEvent.change(textarea, { target: { value: "Try a dry run first" } })
+    const send = screen.getByRole("button", { name: "Reject & Send" })
+    fireEvent.click(send)
+    await waitFor(() => expect(send).toBeEnabled())
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+    expect(textarea).toHaveValue("Try a dry run first")
+    fireEvent.click(send)
+    await waitFor(() => expect(textarea).not.toBeInTheDocument())
+    expect(onRejectWithNote).toHaveBeenCalledTimes(2)
+    expect(onRejectWithNote.mock.calls[1]).toEqual(
+      onRejectWithNote.mock.calls[0]
+    )
   })
 
   it("renders backend suggestions, scope explanation, live validation, and broad-rule warning", async () => {

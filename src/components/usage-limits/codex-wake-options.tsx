@@ -93,6 +93,7 @@ function AccountWakeOptions({
       .filter(Boolean)
       .join(" · ") || `Codex · ${rule.report_id.slice(-6)}`
   const status = paused ? "paused" : (report?.codex_wake_status ?? "blocked")
+  const failure = status === "failed" ? report?.codex_wake_failure : null
   const windows =
     report?.state.kind === "available" ? report.state.windows : null
   const active = !paused && status !== "blocked"
@@ -113,7 +114,14 @@ function AccountWakeOptions({
     >
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 px-3 py-2 text-xs text-muted-foreground">
         <span className="min-w-0 break-all">{account}</span>
-        <span role="status">{t(`status.${status}`)}</span>
+        <span role="status" className="min-w-0 break-words">
+          {t(`status.${status}`)}
+          {failure && (
+            <span className="block text-destructive">
+              {t(`failure.${failure}`)}
+            </span>
+          )}
+        </span>
       </div>
       <div className="space-y-2 px-3 py-2">
         <label className="flex items-center justify-between gap-3">

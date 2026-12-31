@@ -310,6 +310,11 @@ describe("useConnectionLifecycle send-failure surfacing", () => {
 
   it.each([
     ["an edited message", { rewind: { itemId: "m-1", text: "before" } }, false],
+    [
+      "a branching edit",
+      { branchEdit: { itemId: "m-1", text: "before" } },
+      false,
+    ],
     ["one an older server took", {}, true],
   ])("fails %s then, as ever", async (_, opts, olderServer) => {
     sendPrompt.mockImplementation(

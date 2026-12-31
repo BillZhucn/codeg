@@ -6,7 +6,7 @@
 // item keeps its object, an untouched list keeps its array), or the very same
 // transcript when nothing changed; the timeline adapter memoizes on that.
 
-import { carriesHandoff } from "@/lib/adapters/relay-messages"
+import { carriesHandoff, ownContentOf } from "@/lib/adapters/relay-messages"
 import {
   type AgentEvent,
   type AgentInstanceId,
@@ -882,6 +882,7 @@ class Draft {
   changes = 0
   /** A boundary, or the place of one, may have changed. */
   private restarted = false
+  private promptsChanged = false
   turns: TurnSummary[]
   items: Item[]
   index: ReadonlyMap<ItemId, number>
@@ -916,6 +917,10 @@ class Draft {
     if (this.changes === 0) return this.base
     const starts = this.restarted ? null : sessionStarts.get(this.base.items)
     if (starts) sessionStarts.set(this.items, starts)
+    if (!this.promptsChanged) {
+      const ids = visiblePromptIds.get(this.base.items)
+      if (ids) visiblePromptIds.set(this.items, ids)
+    }
     return {
       connectionId: this.base.connectionId,
       loaded: this.base.loaded,
@@ -997,6 +1002,8 @@ class Draft {
     const before = this.items[pos]
     if (before === item) return
     if (isBoundary(before) || isBoundary(item)) this.restarted = true
+    if (before.type === "user_message" || item.type === "user_message")
+      this.promptsChanged = true
     this.mutableItems()[pos] = item
     this.changes += 1
   }
@@ -1004,6 +1011,7 @@ class Draft {
   pushItem(item: Item): number {
     const pos = this.items.length
     if (isBoundary(item)) this.restarted = true
+    if (item.type === "user_message") this.promptsChanged = true
     this.mutableItems().push(item)
     this.mutableIndex().set(item.id, pos)
     this.changes += 1
@@ -1013,6 +1021,7 @@ class Draft {
   /** A new item list (removals, a merge): reindexed from scratch. */
   replaceItems(items: Item[]): void {
     this.items = items
+    this.promptsChanged = true
     this.restarted = true
     this.owned.add("items")
     this.index = indexOf(items)
@@ -1207,6 +1216,32 @@ export function turnOfItem(t: ClientTranscript, item: Item): TurnId | null {
 export function runningTurnOf(t: ClientTranscript): TurnSummary | null {
   const last = t.turns[t.turns.length - 1]
   return last && last.stop_reason === undefined ? last : null
+}
+
+// Only built while a feedback strip needs it. A streamed assistant token
+// or a tool update does not invalidate the set or wake the composer.
+const visiblePromptIds = new WeakMap<readonly Item[], ReadonlySet<string>>()
+
+/** IDs of the user's top-level messages displayed by the timeline. A tool's
+ * nested messages and Codeg's own continuation instructions don't count. */
+export function visiblePromptIdsOf(
+  items: readonly Item[]
+): ReadonlySet<string> {
+  const known = visiblePromptIds.get(items)
+  if (known) return known
+  const ids = new Set<string>()
+  for (const item of items) {
+    if (
+      item.type === "user_message" &&
+      item.op_id &&
+      !item.parent_id &&
+      item.status !== "retracted" &&
+      ownContentOf(item.content).content.length > 0
+    )
+      ids.add(item.op_id)
+  }
+  visiblePromptIds.set(items, ids)
+  return ids
 }
 
 /** Where a new agent session starts in a transcript: at its boundary. */

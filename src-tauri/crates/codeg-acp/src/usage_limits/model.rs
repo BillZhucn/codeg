@@ -36,6 +36,9 @@ pub struct UsageReport {
     /// Scheduling state only. The private login binding never crosses the bridge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_wake_status: Option<CodexWakeStatus>,
+    /// A finite reason only. No command output, credentials or network addresses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_wake_failure: Option<CodexWakeFailure>,
     /// The agents that use this credential location.
     pub agents: Vec<AgentType>,
     /// The sources whose credential this is: more than one when two lead to
@@ -321,6 +324,16 @@ pub enum CodexWakeStatus {
     Unconfirmed,
     Failed,
     Blocked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexWakeFailure {
+    Proxy,
+    Launcher,
+    Authorization,
+    Rejected,
+    RateLimited,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

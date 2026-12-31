@@ -92,7 +92,7 @@ const EMPTY_TAB_IDS: readonly string[] = []
 
 function convGroupKey(tab: TabItem): string {
   return tab.conversationId != null
-    ? `conv:${tab.agentType}:${tab.conversationId}`
+    ? `conv:${tab.conversationId}`
     : `tab:${tab.id}`
 }
 
@@ -357,37 +357,30 @@ function useFileTabSessionGroups(
     const rows: string[] = []
     for (const c of s.conversations) {
       if (unresolvedConvIds.has(c.id)) {
-        rows.push(`${c.id}\u0000${c.agent_type}\u0000${c.title ?? ""}`)
+        rows.push(`${c.id}\u0000${c.title ?? ""}`)
       }
     }
     return rows.join("\u0001")
   })
 
   return useMemo(() => {
-    const resolvedConvs: Array<{
-      id: number
-      agent_type: string
-      title: string
-    }> = resolvedConvKey
-      ? resolvedConvKey.split("\u0001").map((row) => {
-          const [idStr, agentType, ...titleParts] = row.split("\u0000")
-          return {
-            id: Number(idStr),
-            agent_type: agentType ?? "",
-            title: titleParts.join("\u0000"),
-          }
-        })
-      : []
+    // A persisted conversation survives an agent switch. Its current tab
+    // may have another id after reopening, while file origins still name the old one.
+    const convTabByConvId = new Map<number, TabItem>()
+    for (const ct of convTabById.values()) {
+      if (ct.conversationId != null) convTabByConvId.set(ct.conversationId, ct)
+    }
+    const resolvedTitles = new Map<number, string>()
+    if (resolvedConvKey) {
+      for (const row of resolvedConvKey.split("\u0001")) {
+        const sep = row.indexOf("\u0000")
+        resolvedTitles.set(Number(row.slice(0, sep)), row.slice(sep + 1))
+      }
+    }
 
     if (sessionMode && allFileTabs != null) {
       const currentSessionScope = sessionScopeForTab(activeConvTab)
       const byId = new Map(allFileTabs.map((tab) => [tab.id, tab]))
-      const convTabByConvId = new Map<number, TabItem>()
-      for (const ct of convTabById.values()) {
-        if (ct.conversationId != null) {
-          convTabByConvId.set(ct.conversationId, ct)
-        }
-      }
 
       const groups: FileSessionGroup[] = []
       const groupByTabId = new Map<string, FileSessionGroup>()
@@ -406,12 +399,11 @@ function useFileTabSessionGroups(
         if (scope.startsWith("conv:")) {
           const convId = Number(scope.slice(5))
           const openTab = convTabByConvId.get(convId)
-          const dbConv = resolvedConvs.find((c) => c.id === convId)
+          const dbTitle = resolvedTitles.get(convId)
           const fallbackTitle = tabs.find(
             (item) => item.openedBySessionTitle
           )?.openedBySessionTitle
-          title =
-            openTab?.title || dbConv?.title || fallbackTitle || `#${convId}`
+          title = openTab?.title || dbTitle || fallbackTitle || `#${convId}`
         } else if (scope.startsWith("draft:")) {
           const tabId = scope.slice(6)
           const openTab = convTabById.get(tabId)
@@ -486,17 +478,13 @@ function useFileTabSessionGroups(
           originTab.title || tab.openedBySessionTitle || t("ungroupedFiles")
         isUngrouped = false
       } else if (tab.openedByConversationId != null) {
-        const dbConv = resolvedConvs.find(
-          (c) =>
-            c.id === tab.openedByConversationId &&
-            (!tab.openedByAgentType || c.agent_type === tab.openedByAgentType)
-        )
-        const agent = tab.openedByAgentType ?? dbConv?.agent_type ?? ""
-        key = `conv:${agent}:${tab.openedByConversationId}`
+        const id = tab.openedByConversationId
+        key = `conv:${id}`
         title =
-          dbConv?.title ||
+          convTabByConvId.get(id)?.title ||
+          resolvedTitles.get(id) ||
           tab.openedBySessionTitle ||
-          `#${tab.openedByConversationId}`
+          `#${id}`
         isUngrouped = false
       } else if (tab.openedByTabId) {
         key = `tab:${tab.openedByTabId}`

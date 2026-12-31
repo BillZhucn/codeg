@@ -850,6 +850,17 @@ describe("MessageInput (RichComposer integration)", () => {
       expect(document.activeElement).toBe(document.body)
     })
 
+    it("keeps an explicit focus that replaced auto-focus while a turn starts", async () => {
+      const { rerender } = await mountReady(false, false)
+      rerender(composer(true))
+      const handle = composerHandle.current!
+      handle.focusProgrammatic("end")
+      rerender(composer(true, true))
+      await nextFrame()
+      await nextFrame()
+      expect(document.activeElement).toBe(handle.getEditor()!.view.dom)
+    })
+
     it("cancels an explicit focus queued on a tab that becomes inactive", async () => {
       const { rerender } = await mountReady(false, false)
       rerender(composer(true))

@@ -794,10 +794,20 @@ mod tests {
         assert_eq!(current.external_id.as_deref(), Some("child"));
         assert_eq!(current.title.as_deref(), Some("kept"));
 
+        // Switching a branch preserves updated_at. The external id alone must
+        // invalidate both a completed read and one still in flight.
+        use crate::db::service::conversation_search_service as search;
+        let first = search::begin_read(&db.conn, id).await.unwrap().unwrap();
+        let empty = search::Said::default();
+        assert_eq!(search::store(&db.conn, &first, &empty).await.unwrap(), search::Stored::Kept);
+        assert!(!search::due(&db.conn, 10).await.unwrap().contains(&id));
+        let pending = search::begin_read(&db.conn, id).await.unwrap().unwrap();
         ConnectionManager::persist_branch_switch(&db.conn, id, &parent.id, "child", None)
             .await.expect("the intended child is current");
         let returned = conversation_service::get_by_id(&db.conn, id).await.unwrap();
         assert_eq!(returned.external_id.as_deref(), Some("parent"));
         assert_eq!(returned.updated_at, current.updated_at);
+        assert_eq!(search::store(&db.conn, &pending, &empty).await.unwrap(), search::Stored::Refused);
+        assert!(search::due(&db.conn, 10).await.unwrap().contains(&id));
     }
 }

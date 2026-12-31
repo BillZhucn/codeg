@@ -83,11 +83,6 @@ export function retryWebLink(): void {
   webTransport()?.retryNow()
 }
 
-/** The link may have gone, or may be back (`WebTransport.nudge`). */
-export function nudgeWebLink(): void {
-  webTransport()?.nudge()
-}
-
 /**
  * Funnel a definitive HTTP 401 (e.g. from a raw file-upload fetch in
  * `lib/api.ts` that bypasses `WebTransport.call`) into the same unauthorized

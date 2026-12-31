@@ -1066,6 +1066,7 @@ export function CanvasConversationSurface({
     [mqEnqueue, selectedModeId]
   )
   const feedback = useSessionFeedback({
+    runtimeConversationId: effectiveConversationId,
     connectionId: connIsForOtherAgent ? null : (conn.connectionId ?? null),
     connStatus: composerStatus,
     enabled: feedbackEnabled,

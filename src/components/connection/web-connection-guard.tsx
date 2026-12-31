@@ -1,6 +1,5 @@
 "use client"
 
-import { useEffect } from "react"
 import { ShieldAlert } from "lucide-react"
 import { useTranslations } from "next-intl"
 import {
@@ -18,7 +17,6 @@ import { openNativeSwitcher } from "@/lib/native-shell"
 import { isReachedThroughRelay } from "@/lib/relay/embedded"
 import { isNativeShell } from "@/lib/transport/detect"
 import { redirectToCodegLogin } from "@/lib/transport/web-auth"
-import { nudgeWebLink } from "@/lib/transport/web-connection-store"
 
 import { ConnectionNotice } from "./connection-notice"
 
@@ -32,23 +30,7 @@ import { ConnectionNotice } from "./connection-notice"
  * says "connected" for SSR / desktop / remote-desktop.
  */
 export function WebConnectionGuard() {
-  // The browser says at once when the network changes or the tab is looked
-  // at again after sleep: the link is checked then rather than when the next
-  // attempt is due (seconds away) or never (one that died quietly).
-  useEffect(() => {
-    const onVisible = () => {
-      if (document.visibilityState === "visible") nudgeWebLink()
-    }
-    window.addEventListener("online", nudgeWebLink)
-    window.addEventListener("offline", nudgeWebLink)
-    document.addEventListener("visibilitychange", onVisible)
-    return () => {
-      window.removeEventListener("online", nudgeWebLink)
-      window.removeEventListener("offline", nudgeWebLink)
-      document.removeEventListener("visibilitychange", onVisible)
-    }
-  }, [])
-
+  // The WebTransport owns network and page listeners throughout its lifetime.
   return (
     <>
       <ConnectionNotice />

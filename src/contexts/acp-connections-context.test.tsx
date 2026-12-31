@@ -41,7 +41,12 @@ import { subscribe } from "@/lib/platform"
 import { saveConfigPreference } from "@/lib/selector-prefs-storage"
 import type { AttachHandlers } from "@/lib/transport/types"
 import type { AgentRequest } from "@/lib/agent-contract"
-import { acpGoalControl, acpPromptOutcome, acpSetConfigOption } from "@/lib/api"
+import {
+  acpGoalControl,
+  acpPromptOutcome,
+  acpSetConfigOption,
+  uploadAttachment,
+} from "@/lib/api"
 import { getConversationSource } from "@/lib/api/conversation-source"
 import { getTranscriptSnapshot } from "@/lib/api/transcript"
 import { notifyRequestOpened } from "@/lib/request-notify"
@@ -274,6 +279,7 @@ vi.mock("@/lib/api", () => ({
   acpGetSessionSnapshot: h.acpGetSessionSnapshot,
   acpPrompt: vi.fn(),
   acpPromptOutcome: vi.fn(),
+  uploadAttachment: vi.fn(),
   acpSetMode: vi.fn(),
   acpSetConfigOption: vi.fn(),
   acpGoalControl: vi.fn(),
@@ -9295,6 +9301,134 @@ it("routes pending desktop access by connection, including requests that predate
   expect(h.store!.getAttention().get(43)).toBe("permission")
   act(() => h.onAccess!(new Map()))
   expect(h.store!.getAttention().has(43)).toBe(false)
+})
+
+describe("image preparation before dispatch", () => {
+  it.each(["disconnected", "replaced", "rewind", "branchEdit"] as const)(
+    "does not send stale uploaded blocks when the connection changes (%s)",
+    async (race) => {
+      h.acpFollowConversation.mockResolvedValue(null)
+      await mountProvider()
+      await act(async () =>
+        h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
+      )
+      const handlers = latestAttachHandlers()
+      emitAcpEvent(handlers, {
+        connection_id: "spawned-conn",
+        seq: 1,
+        type: "status_changed",
+        status: "connected",
+      })
+      emitAcpEvent(handlers, {
+        connection_id: "spawned-conn",
+        seq: 2,
+        type: "prompt_capabilities",
+        prompt_capabilities: {
+          image: false,
+          audio: false,
+          embedded_context: false,
+        },
+      })
+
+      let finishUpload!: () => void
+      vi.mocked(uploadAttachment)
+        .mockClear()
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finishUpload = () =>
+                resolve({
+                  path: "/uploads/test.png",
+                  name: "test.png",
+                  size: 3,
+                  mimeType: "image/png",
+                })
+            })
+        )
+      const submit = vi
+        .mocked(acpPromptOutcome)
+        .mockClear()
+        .mockResolvedValue({ kind: "admitted", conversationId: 42 })
+      const original = [
+        {
+          type: "image" as const,
+          data: "AQID",
+          uri: null,
+          mime_type: "image/png",
+        },
+      ]
+      const edit = { itemId: "user-1", text: "original" }
+      const onDispatch = vi.fn()
+      const pending = h.actions!.sendPrompt(TAB, original, {
+        onDispatch,
+        conversationId: 42,
+        clientMessageId: "edit-or-prompt",
+        ...(race === "rewind"
+          ? { rewind: edit }
+          : race === "branchEdit"
+            ? { branchEdit: edit }
+            : {}),
+      })
+      expect(uploadAttachment).toHaveBeenCalledOnce()
+      if (race === "disconnected") {
+        emitAcpEvent(handlers, {
+          connection_id: "spawned-conn",
+          seq: 3,
+          type: "status_changed",
+          status: "disconnected",
+        })
+      } else {
+        await act(async () => {
+          await h.actions!.disconnect(TAB)
+        })
+        h.acpConnect.mockResolvedValueOnce(opened("replacement"))
+        await act(async () =>
+          h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
+        )
+      }
+      finishUpload()
+      if (race === "rewind" || race === "branchEdit")
+        await expect(pending).rejects.toThrow("connection is gone")
+      else await expect(pending).resolves.toBe(false)
+      expect(submit).not.toHaveBeenCalled()
+      expect(onDispatch).not.toHaveBeenCalled()
+      expect(original[0]).toMatchObject({
+        type: "image",
+        data: "AQID",
+        uri: null,
+      })
+      if (race === "replaced") {
+        const next = latestAttachHandlers()
+        emitAcpEvent(next, {
+          connection_id: "replacement",
+          seq: 1,
+          type: "status_changed",
+          status: "connected",
+        })
+        emitAcpEvent(next, {
+          connection_id: "replacement",
+          seq: 2,
+          type: "prompt_capabilities",
+          prompt_capabilities: {
+            image: true,
+            audio: false,
+            embedded_context: false,
+          },
+        })
+        await expect(
+          h.actions!.sendPrompt(TAB, original, { onDispatch })
+        ).resolves.toBe(true)
+        expect(submit).toHaveBeenCalledExactlyOnceWith(
+          "replacement",
+          original,
+          expect.anything(),
+          undefined
+        )
+        expect(onDispatch).toHaveBeenCalledOnce()
+        expect(uploadAttachment).toHaveBeenCalledOnce()
+      }
+    }
+  )
 })
 
 it("encodes queued image bytes using the live connection's capabilities", async () => {

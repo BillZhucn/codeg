@@ -16,7 +16,8 @@ use crate::db::service::app_metadata_service;
 use crate::db::AppDatabase;
 use crate::models::agent::AgentType;
 use crate::usage_limits::model::{
-    CodexWakeRule as Rule, CodexWakeStatus as Status, UsageLimitsSettings, UsageState,
+    CodexWakeFailure as Failure, CodexWakeRule as Rule, CodexWakeStatus as Status,
+    UsageLimitsSettings, UsageState,
 };
 use crate::usage_limits::sources::codex::{
     wake::{login_fingerprint, send, Outcome},
@@ -150,9 +151,10 @@ pub(super) async fn save(
             book.insert(id.clone(), plan);
         }
     }
-    let txn = conn.begin().await?;
-    if settings::read(&txn).await?.codex_wake != old.codex_wake
-        || (!no_rules && read_book(&txn).await? != before)
+    let txn = crate::db::begin_write(conn).await?;
+    let current = settings::read(&txn).await?;
+    if current.codex_wake != old.codex_wake
+        || (!no_rules && (rules(&current) != rules(&old) || read_book(&txn).await? != before))
     {
         return Err(DbError::Conflict("Codex wake state changed".into()));
     }
@@ -168,7 +170,8 @@ struct Dispatch {
     location: CodexLocation,
     id: String,
     reserved: Plan,
-    retrying: bool,
+    retrying: [bool; 2],
+    aliases: Vec<(Rule, Plan, [bool; 2])>,
     requested: [bool; 2],
     rule: Rule,
 }
@@ -176,7 +179,7 @@ struct Dispatch {
 #[derive(Default)]
 struct Actions {
     read: Vec<String>,
-    send: Vec<Dispatch>,
+    send: Option<Dispatch>,
     next: Option<DateTime<Utc>>,
 }
 
@@ -194,6 +197,11 @@ fn evaluate(state: &State, book: &mut Book, now: DateTime<Utc>) -> Actions {
     for rule in rules(settings) {
         let id = &rule.report_id;
         let Some(plan) = book.get_mut(id) else { continue };
+        // Reserve only one paying member per tick. Another member's clocks
+        // stay untouched until this call finishes, even across crashes.
+        if actions.send.as_ref().is_some_and(|job| job.reserved.fingerprint != plan.fingerprint) {
+            continue;
+        }
         let entry = state.entries.get(id).filter(|e| e.listed && matches!(e.target, Target::Codex(_)));
         if entry.is_some_and(|e| !matches!(&e.target, Target::Codex(location)
             if same_source(plan, location) && location.report_id() == *id))
@@ -230,18 +238,28 @@ fn evaluate(state: &State, book: &mut Book, now: DateTime<Utc>) -> Actions {
                 let slots = reserved.entry(plan.fingerprint.clone()).or_default();
                 let duplicate = decision.slots.iter().flatten().all(|slot| {
                     slots.iter().any(|seen| super::reset::stable(Some(*seen), Some(*slot)))
-                }) || actions.send.iter().any(|other| other.reserved.fingerprint == plan.fingerprint);
-                for (kept, slot) in plan.reserved_slots.iter_mut().zip(decision.slots) {
+                });
+                for (index, slot) in decision.slots.into_iter().enumerate() {
                     if let Some(slot) = slot {
-                        *kept = Some(slot);
+                        // A retry still belongs to its original reset. An
+                        // alias with a late read must not spend that slot again.
+                        let kept = &mut plan.reserved_slots[index];
+                        if !retrying[index] || kept.is_none() {
+                            *kept = Some(slot);
+                        }
                         slots.push(slot);
                     }
                 }
                 plan.reserve(decision.send, now);
+                if let Some(job) = actions.send.as_mut() {
+                    job.aliases.push((rule.clone(), plan.clone(), decision.send));
+                    continue;
+                }
                 if duplicate {
                     continue;
                 }
-                actions.send.push(Dispatch {
+                actions.send = Some(Dispatch {
+                    aliases: Vec::new(),
                     location: location.clone(),
                     id: id.clone(),
                     reserved: plan.clone(),
@@ -270,8 +288,8 @@ async fn commit(
     if before == book {
         return Ok(());
     }
-    let txn = conn.begin().await?;
-    if read_book(&txn).await? != before || settings::read(&txn).await? != *settings {
+    let txn = crate::db::begin_write(conn).await?;
+    if read_book(&txn).await? != before || rules(&settings::read(&txn).await?) != rules(settings) {
         return Err(DbError::Conflict("Codex wake state changed".into()));
     }
     write_book(&txn, &book).await?;
@@ -317,8 +335,12 @@ async fn still_authorized(db: &AppDatabase, data_dir: &Path, job: &Dispatch) -> 
     if found.id != job.id || found.target != Target::Codex(job.location.clone()) {
         return false;
     }
-    let Ok(saved) = settings::read(&db.conn).await else { return false };
-    let Ok(book) = read_book(&db.conn).await else { return false };
+    let Ok(txn) = db.conn.begin().await else { return false };
+    let Ok(saved) = settings::read(&txn).await else { return false };
+    let Ok(book) = read_book(&txn).await else { return false };
+    if txn.commit().await.is_err() {
+        return false;
+    }
     let state = lock();
     rules(&saved).contains(&job.rule)
         && book.get(&job.id) == Some(&job.reserved)
@@ -330,7 +352,56 @@ async fn still_authorized(db: &AppDatabase, data_dir: &Path, job: &Dispatch) -> 
         })
 }
 
-async fn tick(db: &AppDatabase, emitter: &EventEmitter, data_dir: &Path) -> Result<Option<DateTime<Utc>>, DbError> {
+/// Read the *current* rules and ledger under the DB writer lock. A UI
+/// preference changed during the network call does not own this result;
+/// a revoked or superseded reservation does. Never restore an old grant.
+async fn record_failure(
+    conn: &DatabaseConnection,
+    job: &Dispatch,
+    failure: Failure,
+    now: DateTime<Utc>,
+) -> Result<Book, DbError> {
+    let txn = crate::db::begin_write(conn).await?;
+    let saved = settings::read(&txn).await?;
+    let mut book = read_book(&txn).await?;
+    let mut changed = false;
+    let mut settle = |rule: &Rule, reserved: &Plan, requested, retrying| {
+        if !rules(&saved).contains(rule) {
+            return;
+        }
+        if let Some(plan) = book.get_mut(&rule.report_id).filter(|plan| **plan == *reserved) {
+            plan.failed(requested, retrying, failure, now);
+            changed = true;
+        }
+    };
+    settle(&job.rule, &job.reserved, job.requested, job.retrying);
+    for (rule, reserved, requested) in &job.aliases {
+        // Only the source that actually sent may schedule the one retry.
+        settle(rule, reserved, *requested, [true; 2]);
+    }
+    if changed {
+        write_book(&txn, &book).await?;
+    }
+    txn.commit().await?;
+    Ok(book)
+}
+
+fn failure_for(result: Outcome) -> Option<Failure> {
+    match result {
+        Outcome::Sent | Outcome::Unknown => None,
+        Outcome::Proxy => Some(Failure::Proxy),
+        Outcome::Launcher => Some(Failure::Launcher),
+        Outcome::Authorization => Some(Failure::Authorization),
+        Outcome::RateLimited => Some(Failure::RateLimited),
+        Outcome::Failed => Some(Failure::Rejected),
+    }
+}
+
+async fn tick(
+    db: &AppDatabase,
+    emitter: &EventEmitter,
+    data_dir: &Path,
+) -> Result<Option<DateTime<Utc>>, DbError> {
     let guard = WRITER.lock().await;
     let (settings, before, book, actions) = {
         let state = lock();
@@ -348,27 +419,29 @@ async fn tick(db: &AppDatabase, emitter: &EventEmitter, data_dir: &Path) -> Resu
         // Shared discovery, backoff, in-flight exclusion and history accounting.
         refresh(db, emitter, data_dir, Some(actions.read), true).await;
     }
-    for job in actions.send {
-        if !authorized(&lock(), &job) {
-            continue;
-        }
-        let result = send(
-            &job.location,
-            &job.reserved.fingerprint,
-            || still_authorized(db, data_dir, &job),
-            || authorized(&lock(), &job),
-        ).await;
-        if matches!(result, Outcome::Failed | Outcome::RateLimited) {
-            let _guard = WRITER.lock().await;
-            let before = lock().wake.clone();
-            let mut book = before.clone();
-            if let Some(plan) = book.get_mut(&job.id).filter(|p| **p == job.reserved) {
-                plan.failed(job.requested, matches!(result, Outcome::RateLimited) && !job.retrying, Utc::now());
-                commit(&db.conn, &settings, before, book).await?;
-                emit(emitter);
-            }
-        }
+    if let Some(job) = actions.send {
+        // The next tick evaluates every other account afresh. Even a write
+        // error or a late veto can leave only this member's slot reserved.
         CHANGED.notify_one();
+        let allowed = authorized(&lock(), &job);
+        let result = if allowed {
+            send(
+                &job.location,
+                &job.reserved.fingerprint,
+                || still_authorized(db, data_dir, &job),
+                || authorized(&lock(), &job),
+            ).await
+        } else {
+            Outcome::Authorization
+        };
+        if let Some(failure) = failure_for(result) {
+            let _guard = WRITER.lock().await;
+            let book = record_failure(&db.conn, &job, failure, Utc::now()).await?;
+            lock().wake = book;
+            tracing::warn!(target: "codeg_lib::usage_limits::service",
+                ?failure, "Codex wake could not be delivered");
+            emit(emitter);
+        }
     }
     Ok(actions.next)
 }
@@ -427,9 +500,11 @@ mod tests {
         assert!(!same_source(&plan, &location));
     }
 
-    #[test]
-    fn coincident_rules_and_duplicate_homes_reserve_once_per_member() {
-        let at = |second: i64| DateTime::<Utc>::from_timestamp(1_800_000_000 + second, 0).unwrap();
+    fn at(second: i64) -> DateTime<Utc> {
+        DateTime::<Utc>::from_timestamp(1_800_000_000 + second, 0).unwrap()
+    }
+
+    fn due_members() -> (State, Book) {
         let figures = |used: u32, reset| parse_rate_limits(&json!({"rateLimits":{
             "primary": {"windowDurationMins":300,"usedPercent":used,"resetsAt":at(reset).timestamp()},
             "secondary": {"windowDurationMins":10080,"usedPercent":used,"resetsAt":at(reset).timestamp()}
@@ -457,12 +532,128 @@ mod tests {
             });
         }
         state.settings = Some(settings);
-        let actions = evaluate(&state, &mut book, at(105));
-        assert_eq!(actions.send.len(), 2);
-        assert!(actions.send.iter().all(|dispatch| dispatch.requested == [true, true]));
-        assert_ne!(actions.send[0].reserved.fingerprint, actions.send[1].reserved.fingerprint);
+        (state, book)
+    }
+
+    #[test]
+    fn coincident_rules_and_duplicate_homes_reserve_once_per_member() {
+        let (state, mut book) = due_members();
+        let alice = evaluate(&state, &mut book, at(105)).send.unwrap();
+        assert_eq!(alice.requested, [true, true]);
+        assert_eq!(alice.aliases.len(), 1);
+        assert_eq!(alice.reserved.fingerprint, "alice");
+        let bob = evaluate(&state, &mut book, at(105)).send.unwrap();
+        assert_eq!(bob.requested, [true, true]);
+        assert_eq!(bob.reserved.fingerprint, "bob");
         let mut restored = serde_json::from_str(&serde_json::to_string(&book).unwrap()).unwrap();
-        assert!(evaluate(&state, &mut restored, at(106)).send.is_empty());
+        assert!(evaluate(&state, &mut restored, at(106)).send.is_none());
+    }
+
+
+    #[tokio::test]
+    async fn unrelated_settings_during_a_rejection_do_not_consume_the_next_account() {
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let (state, mut book) = due_members();
+        let mut settings = state.settings.clone().unwrap();
+        let bob_id = &settings.codex_wake[2].report_id;
+        let untouched = book[bob_id].clone();
+        let first = evaluate(&state, &mut book, at(105)).send.unwrap();
+        assert!(book[bob_id] == untouched);
+        write_book(&db.conn, &book).await.unwrap();
+
+        // While the first CLI was running, someone changed the status bar.
+        // A fresh writer must retain it and the other member's baseline.
+        settings.status_bar = !settings.status_bar;
+        settings::save(&db.conn, settings.clone()).await.unwrap();
+        let mut current = record_failure(&db.conn, &first, Failure::RateLimited, at(106))
+            .await.unwrap();
+        assert_eq!(settings::read(&db.conn).await.unwrap(), settings);
+        assert_eq!(current[&first.id].retrying(), [true, true]);
+        assert_eq!(current[&first.id].failure, Some(Failure::RateLimited));
+        let alias = &first.aliases[0].0.report_id;
+        assert_eq!(current[alias].retrying(), [false; 2]);
+        assert_eq!(current[alias].status, Status::Failed);
+        assert!(current[bob_id] == untouched);
+
+        let second = evaluate(&state, &mut current, at(107)).send.unwrap();
+        assert_eq!(&second.id, bob_id);
+        assert_eq!(second.requested, [true, true]);
+        assert!(evaluate(&state, &mut current, at(108)).send.is_none());
+    }
+
+    #[tokio::test]
+    async fn revocation_and_a_newer_reservation_win_over_a_late_result() {
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let (mut state, mut book) = due_members();
+        let first = evaluate(&state, &mut book, at(105)).send.unwrap();
+        let mut settings = state.settings.clone().unwrap();
+        settings.codex_wake.drain(..2);
+        book.remove(&first.id);
+        book.remove(&first.aliases[0].0.report_id);
+        settings::save(&db.conn, settings.clone()).await.unwrap();
+        write_book(&db.conn, &book).await.unwrap();
+
+        let current = record_failure(&db.conn, &first, Failure::RateLimited, at(106))
+            .await.unwrap();
+        assert!(current == book, "a late result cannot re-grant either alias");
+        state.settings = Some(settings.clone());
+        let second = evaluate(&state, &mut book, at(107)).send.unwrap();
+        assert_eq!(second.reserved.fingerprint, "bob");
+        // The same rule with a different login is a different reservation.
+        let newer = book.get_mut(&second.id).unwrap();
+        newer.fingerprint = "new member".to_owned();
+        write_book(&db.conn, &book).await.unwrap();
+        let current = record_failure(&db.conn, &second, Failure::Rejected, at(108))
+            .await.unwrap();
+        assert!(current == book);
+        settings.enabled = false;
+        settings::save(&db.conn, settings).await.unwrap();
+        book.insert(second.id.clone(), second.reserved.clone());
+        write_book(&db.conn, &book).await.unwrap();
+        let current = record_failure(&db.conn, &second, Failure::RateLimited, at(109))
+            .await.unwrap();
+        assert!(current == book);
+    }
+
+    #[test]
+    fn an_alias_with_a_late_read_does_not_repeat_a_retried_slot() {
+        let (mut state, mut book) = due_members();
+        let settings = state.settings.as_mut().unwrap();
+        settings.codex_wake.truncate(2);
+        let primary = settings.codex_wake[0].report_id.clone();
+        let alias = settings.codex_wake[1].report_id.clone();
+        state.entries.get_mut(&alias).unwrap().codex_reads.latest = None;
+        let first = evaluate(&state, &mut book, at(105)).send.unwrap();
+        book.get_mut(&primary).unwrap().failed(
+            first.requested, first.retrying, Failure::RateLimited, at(105),
+        );
+        let current = state.entries.get_mut(&primary).unwrap();
+        let sample = current.codex_reads.latest.as_mut().unwrap();
+        sample.0 = at(165);
+        let figures = sample.1.clone();
+        let second = evaluate(&state, &mut book, at(165)).send.unwrap();
+        assert_eq!(second.retrying, [true, true]);
+        assert_eq!(second.reserved.reserved_slots, first.reserved.reserved_slots);
+
+        state.entries.get_mut(&alias).unwrap().codex_reads.latest = Some((at(166), figures));
+        assert!(evaluate(&state, &mut book, at(166)).send.is_none());
+    }
+
+    #[test]
+    fn uncertain_delivery_never_retries_or_reserves_another_member() {
+        let (state, mut book) = due_members();
+        let first = evaluate(&state, &mut book, at(105)).send.unwrap();
+        assert_eq!(failure_for(Outcome::Unknown), None);
+        assert_eq!(failure_for(Outcome::Sent), None);
+        assert_eq!(failure_for(Outcome::Failed), Some(Failure::Rejected));
+        assert_eq!(failure_for(Outcome::Proxy), Some(Failure::Proxy));
+        // Simulate losing the process before even collecting the result.
+        let raw = serde_json::to_string(&book).unwrap();
+        let mut recovered: Book = serde_json::from_str(&raw).unwrap();
+        assert_eq!(recovered[&first.id].retrying(), [false; 2]);
+        let next = evaluate(&state, &mut recovered, at(106)).send.unwrap();
+        assert_eq!(next.reserved.fingerprint, "bob");
+        assert!(evaluate(&state, &mut recovered, at(107)).send.is_none());
     }
 
     #[test]
@@ -495,7 +686,8 @@ mod tests {
             reserved,
             rule,
             requested: [false, true],
-            retrying: false,
+            retrying: [false; 2],
+            aliases: Vec::new(),
         };
         assert!(authorized(&state, &job));
         state.settings.as_mut().unwrap().enabled = false;

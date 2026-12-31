@@ -14894,6 +14894,13 @@
       "daily": "每天定时",
       "afterReset": "每次重置后",
       "weekly": "每周额度重置后",
+      "failure": {
+        "proxy": "请检查代理地址和绕过列表。自动唤醒不支持需要登录的代理。",
+        "launcher": "请确认官方 Codex CLI 可以运行。",
+        "authorization": "请刷新账号，检查唤醒授权和可用额度。",
+        "rejected": "请检查 Codex 登录状态和网络连接。",
+        "rate_limited": "Codex 已达到用量限制，请检查额度重置时间。"
+      },
       "status": {
         "ready": "可开启",
         "waiting": "已安排",

@@ -1,3 +1,8 @@
+import {
+  transcriptFromSnapshot,
+  useConversationRuntimeStore,
+  resetConversationRuntimeStore,
+} from "@/stores/conversation-runtime-store"
 import { act, renderHook, waitFor } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -1243,6 +1248,98 @@ describe("useSessionFeedback steered-note strips", () => {
   // Widen the props type so a test can vary `steeredMessageIds`;
   // `baseProps` alone would pin it to the three fields it declares.
   const props: Parameters<typeof useSessionFeedback>[0] = baseProps
+
+  it.each(["notes first", "transcript first"] as const)(
+    "deduplicates a mid-turn attach by the displayed dispatch id (%s)",
+    async (order) => {
+      const cid = -41
+      const feedback: FeedbackItem[] = [
+        note("adopted", "same", "delivered"),
+        note("other", "same", "delivered"),
+        { ...note("picture", ""), status: "sent" },
+        note("pending", "still waiting"),
+        { ...note("failed", "restore me"), status: "failed" },
+        note("child", "child question", "delivered"),
+      ]
+      mockSnapshot.mockResolvedValue(snapshot({ feedback }))
+      const show = (connectionId: string) =>
+        useConversationRuntimeStore.getState().actions.setTranscript(
+          cid,
+          transcriptFromSnapshot(
+            {
+              seq: 5,
+              session: {},
+              items: feedback
+                .filter((n) => n.id !== "other")
+                .map((n) => ({
+                  type: "user_message",
+                  source: "steer",
+                  id: "item-" + n.id,
+                  op_id: n.id,
+                  status: "completed",
+                  ...(n.id === "child" ? { parent_id: "nested" } : {}),
+                  content:
+                    n.id === "picture"
+                      ? [
+                          {
+                            type: "image",
+                            data: "AQID",
+                            mime_type: "image/png",
+                          },
+                        ]
+                      : [{ type: "text", text: "rewritten" }],
+                })),
+            },
+            connectionId
+          )
+        )
+      if (order === "transcript first") show("c1")
+      const { result, unmount } = renderHook(() =>
+        useSessionFeedback({
+          ...baseProps,
+          runtimeConversationId: cid,
+          steeredMessageIds: [],
+        })
+      )
+      try {
+        await waitFor(() =>
+          expect(result.current.notes.some((n) => n.id === "other")).toBe(true)
+        )
+        const seen = () => result.current.notes.map((n) => n.id).sort()
+        if (order === "notes first") {
+          expect(seen()).toContain("adopted")
+          act(() => show("older-connection"))
+          expect(seen()).toContain("adopted")
+          act(() => show("c1"))
+        }
+        expect(seen()).toEqual(["child", "failed", "other", "pending"])
+        act(() =>
+          useConversationRuntimeStore
+            .getState()
+            .actions.applyAgentEvents(cid, "c1", [
+              {
+                seq: 6,
+                event: {
+                  type: "item.close",
+                  item_id: "item-adopted",
+                  status: "retracted",
+                },
+              },
+            ])
+        )
+        expect(seen()).toEqual([
+          "adopted",
+          "child",
+          "failed",
+          "other",
+          "pending",
+        ])
+      } finally {
+        unmount()
+        resetConversationRuntimeStore()
+      }
+    }
+  )
 
   it("drops the strip for a note the transcript adopted", async () => {
     const { result, rerender } = renderHook(

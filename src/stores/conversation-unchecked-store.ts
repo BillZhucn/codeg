@@ -1,7 +1,8 @@
 import { useCallback } from "react"
 import { create } from "zustand"
 import { registerBackendScopedStoreReset } from "@/stores/backend-scoped-store-reset"
-import { getActiveRemoteConnectionId } from "@/lib/transport"
+import { isRelayEmbedded } from "@/lib/relay/embedded"
+import { getActiveRemoteConnectionId, getServerBaseUrl } from "@/lib/transport"
 import type {
   ConversationKind,
   ConversationStatus,
@@ -36,9 +37,28 @@ const NON_CHECKABLE_KINDS: ReadonlySet<string> = new Set([
   "loop",
 ])
 
+/** An empty key means memory only. Relay frames can share an origin with
+ * other computers. Old remote keys have no server identity, so leave them
+ * untouched rather than guessing which server they belonged to. */
 export function uncheckedStorageKey(): string {
+  if (isRelayEmbedded()) return ""
   const remoteId = getActiveRemoteConnectionId()
-  return `workspace:unchecked-results:v1:${remoteId ? `remote-${remoteId}` : "local"}`
+  if (remoteId == null) return "workspace:unchecked-results:v1:local"
+  try {
+    const url = new URL(getServerBaseUrl())
+    if (
+      !["http:", "https:"].includes(url.protocol) ||
+      url.username ||
+      url.password ||
+      url.search ||
+      url.hash
+    )
+      return ""
+    const endpoint = url.origin + url.pathname.replace(/\/+$/, "")
+    return `workspace:unchecked-results:v2:remote-${remoteId}:${encodeURIComponent(endpoint)}`
+  } catch {
+    return ""
+  }
 }
 
 type IsAttendedPredicate = (conversationId: number) => boolean
@@ -177,13 +197,12 @@ function parseStoredIds(raw: string | null): ReadonlySet<number> {
 function persistUncheckedIds(ids: ReadonlySet<number>): void {
   if (typeof window === "undefined") return
   try {
+    const key = uncheckedStorageKey()
+    if (!key) return
     if (ids.size === 0) {
-      localStorage.removeItem(uncheckedStorageKey())
+      localStorage.removeItem(key)
     } else {
-      localStorage.setItem(
-        uncheckedStorageKey(),
-        JSON.stringify(Array.from(ids))
-      )
+      localStorage.setItem(key, JSON.stringify(Array.from(ids)))
     }
   } catch {
     // Storage is optional (private windows, SSR, quota failures).
@@ -304,9 +323,9 @@ export const useConversationUncheckedStore =
     hydrate: () => {
       if (typeof window === "undefined") return
       try {
-        const stored = parseStoredIds(
-          localStorage.getItem(uncheckedStorageKey())
-        )
+        const key = uncheckedStorageKey()
+        if (!key) return
+        const stored = parseStoredIds(localStorage.getItem(key))
         const current = get().uncheckedIds
         let next: ReadonlySet<number> = stored
         if (current.size > 0) {
@@ -612,7 +631,8 @@ export const useConversationUncheckedStore =
   }))
 
 export function followStoredUncheckedResults(event: StorageEvent): void {
-  if (event.key !== uncheckedStorageKey()) return
+  const key = uncheckedStorageKey()
+  if (!key || event.key !== key) return
   const prev = useConversationUncheckedStore.getState().uncheckedIds
   const next = parseStoredIds(event.newValue)
   if (!sameIdSet(prev, next)) {

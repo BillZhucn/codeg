@@ -14894,6 +14894,13 @@
       "daily": "Diariamente às",
       "afterReset": "Após cada redefinição",
       "weekly": "Após a redefinição semanal",
+      "failure": {
+        "proxy": "Confira o endereço do proxy e a lista de exceções. A ativação não aceita proxies com autenticação.",
+        "launcher": "Confira se a CLI oficial do Codex pode ser executada.",
+        "authorization": "Atualize a conta e confira as permissões de ativação e os limites.",
+        "rejected": "Confira seu login no Codex e a conexão de rede.",
+        "rate_limited": "O Codex atingiu um limite de uso. Confira os horários de redefinição."
+      },
       "status": {
         "ready": "Disponível",
         "waiting": "Agendado",

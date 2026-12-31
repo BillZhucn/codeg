@@ -5,6 +5,7 @@
 //! Codex still includes its built-in instructions and the account's global
 //! AGENTS.md. No project or conversation context is passed to the turn.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -22,6 +23,9 @@ use crate::process_tree::{spawn_owned, OwnedChild, OwnedGroup};
 pub(in crate::usage_limits) enum Outcome {
     Sent,
     RateLimited,
+    Proxy,
+    Launcher,
+    Authorization,
     Failed,
     Unknown,
 }
@@ -132,10 +136,71 @@ fn recognized(cli: &LocatedCli) -> bool {
         && codex_vendor_binary(root, platform).as_ref() == Some(&cli.program)
 }
 
+/// The source's overrides and explicit removals take precedence over
+/// inherited settings, also across case variants on Windows. Do not append
+/// provider credentials, unrelated routing, or an authenticated proxy to
+/// the isolated command. Never silently send direct on a malformed route.
+fn network_env(
+    overrides: &BTreeMap<String, String>,
+    inherited: &[(String, String)],
+) -> Result<BTreeMap<String, String>, Outcome> {
+    use crate::network::proxy;
+
+    let mut network = BTreeMap::new();
+    for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
+        let mut own = overrides.iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value.as_str());
+        let mut parent = inherited.iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value.as_str());
+        let raw = if let Some(first) = own.next() {
+            if own.any(|value| value != first) {
+                return Err(Outcome::Proxy);
+            }
+            first
+        } else if let Some(first) = parent.next() {
+            if parent.any(|value| value != first) {
+                return Err(Outcome::Proxy);
+            }
+            first
+        } else {
+            continue;
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        if raw.chars().any(char::is_control) || raw.contains('@') {
+            return Err(Outcome::Proxy);
+        }
+        let value = if key == "NO_PROXY" {
+            if raw.contains("://") || raw.contains(['?', '#']) {
+                return Err(Outcome::Proxy);
+            }
+            proxy::normalize_no_proxy(raw).map_err(|_| Outcome::Proxy)?.unwrap_or_default()
+        } else {
+            let normalized = proxy::normalize_proxy_url(raw).map_err(|_| Outcome::Proxy)?;
+            let url = url::Url::parse(&normalized).map_err(|_| Outcome::Proxy)?;
+            if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
+                || !url.username().is_empty() || url.password().is_some()
+                || url.query().is_some() || url.fragment().is_some()
+                || !matches!(url.path(), "" | "/")
+            {
+                return Err(Outcome::Proxy);
+            }
+            normalized
+        };
+        network.insert(key.into(), value.clone());
+        network.insert(key.to_ascii_lowercase(), value);
+    }
+    proxy::add_no_proxy_to_launch_env(&mut network, &[]);
+    Ok(network)
+}
+
 fn command(cli: &Path, home: &Path, cwd: &Path) -> tokio::process::Command {
     let mut cmd = crate::process::tokio_command(cli);
     // No inherited API keys, provider routing, NODE_OPTIONS or session
-    // overrides. Only the verified login location goes to the CLI.
+    // overrides. The validated network subset is added only at dispatch.
     cmd.env_clear();
     for name in [
         "PATH",
@@ -201,8 +266,10 @@ fn command(cli: &Path, home: &Path, cwd: &Path) -> tokio::process::Command {
 fn outcome(stdout: &[u8], success: bool) -> Outcome {
     let mut started = false;
     let mut activity = false;
+    let mut incomplete = false;
     for line in stdout.split(|&byte| byte == b'\n') {
         let Ok(event) = serde_json::from_slice::<Value>(line) else {
+            incomplete |= !line.iter().all(u8::is_ascii_whitespace);
             continue;
         };
         match event["type"].as_str() {
@@ -211,6 +278,9 @@ fn outcome(stdout: &[u8], success: bool) -> Outcome {
             Some("turn.completed") => return Outcome::Sent,
             Some("turn.failed") => {
                 let message = event["error"]["message"].as_str().unwrap_or_default();
+                if incomplete || success {
+                    return Outcome::Unknown;
+                }
                 if !activity
                     && (message.starts_with("You’ve hit your usage limit.")
                         || message.starts_with("You've hit your usage limit."))
@@ -222,7 +292,7 @@ fn outcome(stdout: &[u8], success: bool) -> Outcome {
             _ => {}
         }
     }
-    if !success && !started && !activity {
+    if !success && !started && !activity && !incomplete {
         Outcome::Failed
     } else {
         Outcome::Unknown
@@ -261,29 +331,35 @@ pub(in crate::usage_limits) async fn send<F: std::future::Future<Output = bool> 
     still_current: impl FnOnce() -> bool + Send,
 ) -> Outcome {
     let Some(clis) = runtime::installed() else {
-        return Outcome::Failed;
+        return Outcome::Launcher;
     };
     let Ok(cli) = clis.locate(&location.instance).await else {
-        return Outcome::Failed;
+        return Outcome::Launcher;
     };
     if !recognized(&cli) || (cli.managed && !clis.in_managed_store(&cli.program)) {
-        return Outcome::Failed;
+        return Outcome::Launcher;
     }
     // Hold a managed installation in use until the process tree is reaped.
     let _running = clis.running(&format!("codex-wake-{}", uuid::Uuid::new_v4()), &cli.program);
     let Ok(cwd) = tempfile::tempdir() else {
-        return Outcome::Failed;
+        return Outcome::Launcher;
     };
-    let cmd = command(&cli.program, &location.home, cwd.path());
     // Resolve the runtime first so the identity check is right at dispatch.
     if !still_enabled().await
         || login_fingerprint(location).await.as_deref() != Some(fingerprint)
         || !still_current()
     {
-        return Outcome::Failed;
+        return Outcome::Authorization;
     }
+    let mut inherited = crate::network::proxy::current_proxy_env_vars();
+    inherited.extend(crate::network::proxy::current_no_proxy_env_vars());
+    let Ok(network) = network_env(&location.overrides, &inherited) else {
+        return Outcome::Proxy;
+    };
+    let mut cmd = command(&cli.program, &location.home, cwd.path());
+    cmd.envs(network);
     let Ok(mut child) = spawn_owned(cmd) else {
-        return Outcome::Failed;
+        return Outcome::Launcher;
     };
     let guard = Cleanup(child.group());
     let result = tokio::time::timeout(Duration::from_secs(60), collect(&mut child)).await;
@@ -382,6 +458,50 @@ mod tests {
     }
 
     #[test]
+    fn network_overrides_are_scoped_and_never_copy_login_or_node_options() {
+        let inherited = [
+            ("HTTPS_PROXY".into(), "http://proxy.invalid:8000".into()),
+            ("all_proxy".into(), "http://fallback.invalid:9000".into()),
+            ("NODE_OPTIONS".into(), "--inspect".into()),
+        ];
+        let overrides = BTreeMap::from([
+            ("https_proxy".into(), "127.0.0.1:7890".into()),
+            ("ALL_PROXY".into(), String::new()),
+            ("NO_PROXY".into(), "internal.example".into()),
+            ("NODE_OPTIONS".into(), "--require=other".into()),
+            ("OPENAI_API_KEY".into(), "sensitive".into()),
+            ("OPENAI_BASE_URL".into(), "https://unrelated.invalid".into()),
+            ("CODEX_HOME".into(), "other-home".into()),
+        ]);
+        let approved = network_env(&overrides, &inherited).unwrap();
+        assert_eq!(approved.len(), 4);
+        for name in ["HTTPS_PROXY", "https_proxy"] {
+            assert_eq!(approved[name], "http://127.0.0.1:7890");
+        }
+        assert!(approved["NO_PROXY"].contains("localhost"));
+        assert!(approved["no_proxy"].contains("internal.example"));
+        assert!(!approved.contains_key("ALL_PROXY"));
+        let other = network_env(&BTreeMap::new(), &inherited).unwrap();
+        assert_eq!(other["https_proxy"], "http://proxy.invalid:8000");
+        assert!(!other["no_proxy"].contains("internal.example"));
+        assert!(!other.contains_key("NODE_OPTIONS"));
+    }
+
+    #[test]
+    fn unsafe_network_configuration_never_falls_back_to_a_direct_request() {
+        for value in ["http://user:pass@proxy.invalid", "http://", "file:///tmp/route",
+                      "http://proxy.invalid/?secret=key", "http://proxy.invalid\nnext"] {
+            let route = BTreeMap::from([("HTTPS_PROXY".into(), value.into())]);
+            assert_eq!(network_env(&route, &[]), Err(Outcome::Proxy));
+        }
+        let ambiguous = BTreeMap::from([
+            ("ALL_PROXY".into(), "http://one.invalid".into()),
+            ("all_proxy".into(), "http://two.invalid".into()),
+        ]);
+        assert_eq!(network_env(&ambiguous, &[]), Err(Outcome::Proxy));
+    }
+
+    #[test]
     fn always_runs_isolated_without_a_project_or_session() {
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join(if cfg!(windows) { "codex.exe" } else { "codex" });
@@ -409,6 +529,9 @@ mod tests {
         let rejected =
             r#"{"type":"turn.failed","error":{"message":"You’ve hit your usage limit. Try later."}}"#;
         assert_eq!(outcome(rejected.as_bytes(), false), Outcome::RateLimited);
+        assert_eq!(outcome(rejected.as_bytes(), true), Outcome::Unknown);
+        let cut = format!("{{truncated\n{rejected}");
+        assert_eq!(outcome(cut.as_bytes(), false), Outcome::Unknown);
         let replied = format!("{{\"type\":\"item.completed\"}}\n{rejected}");
         assert_eq!(outcome(replied.as_bytes(), false), Outcome::Failed);
         assert_eq!(

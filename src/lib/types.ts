@@ -6067,6 +6067,13 @@ export interface CodexWakeSettings {
 }
 
 export interface UsageReport {
+  codex_wake_failure?:
+    | "proxy"
+    | "launcher"
+    | "authorization"
+    | "rejected"
+    | "rate_limited"
+    | null
   codex_wake_status?:
     | "ready"
     | "waiting"

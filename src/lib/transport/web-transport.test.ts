@@ -1110,6 +1110,55 @@ describe("WebTransport keepalive, lag resync, wakeup, and proxy auth", () => {
     t.destroy()
   })
 
+  it("coalesces a foreground signal and page restore with another link check", async () => {
+    const { t, ws } = connectReady()
+    await vi.advanceTimersByTimeAsync(15_000)
+    // A native resume can arrive just before the browser wakes the tab.
+    t.nudge()
+    window.dispatchEvent(new Event("pageshow"))
+    window.dispatchEvent(new Event("online"))
+    expect(ws.sent.filter((f) => f === '{"action":"ping"}')).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(6_000)
+    ws.onmessage?.({ data: '{"type":"pong"}' })
+    expect(ws.readyState).toBe(MockWebSocket.OPEN)
+    expect(fetchMock).not.toHaveBeenCalled()
+    t.destroy()
+  })
+
+  it("does not restart a fresh health probe on a burst of browser wakeups", async () => {
+    const { t, ws } = connectReady()
+    ws.drop()
+    fetchMock.mockReturnValue(new Promise(() => {}))
+    window.dispatchEvent(new Event("online"))
+    window.dispatchEvent(new Event("pageshow"))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    t.destroy()
+  })
+
+  it("checks once when going offline and releases the browser listeners on teardown", async () => {
+    const { t, ws } = connectReady()
+    const probe = vi.spyOn(t, "nudge")
+    window.dispatchEvent(new Event("offline"))
+    expect(probe).toHaveBeenCalledTimes(1)
+    expect(ws.sent).toContain('{"action":"ping"}')
+    t.destroy()
+    window.dispatchEvent(new Event("offline"))
+    window.dispatchEvent(new Event("online"))
+    document.dispatchEvent(new Event("visibilitychange"))
+    expect(probe).toHaveBeenCalledTimes(1)
+  })
+
+  it("lets a foreground probe finish when the regular watchdog would fire sooner", async () => {
+    const { t, ws } = connectReady()
+    await vi.advanceTimersByTimeAsync(53_000)
+    window.dispatchEvent(new Event("pageshow"))
+    await vi.advanceTimersByTimeAsync(6_000)
+    ws.onmessage?.({ data: '{"type":"pong"}' })
+    expect(ws.readyState).toBe(MockWebSocket.OPEN)
+    expect(fetchMock).not.toHaveBeenCalled()
+    t.destroy()
+  })
+
   it("probes an OPEN socket quiet >10s on visibilitychange and tears down if no frame arrives in 8s", async () => {
     const { t, ws } = connectReady()
     fetchMock.mockResolvedValue(ok200())
