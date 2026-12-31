@@ -94,6 +94,55 @@ pub fn watch_only(data: Vec<u8>) -> Option<Vec<u8>> {
     encode(&BTreeMap::from([("watch".into(), data)]))
 }
 
+/// Only dependency evidence crosses session boundaries. No transcript,
+/// counter, path or launch credential belongs in a joined checkpoint.
+#[derive(Default)]
+pub struct SegmentWatches(BTreeMap<String, Vec<u8>>);
+
+impl SegmentWatches {
+    /// Bind to the segment and instance as well as its native session id.
+    /// Two accounts can legitimately have a session with the same id.
+    pub fn key(label: &str, instance: &str, session: &str) -> String {
+        format!("{:x}", Sha256::digest(format!("{label}\0{instance}\0{session}").as_bytes()))
+    }
+
+    /// A nested, checksummed manifest lives in the usual indexed watch slot.
+    /// A previous client stored only the current segment's ordinary watch.
+    pub fn from_watch(data: &[u8]) -> Option<Self> {
+        let (_, parts) = split(data)?;
+        parts.iter().all(|(key, _)| key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit()))
+            .then(|| Self(parts.into_iter().collect()))
+    }
+
+    pub fn get(&self, key: &str) -> Option<&[u8]> {
+        self.0.get(key).map(Vec::as_slice)
+    }
+
+    pub fn set(&mut self, key: String, watch: Option<Vec<u8>>) {
+        match watch {
+            Some(frame) => {
+                self.0.insert(key, if frame.is_empty() { vec![0] } else { frame });
+            }
+            None => {
+                self.0.remove(&key);
+            }
+        }
+    }
+
+    pub fn checkpoint(&self) -> Result<Option<Vec<u8>>, &'static str> {
+        if self.0.is_empty() {
+            return Ok(None);
+        }
+        encode(&self.0).and_then(watch_only).map(Some)
+            .ok_or("joined usage dependency evidence exceeds the checkpoint limit")
+    }
+}
+
+/// Extract just the dependency frame, never an accounting replay.
+pub fn watch_frame(checkpoint: &[u8]) -> Option<Vec<u8>> {
+    split(checkpoint)?.1.into_iter().find(|(key, _)| key == "watch").map(|(_, data)| data)
+}
+
 #[cfg(any(test, feature = "test-utils"))]
 pub fn fixture(last: u8) -> Vec<u8> {
     encode(&BTreeMap::from([

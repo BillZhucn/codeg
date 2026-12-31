@@ -22,6 +22,7 @@ use crate::db::service::{
 };
 use crate::models::*;
 use crate::parsers::codex::{CodexText, SearchBatch, UsageBatch};
+use crate::parsers::usage_blocks::{self, SegmentWatches};
 use crate::parsers::{
     compute_session_stats, path_eq_for_matching, AgentEnv, AgentParser, ParseError,
 };
@@ -614,6 +615,8 @@ pub async fn adopt_resolved_external_id(
 /// that opened a segment, and one before them (`codeg_history::segments`).
 #[derive(Debug, Clone)]
 pub struct HistorySegment {
+    /// The account that owns this stretch, including historical accounts.
+    pub instance: AgentInstanceId,
     /// `codeg_history::segments::segment_label`.
     pub label: String,
     /// The agent whose session it is.
@@ -632,6 +635,11 @@ pub struct HistorySegment {
 }
 
 impl HistorySegment {
+    pub(super) fn watch_key(&self) -> Option<String> {
+        let id = self.external_id.as_deref()?;
+        Some(SegmentWatches::key(&self.label, &self.instance.to_string(), id))
+    }
+
     /// Where it is read; `None` when that can't be told.
     fn at(&self) -> Option<SegmentAt<'_>> {
         Some(SegmentAt {
@@ -809,6 +817,7 @@ async fn default_segments(
     // the default directory codeg's own environment names.
     let env = agent_setting_service::load_agent_env(conn, summary.agent_type).await;
     let segments = vec![HistorySegment {
+        instance: summary.agent_instance.clone().unwrap_or_else(|| AgentInstanceId::default_for(summary.agent_type)),
         label: segment_label(None),
         kind: summary.agent_type,
         external_id: summary.external_id.clone(),
@@ -1024,6 +1033,23 @@ struct SegmentsRead {
     unread: Vec<TimeSpan>,
 }
 
+/// Older builds kept only the current segment's watch, without an envelope.
+/// A scoped watch contains only prior dependency evidence, never billing rows.
+fn previous_watches(segments: &[HistorySegment], mode: &UsageRead) -> SegmentWatches {
+    let (UsageRead::Full(previous) | UsageRead::Projection(previous)) = mode;
+    let Some(frame) = previous.as_deref().and_then(usage_blocks::watch_frame) else {
+        return SegmentWatches::default();
+    };
+    if let Some(group) = SegmentWatches::from_watch(&frame) {
+        return group;
+    }
+    let mut group = SegmentWatches::default();
+    if let Some(key) = segments.iter().find(|s| s.is_current).and_then(HistorySegment::watch_key) {
+        group.set(key, Some(frame));
+    }
+    group
+}
+
 /// Blocking: it parses every segment's session.
 fn read_segments(
     segments: Vec<HistorySegment>,
@@ -1031,8 +1057,15 @@ fn read_segments(
     purpose: ReadPurpose,
 ) -> Result<SegmentsRead, AppCommandError> {
     let mut out = SegmentsRead::default();
-    let mut reader = SegmentReader::default();
+    let mut reader = match &purpose {
+        ReadPurpose::Usage(batch, _) => SegmentReader::with_usage_batch(batch.clone()),
+        _ => SegmentReader::default(),
+    };
     let joined = segments.len() > 1;
+    let mut watches = match &purpose {
+        ReadPurpose::Usage(_, mode) if joined => Some(previous_watches(&segments, mode)),
+        _ => None,
+    };
     let mut used_turns: HashSet<String> = HashSet::new();
     for (index, segment) in segments.iter().enumerate() {
         if segment.external_id.is_none() {
@@ -1045,6 +1078,10 @@ fn read_segments(
             .map(|on| &on.stretch)
             .collect();
         let mut usage = UsageOutput::default();
+        let key = watches.as_ref().and_then(|_| segment.watch_key());
+        if let (Some(group), Some(key)) = (&watches, &key) {
+            usage.checkpoint = group.get(key).and_then(|watch| usage_blocks::watch_only(watch.to_vec()));
+        }
         let read = read_segment(&mut reader, segment, &on_session, joined, fallback, &purpose, &mut usage)?;
         let Some((mut detail, resolved)) = read else {
             out.unread.push(TimeSpan {
@@ -1053,6 +1090,11 @@ fn read_segments(
             });
             continue;
         };
+        if let (Some(group), Some(key)) = (&mut watches, key) {
+            // A joined checkpoint never contains main replay data. Retain
+            // unread segments verbatim, and replace only successful reads.
+            group.set(key, usage.checkpoint.take().as_deref().and_then(usage_blocks::watch_frame));
+        }
         if joined {
             // An agent that numbers its turns starts over in a new session.
             for turn in &mut detail.turns {
@@ -1102,6 +1144,9 @@ fn read_segments(
         out.session_stats = add_stats(out.session_stats.take(), detail.session_stats);
         out.agents.extend(detail.turns.iter().map(|_| segment.kind));
         out.turns.extend(detail.turns);
+    }
+    if let Some(watches) = watches {
+        out.usage.checkpoint = watches.checkpoint().map_err(AppCommandError::task_execution_failed)?;
     }
     if out.agent_stats.len() == 1 {
         out.agent_stats.clear();
@@ -1153,6 +1198,12 @@ fn read_segment(
         }
         Err(error) => error,
     };
+    // A known worker disappearing is a retryable failed read even on a
+    // previous segment. Settling the conversation would lose its watch or
+    // overwrite a billed turn whose timestamp also occurs in another segment.
+    if usage.checkpoint.is_some() && !matches!(error, ParseError::ConversationNotFound(_)) {
+        return Err(parse_error_to_app_error(error));
+    }
     if segment.is_current {
         if !matches!(error, ParseError::ConversationNotFound(_)) {
             return Err(parse_error_to_app_error(error));
@@ -1195,7 +1246,18 @@ fn own_detail(
     let whole = at.stretch.is_whole();
     // A sliced session must be cut using the same history events as the
     // conversation view, and a previous Claude session must not follow /clear.
-    let mut detail = if !whole || (!at.is_current && at.kind == AgentType::ClaudeCode) {
+    let worker_slice = !whole && matches!(purpose, ReadPurpose::Usage(..))
+        && matches!(at.kind, AgentType::Codex | AgentType::Antigravity);
+    let mut detail = if worker_slice {
+        let previous = match purpose {
+            ReadPurpose::Usage(_, UsageRead::Full(old) | UsageRead::Projection(old)) if !joined => old,
+            _ => &usage.checkpoint,
+        };
+        let accounting = reader.accounting_session(at, previous.as_deref(), on_session.len() > 1)?;
+        usage.billing_times = accounting.billing_times;
+        usage.checkpoint = accounting.checkpoint;
+        accounting.detail
+    } else if !whole || (!at.is_current && at.kind == AgentType::ClaudeCode) {
         reader.session(at)?
     } else {
         match purpose {
@@ -1218,7 +1280,7 @@ fn own_detail(
                     _ => {
                         let previous = match mode {
                             UsageRead::Full(old) if !joined => old.as_deref(),
-                            _ => None,
+                            _ => usage.checkpoint.as_deref(),
                         };
                         parser.get_usage_full(at.external_id, previous, &mut usage.billing_times)?
                     }
@@ -1240,6 +1302,10 @@ fn own_detail(
     if !whole {
         let all = detail.turns.len();
         detail.turns = reader.cut(at, detail.turns)?;
+        if !usage.billing_times.is_empty() {
+            let shown: HashSet<_> = detail.turns.iter().map(|turn| turn.id.as_str()).collect();
+            usage.billing_times.retain(|id, _| shown.contains(id.as_str()));
+        }
         if detail.turns.len() < all {
             detail.session_stats = own_stats(&detail.turns, detail.session_stats);
         }
@@ -2009,6 +2075,9 @@ pub fn parse_error_to_app_error(error: ParseError) -> AppCommandError {
 }
 
 #[cfg(test)]
+mod usage_segment_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::test_helpers::{fresh_in_memory_db, seed_folder};
@@ -2190,6 +2259,7 @@ mod tests {
             let last = segments.len() - 1;
             let segments = segments.iter().enumerate();
             let segments = segments.map(|(index, (after, until))| HistorySegment {
+                instance: AgentInstanceId::default_for(AgentType::Hermes),
                 label: segment_label((index > 0).then_some(index as i32)),
                 kind: AgentType::Hermes,
                 external_id: Some("h".into()),

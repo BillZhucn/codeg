@@ -150,6 +150,9 @@ impl SyncCandidate {
             "codex" => Some(crate::models::AgentType::Codex),
             #[cfg(not(unix))]
             "antigravity" => Some(crate::models::AgentType::Antigravity),
+            // An earlier segment can have workers even when the current one
+            // uses another agent. Only checkpointed conversations can own one.
+            _ if self.synced_revision.is_some() => crate::models::AgentType::from_wire(&self.agent_type),
             _ => None,
         }
     }
@@ -674,6 +677,19 @@ pub async fn invalidate_imported_source(
     checkpoint_store::invalidate(&txn, conversation_id).await?;
     txn.commit().await?;
     Ok(())
+}
+
+/// Moving to a new segment keeps the old segment's spend. Retain only its
+/// worker evidence, not a cursor into the previous login's session.
+pub async fn open_usage_segment(
+    txn: &sea_orm::DatabaseTransaction,
+    id: i32,
+    instance: &str,
+    external: Option<&str>,
+    next_agent: &str,
+) -> Result<(), DbError> {
+    mark_stale_for_reparse(txn, id).await?;
+    checkpoint_store::open_segment(txn, id, instance, external, accounting_revision(next_agent)).await
 }
 
 /// Discard cached usage state and mark the conversation stale when its

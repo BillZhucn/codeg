@@ -9,6 +9,8 @@ import {
   forgetWaitingPrompts,
   isOnRecord,
   saveWaitingPrompts,
+  resetWaitingPromptStorage,
+  transferWaitingPromptStorage,
   takeLeftPrompts,
   type PromptOwner,
   type UnsentDelivery,
@@ -341,6 +343,8 @@ const STILL_SENDING_MS = 3_000
 /** The listed messages the backend was asked about. One whose question failed
  *  stays here until it is listed anew: asking on would fail as well. */
 const asked = new Set<string>()
+// A delivery answer belongs to the backend where it was requested.
+let backendEpoch = 0
 
 /**
  * What became of a message, by the backend's record of it once it is no longer
@@ -352,10 +356,13 @@ const asked = new Set<string>()
 export async function deliveryOnRecord(
   opId: string
 ): Promise<UnsentDelivery | "sent"> {
+  const epoch = backendEpoch
   for (;;) {
+    if (epoch !== backendEpoch) return "unconfirmed"
     let known: PromptDelivery | undefined
     try {
       known = (await acpPromptsSent([opId], { untilAnswered: true }))[opId]
+      if (epoch !== backendEpoch) return "unconfirmed"
     } catch {
       return "unconfirmed"
     }
@@ -394,7 +401,9 @@ export async function askAboutPrompt(
 ): Promise<UnsentDelivery | "sent" | null> {
   if (asked.has(opId)) return null
   asked.add(opId)
+  const epoch = backendEpoch
   const isListed = () =>
+    epoch === backendEpoch &&
     selectUnsent(useUnsentPromptsStore.getState(), owner).some(
       (prompt) => prompt.opId === opId
     )
@@ -403,6 +412,7 @@ export async function askAboutPrompt(
   }, ANSWER_DUE_MS)
   const known = await deliveryOnRecord(opId)
   clearTimeout(due)
+  if (epoch !== backendEpoch) return null
   if (known !== "unconfirmed") asked.delete(opId)
   if (!isListed()) return null
   if (known === "sent") removeUnsentPrompt(owner, opId)
@@ -502,16 +512,33 @@ export function moveWaitingPrompts(
       edited ?? state.editing[conversationId] ?? null
     ),
   })
+  transferWaitingPromptStorage(
+    draft,
+    conversationId,
+    new Set([
+      ...unsent.map((row) => row.opId),
+      ...queued.map((row) => asUnsent(row).opId),
+    ])
+  )
+  // Transferred keys stay in the destination's custody until its save
+  // completes. Clearing the draft here could delete its only durable row.
   keep(conversationId)
-  keep(draft)
 }
 
 /** Lists what pages that are gone left for `owner` (`useUnsentPrompts`, when
  *  a view of it opens, which also asks about those that were on their way). */
 export function adoptLeftPrompts(owner: PromptOwner): Promise<void> {
   return takeLeftPrompts(owner, (left) => {
+    if (deleted.has(owner)) return false
     useUnsentPromptsStore.setState((state) => {
-      const listed = selectUnsent(state, owner)
+      // A crash can leave a stripped copy and an intact one. Prefer the
+      // latter regardless of the order in which page locks were released.
+      const recovered = new Map(
+        left.filter((row) => !row.attachmentsLost).map((row) => [row.opId, row])
+      )
+      const listed = selectUnsent(state, owner).filter(
+        (row) => !(row.attachmentsLost && recovered.has(row.opId))
+      )
       const added = left
         .filter((prompt) => !listed.some(({ opId }) => opId === prompt.opId))
         .map((prompt) =>
@@ -547,6 +574,8 @@ export function forgetPrompts(owner: PromptOwner): void {
 /** Conversation ids are one backend's. What is stored stays: it is kept by
  *  backend. */
 export function resetUnsentPrompts(): void {
+  backendEpoch++
+  resetWaitingPromptStorage()
   setAside.clear()
   deleted.clear()
   asked.clear()

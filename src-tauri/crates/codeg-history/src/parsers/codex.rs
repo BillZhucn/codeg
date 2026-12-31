@@ -3906,10 +3906,15 @@ impl AgentParser for CodexParser {
         conversation_id: &str,
         segment: &str,
     ) -> Result<Vec<AgentEvent>, ParseError> {
-        let snapshot = self.search_batch.as_ref().map_or_else(
-            || Arc::new(scan_rollout_snapshot(&self.base_dir)),
-            |batch| batch.event_snapshot(&self.base_dir),
-        );
+        // A usage slice must resolve its event boundaries from the same
+        // inventory as its detail, including archived_sessions and .zst files.
+        let snapshot = if self.usage_batch.is_some() {
+            self.usage_snapshot()?
+        } else if let Some(batch) = &self.search_batch {
+            batch.event_snapshot(&self.base_dir)
+        } else {
+            Arc::new(scan_rollout_snapshot(&self.base_dir))
+        };
         self.session_events(conversation_id, segment, &snapshot, &mut None)
     }
 }

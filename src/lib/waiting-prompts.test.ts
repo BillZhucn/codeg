@@ -658,3 +658,354 @@ describe("personal queue upgrades", () => {
     expect(ids(next)).toEqual([])
   })
 })
+
+describe("message-level queue handover", () => {
+  const old = "codeg:message-queue:v1:conv:5"
+  const image = (id: string, length = 585_000) =>
+    queuedMessage(id, [{ ...PICTURE, data: id.repeat(length) }])
+
+  it.each(["legacy", "page"])(
+    "keeps both full images on %s overflow and removes only the dismissed row",
+    async (kind) => {
+      const from = [queuedMessage("a"), image("b")]
+      if (kind === "legacy") {
+        localStorage.setItem(old, JSON.stringify(from))
+      } else {
+        const first = await openPage()
+        first.setQueuedPrompts(5, from)
+        first.close()
+      }
+      const second = await openPage()
+      second.setQueuedPrompts(5, [image("c")])
+      await adopt(second)
+      expect(ids(second)).toEqual(["a", "b"])
+      second.removeUnsentPrompt(5, "a")
+      second.close()
+
+      const next = await openPage()
+      await adopt(next)
+      expect(ids(next).sort()).toEqual(["b", "c"])
+      for (const row of listed(next)) {
+        expect(row.attachmentsLost).toBeUndefined()
+        expect(row.draft.blocks).toEqual(image(row.opId).draft.blocks)
+      }
+      expect(
+        next.selectQueued(next.useUnsentPromptsStore.getState(), 5)
+      ).toEqual([])
+      next.removeUnsentPrompt(5, "b")
+      next.removeUnsentPrompt(5, "c")
+      next.close()
+      const last = await openPage()
+      await adopt(last)
+      expect(ids(last)).toEqual([])
+      expect(localStorage.getItem(old)).toBeNull()
+      expect(
+        Object.keys(localStorage).filter((key) => key.startsWith("codeg:queue"))
+      ).toEqual([])
+    }
+  )
+
+  it("does not resurrect deleted text or a cleared legacy image after a reduced save", async () => {
+    localStorage.setItem(
+      old,
+      JSON.stringify([queuedMessage("a"), image("b", 1_020_000)])
+    )
+    const page = await openPage()
+    await adopt(page)
+    page.removeUnsentPrompt(5, "a")
+    page.close()
+    const reopened = await openPage()
+    await adopt(reopened)
+    expect(ids(reopened)).toEqual(["b"])
+    expect(listed(reopened)[0].draft.blocks).toEqual(
+      image("b", 1_020_000).draft.blocks
+    )
+    reopened.removeUnsentPrompt(5, "b")
+    reopened.close()
+    const last = await openPage()
+    await adopt(last)
+    expect(ids(last)).toEqual([])
+  })
+
+  it("drops a single previous-window row while every setItem fails", async () => {
+    const first = await openPage()
+    first.setQueuedPrompts(5, [queuedMessage("a"), queuedMessage("b")])
+    first.close()
+    const second = await openPage()
+    limitStorage(0)
+    await adopt(second)
+    second.removeUnsentPrompt(5, "a")
+    second.close()
+    vi.restoreAllMocks()
+    const next = await openPage()
+    await adopt(next)
+    expect(ids(next)).toEqual(["b"])
+  })
+
+  it("retains a draft when the conversation write fails and finds it by conversation after a crash", async () => {
+    const page = await openPage()
+    page.setQueuedPrompts("draft:new-1", [queuedMessage("a")])
+    const write = Storage.prototype.setItem
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string
+    ) {
+      if (key.startsWith("codeg:queue:local:5:"))
+        throw new DOMException("full", "QuotaExceededError")
+      write.call(this, key, value)
+    })
+    page.moveWaitingPrompts("draft:new-1", 5)
+    expect(storedKeys()).toHaveLength(1)
+    page.close()
+    vi.restoreAllMocks()
+    const next = await openPage()
+    await adopt(next)
+    expect(ids(next)).toEqual(["a"])
+    await next.adoptLeftPrompts("draft:new-1")
+    expect(listed(next, "draft:new-1")).toEqual([])
+    next.removeUnsentPrompt(5, "a")
+    expect(storedKeys()).toEqual([])
+  })
+
+  it("keeps a source during a failed draft transfer when even the forwarding record cannot be written", async () => {
+    const page = await openPage()
+    page.setQueuedPrompts("draft:new-1", [queuedMessage("a")])
+    limitStorage(0)
+    page.moveWaitingPrompts("draft:new-1", 5)
+    page.close()
+    vi.restoreAllMocks()
+    const next = await openPage()
+    await next.adoptLeftPrompts("draft:new-1")
+    expect(listed(next, "draft:new-1").map((p) => p.opId)).toEqual(["a"])
+  })
+
+  it("does not consume an old backend's unadopted source on a save before re-entry", async () => {
+    const first = await openPage()
+    first.setQueuedPrompts(5, [queuedMessage("a")])
+    first.close()
+    const second = await openPage()
+    limitStorage(0)
+    await adopt(second)
+    vi.restoreAllMocks()
+    backend.remote = 8
+    second.resetUnsentPrompts()
+    second.forgetPrompts(5)
+    backend.remote = null
+    second.resetUnsentPrompts()
+    second.setQueuedPrompts(5, [queuedMessage("new")])
+    await adopt(second)
+    expect(ids(second)).toEqual(["a"])
+    expect(
+      second
+        .selectQueued(second.useUnsentPromptsStore.getState(), 5)
+        .map((row) => row.id)
+    ).toEqual(["new"])
+  })
+
+  it("does not rewrite a kept picture for unrelated queue changes", async () => {
+    const page = await openPage()
+    const picture = image("b")
+    page.setQueuedPrompts(5, [picture])
+    const writes = vi.spyOn(Storage.prototype, "setItem")
+    page.setQueuedPrompts(5, [picture, queuedMessage("a")])
+    page.setQueuedPrompts(5, [picture])
+    expect(
+      writes.mock.calls.filter(([, value]) => value.length > 500_000)
+    ).toHaveLength(0)
+  })
+  it("preserves reordered rows after a reload, without rewriting their pictures", async () => {
+    const page = await openPage()
+    const cards = [image("b", 230_000), image("c", 230_000), queuedMessage("a")]
+    page.setQueuedPrompts(5, cards)
+    const writes = vi.spyOn(Storage.prototype, "setItem")
+    page.setQueuedPrompts(5, [cards[2], cards[1], cards[0]])
+    expect(
+      writes.mock.calls.filter(([, value]) => value.length > 200_000)
+    ).toHaveLength(0)
+    page.close()
+    const next = await openPage()
+    await adopt(next)
+    expect(ids(next)).toEqual(["a", "c", "b"])
+    next.close()
+    const again = await openPage()
+    await adopt(again)
+    expect(ids(again)).toEqual(["a", "c", "b"])
+  })
+
+  it("recovers only the complete copy regardless of which page left a reduced one", async () => {
+    const row = {
+      opId: "a",
+      draft: image("a").draft,
+      modeId: null,
+      delivery: "not_sent",
+      reason: null,
+    }
+    localStorage.setItem(
+      "codeg:queue:local:5:first",
+      JSON.stringify({
+        savedAt: Date.now(),
+        rows: [
+          { ...row, attachmentsLost: true, draft: queuedMessage("a").draft },
+        ],
+      })
+    )
+    localStorage.setItem(
+      "codeg:queue:local:5:second",
+      JSON.stringify({ savedAt: Date.now(), rows: [row] })
+    )
+    const page = await openPage()
+    await adopt(page)
+    expect(ids(page)).toEqual(["a"])
+    expect(listed(page)[0].attachmentsLost).toBeUndefined()
+    expect(listed(page)[0].draft.blocks).toEqual(row.draft.blocks)
+    page.close()
+    const next = await openPage()
+    await adopt(next)
+    expect(ids(next)).toEqual(["a"])
+    expect(listed(next)[0].draft.blocks).toEqual(row.draft.blocks)
+  })
+
+  it("does not drop a newer draft copy while transferring or clearing the previous revision", async () => {
+    const page = await openPage()
+    const draft = "draft:new-1"
+    page.setQueuedPrompts(draft, [queuedMessage("a"), queuedMessage("b")])
+    const [key] = storedKeys()
+    limitStorage(0)
+    page.moveWaitingPrompts(draft, 5)
+    vi.restoreAllMocks()
+    const replacement = JSON.stringify({
+      savedAt: Date.now(),
+      rows: [
+        {
+          opId: "replacement",
+          draft: queuedMessage("new").draft,
+          modeId: null,
+          delivery: "not_sent",
+          reason: null,
+        },
+      ],
+    })
+    localStorage.setItem(key, replacement)
+    page.setQueuedPrompts(5, [])
+    page.forgetPrompts(5)
+    expect(localStorage.getItem(key)).toBe(replacement)
+  })
+
+  it("retains a failed handover's full image through another draft handover", async () => {
+    const draft = "draft:new-1"
+    const first = await openPage()
+    first.setQueuedPrompts(draft, [image("b")])
+    first.close()
+    const page = await openPage()
+    limitStorage(2000)
+    await page.adoptLeftPrompts(draft)
+    page.moveWaitingPrompts(draft, 5)
+    page.close()
+    vi.restoreAllMocks()
+    const next = await openPage()
+    await adopt(next)
+    expect(ids(next)).toEqual(["b"])
+    expect(listed(next)[0].draft.blocks).toEqual(image("b").draft.blocks)
+  })
+
+  it("does not adopt a stale page after a backend switch during a wait", async () => {
+    const first = await openPage()
+    first.setQueuedPrompts(5, [queuedMessage("a")])
+    const next = await openPage()
+    const pending = next.adoptLeftPrompts(5)
+    next.resetUnsentPrompts()
+    backend.remote = 9
+    first.close()
+    await pending
+    expect(ids(next)).toEqual([])
+    backend.remote = null
+    next.resetUnsentPrompts()
+    await adopt(next)
+    expect(ids(next)).toEqual(["a"])
+  })
+  it("does not follow a stale draft pointer when a newer copy arrived during the page lock", async () => {
+    const first = await openPage()
+    first.setQueuedPrompts("draft:new-1", [image("a")])
+    const [key] = storedKeys()
+    limitStorage(2000)
+    first.moveWaitingPrompts("draft:new-1", 5)
+    vi.restoreAllMocks()
+    const second = await openPage()
+    const taking = second.adoptLeftPrompts(5)
+    const replacement = JSON.stringify({
+      savedAt: Date.now(),
+      rows: [
+        {
+          opId: "new",
+          draft: queuedMessage("new").draft,
+          modeId: null,
+          delivery: "not_sent",
+          reason: null,
+        },
+      ],
+    })
+    localStorage.setItem(key, replacement)
+    first.close()
+    await taking
+    expect(ids(second)).toEqual([])
+    expect(localStorage.getItem(key)).toBe(replacement)
+  })
+
+  it("uses a complete prior-window row while a mapped move is waiting, then clears it after delivery", async () => {
+    const page = await openPage()
+    page.setQueuedPrompts("draft:new-1", [image("a")])
+    limitStorage(2000)
+    page.moveWaitingPrompts("draft:new-1", 5)
+    page.setQueueAside(5)
+    vi.restoreAllMocks()
+    const live = await openPage()
+    await adopt(live)
+    expect(ids(live)).toEqual([])
+    page.removeUnsentPrompt(5, "a")
+    page.close()
+    await adopt(live)
+    expect(ids(live)).toEqual([])
+    expect(storedKeys()).toEqual([])
+    expect(
+      Object.keys(localStorage).filter((k) => k.startsWith("codeg:queue-move:"))
+    ).toEqual([])
+  })
+
+  it("never discards the original when a target setItem reports success without saving the value", async () => {
+    const first = await openPage()
+    first.setQueuedPrompts(5, [queuedMessage("a")])
+    first.close()
+    const next = await openPage()
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {})
+    await adopt(next)
+    next.close()
+    vi.restoreAllMocks()
+    const last = await openPage()
+    await adopt(last)
+    expect(ids(last)).toEqual(["a"])
+  })
+
+  it("keeps an unplaced sibling when one of the previous window's sends is settled", async () => {
+    const first = await openPage()
+    first.setQueuedPrompts(5, [queuedMessage("a"), queuedMessage("b")])
+    first.close()
+    limitStorage(0)
+    const second = await openPage()
+    await adopt(second)
+    second.noteSentPrompt(5, {
+      opId: "a",
+      draft: queuedMessage("a").draft,
+      modeId: null,
+      afterTurn: null,
+      sentAt: Date.now(),
+    })
+    second.removeUnsentPrompt(5, "a")
+    second.settleSentPrompt(5, "a")
+    second.close()
+    vi.restoreAllMocks()
+    const third = await openPage()
+    await adopt(third)
+    expect(ids(third)).toEqual(["b"])
+  })
+})

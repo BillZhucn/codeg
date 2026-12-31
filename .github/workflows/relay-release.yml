@@ -93,6 +93,7 @@ jobs:
           fi
 
   shell:
+    if: github.repository == 'spacering-net/codeg'
     name: Relay Shell bundle
     runs-on: ubuntu-22.04
     steps:

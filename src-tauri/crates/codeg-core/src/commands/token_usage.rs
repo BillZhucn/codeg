@@ -1018,6 +1018,37 @@ pub async fn token_usage_facets_core(
     })
 }
 
+type WorkerRows = Vec<(i32, String, Vec<u8>)>;
+
+struct WorkerStore {
+    kind: AgentType,
+    env: crate::parsers::AgentEnv,
+    rows: WorkerRows,
+}
+
+fn group_segment_watches(
+    stores: &mut Vec<WorkerStore>,
+    id: i32,
+    segments: Vec<crate::commands::conversation_ops::HistorySegment>,
+    watches: &crate::parsers::usage_blocks::SegmentWatches,
+) {
+    for segment in segments {
+        let Some(key) = segment.watch_key() else { continue };
+        let Some(frame) = watches.get(&key) else { continue };
+        let kind = segment.kind;
+        if kind != AgentType::Codex && !(cfg!(not(unix)) && kind == AgentType::Antigravity) {
+            continue;
+        }
+        let (Some(env), Some(external)) = (segment.env, segment.external_id) else { continue };
+        let row = (id, external, frame.to_vec());
+        if let Some(store) = stores.iter_mut().find(|s| s.kind == kind && s.env == env) {
+            store.rows.push(row);
+        } else {
+            stores.push(WorkerStore { kind, env, rows: vec![row] });
+        }
+    }
+}
+
 #[derive(Default)]
 struct WorkerCheck {
     changed: HashSet<i32>,
@@ -1041,12 +1072,22 @@ async fn check_workers(
     // A single indexed query covers both parsers. Only fetch an agent's
     // environment when a current parent actually has a watch to probe.
     let mut groups = HashMap::new();
+    let mut stores = Vec::new();
     for (id, external, data) in usage_service::watched_children(conn).await? {
         if keep_watches {
             check.previous.insert(id, data.clone());
         }
         if let Some((kind, instance)) = current.get(&id) {
-            groups.entry((*kind, instance.as_deref())).or_insert_with(Vec::new).push((id, external, data));
+            if let Some(watches) = crate::parsers::usage_blocks::SegmentWatches::from_watch(&data) {
+                // Only joined parents need the move rows and recorded homes.
+                let Ok(read) = crate::commands::conversation_ops::conversation_segments(conn, id).await else {
+                    continue;
+                };
+                group_segment_watches(&mut stores, id, read.segments, &watches);
+            } else {
+                groups.entry((*kind, instance.as_deref())).or_insert_with(Vec::new)
+                    .push((id, external, data));
+            }
         }
     }
     for ((kind, instance), rows) in groups {
@@ -1070,6 +1111,9 @@ async fn check_workers(
         } else {
             crate::db::service::agent_setting_service::load_agent_env(conn, kind).await
         };
+        stores.push(WorkerStore { kind, env, rows });
+    }
+    for WorkerStore { kind, env, rows } in stores {
         #[cfg(not(unix))]
         if kind == AgentType::Antigravity {
             let changed = tokio::task::spawn_blocking(move || {
@@ -1081,6 +1125,9 @@ async fn check_workers(
                     .with_detail(error.to_string())
             })?;
             check.changed.extend(changed);
+            continue;
+        }
+        if kind != AgentType::Codex {
             continue;
         }
         let batch = batch.clone();

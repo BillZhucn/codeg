@@ -555,7 +555,13 @@ pub(super) async fn commit(
         || column != left.agent_instance
         || external_id.is_some_and(|id| left.external_id.as_deref() != Some(id))
     {
-        token_usage_service::clear_checkpoint_for_rebind(&txn, conversation_id).await?;
+        if method.opens_segment() {
+            token_usage_service::open_usage_segment(
+                &txn, conversation_id, &row.from_instance, left.external_id.as_deref(), &agent_type,
+            ).await?;
+        } else {
+            token_usage_service::clear_checkpoint_for_rebind(&txn, conversation_id).await?;
+        }
         if !new.active_now && (external_id.is_none() || external_id == left.external_id.as_deref()) {
             crate::db::service::conversation_search_service::mark_stale(&txn, Some(conversation_id)).await?;
         }

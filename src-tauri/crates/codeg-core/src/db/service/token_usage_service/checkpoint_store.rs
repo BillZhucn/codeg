@@ -82,10 +82,12 @@ pub async fn watched_children(
                    WHERE b.conversation_id = h.conversation_id AND b.block_key = 'watch'
                )
          )
-         SELECT w.conversation_id, c.external_id, w.data
+         SELECT w.conversation_id, coalesce(c.external_id, '') AS external_id, w.data
          FROM watches w JOIN conversation c ON c.id = w.conversation_id
-         WHERE (c.agent_type = 'codex' OR (? AND c.agent_type = 'antigravity'))
-           AND c.deleted_at IS NULL AND c.external_id IS NOT NULL",
+         WHERE c.deleted_at IS NULL AND (
+           ((c.agent_type = 'codex' OR (? AND c.agent_type = 'antigravity'))
+             AND c.external_id IS NOT NULL)
+           OR substr(w.data, 1, 8) = x'6367756201000000')",
         [Value::from(cfg!(not(unix)))],
     ))
     .all(conn)
@@ -120,22 +122,7 @@ pub(super) async fn drop_all(
 /// watch bound to the original session so an absent worker is still
 /// detectable. The caller has already marked the source stale in this txn.
 pub(super) async fn invalidate(txn: &DatabaseTransaction, id: i32) -> Result<(), DbError> {
-    let previous = ImportWatch::find_by_statement(Statement::from_sql_and_values(
-        DbBackend::Sqlite,
-        "SELECT h.revision, coalesce(b.data, x'') AS data
-         FROM token_usage_checkpoint h
-         JOIN conversation c ON c.id = h.conversation_id
-         LEFT JOIN token_usage_checkpoint_block b
-           ON b.conversation_id = h.conversation_id AND b.block_key = 'watch'
-         WHERE h.conversation_id = ?
-           AND (c.agent_type = 'codex' OR (? AND c.agent_type = 'antigravity'))
-           AND (b.block_key IS NOT NULL OR
-                (length(h.data) = 40 AND substr(h.data, 1, 8) = x'6367756201000001'))",
-        [Value::from(id), Value::from(cfg!(not(unix)))],
-    ))
-    .one(txn)
-    .await?;
-    if let Some(watch) = previous {
+    if let Some(watch) = previous_watch(txn, id).await? {
         Prepared::new(usage_blocks::watch_only(watch.data))
             .save(txn, id, watch.revision)
             .await?;
@@ -143,6 +130,50 @@ pub(super) async fn invalidate(txn: &DatabaseTransaction, id: i32) -> Result<(),
         checkpoint::Entity::delete_by_id(id).exec(txn).await?;
     }
     Ok(())
+}
+
+pub(super) async fn open_segment(
+    txn: &DatabaseTransaction,
+    id: i32,
+    instance: &str,
+    external: Option<&str>,
+    revision: i32,
+) -> Result<(), DbError> {
+    use usage_blocks::SegmentWatches;
+    let Some(old) = previous_watch(txn, id).await? else {
+        return drop_all(txn, id).await;
+    };
+    let mut group = SegmentWatches::from_watch(&old.data);
+    if group.is_none() {
+        let Some(external) = external else {
+            return drop_all(txn, id).await;
+        };
+        let label = crate::db::service::conversation_search_service::current_label(txn, id).await?;
+        let key = SegmentWatches::key(&label, instance, external);
+        group.get_or_insert_with(SegmentWatches::default).set(key, Some(old.data));
+    }
+    let bytes = group.unwrap_or_default().checkpoint()
+        .map_err(|error| DbError::Conflict(error.into()))?;
+    Prepared::new(bytes).save(txn, id, revision).await
+}
+
+async fn previous_watch(txn: &DatabaseTransaction, id: i32) -> Result<Option<ImportWatch>, DbError> {
+    Ok(ImportWatch::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "SELECT h.revision, coalesce(b.data, x'') AS data
+         FROM token_usage_checkpoint h
+         JOIN conversation c ON c.id = h.conversation_id
+         LEFT JOIN token_usage_checkpoint_block b
+           ON b.conversation_id = h.conversation_id AND b.block_key = 'watch'
+         WHERE h.conversation_id = ?
+           AND (c.agent_type = 'codex' OR (? AND c.agent_type = 'antigravity')
+                OR substr(b.data, 1, 8) = x'6367756201000000')
+           AND (b.block_key IS NOT NULL OR
+                (length(h.data) = 40 AND substr(h.data, 1, 8) = x'6367756201000001'))",
+        [Value::from(id), Value::from(cfg!(not(unix)))],
+    ))
+    .one(txn)
+    .await?)
 }
 
 #[derive(Default)]

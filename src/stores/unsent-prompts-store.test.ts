@@ -304,15 +304,26 @@ describe("a message on its way", () => {
     const later = sentAt + 60 * 60 * 1000
     vi.setSystemTime(later)
     noteSentPrompt(5, { ...sent, opId: "op-2", sentAt: later })
-    expect(stored()).toMatchObject([
-      {
-        savedAt: later,
-        rows: [
-          { opId: OP, sentAt },
-          { opId: "op-2", sentAt: later },
-        ],
-      },
-    ])
+    // Only the new message is written. The first retains its original
+    // delivery timestamp and its original storage timestamp.
+    const entries = stored()
+    expect(entries).toHaveLength(2)
+    expect(entries).toEqual(
+      expect.arrayContaining([
+        {
+          savedAt: sentAt,
+          rows: [expect.objectContaining({ opId: OP, sentAt })],
+          order: 0,
+          version: expect.any(String),
+        },
+        {
+          savedAt: later,
+          rows: [expect.objectContaining({ opId: "op-2", sentAt: later })],
+          order: 1,
+          version: expect.any(String),
+        },
+      ])
+    )
   })
 
   it("isn't stored when nobody could be asked about it, or it comes back anyway", () => {
@@ -425,6 +436,33 @@ describe("the server's record", () => {
     await vi.advanceTimersByTimeAsync(3_000)
     expect(await known).toBe("sent")
     expect(asked).toHaveBeenCalledTimes(2)
+  })
+
+  it("does not retire a new backend's row on a late answer for the previous backend", async () => {
+    const row = {
+      opId: OP,
+      draft,
+      modeId: null,
+      delivery: "unconfirmed" as const,
+      sentAt: Date.now(),
+      reason: null,
+    }
+    addUnsentPrompt(5, row)
+    let finish!: (result: Record<string, "sent">) => void
+    asked.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve
+      })
+    )
+    const answer = askAboutPrompt(5, OP)
+    resetUnsentPrompts()
+    addUnsentPrompt(5, {
+      ...row,
+      draft: { displayText: "new backend", blocks: [] },
+    })
+    finish({ [OP]: "sent" })
+    expect(await answer).toBeNull()
+    expect(selectUnsent(store(), 5)[0].draft.displayText).toBe("new backend")
   })
 
   it("is asked once at a time, and not again when it can't be had", async () => {

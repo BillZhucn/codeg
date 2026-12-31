@@ -791,11 +791,55 @@ impl SessionRead {
 #[derive(Default)]
 pub struct SegmentReader {
     search: Option<crate::parsers::codex::SearchBatch>,
+    usage: Option<crate::parsers::codex::UsageBatch>,
+    accounting: Vec<(SessionRead, Option<Vec<u8>>, AccountingSession)>,
     events: Vec<(SessionRead, Vec<AgentEvent>)>,
     details: Vec<(SessionRead, ConversationDetail)>,
 }
 
+/// Full detail before cutting one or more stretches from the same file.
+/// The event clock is unchanged; accounting uses billing_times after slicing.
+#[derive(Clone)]
+pub struct AccountingSession {
+    pub detail: ConversationDetail,
+    pub checkpoint: Option<Vec<u8>>,
+    pub billing_times: HashMap<String, DateTime<Utc>>,
+}
+
 impl SegmentReader {
+    pub fn with_usage_batch(batch: crate::parsers::codex::UsageBatch) -> Self {
+        Self { usage: Some(batch), ..Self::default() }
+    }
+
+    /// A displayed slice is not itself a checkpoint. Reconstruct the whole
+    /// billing source with its own dependency guard, then let cut() use the
+    /// original timeline. Reuse only an identical session and guard.
+    pub fn accounting_session(
+        &mut self,
+        at: SegmentAt<'_>,
+        previous: Option<&[u8]>,
+        shared: bool,
+    ) -> Result<AccountingSession, ParseError> {
+        let source = at.session();
+        if let Some((_, _, known)) = self.accounting.iter().find(|(read, guard, _)| {
+            *read == source && guard.as_deref() == previous
+        }) {
+            return Ok(known.clone());
+        }
+        let parser = crate::parsers::build_usage_parser(
+            source.kind, &source.env, self.usage.clone().unwrap_or_default(),
+        );
+        let mut billing_times = HashMap::new();
+        let (detail, checkpoint) = parser.get_usage_full(
+            &source.external_id, previous, &mut billing_times,
+        )?;
+        let result = AccountingSession { detail, checkpoint, billing_times };
+        if shared {
+            self.accounting.push((source, previous.map(<[u8]>::to_vec), result.clone()));
+        }
+        Ok(result)
+    }
+
     /// For one bounded group of background reads. A batch shares the
     /// directory inventory only, never parsed content or an agent's env.
     pub fn with_search_batch(search: Option<crate::parsers::codex::SearchBatch>) -> Self {
@@ -809,6 +853,9 @@ impl SegmentReader {
         ordinary: impl FnOnce() -> Box<dyn AgentParser>,
     ) -> Box<dyn AgentParser> {
         if kind == AgentType::Codex {
+            if let Some(batch) = &self.usage {
+                return crate::parsers::build_usage_parser(kind, env, batch.clone());
+            }
             if let Some(batch) = &self.search {
                 return crate::parsers::build_search_parser(kind, env, batch.clone());
             }

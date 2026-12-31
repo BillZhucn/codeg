@@ -47,9 +47,32 @@ struct Paths {
     bases: HashMap<String, PathBuf>,
 }
 
+// Keep independent, bounded watch inventories for alternating CODEX_HOME
+// values. An account's sessions root can itself be inside another's walk.
 #[cfg(not(unix))]
-fn paths() -> &'static Mutex<Paths> {
-    static CACHE: OnceLock<Mutex<Paths>> = OnceLock::new();
+#[derive(Default)]
+struct Roots(Vec<(PathBuf, Paths)>);
+
+#[cfg(not(unix))]
+impl Roots {
+    fn index(&mut self, root: &Path) -> &mut Paths {
+        const LIMIT: usize = 4;
+        let entry = if let Some(i) = self.0.iter().position(|(path, _)| path == root) {
+            self.0.remove(i)
+        } else {
+            if self.0.len() == LIMIT {
+                self.0.remove(0);
+            }
+            (root.to_owned(), Paths::default())
+        };
+        self.0.push(entry);
+        &mut self.0.last_mut().expect("just inserted").1
+    }
+}
+
+#[cfg(not(unix))]
+fn paths() -> &'static Mutex<Roots> {
+    static CACHE: OnceLock<Mutex<Roots>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
@@ -82,7 +105,7 @@ impl Paths {
 
     fn valid_at(&self, root: &Path, now: std::time::SystemTime) -> bool {
         let archived = root.with_file_name("archived_sessions");
-        self.dirs.iter().any(|(dir, _)| dir == root)
+        self.dirs.first().is_some_and(|(dir, _)| dir == root)
             && archived.try_exists().ok() == Some(self.dirs.iter().any(|(dir, _)| *dir == archived))
             && self.dirs.iter().all(|(dir, t)| {
                 fs::metadata(dir)
@@ -129,7 +152,8 @@ impl UsageBatch {
             (*id, Watch::decode(external, data))
         }).collect();
         #[cfg(not(unix))]
-        if let Ok(index) = paths().lock() {
+        if let Ok(mut roots) = paths().lock() {
+            let index = roots.index(&parser.base_dir);
             if index.valid(&parser.base_dir) {
                 let mut changed = HashSet::new();
                 let complete = watches.iter().all(|(id, watch)| {
@@ -146,7 +170,8 @@ impl UsageBatch {
         }
         let snapshot = parser.usage_snapshot()?;
         #[cfg(not(unix))]
-        if let Ok(mut index) = paths().lock() {
+        if let Ok(mut roots) = paths().lock() {
+            let index = roots.index(&parser.base_dir);
             for (_, watch) in &watches {
                 if let Some(watch) = watch {
                     index.remember(&snapshot, watch);
@@ -272,8 +297,8 @@ impl CodexParser {
         #[cfg(not(unix))]
         if self.usage_batch.is_some() && !workers.watch.children.is_empty() {
             let snapshot = self.usage_snapshot()?;
-            if let Ok(mut index) = paths().lock() {
-                index.remember(&snapshot, &workers.watch);
+            if let Ok(mut roots) = paths().lock() {
+                roots.index(&self.base_dir).remember(&snapshot, &workers.watch);
             }
         }
         let next = usage_blocks::store(id, state, workers.finish());
@@ -285,6 +310,40 @@ impl CodexParser {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn watch_roots_survive_alternation_and_isolate_same_named_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a/sessions");
+        let b = dir.path().join("b/sessions");
+        let nested = a.join("other/sessions");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let mut roots = Roots::default();
+        let watch = |root: &Path, data: &[u8]| {
+            let path = root.join("rollout-2026-12-27T12-00-00-worker.jsonl");
+            fs::write(&path, data).unwrap();
+            let mut watch = Watch::default();
+            watch.children.insert("worker".into(), Some(file_stamp(&path).unwrap()));
+            watch
+        };
+        let first = watch(&a, b"first");
+        let second = watch(&b, b"second");
+        roots.index(&a).remember(&scan_rollouts(&a, true), &first);
+        roots.index(&b).remember(&scan_rollouts(&b, true), &second);
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        assert!(roots.index(&a).valid_at(&a, later));
+        assert!(!roots.index(&a).valid_at(&nested, later));
+        assert!(roots.index(&b).valid_at(&b, later));
+        assert_eq!(roots.index(&a).changed(&first), Some(false));
+        assert_eq!(roots.index(&b).changed(&first), Some(true));
+        assert_eq!(roots.index(&b).changed(&second), Some(false));
+        for i in 0..6 {
+            roots.index(&dir.path().join(i.to_string()));
+        }
+        assert!(roots.0.len() <= 4);
+        assert_eq!(roots.index(&a).changed(&first), None);
+    }
 
     #[test]
     fn remembered_paths_check_content_changes_and_directory_topology() {

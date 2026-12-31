@@ -177,7 +177,8 @@ jobs:
     if: github.repository != 'spacering-net/codeg' && needs.prepare-and-frontend.outputs.skip_rust_checks != 'true'
     name: Rust checks (Linux)
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    # Cover all intermediate crates even on a cold runner.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -237,6 +238,9 @@ jobs:
       - name: Targeted Rust unit tests
         working-directory: src-tauri
         run: |
+          cargo test -p codeg-core --lib before_migration
+          cargo test -p codeg-acp --lib source_conversion
+          cargo test -p codeg-acp --lib native_cutover
           cargo test -p codeg-core --lib conversation_service
           cargo test -p codeg-core --lib import_service
           cargo test -p codeg-core --lib git_credential
@@ -255,8 +259,8 @@ jobs:
       - name: Rust clippy (desktop + server)
         working-directory: src-tauri
         run: |
-          cargo clippy -p codeg -p codeg-core -p codeg-acp -p codeg-history --lib --bins -- -D warnings
-          cargo clippy -p codeg --no-default-features --features server-bin --lib --bins -- -D warnings
+          cargo clippy -p codeg -p codeg-core -p codeg-acp -p codeg-work -p codeg-harness -p codeg-personal-agent -p codeg-history --lib --bins -- -D warnings
+          cargo clippy -p codeg -p codeg-core -p codeg-acp -p codeg-work -p codeg-harness -p codeg-personal-agent -p codeg-history --no-default-features --features codeg/server-bin --lib --bins -- -D warnings
 
   build-speech:
     if: github.repository != 'spacering-net/codeg'

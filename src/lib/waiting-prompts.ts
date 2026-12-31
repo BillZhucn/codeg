@@ -11,8 +11,8 @@ import type { AgentType, PromptDraft, PromptInputBlock } from "@/lib/types"
 import { randomUUID } from "@/lib/utils"
 
 // The messages waiting to be sent or on their way, in localStorage, so that a
-// reload, a closed window or a crash loses none of them. Every page (a window,
-// a browser tab) writes a list of its own per conversation; one that is gone
+// reload, a closed window or a crash can recover them. Every page (a window,
+// a browser tab) owns separate rows for each conversation; one that is gone
 // leaves its lists behind, and the page that opens the conversation next takes
 // them over. Only to show them, and to ask about those that were on their way:
 // a restored message is never sent by itself.
@@ -64,6 +64,7 @@ export interface UnsentPrompt {
 interface StoredList {
   savedAt: number
   rows: UnsentPrompt[]
+  order?: number
 }
 
 const LIST_PREFIX = "codeg:queue:"
@@ -176,46 +177,6 @@ function isClaimedByAnotherWindow(
   return Date.now() - record.updatedAt < QUEUE_OWNER_LEASE_MS
 }
 
-/** Transfer dormant fork queues into the unsent tray. Never replay the
- * server-issued prompt handle or start an old send without the user. */
-function takeLegacy(
-  owner: PromptOwner,
-  take: (rows: UnsentPrompt[]) => boolean
-) {
-  const backend = getQueueBackendScope()
-  if (!backend) return
-  const key =
-    typeof owner === "number" ? `conv:${owner}` : `tab:${owner.slice(6)}`
-  const legacy = legacyQueueStorageKey(key, backend)
-  const keys = storedKeys(queueStorageBucketPrefix(key, backend))
-  if (legacy) keys.push(legacy)
-  for (const name of keys) {
-    const raw = localStorage.getItem(name)
-    const rec = parsePersistedRecord(raw)
-    if (
-      !rec?.items.length ||
-      isClaimedByAnotherWindow(rec, currentPageId() ?? "")
-    )
-      continue
-    const items = Array.from(
-      new Map(rec.items.map((item) => [item.id, item])).values()
-    )
-    if (
-      take(
-        items.map(({ id, draft, modeId }) => ({
-          opId: id,
-          draft,
-          modeId,
-          delivery: "not_sent",
-          reason: null,
-        }))
-      ) &&
-      raw === localStorage.getItem(name)
-    )
-      localStorage.removeItem(name)
-  }
-}
-
 function inMemoryOnly(owner: PromptOwner) {
   return (
     (typeof owner === "string" && owner.startsWith("draft:surface:")) ||
@@ -223,7 +184,7 @@ function inMemoryOnly(owner: PromptOwner) {
   )
 }
 
-/** `codeg:queue:<backend>:<owner>:<page>`. */
+/** Old lists end in the page id. New rows add a unique slot after "~". */
 function listKey(owner: PromptOwner, page: string): string {
   return `${LIST_PREFIX}${getQueueBackendScope()}:${owner}:${page}`
 }
@@ -242,21 +203,21 @@ function storedKeys(prefix: string): string[] {
 function readList(
   key: string,
   json = localStorage.getItem(key)
-): UnsentPrompt[] | null {
+): StoredList | null {
   if (json === null) return null
   try {
-    const { savedAt, rows } = JSON.parse(json) as Partial<StoredList>
+    const { savedAt, rows, order } = JSON.parse(json) as Partial<StoredList>
     if (
       Array.isArray(rows) &&
       typeof savedAt === "number" &&
       Date.now() - savedAt <= MAX_AGE_MS
     ) {
-      return rows
+      return { savedAt, rows, order }
     }
   } catch {
     // Not a list of ours.
   }
-  localStorage.removeItem(key)
+  removeIfCurrent(key, json)
   return null
 }
 
@@ -390,124 +351,533 @@ function hasInlineData(block: PromptInputBlock): boolean {
 function writeList(key: string, json: string): boolean {
   try {
     localStorage.setItem(key, json)
-    return true
+    return localStorage.getItem(key) === json
   } catch {
     return false
   }
 }
 
-function listJson(rows: readonly UnsentPrompt[]): string {
-  return JSON.stringify({ savedAt: Date.now(), rows })
+// A queue is still owned by a page. Each newly stored message has its own
+// key, so removeItem can retire one delivered/dismissed message even when
+// quota now refuses every setItem. A neighbouring image never has to be
+// written again just to change the text or status of another row.
+interface Slot {
+  key: string
+  row: UnsentPrompt
+  savedAt: number
+  order: number
+  version: string
+  chars: number
 }
 
-// Keep a recovery source until the receiving page can save the whole
-// list (or the user clears it). Only a failed handover retains a snapshot.
-// Never remove a newer value another window wrote under the same key.
-const pendingSources = new Map<string, Map<string, string>>()
+interface Source {
+  from: PromptOwner
+  key: string
+  raw: string
+  rows: UnsentPrompt[]
+  legacy: boolean
+  // If a fallback copy belongs to a different page or owner, this is
+  // the exact forwarding record that led us to it.
+  link: string | null
+}
 
-function finishHandover(own: string): void {
-  const sources = pendingSources.get(own)
-  if (!sources) return
-  for (const [key, original] of sources) {
-    if (localStorage.getItem(key) === original) localStorage.removeItem(key)
+interface Holdings {
+  slots: Map<string, Slot>
+  sources: Map<string, Source>
+  // Set only when physical insertion order differs from the queue.
+  order?: string
+}
+
+const holdings = new Map<string, Holdings>()
+const MOVE_PREFIX = "codeg:queue-move:"
+const ORDER_PREFIX = "codeg:queue-order:"
+let epoch = 0
+
+/** Invalidate pending lock callbacks and give no new view authority to
+ * remove an unadopted copy, even on returning to the same backend. */
+export function resetWaitingPromptStorage(): void {
+  epoch++
+  holdings.clear()
+}
+
+function forOwner(own: string): Holdings {
+  let state = holdings.get(own)
+  if (!state) {
+    state = { slots: new Map(), sources: new Map() }
+    holdings.set(own, state)
   }
-  pendingSources.delete(own)
+  return state
 }
 
-/** Stores what waits for `owner` in this page, in place of what was stored
- *  before. False when it didn't all fit. */
-export function saveWaitingPrompts(
-  owner: PromptOwner,
-  rows: readonly UnsentPrompt[]
+function slotJson({ row, savedAt, order, version }: Slot): string {
+  return JSON.stringify({ savedAt, rows: [row], order, version })
+}
+
+function removeIfCurrent(key: string, expected: string) {
+  if (localStorage.getItem(key) === expected) localStorage.removeItem(key)
+}
+
+function removeSlot(slot: Slot) {
+  removeIfCurrent(slot.key, slotJson(slot))
+}
+
+/** Reusing the draft object is the common case. In particular a small edit
+ * to a different message need not allocate another base64 string. */
+function unchanged(a: UnsentPrompt, b: UnsentPrompt) {
+  return (
+    a.draft === b.draft &&
+    a.agent === b.agent &&
+    a.modeId === b.modeId &&
+    a.delivery === b.delivery &&
+    a.reason === b.reason &&
+    a.sentAt === b.sentAt &&
+    a.held === b.held &&
+    a.attachmentsLost === b.attachmentsLost
+  )
+}
+
+function publish(
+  own: string,
+  state: Holdings,
+  row: UnsentPrompt,
+  order: number,
+  budget = Infinity
 ): boolean {
-  // Nothing was ever stored.
-  if (inMemoryOnly(owner)) return false
-  if (rows.length === 0 && pageId === null) return true
+  const previous = state.slots.get(row.opId)
+  const slot: Slot = {
+    key: previous?.key ?? `${own}~${randomUUID()}`,
+    row,
+    order,
+    savedAt: Date.now(),
+    version: randomUUID(),
+    chars: 0,
+  }
+  if (previous && localStorage.getItem(previous.key) !== slotJson(previous)) {
+    // Another window replaced it after our last read. Never update it.
+    state.slots.delete(row.opId)
+    slot.key = `${own}~${randomUUID()}`
+  }
+  const raw = slotJson(slot)
+  slot.chars = raw.length
+  if (slot.chars > budget || !writeList(slot.key, raw)) return false
+  state.slots.set(row.opId, slot)
+  return true
+}
+
+function legacyRows(raw: string): UnsentPrompt[] {
+  const rec = parsePersistedRecord(raw)
+  if (!rec || isClaimedByAnotherWindow(rec, currentPageId() ?? "")) return []
+  return Array.from(
+    new Map(rec.items.map((item) => [item.id, item])).values(),
+    ({ id, draft, modeId }) => ({
+      opId: id,
+      draft,
+      modeId,
+      delivery: "not_sent",
+      reason: null,
+    })
+  )
+}
+
+/** A version identifies the immutable source of a failed transfer, without
+ * putting its prompt or attachments into the small forwarding record. */
+function revision(raw: string): string | number | undefined {
+  const record = JSON.parse(raw) as {
+    version?: string
+    savedAt?: number
+    updatedAt?: number
+  }
+  return record.version ?? record.savedAt ?? record.updatedAt
+}
+
+interface Forwarding {
+  page: string
+  owner: PromptOwner
+  from: PromptOwner
+  version: string | number | undefined
+}
+
+function forward(source: Source, owner: PromptOwner) {
+  const key = MOVE_PREFIX + source.key
+  if (source.link) {
+    const current = JSON.parse(source.link) as Forwarding
+    if (current.page === pageId && current.owner === owner) return
+  }
+  if (
+    localStorage.getItem(source.key) !== source.raw ||
+    localStorage.getItem(key) !== source.link
+  )
+    return
+  const link = JSON.stringify({
+    page: thisPage(),
+    from: source.from,
+    owner,
+    version: revision(source.raw),
+  } satisfies Forwarding)
+  if (link !== source.link && writeList(key, link)) source.link = link
+}
+
+function readForwarding(
+  key: string,
+  forOwner?: PromptOwner
+): Forwarding | null {
+  const name = MOVE_PREFIX + key
+  const raw = localStorage.getItem(name)
+  if (!raw) return null
   try {
-    const key = listKey(owner, thisPage())
-    if (rows.length === 0) {
-      localStorage.removeItem(key)
-      finishHandover(key)
-      return true
-    }
-    const json = listJson(rows)
-    if (json.length <= MAX_CHARS_WITH_PICTURES && writeList(key, json)) {
-      finishHandover(key)
-      return true
-    }
-    // setItem replaces in place. Deleting first would lose the only copy
-    // if even the reduced list cannot be saved.
-    if (!writeList(key, listJson(rows.map(withoutInlineData)))) {
-      const before = readList(key) ?? []
-      // No room for the new ones: those that were stored stay stored.
-      const waiting = new Set(rows.map((row) => row.opId))
-      const kept = before.filter((row) => waiting.has(row.opId))
-      if (kept.length === 0) localStorage.removeItem(key)
-      else if (kept.length !== before.length) writeList(key, listJson(kept))
-    }
+    const record = JSON.parse(raw) as Forwarding
+    if (forOwner !== undefined && record.owner !== forOwner) return null
+    const original = localStorage.getItem(key)
+    if (
+      original &&
+      typeof record.page === "string" &&
+      record.version === revision(original) &&
+      (typeof record.from === "string" || typeof record.from === "number") &&
+      (typeof record.owner === "string" || typeof record.owner === "number")
+    )
+      return record
   } catch {
-    // No storage here.
+    // The old key, if readable, can still be recovered on its own.
+  }
+  removeIfCurrent(name, raw)
+  return null
+}
+
+function sourceIsCurrent(source: Source) {
+  return (
+    localStorage.getItem(source.key) === source.raw &&
+    localStorage.getItem(MOVE_PREFIX + source.key) === source.link
+  )
+}
+
+/** Retire exactly the ids that no longer wait. Older versions wrote an
+ * array, so split only the affected old list. If even that smaller write
+ * fails, never remove another message's last surviving copy. */
+function retire(source: Source, keep: Set<string>): boolean {
+  if (!sourceIsCurrent(source)) return true
+  const left = source.rows.filter((row) => keep.has(row.opId))
+  if (left.length === 0) {
+    removeIfCurrent(source.key, source.raw)
+    if (source.link) removeIfCurrent(MOVE_PREFIX + source.key, source.link)
+    return true
+  }
+  if (left.length !== source.rows.length) {
+    const old = JSON.parse(source.raw)
+    const remaining = (items: QueuedMessage[]) =>
+      items.filter((item) => keep.has(item.id))
+    const raw = JSON.stringify(
+      source.legacy
+        ? Array.isArray(old)
+          ? remaining(old)
+          : { ...old, items: remaining(old.items) }
+        : { ...old, rows: left }
+    )
+    if (sourceIsCurrent(source) && writeList(source.key, raw)) {
+      source.raw = raw
+      source.rows = left
+    }
   }
   return false
 }
 
-/**
- * Hands over what pages that are gone left for `owner`. `take` adds the rows
- * to this page's and stores them (true: all of it) before the old list is
- * removed, so a crash in between shows a message twice and loses none; it may
- * be given the same rows again.
- */
+/** The tab becomes a conversation before the old draft disappears. Register
+ * only the actual transferred ids. A failed write keeps their original keys,
+ * discoverable by the conversation as well as by this page's next save. */
+export function transferWaitingPromptStorage(
+  draft: PromptOwner,
+  owner: number,
+  ids: ReadonlySet<string>
+): void {
+  if (pageId === null || inMemoryOnly(draft) || draft === owner) return
+  const before = holdings.get(listKey(draft, pageId))
+  if (!before) return
+  const next = forOwner(listKey(owner, pageId))
+  const handOver = (source: Source) => {
+    next.sources.set(source.key, source)
+    // A tiny redirect can fit even if the full draft cannot be copied.
+    forward(source, owner)
+  }
+  try {
+    for (const [id, slot] of before.slots) {
+      if (!ids.has(id)) continue
+      const raw = slotJson(slot)
+      before.slots.delete(id)
+      if (localStorage.getItem(slot.key) === raw)
+        handOver({
+          from: draft,
+          key: slot.key,
+          raw,
+          rows: [slot.row],
+          legacy: false,
+          link: null,
+        })
+    }
+    for (const [key, source] of before.sources) {
+      if (!source.rows.every((row) => ids.has(row.opId))) continue
+      before.sources.delete(key)
+      handOver(source)
+    }
+    if (!before.slots.size && !before.sources.size) {
+      if (before.order)
+        removeIfCurrent(ORDER_PREFIX + listKey(draft, pageId), before.order)
+      holdings.delete(listKey(draft, pageId))
+    }
+  } catch {
+    // The draft is still stored under its original key.
+  }
+}
+
+/** Ordinals in newly written rows handle append-only queues. On a reorder
+ * or a prepend, record just the ids, without rewriting even one attachment. */
+function rememberOrder(
+  own: string,
+  state: Holdings,
+  rows: readonly UnsentPrompt[]
+) {
+  let last = -1
+  const moved = rows.some((row) => {
+    const pos = state.slots.get(row.opId)?.order
+    if (pos === undefined || pos <= last) return true
+    last = pos
+    return false
+  })
+  const key = ORDER_PREFIX + own
+  if (rows.length < 2 || !moved) {
+    if (state.order) removeIfCurrent(key, state.order)
+    state.order = undefined
+    return
+  }
+  const order = JSON.stringify(rows.map((row) => row.opId))
+  if (state.order !== order && writeList(key, order)) state.order = order
+}
+
+function restoreOrder(rows: UnsentPrompt[], raw: string | null) {
+  if (!raw) return rows
+  try {
+    const order = JSON.parse(raw) as string[]
+    const positions = new Map(order.map((id, at) => [id, at]))
+    const index = (row: UnsentPrompt) => positions.get(row.opId) ?? order.length
+    return rows.sort((a, b) => index(a) - index(b))
+  } catch {
+    return rows
+  }
+}
+
+/** Stores what waits for this owner. Success means every row is represented
+ * in full. The picture budget is for the whole list, not each message. */
+export function saveWaitingPrompts(
+  owner: PromptOwner,
+  rows: readonly UnsentPrompt[]
+): boolean {
+  if (inMemoryOnly(owner)) return false
+  if (rows.length === 0 && pageId === null) return true
+  try {
+    const own = listKey(owner, thisPage())
+    const state = forOwner(own)
+    const waiting = new Set(rows.map((row) => row.opId))
+    for (const [id, slot] of state.slots) {
+      if (waiting.has(id)) continue
+      removeSlot(slot)
+      state.slots.delete(id)
+    }
+    // Previously stored full copies win over any stripped fallback. Do not
+    // overwrite a receiving window's own complete picture on an overflow.
+    const backed = new Set<string>()
+    for (const [key, source] of state.sources) {
+      if (!sourceIsCurrent(source)) {
+        state.sources.delete(key)
+        continue
+      }
+      for (const row of source.rows)
+        if (!row.attachmentsLost) backed.add(row.opId)
+    }
+    let full = true
+    let room = MAX_CHARS_WITH_PICTURES
+    // Give existing copies priority independent of queue order.
+    const changed: [UnsentPrompt, number][] = []
+    for (const [order, row] of rows.entries()) {
+      const slot = state.slots.get(row.opId)
+      if (
+        slot &&
+        unchanged(row, slot.row) &&
+        Date.now() - slot.savedAt < 24 * 60 * 60 * 1000
+      ) {
+        room -= slot.chars
+        continue
+      }
+      changed.push([row, order])
+    }
+    for (const [row, order] of changed) {
+      const inline = row.draft.blocks.some(hasInlineData)
+      if (publish(own, state, row, order, inline ? room : Infinity)) {
+        room -= state.slots.get(row.opId)!.chars
+        continue
+      }
+      full = false
+      if (!inline || backed.has(row.opId)) continue
+      const previous = state.slots.get(row.opId)
+      if (previous?.row.draft === row.draft && !previous.row.attachmentsLost)
+        continue
+      const reduced = withoutInlineData(row)
+      if (!previous || JSON.stringify(reduced) !== JSON.stringify(previous.row))
+        publish(own, state, reduced, order)
+    }
+    // Rows no longer present were explicitly removed or settled even when
+    // storing an unrelated row failed. Never retire an outstanding row on
+    // the strength of a lossy write.
+    for (const [key, source] of state.sources) {
+      if (retire(source, full ? new Set() : waiting)) state.sources.delete(key)
+      else forward(source, owner)
+    }
+    rememberOrder(own, state, rows)
+    if (state.slots.size === 0 && state.sources.size === 0) holdings.delete(own)
+    return full
+  } catch {
+    return false
+  }
+}
+
+function legacyNames(owner: PromptOwner, backend: string) {
+  const id =
+    typeof owner === "number" ? `conv:${owner}` : `tab:${owner.slice(6)}`
+  const names = storedKeys(queueStorageBucketPrefix(id, backend))
+  const old = legacyQueueStorageKey(id, backend)
+  if (old) names.push(old)
+  return names
+}
+
+/** Sources forwarded from a draft reside in that draft's original bucket.
+ * Never follow a stored pointer across backend scopes or outside the queue. */
+function sourceNames(owner: PromptOwner, backend: string) {
+  const prefix = listKey(owner, "")
+  const names = new Set([
+    ...storedKeys(prefix).filter((k) => !k.slice(prefix.length).includes(":")),
+    ...legacyNames(owner, backend),
+  ])
+  for (const pointer of storedKeys(MOVE_PREFIX)) {
+    const key = pointer.slice(MOVE_PREFIX.length)
+    if (
+      !key.startsWith(LIST_PREFIX + backend + ":") &&
+      !key.startsWith(QUEUE_STORAGE_PREFIX + backend + ":") &&
+      !(backend === "local" && key.startsWith(QUEUE_STORAGE_PREFIX + "tab:"))
+    )
+      continue
+    const move = readForwarding(key, owner)
+    if (
+      move?.owner === owner &&
+      (key.startsWith(listKey(move.from, "")) ||
+        legacyNames(move.from, backend).includes(key))
+    )
+      names.add(key)
+  }
+  return names
+}
+
 export async function takeLeftPrompts(
   owner: PromptOwner,
   take: (rows: UnsentPrompt[]) => boolean
 ): Promise<void> {
+  if (inMemoryOnly(owner)) return
+  const backend = getQueueBackendScope()
+  if (!backend) return
+  const generation = epoch
   try {
-    if (inMemoryOnly(owner)) return
-    const backend = getQueueBackendScope()
-    const own = listKey(owner, thisPage())
-    takeLegacy(owner, take)
-    const prefix = listKey(owner, "")
+    const mine = thisPage()
+    const own = listKey(owner, mine)
+    const state = holdings.get(own)
+    const known = new Set(
+      Array.from(state?.slots.values() ?? [], (slot) => slot.key)
+    )
+    // Recheck which original the claim referred to after taking the page
+    // lock. Its draft key could now contain an unrelated new message.
+    const groups = new Map<string, Map<string, string | null>>()
+    for (const key of sourceNames(owner, backend)) {
+      if (known.has(key) || state?.sources.has(key)) continue
+      const move = readForwarding(key)
+      if (move && move.owner !== owner) continue
+      const page =
+        move?.page ??
+        (key.startsWith(QUEUE_STORAGE_PREFIX)
+          ? mine
+          : key.slice(listKey(owner, "").length).split("~")[0])
+      const keys = groups.get(page) ?? new Map<string, string | null>()
+      keys.set(key, localStorage.getItem(MOVE_PREFIX + key))
+      groups.set(page, keys)
+    }
+    const receive = (page: string, keys: Map<string, string | null>) => {
+      if (epoch !== generation || backend !== getQueueBackendScope()) return
+      const sources: (Source & { order: number })[] = []
+      for (const [key, claim] of keys) {
+        if (localStorage.getItem(MOVE_PREFIX + key) !== claim) continue
+        const move = claim ? readForwarding(key) : null
+        if (claim && (move?.owner !== owner || move.page !== page)) continue
+        const raw = localStorage.getItem(key)
+        if (raw === null) continue
+        const legacy = key.startsWith(QUEUE_STORAGE_PREFIX)
+        const list = legacy
+          ? { rows: legacyRows(raw), order: 0 }
+          : readList(key, raw)
+        if (!list?.rows.length) continue
+        sources.push({
+          from: move?.from ?? owner,
+          key,
+          raw,
+          order: list.order ?? 0,
+          rows: list.rows,
+          legacy,
+          link: claim,
+        })
+      }
+      if (!sources.length) return
+      const live = forOwner(own)
+      const adopted = new Map<string, UnsentPrompt>()
+      for (const source of sources.sort((a, b) => a.order - b.order)) {
+        live.sources.set(source.key, source)
+        for (const row of source.rows) {
+          const old = adopted.get(row.opId)
+          if (!old || (old.attachmentsLost && !row.attachmentsLost))
+            adopted.set(row.opId, row)
+        }
+      }
+      const orderKey = ORDER_PREFIX + listKey(owner, page)
+      const order = localStorage.getItem(orderKey)
+      const stored = take(restoreOrder([...adopted.values()], order))
+      // An intact forwarded attachment may still live under its original
+      // key, even when the new page has already saved its own ordering.
+      if ((stored || live.order) && order && mine !== page)
+        removeIfCurrent(orderKey, order)
+    }
     await Promise.all(
-      storedKeys(prefix)
-        .filter((key) => key !== own)
-        .map((key) =>
-          ifPageIsGone(key.slice(prefix.length), () => {
-            if (backend !== getQueueBackendScope()) return
-            const original = localStorage.getItem(key)
-            if (original === null) return
-            const rows = readList(key, original)
-            if (!rows) return
-            const stored = take(rows)
-            if (
-              backend !== getQueueBackendScope() ||
-              localStorage.getItem(key) !== original
-            )
-              return
-            if (stored) {
-              localStorage.removeItem(key)
-            } else {
-              const pending =
-                pendingSources.get(own) ?? new Map<string, string>()
-              pending.set(key, original)
-              pendingSources.set(own, pending)
-            }
-          })
-        )
+      [...groups].map(([page, keys]) =>
+        page === mine
+          ? receive(page, keys)
+          : ifPageIsGone(page, () => receive(page, keys))
+      )
     )
   } catch {
-    // No storage here.
+    // Storage may disappear after the lock was requested.
   }
 }
 
-/** Drops what any page stored for `owner`: its conversation was deleted. */
 export function forgetWaitingPrompts(owner: PromptOwner): void {
+  const backend = getQueueBackendScope()
+  if (!backend || inMemoryOnly(owner)) return
   try {
-    if (inMemoryOnly(owner)) return
-    if (pageId !== null) pendingSources.delete(listKey(owner, pageId))
-    for (const key of storedKeys(listKey(owner, ""))) {
+    const pending =
+      pageId !== null ? holdings.get(listKey(owner, pageId)) : null
+    if (pageId !== null) holdings.delete(listKey(owner, pageId))
+    for (const key of storedKeys(ORDER_PREFIX + listKey(owner, "")))
       localStorage.removeItem(key)
+    for (const key of sourceNames(owner, backend)) {
+      const source = pending?.sources.get(key)
+      if (source && !sourceIsCurrent(source)) continue
+      const move = readForwarding(key)
+      if (move && move.owner !== owner) continue
+      const raw = localStorage.getItem(key)
+      if (raw !== null) removeIfCurrent(key, raw)
+      if (move) removeIfCurrent(MOVE_PREFIX + key, JSON.stringify(move))
     }
   } catch {
-    // No storage here.
+    // Nothing to clear when storage is unavailable.
   }
 }

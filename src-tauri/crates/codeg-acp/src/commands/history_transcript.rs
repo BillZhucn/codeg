@@ -902,6 +902,7 @@ impl HistorySegments for StoredSegments {
             .into_iter()
             .map(|read| HistorySegment {
                 label: read.segment.label,
+                instance: read.segment.instance,
                 kind: read.segment.kind,
                 external_id: read.segment.external_id,
                 env: read.env,
