@@ -12,7 +12,15 @@
  * the chip alone on it.
  */
 
-import { memo, useCallback, useMemo, useState, type ReactNode } from "react"
+import {
+  memo,
+  useCallback,
+  useContext,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react"
+import { OpenNavSubAgentContext } from "@/components/conversations/ask-panel-slot"
 import { useTranslations } from "next-intl"
 import { Activity, Bot } from "lucide-react"
 
@@ -420,6 +428,7 @@ function BoundDelegationRunRow({
   onNavigate: () => void
 }) {
   const viewerHost = useSessionViewerHost()
+  const openInPanel = useContext(OpenNavSubAgentContext)
   const { canOpenTab, openConversationById } = useOpenConversationTab()
   const source = useMemo<DelegationCardSource>(
     () => ({
@@ -457,11 +466,17 @@ function BoundDelegationRunRow({
       </span>
     </>
   )
-  return (canOpenTab || viewerHost != null) && childConversationId != null ? (
+  return (canOpenTab || openInPanel || viewerHost != null) &&
+    childConversationId != null ? (
     <button
       type="button"
-      onClick={() => {
+      onClick={(event) => {
         onNavigate()
+        // A modified click still offers the personal fork's standalone tab.
+        if (openInPanel && !(canOpenTab && (event.ctrlKey || event.metaKey))) {
+          openInPanel(source)
+          return
+        }
         if (canOpenTab) {
           void openConversationById(childConversationId)
           return

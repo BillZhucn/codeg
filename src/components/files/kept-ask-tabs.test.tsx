@@ -2,6 +2,11 @@ import { act, cleanup, render, screen } from "@testing-library/react"
 import { NextIntlClientProvider } from "next-intl"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
+import { useContext } from "react"
+import {
+  AskDockParentContext,
+  AskSourceContext,
+} from "@/components/conversations/ask-panel-slot"
 import { OverlayHostHiddenProvider } from "@/components/ui/overlay-host-hidden"
 import type {
   AskWorkspaceTab,
@@ -9,7 +14,7 @@ import type {
 } from "@/contexts/workspace-context"
 import enMessages from "@/i18n/messages/en.json"
 import { buildFileTabId } from "@/lib/file-tab-id"
-import { useAskConversationDrawerStore } from "@/stores/ask-conversation-drawer-store"
+import { useAskConversationStore } from "@/stores/ask-conversation-store"
 
 const mocks = vi.hoisted(() => ({
   fileTabs: [] as FileWorkspaceTab[],
@@ -73,9 +78,13 @@ vi.mock("@/lib/api", () => ({
     mocks.createAskConversation(...args),
 }))
 vi.mock("@/components/canvas/canvas-conversation-surface", () => ({
+  draftRuntimeConversationId: () => -88,
   CanvasConversationSurface: (props: Record<string, unknown>) => {
     const contextKey = String(props.contextKey)
-    mocks.surfaceProps[contextKey] = props
+    mocks.surfaceProps[contextKey] = {
+      ...props,
+      sourceId: useContext(AskSourceContext),
+    }
     return (
       <div
         data-testid={`ask-surface-${contextKey}`}
@@ -148,7 +157,7 @@ beforeEach(() => {
   mocks.linkedAsks = []
   mocks.surfaceProps = {}
   mocks.createAskConversation.mockReset()
-  useAskConversationDrawerStore.setState({ target: null })
+  useAskConversationStore.getState().reset()
 })
 
 afterEach(() => {
@@ -287,7 +296,7 @@ describe("KeptAskTabs", () => {
     expect(mocks.setActiveKey).toHaveBeenCalledWith("tab-main")
   })
 
-  it("does not restore activeKey when switching between ask tabs or when ask drawer is open", () => {
+  it("does not restore activeKey when switching between ask tabs or when the ask panel is open", () => {
     vi.useFakeTimers()
     const ask10 = askTab(10, "Question 10")
     const ask20 = askTab(20, "Question 20")
@@ -315,18 +324,7 @@ describe("KeptAskTabs", () => {
 
     expect(mocks.setActiveKey).not.toHaveBeenCalled()
 
-    useAskConversationDrawerStore.setState({
-      target: {
-        contextKey: "ask-drawer-99",
-        kind: "ask",
-        parentConversationId: 1,
-        conversationId: 99,
-        agentType: "codex",
-        folderId: 3,
-        workingDir: "/repo",
-        initialSend: null,
-      },
-    })
+    useAskConversationStore.getState().setVisibleConversationId(99)
 
     act(() => {
       mocks.activeFileTabId = codeA.id
@@ -366,6 +364,44 @@ describe("KeptAskTabs", () => {
       </NextIntlClientProvider>
     )
     expect(mocks.surfaceProps["file-ask-30"].agentType).toBe("claude_code")
+    expect(mocks.surfaceProps["file-ask-30"].checksOpenInPanel).toBe(false)
+  })
+
+  it("joins an ask's live draft runtime without replaying the initial message", () => {
+    const tab = askTab(42)
+    const panel = useAskConversationStore.getState()
+    panel.openNew({
+      parentConversationId: 1,
+      agentType: "codex",
+      folderId: 3,
+      workingDir: "/repo",
+      initialSend: {
+        draft: { blocks: [], displayText: "Question" },
+        modeId: null,
+      },
+    })
+    const key = useAskConversationStore.getState().selected[1]
+    panel.consumeInitialSend(key)
+    panel.setCreated(key, 42, 1, -101)
+    mocks.fileTabs = [tab]
+    mocks.activeFileTabId = tab.id
+    const { unmount } = render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <AskDockParentContext.Provider value={15}>
+          <KeptAskTabs />
+        </AskDockParentContext.Provider>
+      </NextIntlClientProvider>
+    )
+    expect(mocks.surfaceProps["file-ask-42"]).toMatchObject({
+      runtimeConversationId: -101,
+      initialSend: null,
+      checksOpenInPanel: true,
+      sourceId: 15,
+      takesJumps: false,
+    })
+    expect(useAskConversationStore.getState().fileRuntimes[42]).toBe(-101)
+    unmount()
+    expect(useAskConversationStore.getState().fileRuntimes[42]).toBeUndefined()
   })
 
   it("mounts draft ask tabs with initialSend and keeps the surface pinned after creation", async () => {

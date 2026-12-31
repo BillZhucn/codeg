@@ -7,7 +7,8 @@
 //! second agent. One it no longer wants it abandons, by the same id.
 //!
 //! An option it picks it asks for the same way, under an id of its own: asked
-//! again, the pick isn't set over a newer one another client made meanwhile.
+//! again, the pick isn't set over a newer one another client made meanwhile, and
+//! what became of it is told again.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -35,6 +36,33 @@ const KEPT: Duration = Duration::from_secs(10 * 60);
 
 /// How many of the picks set last are known by their id.
 const PICKS_KEPT: usize = 256;
+
+/// A refusal is final, not permission to send under the previous settings.
+/// Keep the verdict, never the driver's possibly sensitive error, for retries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PickReceipt {
+    Taken,
+    Later,
+    Refused,
+}
+
+pub(crate) type PickAnswer = watch::Receiver<Option<PickReceipt>>;
+
+pub(crate) async fn pick_receipt(mut answer: PickAnswer) -> PickReceipt {
+    // A hosted connection that closed before answering cannot confirm a pick.
+    let told = answer.wait_for(Option::is_some).await;
+    told.map_or(PickReceipt::Later, |value| value.unwrap_or(PickReceipt::Later))
+}
+
+impl PickReceipt {
+    pub(crate) fn for_composer(self) -> Result<bool, AcpError> {
+        match self {
+            Self::Taken => Ok(true),
+            Self::Later => Ok(false),
+            Self::Refused => Err(AcpError::protocol("The agent did not apply the requested setting.")),
+        }
+    }
+}
 
 /// What a connect came to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -154,8 +182,8 @@ pub struct ConnectRequests {
     /// Where the connections whose start nobody waited for say why they ended
     /// before their session opened, by connection id.
     starts: Mutex<HashMap<String, (Instant, StartFailure)>>,
-    /// The ids of the option picks set last, the oldest first.
-    picks: Mutex<VecDeque<String>>,
+    /// The option picks set last by their ids, the oldest first.
+    picks: Mutex<VecDeque<(String, PickAnswer)>>,
 }
 
 impl ConnectRequests {
@@ -198,17 +226,18 @@ impl ConnectRequests {
         starts.insert(connection_id.to_string(), (Instant::now(), failure));
     }
 
-    /// Notes that the pick `request_id` is being set. `false`: it was before.
-    pub(crate) fn note_pick(&self, request_id: String) -> bool {
+    /// Notes that the pick `request_id` is being set, and that `answer` tells
+    /// what becomes of it. The answer to the first ask, if it was before.
+    pub(crate) fn note_pick(&self, request_id: String, answer: &PickAnswer) -> Option<PickAnswer> {
         let mut picks = self.picks.lock().unwrap_or_else(PoisonError::into_inner);
-        if picks.contains(&request_id) {
-            return false;
+        if let Some((_, first)) = picks.iter().find(|(id, _)| *id == request_id) {
+            return Some(first.clone());
         }
-        picks.push_back(request_id);
+        picks.push_back((request_id, answer.clone()));
         if picks.len() > PICKS_KEPT {
             picks.pop_front();
         }
-        true
+        None
     }
 
     fn start_failure_of(&self, connection_id: &str) -> Option<AppCommandError> {

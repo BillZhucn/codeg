@@ -1,5 +1,5 @@
 /**
- * Optional, real-clock jsdom probe. The tab action, Canvas draft, ask drawer,
+ * Optional, real-clock jsdom probe. The tab action, Canvas draft, ask panel,
  * connection lifecycle, message queue and timeline are production code. The
  * editor and transcript are reduced to buttons and text, and the agent and
  * database answer in memory. No network, model, layout or paint is timed.
@@ -19,7 +19,7 @@ import {
   useConversationRuntimeStore,
 } from "@/stores/conversation-runtime-store"
 import { resetAppWorkspaceStore } from "@/stores/app-workspace-store"
-import { useAskConversationDrawerStore } from "@/stores/ask-conversation-drawer-store"
+import { useAskConversationStore } from "@/stores/ask-conversation-store"
 import { resetTabStore, useTabStore } from "@/stores/tab-store"
 
 const agents = ["codex", "claude_code", "antigravity"] as const
@@ -124,6 +124,8 @@ vi.mock("@/contexts/acp-connections-context", () => ({
   useConnectionStore: () => ({
     getConnection: () => null,
     getConnectPending: () => undefined,
+    getActiveKey: () => null,
+    subscribeKey: () => noop,
     getAttention: () => new Map(),
     subscribeAttention: () => noop,
   }),
@@ -447,7 +449,8 @@ bench(
   async () => {
     const { CanvasConversationSurface } =
       await import("@/components/canvas/canvas-conversation-surface")
-    const { AskConversationDrawer } = await import("./ask-conversation-drawer")
+    const { PhoneAskDock } = await import("./ask-conversation-panel")
+    const { AskPanelSlot } = await import("./ask-panel-slot")
     function OpenTab() {
       const tab = useTabStore((s) => s.rawTabs[0])
       if (!tab) return null
@@ -493,7 +496,7 @@ bench(
             data-testid="open"
             onClick={() => {
               if (ask) {
-                useAskConversationDrawerStore.getState().openNew({
+                useAskConversationStore.getState().openNew({
                   parentConversationId: parent,
                   agentType,
                   folderId: folder,
@@ -509,7 +512,13 @@ bench(
           >
             New
           </button>
-          {ask ? <AskConversationDrawer /> : <OpenTab />}
+          {ask ? (
+            <PhoneAskDock parentId={parent} onReveal={noop}>
+              <AskPanelSlot />
+            </PhoneAskDock>
+          ) : (
+            <OpenTab />
+          )}
         </>
       )
       let sequence = 0
@@ -579,7 +588,7 @@ bench(
         return times
       } finally {
         cleanup()
-        useAskConversationDrawerStore.getState().close()
+        useAskConversationStore.getState().reset()
         resetTabStore()
         resetAppWorkspaceStore()
         resetConversationRuntimeStore()

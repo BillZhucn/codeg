@@ -2,7 +2,6 @@
 
 import { useEffect, useLayoutEffect, useState, type ReactNode } from "react"
 
-import { AskConversationDrawer } from "@/components/conversations/ask-conversation-drawer"
 import { MobileUiProvider } from "@/contexts/mobile-ui-context"
 import { AppToaster } from "@/components/ui/app-toaster"
 import { OverlaySafeAreaProvider } from "@/components/ui/overlay-safe-area"
@@ -44,10 +43,7 @@ export function MobileLayoutClient({ children }: { children: ReactNode }) {
     <WorkspaceProviders tabSync="local">
       {/* Everything here is the phone UI's (see `MobileUiProvider`). */}
       <MobileUiProvider>
-        <OverlaySafeAreaProvider>
-          {children}
-          <AskConversationDrawer />
-        </OverlaySafeAreaProvider>
+        <OverlaySafeAreaProvider>{children}</OverlaySafeAreaProvider>
       </MobileUiProvider>
       {/* Each with its ✕ (as the workspace's), a size a finger can hit, and
           under the notch rather than behind it, and beside a status bar at

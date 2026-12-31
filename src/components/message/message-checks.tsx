@@ -56,7 +56,8 @@ import {
 } from "@/lib/types"
 import { cn } from "@/lib/utils"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
-import { useAskConversationDrawerStore } from "@/stores/ask-conversation-drawer-store"
+import { AskSourceContext } from "@/components/conversations/ask-panel-slot"
+import { useAskConversationStore } from "@/stores/ask-conversation-store"
 import { useRoster } from "@/stores/personal-agent-roster-store"
 
 /** How often the checks are read again while one runs. */
@@ -110,16 +111,16 @@ function withCheck(held: MessageCheck[], next: MessageCheck): MessageCheck[] {
 
 export function MessageChecksProvider({
   conversationId,
-  openInDrawer = false,
+  openInPanel = false,
   enabled = true,
   children,
 }: {
   conversationId: number
   /** Defer reads while the transcript is only measuring its viewport. */
   enabled?: boolean
-  /** A check's conversation opens in the ask drawer beside the transcript
+  /** A check's conversation opens in the ask panel beside the transcript
    *  (the conversation page has one), not in a tab. */
-  openInDrawer?: boolean
+  openInPanel?: boolean
   children: ReactNode
 }) {
   const roster = useRoster(enabled)
@@ -128,7 +129,7 @@ export function MessageChecksProvider({
   return offered ? (
     <ChecksOf
       conversationId={conversationId}
-      openInDrawer={openInDrawer}
+      openInPanel={openInPanel}
       enabled={enabled}
     >
       {children}
@@ -140,17 +141,18 @@ export function MessageChecksProvider({
 
 function ChecksOf({
   conversationId,
-  openInDrawer,
+  openInPanel,
   enabled,
   children,
 }: {
   conversationId: number
-  openInDrawer: boolean
+  openInPanel: boolean
   enabled: boolean
   children: ReactNode
 }) {
   const t = useTranslations("MessageCheck")
   const tAsk = useTranslations("Folder.askConversations")
+  const sourceId = useContext(AskSourceContext)
   const [held, setHeld] = useState<{ of: number; checks: MessageCheck[] }>({
     of: conversationId,
     checks: [],
@@ -294,9 +296,9 @@ function ChecksOf({
   )
 
   // The conversations the checks run in, nested under this one — read only
-  // where they open in the drawer, and once there is a check to open.
+  // where they open in the panel, and once there is a check to open.
   const checkRows = useCheckConversations(
-    openInDrawer && checks.length > 0 ? conversationId : null
+    openInPanel && checks.length > 0 ? conversationId : null
   )
   const openProcess = useCallback(
     (c: MessageCheck) => {
@@ -308,22 +310,25 @@ function ChecksOf({
           conversation_id: id,
           folder_id: null,
         })
-      if (!openInDrawer) {
+      if (!openInPanel) {
         inTab()
         return
       }
       const open = (row: DbConversationSummary) => {
-        const opened = useAskConversationDrawerStore.getState().openExisting({
-          kind: "check",
-          parentConversationId: c.conversation_id,
-          conversationId: id,
-          agentType: row.agent_type,
-          folderId: row.folder_id,
-          workingDir:
-            useAppWorkspaceStore
-              .getState()
-              .allFolders.find((f) => f.id === row.folder_id)?.path ?? null,
-        })
+        const opened = useAskConversationStore.getState().openExisting(
+          {
+            kind: "check",
+            parentConversationId: c.conversation_id,
+            conversationId: id,
+            agentType: row.agent_type,
+            folderId: row.folder_id,
+            workingDir:
+              useAppWorkspaceStore
+                .getState()
+                .allFolders.find((f) => f.id === row.folder_id)?.path ?? null,
+          },
+          sourceId
+        )
         if (!opened) toast.warning(tAsk("pendingFirstMessage"))
       }
       // Nested under this conversation; or, converted into an ordinary
@@ -344,7 +349,7 @@ function ChecksOf({
         })
         .catch(inTab)
     },
-    [checkRows, openInDrawer, tAsk]
+    [checkRows, openInPanel, sourceId, tAsk]
   )
 
   const value = useMemo<MessageChecksValue>(

@@ -29,6 +29,8 @@ const { stableT, stats, shell } = vi.hoisted(() => ({
   shell: {
     auxPanel: null as null | { isOpen: boolean; activeTab: string },
     route: null as null | { isConversations: boolean },
+    hasPrimary: false,
+    checks: vi.fn().mockResolvedValue([]),
   },
   stableT: (key: string) => key,
   stats: {
@@ -50,9 +52,15 @@ vi.mock("@/stores/personal-agent-roster-store", async (importOriginal) => ({
   ...(await importOriginal<
     typeof import("@/stores/personal-agent-roster-store")
   >()),
-  useRoster: () => null,
+  useRoster: () => (shell.hasPrimary ? [{ kind: "primary" }] : null),
+}))
+vi.mock("@/lib/platform", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/platform")>()),
+  subscribe: async () => () => {},
+  onTransportReconnect: () => null,
 }))
 vi.mock("@/lib/api", () => ({
+  personalAgentChecks: shell.checks,
   getFolderConversation: vi.fn(() => new Promise(() => {})),
   readFileBase64: vi.fn(),
   readWorkspaceFileBase64: vi.fn(),
@@ -178,6 +186,8 @@ describe("hidden transcript pause", () => {
     stats.threadResizes.length = 0
     shell.auxPanel = null
     shell.route = null
+    shell.hasPrimary = false
+    shell.checks.mockClear()
   })
 
   afterEach(() => {
@@ -221,6 +231,39 @@ describe("hidden transcript pause", () => {
     view.rerender(tab(2))
     expect(view.getByTestId("list")).not.toBe(list)
     expect(stats.lastItemsByCid.get(2)).toEqual([])
+  })
+
+  it("reads checks by saved row in a dock or pinned tab but keeps the draft runtime id", async () => {
+    shell.hasPrimary = true
+    const runtimeId = -408
+    seedRuntimeSessions(runtimeSession(runtimeId, { dbConversationId: null }))
+    const panel = (loading: boolean) => (
+      <MessageListView
+        conversationId={runtimeId}
+        checksOpenInPanel
+        agentType="codex"
+        availableCommands={[]}
+        connStatus="connected"
+        detailLoading={loading}
+      />
+    )
+    const view = render(panel(false))
+    expect(shell.checks).not.toHaveBeenCalled()
+    view.rerender(panel(true))
+    act(() => {
+      useConversationRuntimeStore
+        .getState()
+        .actions.setDbConversationId(runtimeId, 42)
+    })
+    expect(view.getByTestId("list").dataset.preparing).toBe("true")
+    expect(shell.checks).not.toHaveBeenCalled()
+    await act(async () => {
+      streamReply(runtimeId, "Ready to review")
+    })
+    view.rerender(panel(false))
+    expect(shell.checks).toHaveBeenCalledExactlyOnceWith(42)
+    expect(stats.lastItemsByCid.get(runtimeId)?.length).toBeGreaterThan(0)
+    expect(stats.lastItemsByCid.has(42)).toBe(false)
   })
 
   it("keeps the loader through a retry and replaces it with an error only on failure", () => {

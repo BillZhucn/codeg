@@ -1,6 +1,5 @@
-// Inline vs. side-by-side layout for the lightweight diff preview
-// (`UnifiedDiffPreview`). Persisted in localStorage; defaults to the inline
-// view so the existing look is unchanged until the user opts in.
+// Inline vs. side-by-side layout for text diffs. Persisted in localStorage
+// with the original defaults until the user chooses a shared layout.
 //
 // The preference is GLOBAL, and a single screen routinely mounts several
 // previews at once (one per Edit/Write tool call in a transcript, plus any
@@ -16,15 +15,22 @@ export type DiffViewMode = "unified" | "split"
 const DIFF_VIEW_MODE_KEY = "workspace:diff-view-mode"
 const DIFF_VIEW_MODE_EVENT = "codeg:diff-view-mode-changed"
 
-export function loadDiffViewMode(): DiffViewMode {
-  if (typeof window === "undefined") return "unified"
+export function loadDiffViewMode(
+  fallback: DiffViewMode = "unified"
+): DiffViewMode {
+  if (typeof window === "undefined") return fallback
   try {
     const raw = localStorage.getItem(DIFF_VIEW_MODE_KEY)
     if (raw === "split" || raw === "unified") return raw
+    // Reuse the old full-file choice only without an explicit shared choice.
+    // Reads never rewrite preferences, especially when mounting many cards.
+    const legacy = localStorage.getItem("codeg:diff-side-by-side:v1")
+    if (legacy === "true") return "split"
+    if (legacy === "false") return "unified"
   } catch {
     /* ignore */
   }
-  return "unified"
+  return fallback
 }
 
 export function saveDiffViewMode(mode: DiffViewMode): void {
@@ -51,23 +57,24 @@ function modeFromEvent(event: Event): DiffViewMode | null {
  * Every mounted preview flips together — including ones the user is not
  * pointing at — because the mode is one preference, not per-preview state.
  */
-export function useDiffViewMode(): [
-  DiffViewMode,
-  (mode: DiffViewMode) => void,
-] {
-  const [mode, setMode] = useState<DiffViewMode>(loadDiffViewMode)
+export function useDiffViewMode(
+  fallback: DiffViewMode = "unified"
+): [DiffViewMode, (mode: DiffViewMode) => void] {
+  const [mode, setMode] = useState<DiffViewMode>(() =>
+    loadDiffViewMode(fallback)
+  )
   useEffect(() => {
     // Same-window broadcasts carry the value; a cross-window `storage` event
     // does not, so re-read for those.
     const sync = (event: Event) =>
-      setMode(modeFromEvent(event) ?? loadDiffViewMode())
+      setMode(modeFromEvent(event) ?? loadDiffViewMode(fallback))
     window.addEventListener(DIFF_VIEW_MODE_EVENT, sync)
     window.addEventListener("storage", sync)
     return () => {
       window.removeEventListener(DIFF_VIEW_MODE_EVENT, sync)
       window.removeEventListener("storage", sync)
     }
-  }, [])
+  }, [fallback])
   // `saveDiffViewMode` writes and then dispatches synchronously, so this
   // instance updates through the same subscription as its siblings — one path
   // instead of a local `setState` that could drift from the broadcast one.

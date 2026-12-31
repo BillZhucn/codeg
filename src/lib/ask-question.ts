@@ -226,6 +226,93 @@ function parseAnswers(raw: unknown): AskQuestionAnswer[] {
   return out
 }
 
+const ANSWERED_REPORT_PREFIX = "The user answered your question(s):"
+/** What the companion's report ends with (older ones end without it). */
+const REPORT_TAIL = "\nProceed with your task using these answers now."
+
+/**
+ * The companion's human-readable report, read by the asked questions' own
+ * text: `N. [header] question`, then `   → picks` on the next line, numbered
+ * over the answered questions alone. A question or a typed answer may run over
+ * several lines, any of which can look like one of those two, so each entry is
+ * found whole and its picks run up to the next one. Returns `null` when no
+ * asked question is found, so the line-based reading can try.
+ */
+function parseAnchoredReport(
+  body: string,
+  questions: readonly AskQuestion[]
+): AskQuestionAnswer[] | null {
+  const from = body.indexOf(ANSWERED_REPORT_PREFIX)
+  if (from < 0) return null
+  const found: { question: AskQuestion; start: number; valueStart: number }[] =
+    []
+  let cursor = from
+  for (const question of questions) {
+    // The companion trims both.
+    const asked = `[${question.header.trim()}] ${question.question.trim()}`
+    const entry = `\n${found.length + 1}. ${asked}\n   → `
+    const start = body.indexOf(entry, cursor)
+    if (start < 0) continue
+    cursor = start + entry.length
+    found.push({ question, start, valueStart: cursor })
+  }
+  if (found.length === 0) return null
+  const tail = body.lastIndexOf(REPORT_TAIL)
+  const end = tail >= cursor ? tail : body.length
+  return found.map(({ question, valueStart }, i) => {
+    const value = body.slice(valueStart, found[i + 1]?.start ?? end).trim()
+    return {
+      header: question.header,
+      question: question.question,
+      selected:
+        value && value !== NO_SELECTION
+          ? splitJoinedPicks(value, question)
+          : [],
+    }
+  })
+}
+
+/** What Factory Droid calls a question its user (or a client that can't show
+ *  one) did not answer. */
+const DROID_CANCELLED_RE = /^(?:Error: )?Tool execution cancelled by user\.?$/
+/** What Droid adds after the answers when it has asked more in the meantime. */
+const DROID_QUEUED_TAIL = "\n\nPending queued questions:"
+
+/**
+ * Factory Droid's `AskUser` result, read by the asked questions' own text: for
+ * every question, `N. [question] <question>` and `[answer] <answer>` on the
+ * next line, a blank line between two of them. A multi-select's answers are
+ * joined with ", " (`droid` 1.17.0). Returns `null` for anything else.
+ */
+function parseDroidReport(
+  text: string,
+  questions: readonly AskQuestion[]
+): AskQuestionAnswer[] | null {
+  const found: { question: AskQuestion; start: number; valueStart: number }[] =
+    []
+  let cursor = 0
+  for (const [i, question] of questions.entries()) {
+    // Droid trims the question.
+    const asked = `${i + 1}. [question] ${question.question.trim()}\n[answer] `
+    const entry = i === 0 ? asked : `\n\n${asked}`
+    const start = text.indexOf(entry, cursor)
+    if (start < 0 || (i === 0 && start !== 0)) return null
+    cursor = start + entry.length
+    found.push({ question, start, valueStart: cursor })
+  }
+  if (found.length === 0) return null
+  const tail = text.indexOf(DROID_QUEUED_TAIL, cursor)
+  const end = tail < 0 ? text.length : tail
+  return found.map(({ question, valueStart }, i) => {
+    const value = text.slice(valueStart, found[i + 1]?.start ?? end).trim()
+    return {
+      header: question.header,
+      question: question.question,
+      selected: value ? splitJoinedPicks(value, question) : [],
+    }
+  })
+}
+
 /** codex's prefix for the free-form part of a `request_user_input` answer. */
 const CODEX_NOTE_PREFIX = "user_note: "
 /** The option codex adds to an `isOther` question for "my own answer". */
@@ -524,15 +611,9 @@ function parseKimiOutcome(
  * Kimi Code's string-valued native envelope (see `parseKimiOutcome`). Returns
  * `null` when `output` is none of these, so the text fallback can take over.
  */
-function parseOutcomeJson(output: string): AskQuestionOutcome | null {
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(output)
-  } catch {
-    return null
-  }
-  const top = asRecord(parsed)
-  if (!top) return null
+function parseOutcomeJson(
+  top: Record<string, unknown>
+): AskQuestionOutcome | null {
   // Resolve an answer envelope from a record: the record itself when it carries
   // `answers`/`declined`, otherwise its `structuredContent`.
   const envelopeOf = (
@@ -574,35 +655,9 @@ function parseOutcomeJson(output: string): AskQuestionOutcome | null {
   return parseKimiOutcome(top)
 }
 
-/**
- * Reconstruct the answered/declined outcome from the persisted tool result.
- *
- * Primary shape — the structured envelope the CLI stores verbatim:
- *   {"answers":[{"header":"…","question":"…","selected":["A","B"]}],"declined":false}
- *
- * Fallback shape — the companion's human-readable text, for any CLI that keeps
- * `content` instead of `structuredContent` (see `render_ask_result`):
- *   "No answer was chosen for the question(s). …" (declined)
- *   "The user answered your question(s):\n1. [Header] Question\n   → a, b\n…"
- * qodercli / claude-code's native AskUserQuestion persists yet another shape —
- * plain sentences ("Your questions have been answered: …" / "The user did not
- * answer the questions.") — parsed by `parseAnsweredSentence`. That sentence
- * escapes nothing, so pass the asked `questions` (from `parseAskQuestionInput`)
- * whenever they're known: they are what reads it reliably.
- *
- * Returns `null` when there is no output yet (the call is still in flight). In
- * the fallback, selections are split on ", " (lossy for a label containing a
- * comma — the structured envelope keeps such a label intact as one array entry).
- */
-function extractWrappedOutcomeText(output: string): string | null {
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(output)
-  } catch {
-    return null
-  }
-  const top = asRecord(parsed)
-  if (!top) return null
+function extractWrappedOutcomeText(
+  top: Record<string, unknown>
+): string | null {
   const result = asRecord(top.result)
   const resultOk = result ? (asRecord(result.Ok) ?? asRecord(result.ok)) : null
   for (const record of [top, result, resultOk]) {
@@ -640,15 +695,30 @@ function parseAskQuestionOutcomeInner(
   // strip it so both the JSON and text paths below see the real payload.
   const body = stripCodexOutputWrapper(output)
 
-  const fromJson = parseOutcomeJson(body)
-  if (fromJson) return fromJson
+  let top: Record<string, unknown> | null = null
+  if (body.trimStart().startsWith("{")) {
+    try {
+      top = asRecord(JSON.parse(body))
+    } catch {
+      // Keep the text fallback for incomplete or non-JSON results.
+    }
+  }
+  if (top) {
+    const fromJson = parseOutcomeJson(top)
+    if (fromJson) return fromJson
 
-  if (depth < 2) {
-    const unwrapped = extractWrappedOutcomeText(body)
+    // MCP wrappers can nest. Preserve the asked questions across both layers.
+    const unwrapped = depth < 2 && extractWrappedOutcomeText(top)
     if (unwrapped) {
       return parseAskQuestionOutcomeInner(unwrapped, questions, depth + 1)
     }
   }
+
+  // Droid wraps its report as { text } live and may store the bare text.
+  const droidText = (typeof top?.text === "string" ? top.text : body).trim()
+  if (DROID_CANCELLED_RE.test(droidText)) return { declined: true, answers: [] }
+  const fromDroid = questions && parseDroidReport(droidText, questions)
+  if (fromDroid) return { declined: false, answers: fromDroid }
 
   // qodercli / claude-code's native AskUserQuestion sentences (see
   // `parseAnsweredSentence`) — before the line-based fallback, whose
@@ -663,7 +733,7 @@ function parseAskQuestionOutcomeInner(
   // the whole result. Anywhere else that one is just text, e.g. a typed answer.
   // The companion's own two are matched anywhere, since a CLI may wrap its
   // text, but not in its report of answers: that quotes the questions.
-  const isAnswered = body.includes("The user answered your question(s):")
+  const isAnswered = body.includes(ANSWERED_REPORT_PREFIX)
   if (
     !isAnswered &&
     (/\bNo answer was chosen for the question\(s\)\./.test(body) ||
@@ -672,6 +742,9 @@ function parseAskQuestionOutcomeInner(
   ) {
     return { declined: true, answers: [] }
   }
+
+  const anchored = questions && parseAnchoredReport(body, questions)
+  if (anchored) return { declined: false, answers: anchored }
 
   const answers: AskQuestionAnswer[] = []
   let current: AskQuestionAnswer | null = null
@@ -697,6 +770,27 @@ function parseAskQuestionOutcomeInner(
   return { declined: false, answers }
 }
 
+/**
+ * Reconstruct the answered/declined outcome from the persisted tool result.
+ *
+ * Primary shape — the structured envelope the CLI stores verbatim:
+ *   {"answers":[{"header":"…","question":"…","selected":["A","B"]}],"declined":false}
+ *
+ * Fallback shape — the companion's human-readable text, for any CLI that keeps
+ * `content` instead of `structuredContent` (see `render_ask_result`):
+ *   "No answer was chosen for the question(s). …" (declined)
+ *   "The user answered your question(s):\n1. [Header] Question\n   → a, b\n…"
+ * qodercli / claude-code's native AskUserQuestion persists yet another shape —
+ * plain sentences ("Your questions have been answered: …" / "The user did not
+ * answer the questions.") — parsed by `parseAnsweredSentence`. That sentence
+ * escapes nothing, so pass the asked `questions` (from `parseAskQuestionInput`)
+ * whenever they're known: they are what reads it reliably.
+ *
+ * Returns `null` when there is no output yet (the call is still in flight). In
+ * the text fallback the asked `questions` count too: without them it goes line
+ * by line and splits on ", ", which loses a question of several lines and a
+ * label containing a comma.
+ */
 export function parseAskQuestionOutcome(
   output: string | null | undefined,
   questions?: readonly AskQuestion[]

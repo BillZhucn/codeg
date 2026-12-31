@@ -425,6 +425,7 @@ function SettingsChip({
   const t = useTranslations("Folder.chat.messageInput")
   const tSelector = useTranslations("Folder.chat.agentSelector")
   const tMenu = useTranslations("SourceMenu")
+  const tNotices = useTranslations("Folder.chat.composerNotices")
   const phone = useMobileUi()
   // While a change of agent is pending, the readback and consent notice
   // share space with the settings. Keep the compact rows there.
@@ -640,13 +641,31 @@ function SettingsChip({
         }
       : undefined
   const pending = shown ? null : next?.pending
+  // Said once for them all, and only once there is one.
+  const waiting = !shown && settings.some((setting) => setting.waiting)
   const heading =
     agentPicker && panelAgent && !empty ? (
       <>
         <div className="flex items-center gap-2 px-2 pt-1 pb-1.5 text-sm font-medium">
-          <div className="min-w-0 flex-1 truncate">
+          <div
+            className={cn(
+              "truncate",
+              waiting ? "max-w-1/2 shrink-0" : "min-w-0 flex-1"
+            )}
+          >
             {getAgentLabel(panelAgent)}
           </div>
+          {/* Beside the name, so that nothing below moves for it. */}
+          {waiting ? (
+            <span
+              role="status"
+              data-slot="settings-waiting"
+              title={tNotices("changesAfterTurn")}
+              className="min-w-0 flex-1 truncate text-end text-xs font-normal text-muted-foreground"
+            >
+              {tNotices("changesAfterTurn")}
+            </span>
+          ) : null}
           {agentPicker.onHandoff ? (
             <button
               type="button"
@@ -1164,7 +1183,6 @@ function SignInForModels({ onSignIn }: { onSignIn: () => void }) {
 const TOUCH_ROW = "min-h-11"
 
 const LOCK_TEXT = {
-  after_turn: "lock.afterTurn",
   models_loading: "lock.modelsLoading",
   sign_in: "signInForModels",
   session_start: "lock.sessionStart",

@@ -8,7 +8,7 @@ import {
   getCurrentlyAttendedConversationIds,
   installUncheckedAttendancePredicate,
 } from "@/lib/conversation-unchecked-attendance"
-import { useAskConversationDrawerStore } from "@/stores/ask-conversation-drawer-store"
+import { useAskConversationStore } from "@/stores/ask-conversation-store"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import {
   ATTENDED_CLEAR_DELAY_MS,
@@ -329,7 +329,7 @@ function UncheckedConversationAttendanceBridge() {
     }
     unsubs.push(useFolderTabsStore.subscribe(evaluate))
     unsubs.push(useWorkbenchRouteStore.subscribe(evaluate))
-    unsubs.push(useAskConversationDrawerStore.subscribe(evaluate))
+    unsubs.push(useAskConversationStore.subscribe(evaluate))
     unsubs.push(useConversationUncheckedStore.subscribe(evaluate))
 
     return () => {

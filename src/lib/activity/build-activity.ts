@@ -18,9 +18,11 @@ import {
 import { buildBackgroundTaskRows } from "@/lib/background-task"
 import { buildDelegationTaskRows } from "@/lib/delegation-status"
 import { rememberStreamBuild } from "@/lib/remember-stream-build"
+import { extractPlanMarkdown } from "@/lib/plan-parse"
 import { delegationStepTaskId } from "./delegation-task"
 import { describeSummaryTool, describeToolCall } from "./describe-tool-call"
 import { groupActivitySteps } from "./group"
+import { tryParseJson } from "./json"
 import { combineStatuses, toolCallStatus, type StepStatus } from "./status"
 import { summarizeActivity } from "./summarize"
 import { thoughtTitle } from "./thought"
@@ -500,6 +502,22 @@ export function activityNotes(parts: AdaptedContentPart[]): NotePart[] {
   return notes
 }
 
+/**
+ * Is this row a card that holds the reply's answer? An agent may give it as a
+ * call rather than as prose: Cline's completion, or the plan a plan-mode call
+ * hands over (prose that repeats it is dropped, see
+ * `dropPlanTextDuplicatedByPlanCard`). As a reply's last row it is what the
+ * reply came to.
+ */
+export function isAnswerCard(item: ActivityItem): boolean {
+  if (item.type !== "step" || item.step.type !== "tool") return false
+  const { tool, part } = item.step
+  if (tool.kind === "completion") return true
+  if (tool.kind !== "plan-mode" || !part.input) return false
+  const input = tryParseJson(part.input)
+  return input !== null && extractPlanMarkdown(input) !== null
+}
+
 const cache = new WeakMap<
   AdaptedContentPart[],
   Partial<
@@ -541,18 +559,46 @@ export function buildActivity(
 }
 
 /** Reuse an already-opened timeline during its close animation. On the
- * first closed render retain only the header, not tool previews or groups. */
-export function foldedActivity(
-  parts: AdaptedContentPart[]
-):
+ * first closed render retain only the header and any visible answer card. */
+export function foldedActivity(parts: AdaptedContentPart[]):
   | ActivityModel
-  | { items: null; hasSteps: boolean; summary: ActivityModel["summary"] } {
+  | {
+      items: null
+      hasSteps: boolean
+      summary: ActivityModel["summary"]
+      answerCard: ActivityModel | null
+    } {
   const ready = cache.get(parts)?.settled
   if (ready) return ready
-  const { summary, steps } = buildActivityUncached(parts, false, true, true)
-  return {
-    items: null,
-    summary,
-    hasSteps: steps.some((s) => !isBlankInterruption(s)),
+  const { summary, steps, answer } = buildActivityUncached(
+    parts,
+    false,
+    true,
+    true
+  )
+  // A plan or completion at the end must stay visible even on a cold fold.
+  // Describe only that row. Avoid grouping the rest or loading their previews.
+  let last: ActivityStep | undefined
+  let hasEarlier = false
+  for (const step of steps) {
+    if (isBlankInterruption(step)) continue
+    hasEarlier = last !== undefined
+    last = step
   }
+  let answerCard: ActivityModel | null = null
+  if (
+    last?.type === "tool" &&
+    !hasVisibleAnswer(answer) &&
+    isAnswerCard({ type: "step", key: last.key, step: last })
+  ) {
+    if (!hasEarlier) return buildActivity(parts, { isStreaming: false })
+    const step = toolStep(last.part, false)
+    answerCard = {
+      summary,
+      steps: [step],
+      items: [{ type: "step", key: step.key, step }],
+      answer,
+    }
+  }
+  return { items: null, summary, hasSteps: last !== undefined, answerCard }
 }

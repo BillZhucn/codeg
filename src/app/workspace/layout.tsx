@@ -1,5 +1,6 @@
 "use client"
 
+import { useTranslations } from "next-intl"
 import {
   useVisibleConversationLayout,
   useVisibleConversationTabs,
@@ -11,6 +12,7 @@ import { useConversationUncheckedStore } from "@/stores/conversation-unchecked-s
 import {
   useMemo,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -47,10 +49,16 @@ import { useGeometrySettleGuard } from "@/hooks/use-geometry-settle-guard"
 import { usePanelWidthPreview } from "@/hooks/use-panel-width-preview"
 import { FILL_MODE_STYLE } from "@/lib/workspace-background"
 import { FocusSessionTopBar } from "@/components/tabs/focus-session-top-bar"
-import { AskConversationDrawer } from "@/components/conversations/ask-conversation-drawer"
 import { TabBar } from "@/components/tabs/tab-bar"
 import { TerminalPanel } from "@/components/terminal/terminal-panel"
 import { AuxPanel } from "@/components/layout/aux-panel"
+import { AskConversationDock } from "@/components/conversations/ask-conversation-panel"
+import {
+  ASK_TOUCH_RESIZE_CLASS,
+  AskPanelContext,
+  resolveAskColumns,
+  StackedAskPanel,
+} from "@/components/conversations/ask-panel-slot"
 import { ChromeReserve } from "@/components/layout/chrome-reserve"
 import { LeftEdgeChrome } from "@/components/layout/left-edge-chrome"
 import { RightEdgeChrome } from "@/components/layout/right-edge-chrome"
@@ -234,7 +242,13 @@ function KeptMountedSurface({
   )
 }
 
-function WorkspaceContent({ children }: { children: React.ReactNode }) {
+function WorkspaceContent({
+  children,
+  auxOpen,
+}: {
+  children: React.ReactNode
+  auxOpen: boolean
+}) {
   const { mode, filesMaximized, conversationMaximized } = useWorkspaceView()
   const { setActivePane } = useWorkspaceActions()
   useEffect(() => {
@@ -309,7 +323,6 @@ function WorkspaceContent({ children }: { children: React.ReactNode }) {
 
   const { isConversations } = useWorkbenchRoute()
   const { isOpen: sidebarOpen } = useSidebarContext()
-  const { isOpen: auxOpen } = useAuxPanelContext()
   const { isMac, isWindows, isLinux } = usePlatform()
   const { zoomLevel } = useZoomLevel()
   // Extension workspace buttons widen the right chrome (extensions plan §8.5).
@@ -586,7 +599,6 @@ function WorkspaceContent({ children }: { children: React.ReactNode }) {
             </OverlayHostHiddenProvider>
           </ResizablePanel>
         </ResizablePanelGroup>
-        <AskConversationDrawer />
       </KeptMountedSurface>
       <WorkbenchOverlay leftCornerWidth={leftCornerWidth} />
     </div>
@@ -634,7 +646,6 @@ function MobileWorkspaceContent({ children }: { children: React.ReactNode }) {
         >
           {children}
         </MobileWorkspacePanes>
-        <AskConversationDrawer />
       </KeptMountedSurface>
       <NarrowWorkbenchOverlay />
     </div>
@@ -657,6 +668,7 @@ function MobileFolderWorkspaceShell({
     toggle: toggleAux,
     setOpen: setAuxOpen,
   } = useAuxPanelContext()
+  const asking = useContext(AskPanelContext) != null
   const { isOpen: terminalOpen, toggle: toggleTerminal } = useTerminalContext()
 
   // A full-page route opened from inside the aux drawer — a work tab's "open
@@ -708,12 +720,14 @@ function MobileFolderWorkspaceShell({
       </Drawer>
 
       <main className="flex h-full min-h-0 w-full flex-col overflow-hidden">
-        <MobileWorkspaceContent>{children}</MobileWorkspaceContent>
+        <StackedAskPanel open={auxRestored && asking}>
+          <MobileWorkspaceContent>{children}</MobileWorkspaceContent>
+        </StackedAskPanel>
       </main>
 
       <Drawer
-        open={auxRestored && auxOpen}
-        onOpenChange={toggleAux}
+        open={auxRestored && auxOpen && !asking}
+        onOpenChange={setAuxOpen}
         swipeDirection="right"
         disablePointerDismissal={false}
       >
@@ -744,6 +758,7 @@ function MobileFolderWorkspaceShell({
 }
 
 function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
+  const tAsk = useTranslations("Folder.askConversations")
   const {
     isOpen: sidebarOpen,
     restored: sidebarRestored,
@@ -756,7 +771,7 @@ function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
     isOpen: auxOpenRequested,
     restored: auxRestored,
     width: savedAuxWidth,
-    minWidth: auxMinWidth,
+    minWidth: auxBaseMinWidth,
     maxWidth: auxMaxWidth,
     setWidth: saveAuxWidth,
   } = useAuxPanelContext()
@@ -795,8 +810,27 @@ function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
   // user's real open state (and the terminal keeps running), so switching back
   // to conversations restores exactly what was there.
   const { isConversations } = useWorkbenchRoute()
-  const auxOpen = auxOpenRequested && isConversations
   const terminalOpen = terminalOpenRequested && isConversations
+  const [shellWidth, setShellWidth] = useState(0)
+  const { islandGap } = useIslandGap()
+  const { zoomLevel } = useZoomLevel()
+  const gapPx = islandGapPx(islandGap, zoomLevel)
+  const asking = useContext(AskPanelContext) != null
+  const askColumns = asking
+    ? resolveAskColumns({
+        width: shellWidth,
+        sidebarMin: sidebarOpen ? sidebarMinWidth : 0,
+        gap: gapPx,
+        zoom: zoomLevel,
+        auxMin: auxBaseMinWidth,
+        auxMax: auxMaxWidth,
+        centerMin: MIN_CENTER_WIDTH_PX,
+      })
+    : null
+  const stackedAsk = asking && !askColumns
+  const auxMinWidth = askColumns?.ask ?? auxBaseMinWidth
+  const centerMinWidth = askColumns?.main ?? MIN_CENTER_WIDTH_PX
+  const auxOpen = auxOpenRequested && isConversations && !stackedAsk
 
   // Animate the shell (horizontal) group while the sidebar/aux toggle and the
   // main (vertical) group while the terminal toggles, so the panes slide open
@@ -813,7 +847,6 @@ function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
   const shellContainerRef = useRef<HTMLDivElement | null>(null)
   const mainContainerRef = useRef<HTMLDivElement | null>(null)
 
-  const [shellWidth, setShellWidth] = useState(0)
   const [mainHeight, setMainHeight] = useState(0)
   // The panels split the width LEFT OVER by the gaps, not the container's: an
   // open gap is a fixed `--island-gap` flex item (a closed one is `w-0`), and
@@ -822,9 +855,6 @@ function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
   // requested width, by an amount that changes with every window width — the
   // gap crept on each resize step. The gap is rem-sized, so its px follow the
   // setting and the zoom.
-  const { islandGap } = useIslandGap()
-  const { zoomLevel } = useZoomLevel()
-  const gapPx = islandGapPx(islandGap, zoomLevel)
   const shellHandlesWidth = (sidebarOpen ? gapPx : 0) + (auxOpen ? gapPx : 0)
   const shellPanelsWidth =
     shellWidth > 0 ? Math.max(1, shellWidth - shellHandlesWidth) : 0
@@ -867,6 +897,7 @@ function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
   // scale the side columns down, it would save the scaled-down width over the
   // requested one.
   const shellGeometry = useGeometrySettleGuard(shellPanelsWidth)
+  const auxMinimum = useGeometrySettleGuard(auxMinWidth)
   const mainGeometry = useGeometrySettleGuard(mainPanelsHeight)
 
   useEffect(() => {
@@ -908,7 +939,7 @@ function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
   }, [])
 
   // The side columns' widths in px: the requested widths, scaled down together
-  // when the window is too narrow to also leave MIN_CENTER_WIDTH_PX between —
+  // when the window is too narrow to also leave centerMinWidth between —
   // but never below a column's own minimum. These px are what is drawn, and
   // the library clamps its own layout to the panels' minSize, so they have to
   // land where that clamp would: below it, a column renders narrower than its
@@ -932,7 +963,7 @@ function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
     let left = requestedLeft
     let right = requestedRight
 
-    const maxSideTotal = Math.max(0, totalWidth - MIN_CENTER_WIDTH_PX)
+    const maxSideTotal = Math.max(0, totalWidth - centerMinWidth)
     const sideTotal = left + right
     if (sideTotal > maxSideTotal && sideTotal > 0) {
       const scale = maxSideTotal / sideTotal
@@ -963,6 +994,7 @@ function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
     auxMinWidth,
     auxOpen,
     auxWidth,
+    centerMinWidth,
     shellPanelsWidth,
     sidebarMaxWidth,
     sidebarMinWidth,
@@ -1104,15 +1136,18 @@ function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
     // Container changes still need the geometry re-clamp below.
     if (
       shellGeometry.isSettled() &&
+      auxMinimum.isSettled() &&
       (sidebarFramePending() || auxFramePending())
     )
       return
     applyShellLayout(buildShellLayout())
     shellAppliedWidthRef.current = shellWidth
     shellGeometry.markApplied()
+    auxMinimum.markApplied()
   }, [
     applyShellLayout,
     auxFramePending,
+    auxMinimum,
     buildShellLayout,
     shellGeometry,
     shellWidth,
@@ -1152,6 +1187,7 @@ function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
       if (
         shellWidthRef.current !== shellAppliedWidthRef.current ||
         !shellGeometry.isSettled() ||
+        !auxMinimum.isSettled() ||
         shellPanelsWidth <= 0
       )
         return
@@ -1173,6 +1209,7 @@ function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
     },
     [
       applyShellLayout,
+      auxMinimum,
       auxMaxWidth,
       auxMinWidth,
       auxOpen,
@@ -1244,8 +1281,12 @@ function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
   // Inside an island, which gives the terminal its fill (see TerminalPanel).
   const terminalElement = useMemo(() => <TerminalPanel island />, [])
   const workspaceElement = useMemo(
-    () => <WorkspaceContent>{children}</WorkspaceContent>,
-    [children]
+    () => (
+      <StackedAskPanel open={stackedAsk} island>
+        <WorkspaceContent auxOpen={auxOpen}>{children}</WorkspaceContent>
+      </StackedAskPanel>
+    ),
+    [auxOpen, children, stackedAsk]
   )
 
   const safeShellWidth = shellPanelsWidth > 0 ? shellPanelsWidth : 1440
@@ -1295,7 +1336,10 @@ function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
           ref={shellGroupRef}
           direction="horizontal"
           onLayout={handleShellLayout}
-          className={shellSlideAnimating ? "panel-slide-animating" : undefined}
+          className={cn(
+            shellSlideAnimating && "panel-slide-animating",
+            askColumns !== null && ASK_TOUCH_RESIZE_CLASS
+          )}
         >
           <ResizablePanel
             id={FOLDER_SHELL_LEFT_PANEL_ID}
@@ -1325,7 +1369,9 @@ function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
             id={FOLDER_SHELL_MAIN_PANEL_ID}
             order={2}
             defaultSize={Math.max(10, 100 - sidebarStart - auxStart)}
-            minSize={10}
+            minSize={
+              askColumns ? toPercent(centerMinWidth, safeShellWidth) : 10
+            }
           >
             <main
               ref={mainContainerRef}
@@ -1380,6 +1426,9 @@ function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
             collapsed={!auxOpen}
             onDragging={onShellDragging}
             disabled={!auxOpen || shellSlideAnimating}
+            aria-label={askColumns ? tAsk("resize") : undefined}
+            title={askColumns ? tAsk("resize") : undefined}
+            className={askColumns ? "before:bg-muted-foreground/35" : undefined}
           />
 
           <ResizablePanel
@@ -1392,7 +1441,9 @@ function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
           >
             {/* On the canvas: the panel draws its own island, with its tab
               rail beside it on the canvas. */}
-            <div className="h-full min-h-0 overflow-hidden">{auxElement}</div>
+            <div className="h-full min-h-0 overflow-hidden">
+              {!stackedAsk && auxElement}
+            </div>
           </ResizablePanel>
         </ResizablePanelGroup>
       </div>
@@ -1539,7 +1590,9 @@ export default function WorkspaceLayout({
     <WorkspaceProviders>
       <SessionLinkOpenerProvider>
         <SettingsModalHost />
-        <FolderLayoutShell>{children}</FolderLayoutShell>
+        <AskConversationDock>
+          <FolderLayoutShell>{children}</FolderLayoutShell>
+        </AskConversationDock>
       </SessionLinkOpenerProvider>
     </WorkspaceProviders>
   )

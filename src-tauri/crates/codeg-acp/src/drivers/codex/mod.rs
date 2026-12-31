@@ -371,8 +371,6 @@ struct State {
     /// A resume is in flight: renames wait for it.
     resuming: bool,
     deferred_name: Option<String>,
-    /// Async questions opened, by native message id.
-    asked: HashSet<String>,
     /// Turns being listed for their provisional message ids.
     listing: HashSet<(String, String)>,
     /// Commands were left running: Codex has to be asked about them.
@@ -420,7 +418,6 @@ impl State {
         self.goal = GoalCards::default();
         self.turns = Turns::default();
         self.children.clear();
-        self.asked.clear();
         self.listing.clear();
         self.context_window = None;
         self.usage = None;
@@ -979,7 +976,6 @@ impl CodexDriver {
             plan: None,
             resuming: false,
             deferred_name: None,
-            asked: HashSet::new(),
             listing: HashSet::new(),
             look_up: false,
             look_ups: 0,
@@ -1795,7 +1791,8 @@ impl Inner {
                 return;
             }
             let mut cx = state.cx(thread, native);
-            if let ThreadItem::UserMessage(message) = item {
+            let reply = items::reply_of(item);
+            if let (ThreadItem::UserMessage(message), None) = (item, &reply) {
                 let (source, op_id) = self.user_message(state, thread, native, message);
                 cx.user_source = source;
                 cx.op_id = op_id;
@@ -1812,7 +1809,9 @@ impl Inner {
                 state.turns.get(native).is_none()
                     && !state.items.is_shown(thread, native, &command.id)
             });
-            let events = state.items.observe(&cx, item, completed, at);
+            let events = state
+                .items
+                .observe_with_reply(&cx, item, completed, at, reply);
             if !earlier {
                 state.emit_all(events);
             }
@@ -1952,12 +1951,9 @@ impl Inner {
         cx: &ItemCx<'_>,
         message: &AgentMessageItem,
     ) {
-        if state.asked.contains(&message.id) {
+        let Some(card) = state.items.open_question(thread, &message.id) else {
             return;
-        }
-        let card = state
-            .items
-            .live_id(thread, cx.native_turn, "agentMessage", &message.id);
+        };
         let segment = state.items.segment().to_owned();
         let request_cx = RequestCx {
             rpc_id: None,
@@ -1971,7 +1967,6 @@ impl Inner {
         else {
             return;
         };
-        state.asked.insert(message.id.clone());
         state.requests.insert(
             request.request_id.clone(),
             OpenRequest {
@@ -2041,6 +2036,9 @@ impl Inner {
                 if let Some(Ok(items)) = listed.filter(|_| followed) {
                     let rebinds = state.items.turn_listed(&thread, &native, &items);
                     state.emit_all(rebinds);
+                    let cx = state.cx(&thread, &native);
+                    let restored = state.items.restore_questions(&cx, &items);
+                    state.emit_all(restored);
                 }
             }
             inner.flush();
@@ -3107,9 +3105,26 @@ impl Inner {
             ..TurnStartParams::default()
         };
         settings.turn_start(&mut params);
+        // This turn belongs to the answer, even if an ordinary dispatch
+        // races its turn/started notification (as for an ended command).
+        let own = {
+            let mut state = self.state();
+            let own = state.is_root(&thread);
+            if own {
+                state.turns.starts_own();
+            }
+            own
+        };
         let started = self
             .guarded(self.transport.call::<TurnStart>(&params))
             .await;
+        if own {
+            let native = started
+                .as_ref()
+                .and_then(|result| result.as_ref().ok())
+                .map(|started| started.turn.id.as_str());
+            self.state().turns.own_started(native);
+        }
         if let Some(Err(error)) = started {
             self.answer_lost(&thread, &error);
         }
@@ -3516,11 +3531,12 @@ impl AgentDriver for CodexDriver {
     ) -> Result<SetterOutcome, DriverError> {
         let inner = &self.inner;
         inner.check(fence)?;
-        let (applied, thread) = {
+        let (applied, thread, before) = {
             let mut state = inner.state();
+            let before = state.overrides.clone();
             let applied = options::apply(&mut state.overrides, id, &value);
             let thread = state.thread.as_ref().map(|thread| thread.id.clone());
-            (applied, thread)
+            (applied, thread, before)
         };
         let applied = match applied {
             Ok(applied) => applied,
@@ -3530,14 +3546,22 @@ impl AgentDriver for CodexDriver {
                 })
             }
         };
-        match (applied, thread) {
+        let outcome = match (applied, thread) {
             (NativeApply::ImmediateSettings, Some(thread)) => {
                 match inner.send_settings(&thread).await {
                     Ok(()) => Ok(SetterOutcome::Confirmed { current: value }),
-                    Err(DriverError::Closed) => Err(DriverError::Closed),
-                    Err(error) => Ok(SetterOutcome::Refused {
-                        message: error.to_string(),
-                    }),
+                    Err(DriverError::Closed) => return Err(DriverError::Closed),
+                    Err(error) => {
+                        // Refused, it doesn't go out with the next prompt.
+                        let mut state = inner.state();
+                        let overrides = &mut state.overrides;
+                        overrides.mode = before.mode;
+                        overrides.settings_pending = before.settings_pending;
+                        overrides.profile_applied = before.profile_applied;
+                        Ok(SetterOutcome::Refused {
+                            message: error.to_string(),
+                        })
+                    }
                 }
             }
             // No thread yet: `thread/start` carries it.
@@ -3545,7 +3569,19 @@ impl AgentDriver for CodexDriver {
                 Ok(SetterOutcome::Accepted)
             }
             (NativeApply::NewSession, _) => Ok(SetterOutcome::NotExecuted),
+        };
+        // Codex says nothing of what waits for the next turn, nor of the
+        // effort levels that come with another model.
+        {
+            let mut state = inner.state();
+            let options = state.options();
+            state.patch(SessionPatch {
+                options: Some(options),
+                ..SessionPatch::default()
+            });
         }
+        inner.flush();
+        outcome
     }
 
     async fn respond(
@@ -3873,14 +3909,22 @@ impl Rewinding for CodexDriver {
         {
             let mut state = inner.state();
             let reverted = state.items.turns_from(&thread.id, &native);
+            let removed: HashSet<_> = reverted
+                .iter()
+                .filter_map(|turn| state.turns.turn_ref(turn).map(|turn| turn.turn_id))
+                .collect();
+            state.withdraw(CancelCause::AgentWithdrew, |open| {
+                open.outlives_turn && open.turn_id.as_ref().is_some_and(|id| removed.contains(id))
+            });
             // The whole turn goes. `before` may be a later message of it (a
             // steer), or one history shows without its first.
-            let first = state.items.first_message_id(&thread.id, &native);
+            let first = state.items.rewind_anchor(&thread.id, &native);
             if first != before {
                 state.emit(AgentEvent::ThreadTruncate { item_id: before });
             }
             state.emit(AgentEvent::ThreadTruncate { item_id: first });
-            state.items.forget_turns(&thread.id, &reverted);
+            let restored = state.items.forget_turns(&thread.id, &reverted);
+            state.emit_all(restored);
             state.turns.forget(&reverted);
             state.went_on();
         }

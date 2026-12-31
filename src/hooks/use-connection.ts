@@ -7,6 +7,7 @@ import type {
   PromptRewindTarget,
   PromptSendWatch,
 } from "@/lib/api"
+import type { PickTaken } from "@/contexts/acp/actions-context"
 import { sourceArgument } from "@/contexts/acp/connection"
 import {
   useAcpActions,
@@ -210,7 +211,7 @@ export interface UseConnectionReturn {
     configId: string,
     valueId: string,
     opts?: { saveAsDefault?: boolean }
-  ) => Promise<boolean>
+  ) => Promise<PickTaken>
   setComposerMode: (
     modeId: string | null,
     opts?: { initial?: boolean }

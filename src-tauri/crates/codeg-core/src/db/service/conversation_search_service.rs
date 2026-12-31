@@ -45,9 +45,9 @@ pub use query::{candidates, excerpt, runs as trigram_query, search, terms};
 /// it says `false`.
 pub const KEY_ENABLED: &str = "conversation_search.enabled";
 
-/// Raised when what is taken from a transcript changes: every conversation is
-/// read again.
-pub const READER_VERSION: i32 = 1;
+/// V2 changes Codex async replies, Kimi tool images and ACP compaction
+/// cards. Keep the V1 exemption in up_to_date scoped to this transition.
+pub const READER_VERSION: i32 = 2;
 
 /// The conversations searched. An [`ConversationKind::Ask`] is found only
 /// while the conversation it was asked on is there.
@@ -152,11 +152,42 @@ fn in_scope() -> String {
 
 /// Whether `conversation c` was read as it is now, by its
 /// `conversation_search_state s` (all NULL without one).
+/// Only skip unchanged native parsers on single-segment histories. Earlier
+/// segments can belong to another agent. The move lookup uses the existing
+/// (conversation_id, seq) index and never touches stored message bodies.
 fn up_to_date() -> String {
     format!(
         "(s.read_updated_at IS c.updated_at AND s.read_external_id IS c.external_id \
-         AND s.reader_version >= {READER_VERSION})"
+         AND (s.reader_version >= {READER_VERSION} OR (\
+            {READER_VERSION} = 2 AND s.reader_version = 1 \
+            AND c.agent_type IN ('claude_code', 'pi', 'open_code', 'zcode') \
+            AND NOT EXISTS (SELECT 1 FROM conversation_instance_move cm \
+              WHERE cm.conversation_id = c.id AND cm.status = 'committed')\
+         )))"
     )
+}
+
+/// The source of a reusable search result. The caller must still compare
+/// both fields with its candidate snapshot, which may predate this query.
+#[derive(FromQueryResult)]
+pub struct IndexedSource {
+    pub conversation_id: i32,
+    pub updated_at: DateTime<Utc>,
+    pub external_id: Option<String>,
+}
+
+/// Reference search includes children outside the background scan's scope.
+/// Share its freshness rule, without filtering out those children or reading
+/// any message bodies. In particular, a reusable V1 row may be the only copy.
+#[codeg_macros::boxed_async]
+pub async fn indexed_sources(conn: &DatabaseConnection) -> Result<Vec<IndexedSource>, DbError> {
+    let query = format!(
+        "SELECT c.id AS conversation_id, c.updated_at, c.external_id \
+         FROM conversation_search_state s JOIN conversation c ON c.id = s.conversation_id \
+         WHERE c.deleted_at IS NULL AND {}",
+        up_to_date()
+    );
+    Ok(IndexedSource::find_by_statement(sql(query, [])).all(conn).await?)
 }
 
 /// Whether the search is on, in SQL.

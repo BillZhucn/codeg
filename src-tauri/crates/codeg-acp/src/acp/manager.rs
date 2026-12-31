@@ -23,7 +23,7 @@ use crate::acp::connection::{
 };
 use crate::acp::account_moves::{AccountMoves, MODE_OPTION};
 use crate::acp::agent_mentions::strip_route_separator_from_prompt;
-use crate::acp::connect_requests::ConnectRequests;
+use crate::acp::connect_requests::{pick_receipt, ConnectRequests, PickAnswer, PickReceipt};
 use crate::acp::error::AcpError;
 use crate::acp::feedback::{
     bounded_feedback_batch, FeedbackItem, FeedbackStatus, PendingFeedback,
@@ -1269,6 +1269,19 @@ async fn rollback_edit_restore(
             );
             AcpError::RewindRefused("checkpoint_rollback_failed".to_string())
         })
+}
+
+impl SpawnOutcome {
+    /// The connection, or why it ended before its session opened.
+    pub fn opened(self) -> Result<String, AcpError> {
+        match self.failure {
+            Some(failure) => Err(AcpError::SessionNotOpened {
+                message: crate::acp::stderr_tail::sanitize_diagnostic(&failure.message),
+                code: failure.code,
+            }),
+            None => Ok(self.connection_id),
+        }
+    }
 }
 
 impl Default for ConnectionManager {
@@ -4552,13 +4565,31 @@ impl ConnectionManager {
     }
 
     pub async fn set_mode(&self, conn_id: &str, mode_id: String) -> Result<(), AcpError> {
+        let answer = self.ask_mode(conn_id, mode_id).await?;
+        if pick_receipt(answer).await.for_composer()? {
+            Ok(())
+        } else {
+            Err(AcpError::protocol("The mode could not be changed during this turn."))
+        }
+    }
+
+    /// An assistant waits only for a busy connection. It tells a refusal once
+    /// through the existing event, without reapplying it on every delivery.
+    pub async fn set_mode_taken(&self, conn_id: &str, mode_id: String) -> Result<bool, AcpError> {
+        let answer = self.ask_mode(conn_id, mode_id).await?;
+        Ok(pick_receipt(answer).await != PickReceipt::Later)
+    }
+
+    async fn ask_mode(&self, conn_id: &str, mode_id: String) -> Result<PickAnswer, AcpError> {
         self.note_picked_mode(conn_id, &mode_id).await;
-        let reply = self.setter_reply(conn_id, None).await;
+        let (tell, answer) = tokio::sync::watch::channel(None);
+        let reply = self.setter_reply(conn_id, None, &mode_id, tell).await;
         self.cmd_sender(conn_id)
             .await?
             .send(ConnectionCommand::SetMode { mode_id, reply })
             .await
-            .map_err(|_| AcpError::ProcessExited)
+            .map_err(|_| AcpError::ProcessExited)?;
+        Ok(answer)
     }
 
     /// [`Self::set_mode`], then wait for the agent's answer to this request —
@@ -4593,12 +4624,16 @@ impl ConnectionManager {
         config_id: String,
         value_id: String,
     ) -> Result<(), AcpError> {
-        self.set_config_option_once(None, conn_id, config_id, value_id)
+        self.ask_config_option(None, conn_id, config_id, value_id)
             .await
+            .map(drop)
     }
 
     /// [`Self::set_config_option`], once for each `request_id` however often
-    /// it is asked for.
+    /// it is asked for, and whether it was taken: `false` when the agent takes
+    /// it between turns only and one runs, or when the connection ended first.
+    /// Nothing changed then, and the client asks again later. What the agent
+    /// itself refuses is told as an error of the connection.
     #[codeg_macros::boxed_async]
     pub async fn set_config_option_once(
         &self,
@@ -4606,11 +4641,39 @@ impl ConnectionManager {
         conn_id: &str,
         config_id: String,
         value_id: String,
-    ) -> Result<(), AcpError> {
+    ) -> Result<bool, AcpError> {
+        let answer = self
+            .ask_config_option(request_id, conn_id, config_id, value_id)
+            .await?;
+        pick_receipt(answer).await.for_composer()
+    }
+
+    /// Like set_mode_taken, for the assistant's best-effort saved defaults.
+    /// An explicit user pick instead goes through set_config_option_once.
+    pub async fn set_assistant_option(
+        &self,
+        conn_id: &str,
+        config_id: String,
+        value_id: String,
+    ) -> Result<bool, AcpError> {
+        let answer = self.ask_config_option(None, conn_id, config_id, value_id).await?;
+        Ok(pick_receipt(answer).await != PickReceipt::Later)
+    }
+
+    async fn ask_config_option(
+        &self,
+        request_id: Option<String>,
+        conn_id: &str,
+        config_id: String,
+        value_id: String,
+    ) -> Result<PickAnswer, AcpError> {
         if config_id == MODE_OPTION {
             self.note_picked_mode(conn_id, &value_id).await;
         }
-        let reply = self.setter_reply(conn_id, Some(config_id.clone())).await;
+        let (tell, answer) = tokio::sync::watch::channel(None);
+        let reply = self
+            .setter_reply(conn_id, Some(config_id.clone()), &value_id, tell)
+            .await;
         let commands = self.cmd_sender(conn_id).await?;
         let room = commands
             .reserve()
@@ -4618,38 +4681,71 @@ impl ConnectionManager {
             .map_err(|_| AcpError::ProcessExited)?;
         // Only once there is room: nothing is waited for between this and the
         // pick being sent, so no other ask for it can come in between.
-        if request_id.is_some_and(|id| !self.connect_requests.note_pick(id)) {
-            return Ok(());
+        let first = request_id.and_then(|id| self.connect_requests.note_pick(id, &answer));
+        if let Some(first) = first {
+            return Ok(first);
         }
         room.send(ConnectionCommand::SetConfigOption {
             config_id,
             value_id,
             reply,
         });
-        Ok(())
+        Ok(answer)
     }
 
-    /// The reply of a setter nobody waits for. An ACP connection needs none:
-    /// its loop tells the clients of a refusal, and the change it broadcasts
-    /// is what saves the conversation's selection. A hosted one answers only
-    /// here, so both follow the answer.
-    async fn setter_reply(&self, conn_id: &str, option: Option<String>) -> Option<SetterReply> {
-        hosted::of(conn_id)?;
+    /// ACP connections broadcast their own results. Hosted connections
+    /// additionally settle the per-request receipt a queued send waits for.
+    async fn setter_reply(
+        &self,
+        conn_id: &str,
+        option: Option<String>,
+        requested: &str,
+        tell: tokio::sync::watch::Sender<Option<PickReceipt>>,
+    ) -> Option<SetterReply> {
+        if hosted::of(conn_id).is_none() {
+            // Legacy ACP only confirms enqueue. It has no hosted receipt.
+            let _ = tell.send(Some(PickReceipt::Taken));
+            return None;
+        }
         let (state, emitter) = self.get_state_and_emitter(conn_id).await?;
+        let agent_type = state.read().await.agent_type;
+        // Old clients can name an adapter-era mode or speed. Compare the
+        // confirmation with the value the native driver actually received.
+        let mut change = ConversationSelection::default();
+        if let Some(key) = &option {
+            change.config_values.insert(key.clone(), requested.to_owned());
+        } else {
+            change.mode_id = Some(requested.to_owned());
+        }
+        let native = to_native(agent_type, change);
+        let expected = native.mode_id.or_else(|| native.config_values.into_values().next());
         let selection = self.selection.clone();
         let conn_id = conn_id.to_owned();
         let (reply, answered) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            match answered.await {
-                Ok(Ok(SetterOutcome::Refused { message }) | Err(message)) => {
-                    let agent_type = state.read().await.agent_type;
-                    let refused = hosted::setter_failed(agent_type, option.as_deref(), &message);
-                    emit_with_state(&state, &emitter, refused).await;
+            let reason = match answered.await {
+                Ok(Ok(SetterOutcome::TurnRuns)) | Err(_) => {
+                    let _ = tell.send(Some(PickReceipt::Later));
+                    return;
                 }
-                Ok(Ok(_)) => selection.persist(&conn_id, &state, Some(&emitter)).await,
-                // The connection ended first.
-                Err(_) => {}
-            }
+                Ok(Ok(SetterOutcome::Refused { message }) | Err(message)) => Some(message),
+                Ok(Ok(SetterOutcome::NotExecuted)) => Some("The setting was not applied.".to_owned()),
+                Ok(Ok(SetterOutcome::Confirmed { current }))
+                    if expected.as_ref() != Some(&current) =>
+                {
+                    Some("The agent confirmed a different setting.".to_owned())
+                }
+                Ok(Ok(SetterOutcome::Confirmed { .. } | SetterOutcome::Accepted)) => None,
+            };
+            let receipt = if let Some(message) = reason {
+                let refused = hosted::setter_failed(agent_type, option.as_deref(), &message);
+                emit_with_state(&state, &emitter, refused).await;
+                PickReceipt::Refused
+            } else {
+                selection.persist(&conn_id, &state, Some(&emitter)).await;
+                PickReceipt::Taken
+            };
+            let _ = tell.send(Some(receipt));
         });
         Some(reply)
     }
@@ -12039,6 +12135,27 @@ mod tests {
         );
     }
 
+    /// A connect that waited for its session to open hears why it did not,
+    /// a credential in it masked.
+    #[test]
+    fn a_spawn_whose_session_did_not_open_says_why() {
+        let spawned = |failure| SpawnOutcome {
+            connection_id: "c1".to_string(),
+            reused: false,
+            failure,
+        };
+        assert_eq!(spawned(None).opened().expect("opened"), "c1");
+        let error = spawned(Some(crate::acp::session_state::SessionLastError {
+            message: "listed no models".to_string(),
+            code: Some("no_model_listed".to_string()),
+            details: None,
+        }))
+        .opened()
+        .expect_err("it ended first");
+        assert_eq!(error.told_code(), Some("no_model_listed"));
+        assert_eq!(error.to_string(), "listed no models");
+    }
+
     /// The Antigravity sign-out ends that agent's connections and nobody
     /// else's. Precision is the point: their processes would write the cleared
     /// credential back on their next refresh, while an unrelated agent's
@@ -12566,6 +12683,7 @@ mod tests {
             source: Default::default(),
             version_probe: None,
             supports_mcp: true,
+            client_capabilities: Default::default(),
         };
         assert!(hydrate(std::slice::from_ref(&def)).is_empty());
         let agent_type = AgentType::custom("never-answers").unwrap();
@@ -17469,6 +17587,53 @@ mod tests {
 
         assert_eq!(applied.model.as_deref(), Some("claude-opus-5.5"));
         assert_eq!(applied.effort.as_deref(), Some("high"));
+    }
+
+    #[tokio::test]
+    async fn a_turn_starting_during_a_mode_override_prevents_prompt_reservation() {
+        use crate::acp::connection::SetterOutcome;
+        use codeg_protocol::acp::session_options::SessionOptionOverrides;
+
+        let mgr = ConnectionManager::new();
+        let id = "codex-mode-race";
+        let mut rx = insert_live_connection(&mgr, id, AgentType::Codex, None).await;
+        {
+            let state = mgr.get_state(id).await.expect("live connection");
+            let mut state = state.write().await;
+            state.modes = Some(sample_modes());
+            state.selectors_ready = true;
+        }
+        let options = SessionOptionOverrides {
+            mode: Some("yolo".into()),
+            ..Default::default()
+        };
+        let blocks = one_text_block();
+        let source = PromptSource::internal();
+        let reserve = mgr.reserve_idle_and_apply_options(id, &blocks, 1, 1, &source, &options);
+        tokio::pin!(reserve);
+
+        // The driver started a turn after the idle check. A per-call pick
+        // cannot follow that turn into the queue. Restore the previous mode.
+        for (expected, outcome) in [
+            ("yolo", SetterOutcome::TurnRuns),
+            ("default", SetterOutcome::Confirmed { current: "default".into() }),
+        ] {
+            let command = tokio::select! {
+                _ = &mut reserve => panic!("reservation ended before setting {expected}"),
+                command = rx.recv() => command,
+            };
+            let Some(ConnectionCommand::SetMode { mode_id, reply: Some(reply) }) = command else {
+                panic!("expected a mode change");
+            };
+            assert_eq!(mode_id, expected);
+            reply.send(Ok(outcome)).unwrap();
+        }
+        let Err(IdleOptionError::Options(error)) = reserve.await else {
+            panic!("a prompt must not proceed with the old permissions");
+        };
+        assert_eq!(error.code, "selection_failed");
+        assert!(rx.try_recv().is_err());
+        assert!(mgr.clone_prompt_lock(id).await.unwrap().try_lock().is_ok());
     }
 
     #[tokio::test]

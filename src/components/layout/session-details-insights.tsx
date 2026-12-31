@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from "react"
 import { useTranslations } from "next-intl"
+import { useShallow } from "zustand/react/shallow"
 import { toast } from "sonner"
 import {
   ArrowDownWideNarrow,
@@ -32,15 +33,13 @@ import {
 
 import { AgentIcon } from "@/components/agent-icon"
 import { ConversationStatusDot } from "@/components/conversations/conversation-status-dot"
-import {
-  useDetachAskConversation,
-  useDetachDelegatedConversation,
-} from "@/components/conversations/use-detach-ask-conversation"
+import { useDetachDelegatedConversation } from "@/components/conversations/use-detach-ask-conversation"
 import { RailIcon } from "@/components/message/activity/rail-icon"
 import {
   MessageNavList,
   SubAgentItemRow,
 } from "@/components/message/conversation-message-nav"
+import { ConvertAskDialog } from "@/components/conversations/convert-ask-dialog"
 import { useIdentityAssistant } from "@/components/message/delegation-identity"
 import { BotAvatar } from "@/components/personal-agent/bot-avatar"
 import { getPriorityKey, getStatusKey } from "@/components/message/plan-card"
@@ -53,16 +52,7 @@ import {
   TeamworkStatusBadge,
 } from "@/components/message/teamwork-board-drawer"
 import { Badge } from "@/components/ui/badge"
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog"
+import { useOverlayHostHidden } from "@/components/ui/overlay-host-hidden"
 import {
   useLinkedConversations,
   type LinkedConversationKind,
@@ -98,7 +88,10 @@ import { useAuxTabRefresh } from "@/contexts/aux-panel-refresh-context"
 import { useOptionalWorkspaceActions } from "@/contexts/workspace-context"
 import { SESSION_DETAILS_GUTTER } from "./session-details-layout"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
-import { useAskConversationDrawerStore } from "@/stores/ask-conversation-drawer-store"
+import {
+  selectedAsk,
+  useAskConversationStore,
+} from "@/stores/ask-conversation-store"
 import {
   demandTranscriptNav,
   useTranscriptInsightsPart,
@@ -153,11 +146,8 @@ interface SessionDetailsInsightsProps {
  * between the sections: rows run from where they start to where they end, and
  * take no fill.
  *
- * The navigator's sub-agent cards open their "查看会话" drawer through a host
- * of their own: the transcript's host is in another branch of the tree, and
- * keeping the drawer here rather than in a card means a card leaving the list
- * doesn't close it. File rows use it too, to open a file beside the transcript
- * on routes that cover the workspace's file column.
+ * The navigator opens delegated conversations in the session details dock.
+ * Its own viewer host handles files and serves as a fallback outside a dock.
  */
 export function SessionDetailsInsights({
   conversationId,
@@ -177,26 +167,50 @@ export function SessionDetailsInsights({
     Boolean(i.nav.running)
   )
   const liveHint = Boolean(roundRunning)
+  const covered = useOverlayHostHidden()
+  const followBoards = active && !covered && swarmSessionId !== null
   const {
-    board: swarmBoard,
+    board: liveSwarm,
     refreshing: swarmRefreshing,
     refresh: refreshSwarm,
   } = useAntigravitySwarmBoard({
     sessionId: swarmSessionId,
-    active: active && swarmSessionId != null,
+    active: followBoards,
     liveHint,
     postsLimit: 0,
   })
   const {
-    board: teamworkBoard,
+    board: liveTeamwork,
     refreshing: teamworkRefreshing,
     refresh: refreshTeamwork,
   } = useAntigravityTeamworkBoard({
     sessionId: swarmSessionId,
-    active: active && swarmSessionId != null,
+    active: followBoards,
     liveHint,
     includeDocs: false,
   })
+  // The panel leaves Session Details mounted underneath it. Pause its disk
+  // polling without collapsing the boards and shifting the scroll position.
+  // Never carry the previous conversation's members over a tab switch.
+  const [last, setLast] = useState({
+    sessionId: swarmSessionId,
+    swarm: liveSwarm,
+    teamwork: liveTeamwork,
+  })
+  const sameSession = last.sessionId === swarmSessionId
+  const swarmBoard = covered && sameSession ? last.swarm : liveSwarm
+  const teamworkBoard = covered && sameSession ? last.teamwork : liveTeamwork
+  if (
+    !sameSession ||
+    last.swarm !== swarmBoard ||
+    last.teamwork !== teamworkBoard
+  ) {
+    setLast({
+      sessionId: swarmSessionId,
+      swarm: swarmBoard,
+      teamwork: teamworkBoard,
+    })
+  }
   const publishedSubAgents = useTranscriptInsightsPart(
     conversationId,
     (i) => i.subAgents ?? null
@@ -248,7 +262,7 @@ export function SessionDetailsInsights({
 
   const [linkedRefreshNonce, setLinkedRefreshNonce] = useState(0)
   useAuxTabRefresh("session_details", () => {
-    if (swarmSessionId != null) {
+    if (followBoards) {
       void refreshSwarm()
       void refreshTeamwork()
     }
@@ -1135,8 +1149,13 @@ const LINKED_SECTION = {
  * ("ask about this selection"), or checks ("is this right?"), a section each.
  * Delegated sessions open as full interactive tabs when inside the workbench
  * (falling back to the viewer drawer elsewhere); asks and checks open in the
- * ask drawer or beside files. Every row can be detached into an ordinary
+ * ask panel or beside files. Every row can be detached into an ordinary
  * conversation at the root of the sidebar.
+ *
+ * The asks' section is always there for a conversation that exists, empty or
+ * not: it is also where a question about the whole conversation is asked
+ * (`AskThisConversation`), no selection needed. The checks' renders nothing
+ * while there are none.
  */
 function LinkedConversationsSection({
   kind,
@@ -1155,16 +1174,34 @@ function LinkedConversationsSection({
   const tSection = useTranslations(section.namespace)
   const asks = useLinkedConversations(parentConversationId, kind, refreshNonce)
   const [open, setOpen] = useSessionDetailsSectionOpen(section.pref)
-  const openExisting = useAskConversationDrawerStore((s) => s.openExisting)
-  const openId = useAskConversationDrawerStore(
-    (s) => s.target?.conversationId ?? null
+  const openExisting = useAskConversationStore((s) => s.openExisting)
+  const openId = useAskConversationStore(
+    (s) => selectedAsk(s, parentConversationId)?.conversationId ?? null
   )
   const openAskTab = useOptionalWorkspaceActions()?.openAskTab ?? null
   const { canOpenTab, openConversationSummary } = useOpenConversationTab()
   const viewerHost = useSessionViewerHost()
-  const detach = useDetachAskConversation()
   const detachDelegate = useDetachDelegatedConversation()
-  const revealDrawer = useRevealAskDrawer()
+  // A first send can fail after another question replaced its editor. All
+  // such drafts still need a way back in until they acquire a database row.
+  const unsent = useAskConversationStore(
+    useShallow((s) =>
+      kind === "ask" && parentConversationId !== null
+        ? Object.values(s.targets).filter(
+            (target) =>
+              target.parentConversationId === parentConversationId &&
+              target.conversationId === null
+          )
+        : []
+    )
+  )
+  const selectedKey = useAskConversationStore((s) =>
+    kind === "ask" && parentConversationId !== null
+      ? s.selected[parentConversationId]
+      : undefined
+  )
+  const showDraft = useAskConversationStore((s) => s.showDraft)
+  const revealPanel = useRevealAskPanel()
   // The row to confirm converting, kept after the dialog closes so its text
   // doesn't empty out while it animates away.
   const [confirming, setConfirming] = useState<{
@@ -1202,19 +1239,6 @@ function LinkedConversationsSection({
       useAppWorkspaceStore
         .getState()
         .allFolders.find((folder) => folder.id === ask.folder_id)?.path ?? null
-    if (kind === "ask" && openAskTab) {
-      const title = formatConversationTitle(ask.title) || tSection("untitled")
-      openAskTab({
-        kind,
-        conversationId: ask.id,
-        parentConversationId,
-        agentType: ask.agent_type,
-        folderId: ask.folder_id,
-        workingDir,
-        title,
-      })
-      return
-    }
     const opened = openExisting({
       kind,
       parentConversationId,
@@ -1224,14 +1248,14 @@ function LinkedConversationsSection({
       // The folder list resolves the cwd by id; this is only its fallback.
       workingDir,
     })
-    if (opened) revealDrawer()
+    if (opened) revealPanel()
     else toast.warning(t("pendingFirstMessage"))
   }
   return (
     <InsightsSection
       icon={section.icon}
       title={tSection("title")}
-      summary={t("total", { count: rows.length })}
+      summary={t("total", { count: rows.length + unsent.length })}
       open={open}
       onOpenChange={setOpen}
     >
@@ -1246,8 +1270,42 @@ function LinkedConversationsSection({
           />
         </div>
       )}
-      {open && rows.length > 0 && (
+      {open && (rows.length > 0 || unsent.length > 0) && (
         <ul className="space-y-px">
+          {unsent.map((draft) => (
+            <li
+              key={draft.contextKey}
+              className="flex h-7 min-w-0 items-center"
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  if (showDraft(parentConversationId, draft.contextKey))
+                    revealPanel()
+                  else toast.warning(t("pendingFirstMessage"))
+                }}
+                className="flex h-full min-w-0 flex-1 items-center gap-2 rounded-md text-start outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+              >
+                <span
+                  aria-hidden="true"
+                  className="flex w-5 shrink-0 justify-center"
+                >
+                  <AgentIcon agentType={draft.agentType} className="size-4" />
+                </span>
+                <span
+                  className={cn(
+                    "min-w-0 flex-1 truncate text-[0.8125rem]",
+                    selectedKey === draft.contextKey &&
+                      "font-medium text-primary"
+                  )}
+                >
+                  {formatConversationTitle(
+                    draft.draftTitle ?? draft.initialSend?.draft.displayText
+                  ).trim() || tSection("untitled")}
+                </span>
+              </button>
+            </li>
+          ))}
           {rows.map((ask) => {
             const title =
               formatConversationTitle(ask.title) || tSection("untitled")
@@ -1287,7 +1345,7 @@ function LinkedConversationsSection({
                   </span>
                   {/* No fill on hover: only the title turns the accent
                       colour, as a navigator row's does. The one open in the
-                      drawer stays in it. */}
+                      panel stays in it. */}
                   <span
                     className={cn(
                       "min-w-0 flex-1 truncate text-[0.8125rem] transition-colors group-hover/askrow:text-primary",
@@ -1299,7 +1357,7 @@ function LinkedConversationsSection({
                     {title}
                   </span>
                 </button>
-                {openAskTab && kind === "check" && (
+                {openAskTab && kind !== "delegate" && (
                   <button
                     type="button"
                     aria-label={t("openBesideFiles")}
@@ -1343,44 +1401,18 @@ function LinkedConversationsSection({
           })}
         </ul>
       )}
-      <AlertDialog
-        open={confirmOpen && confirming != null}
+      <ConvertAskDialog
+        target={confirming}
+        onConvert={kind === "delegate" ? detachDelegate : undefined}
+        open={confirmOpen}
         onOpenChange={setConfirmOpen}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t("convertConfirmTitle")}</AlertDialogTitle>
-            <AlertDialogDescription>
-              {t("convertConfirmDescription", {
-                title: confirming?.title ?? "",
-              })}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t("cancel")}</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={() => {
-                if (!confirming) return
-                if (kind === "delegate") detachDelegate(confirming.id)
-                else detach(confirming.id)
-              }}
-            >
-              {t("convertConfirm")}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      />
     </InsightsSection>
   )
 }
 
-/**
- * Bring the ask drawer into view after opening something in it. The drawer is
- * mounted by the conversation column, which a maximized file hides — drawer
- * included — while this panel stays on screen: without this, what was just
- * opened (or sent) would run unseen until the column came back.
- */
-function useRevealAskDrawer(): () => void {
+/** Restore the source transcript too if a maximized file hid it. */
+function useRevealAskPanel(): () => void {
   const workspace = useOptionalWorkspaceActions()
   const activate = workspace?.activateConversationPane
   return useCallback(() => activate?.(), [activate])
@@ -1390,8 +1422,7 @@ function useRevealAskDrawer(): () => void {
  * Ask about the conversation as a whole: the same composer the selection
  * bubble opens ("ask about this selection"), minus the quote — it holds only
  * the mention of this conversation, the question typed after it. Sending opens
- * the ask in the side drawer, linked to this conversation, as a selection's
- * ask does. Folded to a row until clicked: the composer probes its agent's
+ * the linked ask in the panel by default, or beside the files if requested. Folded to a row until clicked: the composer probes its agent's
  * options as it opens.
  */
 function AskThisConversation({
@@ -1402,27 +1433,40 @@ function AskThisConversation({
   target: SessionDetailsAskTarget
 }) {
   const t = useTranslations("Folder.askConversations")
-  const openNew = useAskConversationDrawerStore((s) => s.openNew)
+  const openNew = useAskConversationStore((s) => s.openNew)
+  const revealPanel = useRevealAskPanel()
   const openNewAskTab = useOptionalWorkspaceActions()?.openNewAskTab ?? null
-  const revealDrawer = useRevealAskDrawer()
-  const [composing, setComposing] = useState(false)
-  if (!composing) {
+  const [destination, setDestination] = useState<"panel" | "files" | null>(null)
+  if (!destination) {
     return (
-      <button
-        type="button"
-        onClick={() => setComposing(true)}
-        className="group/askthis flex h-7 w-full min-w-0 items-center gap-2 rounded-md text-start outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
-      >
-        <span
-          aria-hidden="true"
-          className="flex w-5 shrink-0 justify-center text-muted-foreground transition-colors group-hover/askthis:text-primary"
+      <div className="group/ask flex h-7 min-w-0 items-center gap-1">
+        <button
+          type="button"
+          onClick={() => setDestination("panel")}
+          className="group/askthis flex h-full min-w-0 flex-1 items-center gap-2 rounded-md text-start outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
         >
-          <MessageCirclePlus className="size-4" />
-        </span>
-        <span className="min-w-0 flex-1 truncate text-[0.8125rem] text-muted-foreground transition-colors group-hover/askthis:text-primary">
-          {t("askThis")}
-        </span>
-      </button>
+          <span
+            aria-hidden="true"
+            className="flex w-5 shrink-0 justify-center text-muted-foreground transition-colors group-hover/askthis:text-primary"
+          >
+            <MessageCirclePlus className="size-4" />
+          </span>
+          <span className="min-w-0 flex-1 truncate text-[0.8125rem] text-muted-foreground transition-colors group-hover/askthis:text-primary">
+            {t("askThis")}
+          </span>
+        </button>
+        {openNewAskTab && (
+          <button
+            type="button"
+            aria-label={`${t("askThis")} ${t("openBesideFiles")}`}
+            title={t("openBesideFiles")}
+            onClick={() => setDestination("files")}
+            className="inline-flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity outline-none group-hover/ask:opacity-100 hover:text-foreground focus-visible:opacity-100 focus-visible:ring-[3px] focus-visible:ring-ring/50 [@media(hover:none)]:opacity-100"
+          >
+            <PanelRight className="size-3.5" />
+          </button>
+        )}
+      </div>
     )
   }
   return (
@@ -1439,22 +1483,9 @@ function AskThisConversation({
         defaultAgentInstance={target.agentInstance}
         defaultPath={target.workingDir}
         placeholder={t("askThisPlaceholder")}
-        onClose={() => setComposing(false)}
+        onClose={() => setDestination(null)}
         onSubmit={(draft, pick) => {
-          if (openNewAskTab) {
-            openNewAskTab({
-              parentConversationId,
-              agentType: pick.agentType,
-              agentInstance: pick.agentInstance,
-              folderId: target.folderId,
-              workingDir: target.workingDir,
-              initialSend: { draft, modeId: pick.modeId },
-              configValues: pick.configValues,
-            })
-            setComposing(false)
-            return true
-          }
-          const opened = openNew({
+          const request = {
             parentConversationId,
             agentType: pick.agentType,
             agentInstance: pick.agentInstance,
@@ -1462,12 +1493,18 @@ function AskThisConversation({
             workingDir: target.workingDir,
             initialSend: { draft, modeId: pick.modeId },
             configValues: pick.configValues,
-          })
-          // The drawer still holds another ask's unsent first message: keep
+          }
+          if (destination === "files" && openNewAskTab) {
+            openNewAskTab(request)
+            setDestination(null)
+            return true
+          }
+          const opened = openNew(request)
+          // The panel still holds another ask's unsent first message: keep
           // this one in the composer rather than dropping either.
           if (opened) {
-            setComposing(false)
-            revealDrawer()
+            setDestination(null)
+            revealPanel()
           } else toast.warning(t("pendingFirstMessage"))
           return opened
         }}

@@ -9,7 +9,7 @@ pub mod codex;
 pub mod codex_agent_message_text;
 pub mod codex_code_mode;
 mod codex_desktop_attachments;
-mod codex_async_questions;
+pub mod codex_async_questions;
 pub(crate) mod codex_external_link;
 mod codex_file_citations;
 mod codex_heartbeat;
@@ -2534,28 +2534,30 @@ pub fn strip_numbered_lines(text: &str) -> Option<String> {
 /// file from disk and matches the context lines to calculate real line numbers.
 /// Falls back gracefully if the file doesn't exist or context doesn't match.
 pub fn resolve_patch_line_numbers(turns: &mut [MessageTurn], cwd: Option<&str>) {
-    for turn in turns.iter_mut() {
-        for block in turn.blocks.iter_mut() {
-            if let ContentBlock::ToolUse {
-                ref tool_name,
-                ref mut input_preview,
-                ..
-            } = block
+    resolve_patch_line_numbers_with(turns, |path| load_file_lines(path, cwd));
+}
+
+fn resolve_patch_line_numbers_with(
+    turns: &mut [MessageTurn],
+    mut load: impl FnMut(&str) -> Option<Vec<String>>,
+) {
+    for turn in turns {
+        for block in &mut turn.blocks {
+            let ContentBlock::ToolUse { tool_name, input_preview, .. } = block else {
+                continue;
+            };
+            if !matches!(
+                tool_name.to_ascii_lowercase().as_str(),
+                "apply_patch" | "edit" | "patch" | "applypatch"
+            ) {
+                continue;
+            }
+            if let Some(resolved) = input_preview
+                .as_deref()
+                .filter(|text| text.contains("@@\n") || text.contains("@@\r\n"))
+                .and_then(|text| resolve_patch_text_with(text, &mut load))
             {
-                let name = tool_name.to_lowercase();
-                if !matches!(
-                    name.as_str(),
-                    "apply_patch" | "edit" | "patch" | "applypatch"
-                ) {
-                    continue;
-                }
-                if let Some(ref text) = input_preview {
-                    if text.contains("@@\n") || text.contains("@@\r\n") {
-                        if let Some(resolved) = resolve_patch_text(text, cwd) {
-                            *input_preview = Some(resolved);
-                        }
-                    }
-                }
+                *input_preview = Some(resolved);
             }
         }
     }
@@ -2582,157 +2584,50 @@ pub(crate) fn resolve_patch_line_numbers_tracking(turns: &mut [MessageTurn], cwd
 
     #[cfg(not(unix))]
     {
-        let mut lru: detail_cache::ByteBoundedLru<PathBuf, Option<Vec<String>>> =
-            detail_cache::ByteBoundedLru::new(
-                4096,
-                PATCH_FILE_CACHE_MAX_BYTES,
-                PATCH_FILE_CACHE_MAX_ENTRY_BYTES,
-            );
-
-        for turn in turns.iter_mut() {
-            for block in turn.blocks.iter_mut() {
-                if let ContentBlock::ToolUse {
-                    ref tool_name,
-                    ref mut input_preview,
-                    ..
-                } = block
-                {
-                    let name = tool_name.to_lowercase();
-                    if !matches!(
-                        name.as_str(),
-                        "apply_patch" | "edit" | "patch" | "applypatch"
-                    ) {
-                        continue;
-                    }
-                    if let Some(resolved) = input_preview
-                        .as_deref()
-                        .filter(|text| text.contains("@@\n") || text.contains("@@\r\n"))
-                        .and_then(|text| resolve_patch_text_tracked_win(text, cwd, &mut lru))
-                    {
-                        *input_preview = Some(resolved);
-                    }
-                }
+        let mut lru = detail_cache::ByteBoundedLru::<PathBuf, Option<Vec<String>>>::new(
+            4096,
+            PATCH_FILE_CACHE_MAX_BYTES,
+            PATCH_FILE_CACHE_MAX_ENTRY_BYTES,
+        );
+        resolve_patch_line_numbers_with(turns, |path| {
+            let target = patch_target(path, cwd)?;
+            if let Some(cached) = lru.get(&target) {
+                return cached.clone();
             }
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn load_file_lines_tracked_win(
-    path: &str,
-    cwd: Option<&str>,
-    lru: &mut detail_cache::ByteBoundedLru<PathBuf, Option<Vec<String>>>,
-) -> Option<Vec<String>> {
-    let read_one = |candidate: &Path,
-                    lru: &mut detail_cache::ByteBoundedLru<PathBuf, Option<Vec<String>>>|
-     -> Option<Vec<String>> {
-        if let Some(cached) = lru.get(candidate) {
-            return cached.clone();
-        }
-        let result = detail_cache::with_reader_tag(detail_cache::ReaderTag::Patch, || {
-            detail_cache::read_checked_regular_file_bytes(candidate, None)
+            match read_patch_lines(&target) {
+                Ok(lines) => {
+                    let est = lines.iter().map(|s| s.len() + 24).sum::<usize>();
+                    if est <= PATCH_FILE_CACHE_MAX_ENTRY_BYTES {
+                        lru.insert(target, Some(lines.clone()), est);
+                    }
+                    Some(lines)
+                }
+                Err(err) if err.is_not_found() => {
+                    lru.insert(target, None, 64);
+                    None
+                }
+                Err(_) => None,
+            }
         });
-        match result {
-            Ok(bytes) => {
-                let content = String::from_utf8(bytes).ok()?;
-                let lines: Vec<String> = content.lines().map(str::to_string).collect();
-                let est = lines.iter().map(|s| s.len() + 24).sum::<usize>();
-                if est <= PATCH_FILE_CACHE_MAX_ENTRY_BYTES {
-                    lru.insert(candidate.to_path_buf(), Some(lines.clone()), est);
-                }
-                Some(lines)
-            }
-            Err(err) if err.is_not_found() => {
-                lru.insert(candidate.to_path_buf(), None, 64);
-                None
-            }
-            Err(_) => None,
-        }
-    };
-
-    let p = Path::new(path);
-    if p.is_absolute() {
-        if let Some(lines) = read_one(p, lru) {
-            return Some(lines);
-        }
-    }
-    if let Some(base) = cwd {
-        let full = Path::new(base).join(path);
-        if let Some(lines) = read_one(&full, lru) {
-            return Some(lines);
-        }
-    }
-    None
-}
-
-#[cfg(not(unix))]
-fn resolve_patch_text_tracked_win(
-    patch: &str,
-    cwd: Option<&str>,
-    lru: &mut detail_cache::ByteBoundedLru<PathBuf, Option<Vec<String>>>,
-) -> Option<String> {
-    let mut output = String::with_capacity(patch.len() + 256);
-    let mut current_file_path: Option<String> = None;
-    let mut file_lines: Option<Vec<String>> = None;
-    let mut any_resolved = false;
-
-    let lines: Vec<&str> = patch.lines().collect();
-    let mut i = 0;
-
-    while i < lines.len() {
-        let line = lines[i];
-
-        if let Some(rest) = line
-            .strip_prefix("*** Update File: ")
-            .or_else(|| line.strip_prefix("*** Add File: "))
-        {
-            let path = rest.trim();
-            current_file_path = Some(path.to_string());
-            file_lines = load_file_lines_tracked_win(path, cwd, lru);
-            output.push_str(line);
-            output.push('\n');
-            i += 1;
-            continue;
-        }
-
-        if line == "@@" {
-            if let (Some(ref fl), true) = (&file_lines, current_file_path.is_some()) {
-                let hunk_lines = collect_hunk_lines(&lines, i + 1);
-                if let Some((old_start, old_count, new_count)) = find_hunk_position(fl, &hunk_lines)
-                {
-                    let new_start = old_start;
-                    output.push_str(&format!(
-                        "@@ -{},{} +{},{} @@\n",
-                        old_start, old_count, new_start, new_count
-                    ));
-                    any_resolved = true;
-                    i += 1;
-                    continue;
-                }
-            }
-            output.push_str(line);
-            output.push('\n');
-            i += 1;
-            continue;
-        }
-
-        output.push_str(line);
-        output.push('\n');
-        i += 1;
-    }
-
-    if any_resolved {
-        Some(output)
-    } else {
-        None
     }
 }
 
 /// Resolve a single patch text, replacing bare `@@` with `@@ -N,M +N,M @@`.
 pub fn resolve_patch_text(patch: &str, cwd: Option<&str>) -> Option<String> {
+    resolve_patch_text_with(patch, |path| load_file_lines(path, cwd))
+}
+
+/// The cache policy changes how a path is read, never which hunk it matches.
+fn resolve_patch_text_with(
+    patch: &str,
+    mut load: impl FnMut(&str) -> Option<Vec<String>>,
+) -> Option<String> {
     let mut output = String::with_capacity(patch.len() + 256);
-    let mut current_file_path: Option<String> = None;
+    let mut in_file = false;
     let mut file_lines: Option<Vec<String>> = None;
+    // Lines the file's earlier hunks added (or, below zero, removed): what
+    // separates a hunk's old start from its new one.
+    let mut delta: isize = 0;
     let mut any_resolved = false;
 
     let lines: Vec<&str> = patch.lines().collect();
@@ -2741,16 +2636,25 @@ pub fn resolve_patch_text(patch: &str, cwd: Option<&str>) -> Option<String> {
     while i < lines.len() {
         let line = lines[i];
 
-        // Detect file markers
-        if line.starts_with("*** Update File: ") || line.starts_with("*** Add File: ") {
-            let marker_end = if line.starts_with("*** Update File: ") {
-                17
-            } else {
-                14
-            };
-            let path = line[marker_end..].trim();
-            current_file_path = Some(path.to_string());
-            file_lines = load_file_lines(path, cwd);
+        if let Some(path) = line
+            .strip_prefix("*** Update File: ")
+            .or_else(|| line.strip_prefix("*** Add File: "))
+        {
+            in_file = true;
+            file_lines = load(path.trim());
+            delta = 0;
+            output.push_str(line);
+            output.push('\n');
+            i += 1;
+            continue;
+        }
+
+        // A renamed file is only at its new path once the patch has been
+        // applied, so read it there when the old path is gone.
+        if let Some(path) = line.strip_prefix("*** Move to: ") {
+            if in_file && file_lines.is_none() {
+                file_lines = load(path.trim());
+            }
             output.push_str(line);
             output.push('\n');
             i += 1;
@@ -2759,12 +2663,16 @@ pub fn resolve_patch_text(patch: &str, cwd: Option<&str>) -> Option<String> {
 
         // Detect bare @@ hunk header (no line numbers)
         if line == "@@" {
-            if let (Some(ref fl), true) = (&file_lines, current_file_path.is_some()) {
+            if let Some(fl) = &file_lines {
                 // Collect context lines from this hunk to find match position
                 let hunk_lines = collect_hunk_lines(&lines, i + 1);
-                if let Some((old_start, old_count, new_count)) = find_hunk_position(fl, &hunk_lines)
-                {
-                    let new_start = old_start; // same start for context-based patches
+                let (old_count, new_count) = hunk_line_counts(&hunk_lines);
+                let position = find_hunk_position(fl, &hunk_lines);
+                if let Some((start, side)) = position {
+                    let (old_start, new_start) = match side {
+                        HunkSide::Old => (start, start.saturating_add_signed(delta)),
+                        HunkSide::New => (start.saturating_add_signed(-delta).max(1), start),
+                    };
                     output.push_str(&format!(
                         "@@ -{},{} +{},{} @@\n",
                         old_start, old_count, new_start, new_count
@@ -2781,6 +2689,13 @@ pub fn resolve_patch_text(patch: &str, cwd: Option<&str>) -> Option<String> {
             continue;
         }
 
+        // Counted line by line, so a hunk under a header that names its place
+        // (`@@ fn main() {`), or under none, moves the ones after it as well.
+        if line.starts_with('+') {
+            delta += 1;
+        } else if line.starts_with('-') {
+            delta -= 1;
+        }
         output.push_str(line);
         output.push('\n');
         i += 1;
@@ -2795,36 +2710,33 @@ pub fn resolve_patch_text(patch: &str, cwd: Option<&str>) -> Option<String> {
 
 /// Load file lines from disk, trying both absolute path and cwd-relative.
 pub fn load_file_lines(path: &str, cwd: Option<&str>) -> Option<Vec<String>> {
-    use std::path::Path;
-
-    let read_lines = |target: &Path| -> Option<Vec<String>> {
-        let bytes = detail_cache::with_reader_tag(detail_cache::ReaderTag::Patch, || {
-            detail_cache::read_checked_regular_file_bytes(target, None).ok()
-        })?;
-        let content = String::from_utf8(bytes).ok()?;
-        Some(content.lines().map(|l| l.to_string()).collect())
-    };
-
-    let p = Path::new(path);
-    if p.is_absolute() {
-        if let Some(lines) = read_lines(p) {
-            return Some(lines);
-        }
-    }
-    if let Some(base) = cwd {
-        let full = Path::new(base).join(path);
-        if let Some(lines) = read_lines(&full) {
-            return Some(lines);
-        }
-    }
-    None
+    read_patch_lines(&patch_target(path, cwd)?).ok()
 }
 
-/// Collect lines belonging to a hunk (until next `@@` or `*** ` marker or end).
+fn patch_target(path: &str, cwd: Option<&str>) -> Option<PathBuf> {
+    let path = Path::new(path);
+    if path.is_absolute() {
+        Some(path.to_owned())
+    } else {
+        Some(Path::new(cwd?).join(path))
+    }
+}
+
+fn read_patch_lines(target: &Path) -> Result<Vec<String>, detail_cache::ReadFailure> {
+    let bytes = detail_cache::with_reader_tag(detail_cache::ReaderTag::Patch, || {
+        detail_cache::read_checked_regular_file_bytes(target, None)
+    })?;
+    let content = String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    Ok(content.lines().map(str::to_owned).collect())
+}
+
+/// Collect lines belonging to a hunk (until the next hunk header, bare or not,
+/// or `*** ` marker or end).
 fn collect_hunk_lines<'a>(lines: &'a [&'a str], start: usize) -> Vec<&'a str> {
     let mut result = Vec::new();
     for &line in &lines[start..] {
-        if line == "@@" || line.starts_with("*** ") {
+        if line.starts_with("@@") || line.starts_with("*** ") {
             break;
         }
         result.push(line);
@@ -2832,15 +2744,8 @@ fn collect_hunk_lines<'a>(lines: &'a [&'a str], start: usize) -> Vec<&'a str> {
     result
 }
 
-/// Find where a hunk's context lines match in the file, returning (start_line, old_count, new_count).
-/// `start_line` is 1-based.
-///
-/// The file on disk may be in either pre-patch or post-patch state, and may
-/// have been further modified. We try three strategies in order:
-/// 1. Contiguous match of context+added lines (post-patch file, no further edits)
-/// 2. Contiguous match of context+deleted lines (pre-patch file)
-/// 3. Subsequence match of context-only lines (file has been further modified)
-fn find_hunk_position(file_lines: &[String], hunk_lines: &[&str]) -> Option<(usize, usize, usize)> {
+/// `(old_count, new_count)` of a hunk: the lines it spans before and after.
+fn hunk_line_counts(hunk_lines: &[&str]) -> (usize, usize) {
     let mut old_count = 0usize;
     let mut new_count = 0usize;
     for hl in hunk_lines {
@@ -2853,7 +2758,26 @@ fn find_hunk_position(file_lines: &[String], hunk_lines: &[&str]) -> Option<(usi
             new_count += 1;
         }
     }
+    (old_count, new_count)
+}
 
+/// Which version of the file a hunk's position was found in.
+enum HunkSide {
+    /// The file before the patch: the position is the hunk's old start.
+    Old,
+    /// The file after the patch: the position is the hunk's new start.
+    New,
+}
+
+/// Find where a hunk's context lines match in the file, returning the 1-based
+/// line and which side of the hunk that line numbers.
+///
+/// The file on disk may be in either pre-patch or post-patch state, and may
+/// have been further modified. We try three strategies in order:
+/// 1. Contiguous match of context+added lines (post-patch file, no further edits)
+/// 2. Contiguous match of context+deleted lines (pre-patch file)
+/// 3. Subsequence match of context-only lines (file has been further modified)
+fn find_hunk_position(file_lines: &[String], hunk_lines: &[&str]) -> Option<(usize, HunkSide)> {
     // Strategy 1: contiguous match of context+added (post-patch)
     let new_view: Vec<&str> = hunk_lines
         .iter()
@@ -2861,7 +2785,7 @@ fn find_hunk_position(file_lines: &[String], hunk_lines: &[&str]) -> Option<(usi
         .map(|l| &l[1..])
         .collect();
     if let Some(pos) = find_contiguous(file_lines, &new_view) {
-        return Some((pos + 1, old_count, new_count));
+        return Some((pos + 1, HunkSide::New));
     }
 
     // Strategy 2: contiguous match of context+deleted (pre-patch)
@@ -2871,7 +2795,7 @@ fn find_hunk_position(file_lines: &[String], hunk_lines: &[&str]) -> Option<(usi
         .map(|l| &l[1..])
         .collect();
     if let Some(pos) = find_contiguous(file_lines, &old_view) {
-        return Some((pos + 1, old_count, new_count));
+        return Some((pos + 1, HunkSide::Old));
     }
 
     // Strategy 3: subsequence match of context-only lines (file further modified)
@@ -2881,7 +2805,7 @@ fn find_hunk_position(file_lines: &[String], hunk_lines: &[&str]) -> Option<(usi
         .map(|l| &l[1..])
         .collect();
     if let Some(pos) = find_subsequence(file_lines, &ctx_only) {
-        return Some((pos + 1, old_count, new_count));
+        return Some((pos + 1, HunkSide::New));
     }
 
     None
@@ -3625,6 +3549,74 @@ mod tests {
     use crate::models::ContentBlock;
 
     #[test]
+    fn bare_hunks_after_one_that_adds_lines_keep_old_and_new_starts_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        // The file as it is after the patch: the first hunk added two lines.
+        std::fs::write(
+            dir.path().join("notes.txt"),
+            "a\nb\nc\nnew 1\nnew 2\nd\ne\nf\ng\nh\ni\nj\nx 2\nk\n",
+        )
+        .unwrap();
+        let patch = "*** Begin Patch\n\
+                     *** Update File: notes.txt\n\
+                     @@\n b\n c\n+new 1\n+new 2\n d\n\
+                     @@\n i\n j\n-x\n+x 2\n k\n\
+                     *** End Patch\n";
+
+        let resolved = super::resolve_patch_text(patch, dir.path().to_str()).unwrap();
+
+        assert!(resolved.contains("@@ -2,3 +2,5 @@\n"), "{resolved}");
+        // Line 11 of the new file was line 9 before the two added lines.
+        assert!(resolved.contains("@@ -9,4 +11,4 @@\n"), "{resolved}");
+    }
+
+    #[test]
+    fn bare_hunks_found_in_the_file_before_the_patch_number_the_new_side_from_it() {
+        let dir = tempfile::tempdir().unwrap();
+        // The file as a permission request sees it: nothing applied yet.
+        std::fs::write(
+            dir.path().join("notes.txt"),
+            "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nx\nk\n",
+        )
+        .unwrap();
+        let patch = "*** Begin Patch\n\
+                     *** Update File: notes.txt\n\
+                     @@\n b\n-c\n-d\n e\n\
+                     @@\n i\n j\n-x\n+x 2\n k\n\
+                     *** End Patch\n";
+
+        let resolved = super::resolve_patch_text(patch, dir.path().to_str()).unwrap();
+
+        assert!(resolved.contains("@@ -2,4 +2,2 @@\n"), "{resolved}");
+        assert!(resolved.contains("@@ -9,4 +7,4 @@\n"), "{resolved}");
+    }
+
+    #[test]
+    fn hunks_under_a_named_header_or_none_still_move_the_bare_ones_after_them() {
+        let dir = tempfile::tempdir().unwrap();
+        // The file as it is after the patch, which added a line in each of its
+        // first three hunks.
+        std::fs::write(
+            dir.path().join("notes.txt"),
+            "a\nnew 1\nb\nc\nnew 2\nd\ne\nnew 3\nf\ng\nx 2\nh\n",
+        )
+        .unwrap();
+        let patch = "*** Begin Patch\n\
+                     *** Update File: notes.txt\n a\n+new 1\n b\n\
+                     @@\n c\n+new 2\n d\n\
+                     @@ d\n e\n+new 3\n f\n\
+                     @@\n g\n-x\n+x 2\n h\n\
+                     *** End Patch\n";
+
+        let resolved = super::resolve_patch_text(patch, dir.path().to_str()).unwrap();
+
+        // Counts only its own lines, not those under the named header after it.
+        assert!(resolved.contains("@@ -3,2 +4,3 @@\n"), "{resolved}");
+        assert!(resolved.contains("@@ d\n"), "{resolved}");
+        assert!(resolved.contains("@@ -7,3 +10,3 @@\n"), "{resolved}");
+    }
+
+    #[test]
     fn everything_is_read_once_and_in_order() {
         for count in [0, 1, 3, 100] {
             let items: Vec<usize> = (0..count).collect();
@@ -4212,6 +4204,45 @@ mod tests {
     }
 
     #[test]
+    fn bare_hunks_of_a_moved_file_are_numbered_from_where_it_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        // After the patch only the new path exists.
+        std::fs::write(dir.path().join("new.txt"), "a\nb\nc 2\nd\n").unwrap();
+        let patch = "*** Begin Patch\n\
+                     *** Update File: old.txt\n\
+                     *** Move to: new.txt\n\
+                     @@\n b\n-c\n+c 2\n d\n\
+                     *** End Patch\n";
+
+        let resolved = super::resolve_patch_text(patch, dir.path().to_str()).unwrap();
+
+        assert!(
+            resolved.contains("*** Move to: new.txt\n@@ -2,3 +2,3 @@\n"),
+            "{resolved}"
+        );
+    }
+
+    #[test]
+    fn bare_hunks_of_a_file_not_moved_yet_are_numbered_from_the_old_path() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("old.txt"), "a\nb\nc\nd\n").unwrap();
+        // The move will overwrite this file, where the hunk would sit lower.
+        std::fs::write(dir.path().join("new.txt"), "x\ny\nz\nb\nc\nd\n").unwrap();
+        let patch = "*** Begin Patch\n\
+                     *** Update File: old.txt\n\
+                     *** Move to: new.txt\n\
+                     @@\n b\n-c\n+c 2\n d\n\
+                     *** End Patch\n";
+
+        let resolved = super::resolve_patch_text(patch, dir.path().to_str()).unwrap();
+
+        assert!(
+            resolved.contains("*** Move to: new.txt\n@@ -2,3 +2,3 @@\n"),
+            "{resolved}"
+        );
+    }
+
+    #[test]
     fn path_matching_handles_separator_differences() {
         assert!(path_eq_for_matching(
             "/Users/demo/workspace/codeg",
@@ -4224,24 +4255,7 @@ mod tests {
     }
 
     #[cfg(not(unix))]
-    #[test]
-    fn resolve_patch_line_numbers_tracking_reuses_per_call_lru_without_hashing() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("big-patch.txt");
-        let file_lines: Vec<String> =
-            (0..600).map(|i| format!("line-{i:04}-abcdefgh")).collect();
-        let body = file_lines.join("\n");
-        assert!(body.len() > 8 * 1024);
-        std::fs::write(&target, &body).unwrap();
-
-        let patch_one = format!(
-            "*** Update File: {}\n@@\n line-0300-abcdefgh\n-line-0301-abcdefgh\n+line-0301-replaced\n",
-            target.display()
-        );
-        let patch_two = format!(
-            "*** Update File: {}\n@@\n line-0100-abcdefgh\n-line-0101-abcdefgh\n+line-0101-replaced\n",
-            target.display()
-        );
+    fn tracked_patch_pair(patch_one: String, patch_two: String, cwd: Option<&str>) -> [String; 2] {
         let mut turns = [MessageTurn {
             id: "t1".to_string(),
             role: TurnRole::Assistant,
@@ -4270,16 +4284,61 @@ mod tests {
             send_id: None,
             extension_appended: Vec::new(),
         }];
+        resolve_patch_line_numbers_tracking(&mut turns, cwd);
+        std::array::from_fn(|index| match &mut turns[0].blocks[index] {
+            ContentBlock::ToolUse { input_preview, .. } => input_preview.take().unwrap(),
+            _ => unreachable!(),
+        })
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn tracked_moves_share_hunk_offsets_and_cache_misses_only_within_one_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str();
+        std::fs::write(dir.path().join("new.txt"), "a\nadded\nb\nstart\nupdated\nend\n").unwrap();
+        let patch = "*** Update File: old.txt\n\
+                     *** Move to: new.txt\n\
+                     @@ section\n a\n+added\n b\n\
+                     @@\n start\n-old\n+updated\n end\n";
         let _guard = detail_cache::test_hooks::install();
-        resolve_patch_line_numbers_tracking(&mut turns, None);
-        let resolved_first = match &turns[0].blocks[0] {
-            ContentBlock::ToolUse { input_preview, .. } => input_preview.clone().unwrap(),
-            _ => unreachable!(),
-        };
-        let resolved_second = match &turns[0].blocks[1] {
-            ContentBlock::ToolUse { input_preview, .. } => input_preview.clone().unwrap(),
-            _ => unreachable!(),
-        };
+        for text in tracked_patch_pair(patch.into(), patch.into(), cwd) {
+            assert!(text.contains("@@ -3,3 +4,3 @@"), "{text}");
+        }
+        // The absent old path and present new one were each probed once.
+        assert_eq!(detail_cache::test_hooks::snapshot_counters().patch_open_attempts, 2);
+
+        // The next read must see a restored source and prefer its old side.
+        std::fs::write(dir.path().join("old.txt"), "a\nb\nc\nd\nstart\nold\nend\n").unwrap();
+        for text in tracked_patch_pair(patch.into(), patch.into(), cwd) {
+            assert!(text.contains("@@ -5,3 +6,3 @@"), "{text}");
+        }
+        let counters = detail_cache::test_hooks::snapshot_counters();
+        assert_eq!(counters.patch_open_attempts, 3);
+        assert_eq!(counters.windows_fingerprint_opens, 0);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn resolve_patch_line_numbers_tracking_reuses_per_call_lru_without_hashing() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("big-patch.txt");
+        let file_lines: Vec<String> =
+            (0..600).map(|i| format!("line-{i:04}-abcdefgh")).collect();
+        let body = file_lines.join("\n");
+        assert!(body.len() > 8 * 1024);
+        std::fs::write(&target, &body).unwrap();
+
+        let patch_one = format!(
+            "*** Update File: {}\n@@\n line-0300-abcdefgh\n-line-0301-abcdefgh\n+line-0301-replaced\n",
+            target.display()
+        );
+        let patch_two = format!(
+            "*** Update File: {}\n@@\n line-0100-abcdefgh\n-line-0101-abcdefgh\n+line-0101-replaced\n",
+            target.display()
+        );
+        let _guard = detail_cache::test_hooks::install();
+        let [resolved_first, resolved_second] = tracked_patch_pair(patch_one, patch_two, None);
         assert!(resolved_first.contains("@@ -301,"));
         assert!(resolved_second.contains("@@ -101,"));
         let counters = detail_cache::test_hooks::snapshot_counters();
@@ -4307,44 +4366,8 @@ mod tests {
             "*** Update File: {}\n@@\n line-20000-abcdefghijklmnop\n-line-20001-abcdefghijklmnop\n+line-20001-replaced\n",
             target.display()
         );
-        let mut turns = [MessageTurn {
-            id: "t1".to_string(),
-            role: TurnRole::Assistant,
-            blocks: vec![
-                ContentBlock::ToolUse {
-                    tool_use_id: Some("tu1".to_string()),
-                    tool_name: "apply_patch".to_string(),
-                    input_preview: Some(patch_one),
-                    status: None,
-                    meta: None,
-                },
-                ContentBlock::ToolUse {
-                    tool_use_id: Some("tu2".to_string()),
-                    tool_name: "apply_patch".to_string(),
-                    input_preview: Some(patch_two),
-                    status: None,
-                    meta: None,
-                },
-            ],
-            timestamp: chrono::Utc::now(),
-            usage: None,
-            duration_ms: None,
-            model: None,
-            completed_at: None,
-            agent_message_id: None,
-            send_id: None,
-            extension_appended: Vec::new(),
-        }];
         let _guard = detail_cache::test_hooks::install();
-        resolve_patch_line_numbers_tracking(&mut turns, None);
-        let resolved_first = match &turns[0].blocks[0] {
-            ContentBlock::ToolUse { input_preview, .. } => input_preview.clone().unwrap(),
-            _ => unreachable!(),
-        };
-        let resolved_second = match &turns[0].blocks[1] {
-            ContentBlock::ToolUse { input_preview, .. } => input_preview.clone().unwrap(),
-            _ => unreachable!(),
-        };
+        let [resolved_first, resolved_second] = tracked_patch_pair(patch_one, patch_two, None);
         assert!(resolved_first.contains("@@ -1001,"));
         assert!(resolved_second.contains("@@ -20001,"));
         let counters = detail_cache::test_hooks::snapshot_counters();

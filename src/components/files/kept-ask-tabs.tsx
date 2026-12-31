@@ -1,11 +1,26 @@
 "use client"
 
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
+import {
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
 import { useTranslations } from "next-intl"
 import { Columns2, Link2, Unlink } from "lucide-react"
 
 import { AgentIcon } from "@/components/agent-icon"
-import { CanvasConversationSurface } from "@/components/canvas/canvas-conversation-surface"
+import {
+  CanvasConversationSurface,
+  draftRuntimeConversationId,
+} from "@/components/canvas/canvas-conversation-surface"
+import {
+  AskDockParentContext,
+  AskSourceContext,
+} from "@/components/conversations/ask-panel-slot"
 import { ConversationStatusDot } from "@/components/conversations/conversation-status-dot"
 import { useAttachAskConversation } from "@/components/conversations/use-attach-ask-conversation"
 import { useDetachAskConversation } from "@/components/conversations/use-detach-ask-conversation"
@@ -29,7 +44,14 @@ import { formatConversationTitle } from "@/lib/conversation-title"
 import type { AgentType, ConversationStatus } from "@/lib/types"
 import { cn } from "@/lib/utils"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
-import { useAskConversationDrawerStore } from "@/stores/ask-conversation-drawer-store"
+import {
+  mountedAskRuntimeId,
+  useAskConversationStore,
+} from "@/stores/ask-conversation-store"
+import {
+  claimRuntimeSession,
+  releaseRuntimeSession,
+} from "@/stores/conversation-runtime-store"
 import { useConversationUncheckedStore } from "@/stores/conversation-unchecked-store"
 
 const LIVE_SURFACE_SOURCE = "file-ask-tabs"
@@ -149,7 +171,7 @@ export function KeptAskTabs() {
         if (
           activeTabId &&
           activeContextKeyRef.current == null &&
-          useAskConversationDrawerStore.getState().target == null
+          useAskConversationStore.getState().visibleConversationId == null
         ) {
           setActiveKey(activeTabId)
         }
@@ -177,6 +199,7 @@ const KeptAskTabView = memo(function KeptAskTabView({
 }) {
   const t = useTranslations("Folder.askConversations")
   const tCheck = useTranslations("Folder.checkConversations")
+  const dockParent = useContext(AskDockParentContext)
   const {
     closeFileTab,
     updateAskTabCreated,
@@ -199,6 +222,32 @@ const KeptAskTabView = memo(function KeptAskTabView({
   // re-fires, while letting `conversationId` flow through so a remounted
   // surface adopts a late-resolving `createAskConversation` row id.
   const [initialSend] = useState(tab.ask.initialSend ?? null)
+  // The same question may also be open in a panel or ordinary tab. Join
+  // its live transcript, even when its first send is still streaming under
+  // the draft's negative ID. Keep this tab's input/queue key independent.
+  const [runtimeId] = useState(
+    () =>
+      mountedAskRuntimeId(conversationId) ??
+      conversationId ??
+      draftRuntimeConversationId(contextKey)
+  )
+  useEffect(() => {
+    if (conversationId == null) return
+    const release = useAskConversationStore
+      .getState()
+      .registerFileRuntime(conversationId, runtimeId)
+    claimRuntimeSession(runtimeId)
+    return () => {
+      release()
+      const tabs = useTabStore.getState()
+      const inTab = (tabs.rawTabs ?? tabs.tabs ?? []).some(
+        (tab) => (tab.runtimeConversationId ?? tab.conversationId) === runtimeId
+      )
+      if (!inTab && mountedAskRuntimeId(conversationId) !== runtimeId) {
+        releaseRuntimeSession(runtimeId)
+      }
+    }
+  }, [conversationId, runtimeId])
 
   const asks = useLinkedConversations(parentConversationId, kind)
   const listed =
@@ -344,22 +393,26 @@ const KeptAskTabView = memo(function KeptAskTabView({
               </button>
             )}
         </div>
-        <CanvasConversationSurface
-          contextKey={contextKey}
-          conversationId={conversationId}
-          agentType={agentType}
-          draftTarget={draftTarget}
-          createDraftConversation={
-            parentConversationId != null ? createDraftConversation : undefined
-          }
-          initialSend={initialSend}
-          onInitialSendConsumed={handleInitialSendConsumed}
-          folderPickerOverride={folderPickerOverride}
-          checksOpenInDrawer
-          isActive={shown}
-          retainQueueOnUnmount={retainQueueOnUnmount}
-          className="min-h-0 flex-1"
-        />
+        <AskSourceContext.Provider value={dockParent ?? undefined}>
+          <CanvasConversationSurface
+            contextKey={contextKey}
+            conversationId={conversationId}
+            agentType={agentType}
+            draftTarget={draftTarget}
+            createDraftConversation={
+              parentConversationId != null ? createDraftConversation : undefined
+            }
+            initialSend={initialSend}
+            onInitialSendConsumed={handleInitialSendConsumed}
+            folderPickerOverride={folderPickerOverride}
+            runtimeConversationId={runtimeId}
+            checksOpenInPanel={dockParent != null}
+            takesJumps={false}
+            isActive={shown}
+            retainQueueOnUnmount={retainQueueOnUnmount}
+            className="min-h-0 flex-1"
+          />
+        </AskSourceContext.Provider>
       </OverlayHostHiddenProvider>
     </div>
   )

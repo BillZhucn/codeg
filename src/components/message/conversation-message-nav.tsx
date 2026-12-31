@@ -32,12 +32,17 @@ import { useLocale, useTranslations } from "next-intl"
 import { Virtualizer, type VirtualizerHandle } from "virtua"
 
 import { AgentIcon } from "@/components/agent-icon"
+import { OpenNavAgentViewerContext } from "@/components/conversations/ask-panel-slot"
 import { CompactDiff } from "@/components/diff/compact-diff"
-import { ViewModeToggle } from "@/components/diff/unified-diff-preview"
+import { ViewModeToggle } from "@/components/diff/view-mode-toggle"
 import { RailIcon } from "@/components/message/activity/rail-icon"
 import { StatusFigure } from "@/components/message/activity/step-visuals"
 import { MessageNavScrollContext } from "@/components/message/message-nav-scroll-context"
-import { useSessionViewerHost } from "@/components/message/session-viewer-host-context"
+import {
+  useSessionViewerHost,
+  type AgentSessionRequest,
+  type InlineAgentRequest,
+} from "@/components/message/session-viewer-host-context"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useMinuteNow } from "@/hooks/use-minute-now"
 import { useOpenFileTarget } from "@/hooks/use-open-file-target"
@@ -1018,6 +1023,7 @@ const NavNativeSubAgent = memo(function NavNativeSubAgent({
   const tParts = useTranslations("Folder.chat.contentParts")
   const viewerHost = useSessionViewerHost()
 
+  const openInPanel = useContext(OpenNavAgentViewerContext)
   const subagentType = item.subagentType?.trim() || null
   const description = item.description?.trim() || null
   const title =
@@ -1056,8 +1062,16 @@ const NavNativeSubAgent = memo(function NavNativeSubAgent({
 
   const handleClick = () => {
     if (canOpenViewer && viewerHost) {
+      const show = (request: AgentSessionRequest | InlineAgentRequest) => {
+        const render = viewerHost.renderInPanel
+        if (openInPanel && render) {
+          openInPanel((parentId) => render(request, parentId))
+        } else {
+          viewerHost.open(request)
+        }
+      }
       if (item.kind === "agentSession") {
-        viewerHost.open({
+        show({
           kind: "agentSession",
           sessionId: item.sessionId,
           agentType: item.agentType,
@@ -1067,7 +1081,7 @@ const NavNativeSubAgent = memo(function NavNativeSubAgent({
           live: item.live,
         })
       } else if (item.part) {
-        viewerHost.open({
+        show({
           kind: "inlineAgent",
           part: item.part,
           agentType: item.agentType,

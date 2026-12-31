@@ -328,6 +328,102 @@ describe("SessionViewerHost", () => {
     expect(viewer).toHaveAttribute("data-live", "true")
   })
 
+  it.each([42, -408])(
+    "stops the docked child's polling on its account's update under runtime %i",
+    async (runtimeId) => {
+      const { publishTranscriptInsights, retractTranscriptInsights } =
+        await import("@/stores/transcript-insights-store")
+      function Dock() {
+        return (
+          useSessionViewerHost()?.renderInPanel?.(
+            {
+              kind: "agentSession",
+              agentType: "codex",
+              instance: "codex@work",
+              sessionId: "child-42",
+              live: true,
+            },
+            42
+          ) ?? null
+        )
+      }
+      const publish = (instance: "codex@personal" | "codex@work") =>
+        act(() => {
+          publishTranscriptInsights(runtimeId, "owner-99", {
+            nav: {
+              count: 1,
+              entries: [],
+              earlier: null,
+              revealingTurnId: null,
+              currentTurnId: null,
+              running: null,
+            },
+            plan: { entries: [], streaming: false },
+            subAgents: [
+              {
+                kind: "agentSession",
+                agentType: "codex",
+                sessionId: "child-42",
+                key: "child",
+                parentToolUseId: "parent",
+                instance,
+                subagentType: null,
+                description: null,
+                prompt: null,
+                status: "completed",
+                live: false,
+              },
+            ],
+            actions: { selectNavEntry: vi.fn(), retryEarlierNav: vi.fn() },
+          })
+        })
+      try {
+        render(
+          <SessionViewerHost conversationId={runtimeId}>
+            <Dock />
+          </SessionViewerHost>
+        )
+        const viewer = screen.getByTestId("agent-session-viewer")
+        publish("codex@personal")
+        expect(viewer).toHaveAttribute("data-live", "true")
+        publish("codex@work")
+        expect(viewer).toHaveAttribute("data-live", "false")
+      } finally {
+        act(() => retractTranscriptInsights(runtimeId, "owner-99"))
+      }
+    }
+  )
+
+  it("remounts the dock for a different account with the same native session id", () => {
+    function Dock({ instance }: { instance: string }) {
+      return (
+        useSessionViewerHost()?.renderInPanel?.(
+          {
+            kind: "agentSession",
+            agentType: "codex",
+            instance,
+            sessionId: "same-id",
+            live: false,
+          },
+          99
+        ) ?? null
+      )
+    }
+    const view = (instance: string) => (
+      <SessionViewerHost conversationId={99}>
+        <Dock instance={instance} />
+      </SessionViewerHost>
+    )
+    const { rerender } = render(view("codex@work"))
+    const first = screen.getByTestId("agent-session-viewer")
+    rerender(view("codex@personal"))
+    expect(first).not.toBeInTheDocument()
+    expect(screen.getByTestId("agent-session-viewer")).toHaveAttribute(
+      "data-instance",
+      "codex@personal"
+    )
+  })
+
   it("renders nothing until something asks for a viewer", () => {
     render(
       <Harness>
@@ -474,93 +570,112 @@ describe("SessionViewerHost", () => {
     expect(inline).toHaveAttribute("data-agent-type", "claude_code")
   })
 
-  it("streams live part updates into an open inlineAgent viewer", async () => {
-    const { publishTranscriptInsights, retractTranscriptInsights } =
-      await import("@/stores/transcript-insights-store")
-    const initialPart: AdaptedToolCallPart = {
-      type: "tool-call",
-      toolCallId: "claude-live-1",
-      toolName: "agent",
-      input: '{"description":"Audit auth"}',
-      state: "input-available",
-    }
-    const updatedPart: AdaptedToolCallPart = {
-      ...initialPart,
-      state: "output-available",
-      output: "All auth checks verified",
-    }
+  it.each([false, true])(
+    "streams live inline updates for a saved draft with docked=%s",
+    async (docked) => {
+      const { publishTranscriptInsights, retractTranscriptInsights } =
+        await import("@/stores/transcript-insights-store")
+      const initialPart: AdaptedToolCallPart = {
+        type: "tool-call",
+        toolCallId: "claude-live-1",
+        toolName: "agent",
+        input: '{"description":"Audit auth"}',
+        state: "input-available",
+      }
+      const updatedPart: AdaptedToolCallPart = {
+        ...initialPart,
+        state: "output-available",
+        output: "All auth checks verified",
+      }
 
-    function LiveInlineOpener() {
-      const host = useSessionViewerHost()
-      return (
-        <button
-          type="button"
-          onClick={() =>
-            host?.open({
-              kind: "inlineAgent",
-              part: initialPart,
-              agentType: "claude_code",
-            })
-          }
-        >
-          open live inline
-        </button>
-      )
-    }
+      function LiveInlineOpener() {
+        const host = useSessionViewerHost()
+        if (docked) {
+          return (
+            host?.renderInPanel?.(
+              {
+                kind: "inlineAgent",
+                part: initialPart,
+                agentType: "claude_code",
+              },
+              42
+            ) ?? null
+          )
+        }
+        return (
+          <button
+            type="button"
+            onClick={() =>
+              host?.open({
+                kind: "inlineAgent",
+                part: initialPart,
+                agentType: "claude_code",
+              })
+            }
+          >
+            open live inline
+          </button>
+        )
+      }
 
-    try {
-      render(
-        <SessionViewerHost conversationId={99}>
-          <LiveInlineOpener />
-        </SessionViewerHost>
-      )
+      try {
+        render(
+          <SessionViewerHost conversationId={-408}>
+            <LiveInlineOpener />
+          </SessionViewerHost>
+        )
 
-      act(() => {
-        screen.getByText("open live inline").click()
-      })
-      expect(screen.getByTestId("inline-agent-viewer")).toHaveAttribute(
-        "data-state",
-        "input-available"
-      )
+        if (!docked)
+          act(() => {
+            screen.getByText("open live inline").click()
+          })
+        expect(screen.getByTestId("inline-agent-viewer")).toHaveAttribute(
+          "data-state",
+          "input-available"
+        )
 
-      act(() => {
-        publishTranscriptInsights(99, "owner-99", {
-          nav: {
-            count: 1,
-            entries: [],
-            earlier: null,
-            revealingTurnId: null,
-            currentTurnId: null,
-            running: null,
-          },
-          plan: { entries: [], streaming: false },
-          subAgents: [
-            {
-              kind: "inlineAgent",
-              key: "claude-live-1:inline",
-              parentToolUseId: "claude-live-1",
-              agentType: "claude_code",
-              subagentType: "Explore",
-              description: "Audit auth",
-              prompt: null,
-              status: "completed",
-              part: updatedPart,
+        act(() => {
+          publishTranscriptInsights(-408, "owner-99", {
+            nav: {
+              count: 1,
+              entries: [],
+              earlier: null,
+              revealingTurnId: null,
+              currentTurnId: null,
+              running: null,
             },
-          ],
-          actions: {
-            selectNavEntry: vi.fn(),
-            retryEarlierNav: vi.fn(),
-          },
+            plan: { entries: [], streaming: false },
+            subAgents: [
+              {
+                kind: "inlineAgent",
+                key: "claude-live-1:inline",
+                parentToolUseId: "claude-live-1",
+                agentType: "claude_code",
+                subagentType: "Explore",
+                description: "Audit auth",
+                prompt: null,
+                status: "completed",
+                part: updatedPart,
+              },
+            ],
+            actions: {
+              selectNavEntry: vi.fn(),
+              retryEarlierNav: vi.fn(),
+            },
+          })
         })
-      })
 
-      const inline = screen.getByTestId("inline-agent-viewer")
-      expect(inline).toHaveAttribute("data-state", "output-available")
-      expect(inline).toHaveAttribute("data-output", "All auth checks verified")
-    } finally {
-      act(() => retractTranscriptInsights(99, "owner-99"))
+        const inline = screen.getByTestId("inline-agent-viewer")
+        expect(inline).toHaveAttribute("data-state", "output-available")
+        expect(inline).toHaveAttribute(
+          "data-output",
+          "All auth checks verified"
+        )
+      } finally {
+        act(() => retractTranscriptInsights(-408, "owner-99"))
+      }
     }
-  })
+  )
 
   it("keeps the swarmBoard viewer open when the opener unmounts", () => {
     function SwarmOpener() {

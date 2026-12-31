@@ -544,7 +544,9 @@ pub fn expect_landed(
             "{label}: requested {requested:?}, but the agent settled on {current:?}.\n{available_summary}"
         ))),
         SetterOutcome::Accepted => Ok(true),
-        SetterOutcome::NotExecuted => Err(SessionOptionError::failed(format!(
+        // A per-call override cannot wait for a later turn like a UI pick.
+        // Reject this send so the caller can restore any earlier changes.
+        SetterOutcome::NotExecuted | SetterOutcome::TurnRuns => Err(SessionOptionError::failed(format!(
             "{label}: nothing was sent to the agent, so {requested:?} is not in effect.\n{available_summary}"
         ))),
         SetterOutcome::Refused { message } => Err(SessionOptionError::invalid(format!(
@@ -876,12 +878,14 @@ mod tests {
             .code,
             "invalid_options"
         );
-        assert_eq!(
-            expect_landed("model", "opus", &SetterOutcome::NotExecuted, "avail")
-                .unwrap_err()
-                .code,
-            "selection_failed"
-        );
+        for outcome in [SetterOutcome::NotExecuted, SetterOutcome::TurnRuns] {
+            assert_eq!(
+                expect_landed("model", "opus", &outcome, "avail")
+                    .unwrap_err()
+                    .code,
+                "selection_failed"
+            );
+        }
         assert_eq!(
             expect_landed(
                 "model",

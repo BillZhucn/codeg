@@ -18,6 +18,7 @@ import {
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import enMessages from "@/i18n/messages/en.json"
+import { OpenNavAgentViewerContext } from "@/components/conversations/ask-panel-slot"
 import { MessageNavScrollContext } from "@/components/message/message-nav-scroll-context"
 import {
   SessionViewerHostContext,
@@ -183,7 +184,10 @@ function renderList(
   {
     host = true,
     scrollElement = null,
-  }: { host?: boolean; scrollElement?: HTMLElement | null } = {}
+  }: {
+    host?: boolean
+    scrollElement?: HTMLElement | null
+  } = {}
 ) {
   const list: ReactNode = (
     <MessageNavList entries={entries} onSelect={vi.fn()} {...props} />
@@ -973,19 +977,39 @@ describe("MessageNavList", () => {
   })
 
   describe("sub-agents", () => {
-    function renderSubAgents(items: SessionSubAgentItem[], host = true) {
+    it("docks a native session in the parent's panel without also opening its drawer", () => {
+      const openInPanel =
+        vi.fn<(render: (parentId: number) => ReactNode) => void>()
+      renderSubAgents([source("tu-1")], true, openInPanel)
+      fireEvent.click(screen.getByTestId("nav-sub-agent"))
+      expect(openInPanel).toHaveBeenCalledTimes(1)
+      expect(openInPanel.mock.calls[0]![0](9)).toBe("agentSession:9")
+      expect(opened).toEqual([])
+    })
+
+    function renderSubAgents(
+      items: SessionSubAgentItem[],
+      host = true,
+      openInPanel:
+        | ((render: (parentId: number) => ReactNode) => void)
+        | null = null
+    ) {
       const tree = (
-        <>
+        <OpenNavAgentViewerContext.Provider value={openInPanel}>
           {items.map((item, idx) => (
             <SubAgentItemRow key={idx} item={item} />
           ))}
-        </>
+        </OpenNavAgentViewerContext.Provider>
       )
       return render(
         <NextIntlClientProvider locale="en" messages={enMessages}>
           {host ? (
             <SessionViewerHostContext.Provider
-              value={{ open: (request) => opened.push(request) }}
+              value={{
+                open: (request) => opened.push(request),
+                renderInPanel: (request, parentId) =>
+                  request.kind + ":" + parentId,
+              }}
             >
               {tree}
             </SessionViewerHostContext.Provider>

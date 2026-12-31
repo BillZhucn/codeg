@@ -209,6 +209,7 @@ import { LegacyDraftRecovery } from "@/components/chat/composer/legacy-draft-rec
 import { addToDraft } from "@/components/chat/composer/add-to-draft"
 import { VoiceBar, VoiceButton } from "@/components/chat/composer/voice"
 import { useOverlayHostHidden } from "@/components/ui/overlay-host-hidden"
+import { isAskPanelElement } from "@/lib/ask-panel-focus"
 import { isUnderWay } from "@/lib/voice/session"
 import { useVoiceShortcut } from "@/lib/voice/shortcut"
 import { useComposerVoice } from "@/lib/voice/use-composer-voice"
@@ -1045,6 +1046,13 @@ export function MessageInput({
     writeDraftNow()
   }, [writeDraftNow])
 
+  // Switching questions can replace an editor before the debounce expires.
+  // Flush while the old editor is still attached, also when a new question
+  // gets its permanent storage key.
+  useLayoutEffect(() => {
+    if (isAskPanelElement(containerRef.current)) return flushDraftSave
+  }, [flushDraftSave])
+
   const flushDraftSaveRef = useRef(flushDraftSave)
   useLayoutEffect(() => {
     flushDraftSaveRef.current = flushDraftSave
@@ -1155,7 +1163,9 @@ export function MessageInput({
 
   // Leaving a tab also cancels an explicit focus, even when no automatic
   // focus was scheduled (a turn in progress, or a coarse pointer).
+  const activeComposerRef = useRef(isActive)
   useLayoutEffect(() => {
+    activeComposerRef.current = isActive
     if (!isActive) editorRef.current?.cancelProgrammaticFocus()
   }, [isActive])
 
@@ -1184,7 +1194,8 @@ export function MessageInput({
   useEffect(() => {
     if (!isActive || !effectiveComposerReady || isPrompting) return
     if (isPrimaryPointerCoarse()) return
-    // Preserve the active find bar in this tile before scheduling focus.
+    // RichComposer guards both sides of the split at scheduling and again
+    // inside its frame. Also keep this tile's find bar active.
     const finding = document.activeElement
       ?.closest("[data-conversation-find]")
       ?.closest("[data-tile-scroll-item]")
@@ -1314,7 +1325,10 @@ export function MessageInput({
         }
         setComposerEmpty(isComposerEmpty(editor))
         writeDraftNow()
-        handle?.focusProgrammatic("end")
+        // A background ask can finish after it was hidden, or while the
+        // user types on the other side of a split. Restore without stealing
+        // the caret. A tab switch alone must never re-inject this payload.
+        if (activeComposerRef.current) handle?.focusProgrammatic("auto")
       } else if (handle) {
         const editor = handle.getEditor()
         const quotesProvided = payload.quotes !== undefined

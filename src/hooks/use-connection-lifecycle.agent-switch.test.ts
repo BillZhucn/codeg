@@ -116,6 +116,15 @@ describe("useConnectionLifecycle config edits across an agent switch", () => {
     expect(conn.setConfigOption).not.toHaveBeenCalled()
   })
 
+  it("passes a rejected change to the composer instead of reporting success", async () => {
+    conn.agentType = "codex"
+    const { result } = renderDraft()
+    conn.setConfigOption.mockRejectedValueOnce(new Error("refused"))
+    await expect(
+      result.current.handleSetConfigOption("mode", "plan")
+    ).rejects.toThrow("refused")
+  })
+
   it("applies the edit once the connection is the selected agent's", async () => {
     conn.agentType = "codex"
     const { result } = renderDraft()

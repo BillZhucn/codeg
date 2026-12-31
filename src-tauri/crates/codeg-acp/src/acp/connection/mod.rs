@@ -13,7 +13,7 @@ mod preferred_mode;
 use preferred_mode::with_default_auto_mode;
 
 use agent_client_protocol::schema::v1::{
-    AuthenticateRequest, CancelNotification,
+    AuthenticateRequest, BooleanConfigOptionCapabilities, CancelNotification,
     ClientCapabilities, ClientSessionCapabilities,
     CloseSessionRequest, CompactionCapabilities, ContentBlock, ContentChunk,
     CreateTerminalRequest, CreateTerminalResponse, ElicitationCapabilities,
@@ -26,7 +26,8 @@ use agent_client_protocol::schema::v1::{
     ReleaseTerminalRequest, ReleaseTerminalResponse, RequestPermissionOutcome,
     RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest,
     ResumeSessionResponse, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
-    SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectGroup,
+    SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigOptionsCapabilities,
+    SessionConfigSelectGroup,
     SessionConfigSelectOption, SessionConfigSelectOptions, SessionId, SessionModeState,
     SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
     SetSessionModeRequest, StopReason, TerminalExitStatus,
@@ -78,7 +79,6 @@ use crate::acp::types::{
 use crate::logging::throttle::LeadingEdgeThrottle;
 use crate::models::agent::AgentType;
 use crate::network::proxy;
-use crate::parsers::COMPACTION_SUMMARY_META_KEY;
 use crate::acp::emit::{emit_with_state, emit_with_state_built};
 use crate::acp::mirror::Mirror;
 use crate::driver::shell::{
@@ -143,7 +143,7 @@ pub(crate) fn option_info_scopes_model_list(option: &SessionConfigOptionInfo) ->
     !is_model && !is_mode && option.category.as_deref() != Some("thought_level")
 }
 
-pub use self::errors::agent_error_text;
+pub use self::errors::{agent_error_text, is_setter_failure};
 pub(crate) use self::errors::GOAL_CONTROL_FAILED_ERROR_CODE;
 pub(crate) use self::fork_rewind::compaction_failure_error;
 pub(crate) use self::handshake::version_at_least;
@@ -167,7 +167,6 @@ pub(crate) use crate::acp::dialect::antigravity::launch::{
 };
 // Shared readers the dialects (`crate::acp::dialect`) build their frames with.
 pub(crate) use self::ext::air_task_str;
-pub(crate) use self::fork_rewind::{compaction_summary_text, CONTEXT_COMPACTION_TITLE};
 // What the OpenCode dialect builds its helper env and update `_meta` with.
 pub(crate) use self::launch::prepend_agent_install_dirs_path;
 pub(crate) use self::updates::PARENT_TOOL_CALL_META_KEY;
@@ -1425,7 +1424,7 @@ async fn run_connection(
                 &handshake,
                 tokio::time::timeout(
                     std::time::Duration::from_secs(60),
-                    send_initialize(&cx, &init_request, composes),
+                    send_initialize(&cx, &init_request, agent_type, composes),
                 ),
             )
             .await?
@@ -2186,6 +2185,14 @@ async fn run_connection(
                             }
                             // Compaction IS history, which is why it is
                             // claimed here: see `replayed_compaction`.
+                            if let Some(frame) = compaction_frame(&dispatch) {
+                                if recording {
+                                    recording =
+                                        record_hydrated_update(transcript, &sid, &frame.update)
+                                            .await;
+                                }
+                                continue;
+                            }
                             match replayed_compaction(dialect, &dispatch, hydrate_from_replay) {
                                 ReplayedCompaction::NotCompaction => {}
                                 ReplayedCompaction::Drop => continue,
@@ -2406,12 +2413,17 @@ async fn run_connection(
                             // A provider refusal carries codex's own sentence
                             // in `details`, which names both providers; the
                             // banner quotes that rather than the error dump.
-                            let message = if code == "provider_mismatch" {
-                                error_details_text(&e)
+                            // Kimi's of another folder is the message, which
+                            // names the folder.
+                            let message = match code {
+                                "provider_mismatch" => error_details_text(&e)
                                     .map(|details| codex_provider_refusal_text(&details).to_string())
-                                    .unwrap_or(err_str)
-                            } else {
-                                err_str
+                                    .unwrap_or(err_str),
+                                "session_other_folder" => e
+                                    .message
+                                    .trim_start_matches("Invalid params: ")
+                                    .to_string(),
+                                _ => err_str,
                             };
                             emit_with_state(
                                 &state,
@@ -3084,6 +3096,9 @@ async fn run_conversation_loop(
                         .and_then(|frame| dialect.compaction_frame(&frame))
                         .or_else(|| session_compaction_event(&dispatch))
                     {
+                        if let Some(frame) = compaction_frame(&dispatch).filter(|_| prompted) {
+                            record_transcript_update(transcript, &frame.session_id.0, &frame.update);
+                        }
                         emit_with_state(&st, &h, event).await;
                     } else if raw_frame(&dispatch).is_some_and(|frame| {
                         dialect.frame_flag(crate::acp::dialect::FrameFlag::Internal, &frame)
@@ -3537,14 +3552,18 @@ async fn run_conversation_loop(
                 // and the first prompt after Stop may be refused and re-sent. A
                 // steer that reached the CLI between a refusal and the re-send
                 // would run ahead of the prompt it was meant to steer, so steers
-                // in this turn take the queue fallback and follow it instead.
+                // take the queue fallback and follow it instead until the prompt
+                // is known to be taken (`mid_turn_prompts::admitted`). Not for
+                // the whole turn: a background task can keep it open for hours.
                 let steer_via_queue = after_antigravity_cancel;
+                let (prompt_sent, prompt_sent_at) = tokio::sync::watch::channel(None);
                 let mut prompt_response: PromptAnswer =
                     if std::mem::take(&mut after_antigravity_cancel) {
                         Box::pin(mid_turn_prompts::prompt_after_antigravity_cancel(
                             cx.clone(),
                             prompt_request,
                             retry_stop.clone(),
+                            prompt_sent,
                         ))
                     } else {
                         Box::pin(
@@ -3814,6 +3833,13 @@ async fn run_conversation_loop(
                                 // `/compact` turn produces nothing else
                                 // at all.
                                 probe.saw_agent_output = true;
+                                if let Some(frame) = compaction_frame(&dispatch) {
+                                    record_transcript_update(
+                                        transcript,
+                                        &frame.session_id.0,
+                                        &frame.update,
+                                    );
+                                }
                                 emit_with_state(&st, &h, event).await;
                             } else if raw_frame(&dispatch).is_some_and(|frame| {
                                 dialect.frame_flag(crate::acp::dialect::FrameFlag::Internal, &frame)
@@ -4682,6 +4708,7 @@ async fn run_conversation_loop(
                                             || expect_turns_completed
                                                 .is_some_and(|expect| s.turns_completed != expect);
                                         let unadmitted_follow_up = steer_via_queue
+                                            && !mid_turn_prompts::admitted(&prompt_sent_at)
                                             && matches!(s.native_steering, Some(NativeSteering::MidTurnPrompt(_)));
                                         if wrong_turn || unadmitted_follow_up {
                                             let _ = reply.send(Err(AcpError::NoActiveTurn));

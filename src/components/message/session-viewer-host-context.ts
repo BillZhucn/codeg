@@ -11,7 +11,7 @@
  * out of that loop.
  */
 
-import { createContext, useContext } from "react"
+import { createContext, useContext, type ReactNode } from "react"
 
 import type { DelegationCardSource } from "@/hooks/use-delegation-card-model"
 import type { AgentInstanceId } from "@/lib/agent-contract"
@@ -142,6 +142,12 @@ export type SessionViewerRequest =
 
 export interface SessionViewerHostValue {
   open: (request: SessionViewerRequest) => void
+  /** A native child opened beside the parent from the navigator. The viewer
+   * stays above virtualized rows, as it does when shown in a drawer. */
+  renderInPanel?: (
+    request: AgentSessionRequest | InlineAgentRequest,
+    parentId: number
+  ) => ReactNode
 }
 
 export const SessionViewerHostContext =

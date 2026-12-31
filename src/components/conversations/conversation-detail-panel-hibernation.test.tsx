@@ -671,6 +671,7 @@ import {
 } from "@/components/message/virtualized-message-thread"
 import { getFolderConversation } from "@/lib/api"
 import { useTabStore } from "@/stores/tab-store"
+import { useAskConversationStore } from "@/stores/ask-conversation-store"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 
 function makeTab(
@@ -718,6 +719,7 @@ function makeRuntimeSession(
 
 function resetAll() {
   cleanup()
+  useAskConversationStore.getState().reset()
   resetUnsentPrompts()
   resetConversationRuntimeStore()
   clearTabScrollCache()
@@ -1254,65 +1256,77 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
     expect(woken?.turns).toHaveLength(200)
   })
 
-  it("releases a preserved runtime session when a hibernated tab is closed", async () => {
-    testState.isMobile = true
-    const tabs = [
-      makeTab("tab-1", 1),
-      makeTab("tab-pad-a", 1001),
-      makeTab("tab-pad-b", 1002),
-      ...Array.from({ length: 7 }, (_, idx) =>
-        makeTab(`tab-${idx + 2}`, idx + 2)
-      ),
-    ]
-    for (const tab of tabs) {
-      testState.connections.set(
-        tab.id,
-        createMockConnection(tab.id, { status: "connected" })
-      )
-    }
+  it.each([false, true])(
+    "on closing a hibernated tab, keeps its session only while another ask view owns it (shared: %s)",
+    async (shared) => {
+      const runtimeId = shared ? -808 : 8
+      const release = shared
+        ? useAskConversationStore.getState().registerFileRuntime(8, runtimeId)
+        : undefined
+      testState.isMobile = true
+      const tabs = [
+        makeTab("tab-1", 1),
+        makeTab("tab-pad-a", 1001),
+        makeTab("tab-pad-b", 1002),
+        ...Array.from({ length: 7 }, (_, idx) =>
+          idx === 6 && shared
+            ? { ...makeTab("tab-8", 8), runtimeConversationId: runtimeId }
+            : makeTab(`tab-${idx + 2}`, idx + 2)
+        ),
+      ]
+      for (const tab of tabs) {
+        testState.connections.set(
+          tab.id,
+          createMockConnection(tab.id, { status: "connected" })
+        )
+      }
 
-    useConversationRuntimeStore.setState({
-      byConversationId: new Map([[8, makeRuntimeSession(8)]]),
-    })
-    useAppWorkspaceStore.setState({
-      folders: [{ id: 1, name: "repo", path: "/repo" } as never],
-      allFolders: [{ id: 1, name: "repo", path: "/repo" } as never],
-      conversations: [],
-    })
-    useTabStore.setState({
-      rawTabs: tabs,
-      tabs,
-      activeTabId: "tab-1",
-      groupLayout: singleGroupLayout("g-main"),
-      groupOf: {},
-      groupSelection: { "g-main": "tab-1" },
-      tileByGroup: {},
-      groupViews: {},
-    })
-
-    render(<ConversationDetailPanel />)
-    expect(screen.queryByTestId("shell-tab-8")).toBeNull()
-    expect(useConversationRuntimeStore.getState().byConversationId.has(8)).toBe(
-      true
-    )
-
-    act(() => {
-      const remaining = tabs.filter((t) => t.id !== "tab-8")
-      useTabStore.setState({
-        rawTabs: remaining,
-        tabs: remaining,
+      useConversationRuntimeStore.setState({
+        byConversationId: new Map([
+          [runtimeId, makeRuntimeSession(runtimeId, { dbConversationId: 8 })],
+        ]),
       })
-    })
+      useAppWorkspaceStore.setState({
+        folders: [{ id: 1, name: "repo", path: "/repo" } as never],
+        allFolders: [{ id: 1, name: "repo", path: "/repo" } as never],
+        conversations: [],
+      })
+      useTabStore.setState({
+        rawTabs: tabs,
+        tabs,
+        activeTabId: "tab-1",
+        groupLayout: singleGroupLayout("g-main"),
+        groupOf: {},
+        groupSelection: { "g-main": "tab-1" },
+        tileByGroup: {},
+        groupViews: {},
+      })
 
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 10))
-    })
+      render(<ConversationDetailPanel />)
+      expect(screen.queryByTestId("shell-tab-8")).toBeNull()
+      expect(
+        useConversationRuntimeStore.getState().byConversationId.has(runtimeId)
+      ).toBe(true)
 
-    expect(testState.disconnectIfIdle).toHaveBeenCalledWith("tab-8")
-    expect(useConversationRuntimeStore.getState().byConversationId.has(8)).toBe(
-      false
-    )
-  })
+      act(() => {
+        const remaining = tabs.filter((t) => t.id !== "tab-8")
+        useTabStore.setState({
+          rawTabs: remaining,
+          tabs: remaining,
+        })
+      })
+
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 10))
+      })
+
+      expect(testState.disconnectIfIdle).toHaveBeenCalledWith("tab-8")
+      expect(
+        useConversationRuntimeStore.getState().byConversationId.has(runtimeId)
+      ).toBe(shared)
+      release?.()
+    }
+  )
 
   it("re-adopts the preserved virtual runtimeConversationId when waking a bound draft-originated tab", () => {
     testState.isMobile = true

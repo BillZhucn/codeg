@@ -40,6 +40,7 @@ import type {
   PromptRewindTarget,
   PromptSendWatch,
 } from "@/lib/api"
+import type { PickTaken } from "@/contexts/acp/actions-context"
 import { DeliveryUnknownError, isAnswerLost } from "@/lib/prompt-delivery"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import {
@@ -74,6 +75,8 @@ interface UseConnectionLifecycleOptions {
   isActive: boolean
   /** True while this tab is an unpinned preview tab (delays cold auto-connect). */
   isPreviewTab?: boolean
+  /** Continue a queued first send while hidden, without taking activeKey. */
+  autoConnect?: boolean
   workingDir?: string
   sessionId?: string
   /**
@@ -203,7 +206,7 @@ export interface UseConnectionLifecycleReturn {
     configId: string,
     valueId: string,
     opts?: { saveAsDefault?: boolean }
-  ) => Promise<boolean>
+  ) => Promise<PickTaken>
   handleCancel: () => void
   /**
    * A prompt this surface sent is still being admitted — the extensions'
@@ -301,6 +304,7 @@ export function useConnectionLifecycle({
   agentInstance,
   isActive,
   isPreviewTab = false,
+  autoConnect = isActive,
   workingDir,
   sessionId,
   conversationId,
@@ -533,7 +537,7 @@ export function useConnectionLifecycle({
     }
   }, [isActive, contextKey, setActiveKey, touchActivity])
 
-  // A mounted draft (including a canvas card, docked ask or ask drawer) now
+  // A mounted draft (including a canvas card or docked ask) now
   // has a confirmed key and cwd. Start at commit instead of waiting for the
   // passive effects of the surrounding workspace. The microtask keeps the
   // launch out of layout and cancels a discarded commit / Strict Mode replay.
@@ -541,7 +545,7 @@ export function useConnectionLifecycle({
   const startsOnCommit = useRef(false)
   useLayoutEffect(() => {
     if (
-      !isActive ||
+      !autoConnect ||
       !workingDir ||
       hasLoadError ||
       isPreviewTab ||
@@ -566,10 +570,11 @@ export function useConnectionLifecycle({
     // Same activation boundary as the passive effect. In particular, a
     // status change or the first send binding a row must not start another.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isActive, hasLoadError, workingDir, connectFor])
+  }, [autoConnect, hasLoadError, workingDir, connectFor])
 
-  // Auto-connect when tab becomes active and workingDir is available.
-  // Depends on isActive + workingDir + connectFor so that connections wait
+  // Auto-connect for a visible tab or an ask whose queued first message
+  // is still waiting. Only the active view claims focus above.
+  // Depends on autoConnect + workingDir + connectFor so that connections wait
   // for folder info to load (workingDir transitions from undefined →
   // folder.path), and so that changing folders, or a draft's agent or source,
   // on an already-connected tab triggers a reconnect. The context's connect()
@@ -578,7 +583,7 @@ export function useConnectionLifecycle({
   // this to avoid infinite reconnect loops on transient errors.
   useEffect(() => {
     clearPreviewDebounceTimer()
-    if (!isActive || hasLoadError) return
+    if (!autoConnect || hasLoadError) return
     if (startsOnCommit.current) return
     if (!workingDir) return
     const { agentType } = agentRef.current
@@ -617,7 +622,7 @@ export function useConnectionLifecycle({
       clearPreviewDebounceTimer()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isActive, hasLoadError, workingDir, connectFor])
+  }, [autoConnect, hasLoadError, workingDir, connectFor])
 
   // Flush a pending preview debounce once when the user explicitly pins the
   // tab. Pinning while already connecting or connected is a 0-call no-op.
@@ -1106,12 +1111,9 @@ export function useConnectionLifecycle({
         return Promise.resolve(false)
       }
       touchActivity(contextKey)
-      return connSetConfigOption(configId, valueId, opts).catch(
-        (e: unknown) => {
-          console.error("[ConnLifecycle] setConfigOption:", e)
-          return true
-        }
-      )
+      // The composer distinguishes a refusal from a change still waiting
+      // for the turn to end. Reporting success here would release its queue.
+      return connSetConfigOption(configId, valueId, opts)
     },
     [agentType, connAgentType, connSetConfigOption, contextKey, touchActivity]
   )

@@ -840,12 +840,15 @@ export async function acpSetMode(
   return getTransport().call("acp_set_mode", { connectionId, modeId })
 }
 
+/** Resolves to `false` when nobody took it: the agent takes it between turns
+ *  only and one runs, or the connection ended first. An older server says
+ *  nothing (`null`). */
 export async function acpSetConfigOption(
   connectionId: string,
   configId: string,
   valueId: string,
   options?: CallOptions
-): Promise<void> {
+): Promise<boolean | null> {
   return getTransport().call(
     "acp_set_config_option",
     // Asked again (`untilAnswered`), the server sets it only once.
@@ -1807,6 +1810,14 @@ export interface CustomAgentInfo {
    * any server is sent.
    */
   supportsMcp: boolean
+  /**
+   * The optional ACP client capabilities the user turned on or off, by their
+   * path under `clientCapabilities`. One that is missing is automatic: codeg
+   * decides by the CLI the agent runs.
+   */
+  clientCapabilities: Record<string, boolean>
+  /** What automatic does for this agent, for every capability there is. */
+  clientCapabilityDefaults: Record<string, boolean>
   /** False when the definition cannot launch here (e.g. no build for this OS). */
   launchable: boolean
   problem: string | null
@@ -1857,6 +1868,11 @@ export async function acpSaveCustomAgent(params: {
    * on, for a new row) — the safe default here is what is already stored.
    */
   supportsMcp?: boolean
+  /**
+   * Client capabilities, the whole map: one left out of it is automatic.
+   * Without the map the stored ones are kept.
+   */
+  clientCapabilities?: Record<string, boolean>
 }): Promise<void> {
   return getTransport().call("acp_save_custom_agent", { params })
 }
@@ -1885,7 +1901,10 @@ export async function acpPatchCustomAgent(
       CustomAgentInfo,
       "skillsSharedStore" | "skillsDir" | "supportsMcp" | "versionProbe"
     >
-  >
+  > & {
+    /** Only the ones that change; null goes back to automatic. */
+    clientCapabilities?: Record<string, boolean | null>
+  }
 ): Promise<void> {
   const current = (await acpListCustomAgents()).find(
     (a) => a.registryId === registryId
@@ -1895,6 +1914,7 @@ export async function acpPatchCustomAgent(
     // saving would re-create the definition the user just removed.
     throw new Error(`Custom agent ${registryId} no longer exists`)
   }
+  const { clientCapabilities, ...rest } = patch
   return acpSaveCustomAgent({
     registryId: current.registryId,
     name: current.name,
@@ -1907,9 +1927,25 @@ export async function acpPatchCustomAgent(
     skillsSharedStore: current.skillsSharedStore,
     skillsDir: current.skillsDir,
     supportsMcp: current.supportsMcp,
+    clientCapabilities: withClientCapabilities(
+      current.clientCapabilities,
+      clientCapabilities
+    ),
     versionProbe: current.versionProbe,
-    ...patch,
+    ...rest,
   })
+}
+
+/** `stored` with `changes` made to it; null takes a declaration out. */
+export function withClientCapabilities(
+  stored: Record<string, boolean>,
+  changes: Record<string, boolean | null> = {}
+): Record<string, boolean> {
+  return Object.fromEntries(
+    Object.entries({ ...stored, ...changes }).filter(
+      (entry): entry is [string, boolean] => entry[1] !== null
+    )
+  )
 }
 
 export async function acpDeleteCustomAgent(

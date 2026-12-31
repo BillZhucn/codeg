@@ -3,6 +3,7 @@
 import {
   memo,
   useCallback,
+  useContext,
   useEffect,
   useId,
   useMemo,
@@ -32,6 +33,7 @@ import {
 } from "@/stores/conversation-runtime/transcript"
 import { useOverlayHostHidden } from "@/components/ui/overlay-host-hidden"
 import { useTabHibernationHold } from "@/contexts/tab-hibernation-hold-context"
+import { AskPanelContext } from "@/components/conversations/ask-panel-slot"
 import { useOptionalAuxPanelContext } from "@/contexts/aux-panel-context"
 import { useOptionalWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { useMessageTextareaKeys } from "@/hooks/use-message-textarea-keys"
@@ -321,11 +323,11 @@ interface MessageListViewProps {
    */
   renderAskComposer?: (selection: string, close: () => void) => ReactNode
   /**
-   * This surface sits beside the ask conversation drawer (the conversation
+   * This surface sits beside the ask conversation panel (the conversation
    * page mounts it): a check's "how it was checked" opens the check's
    * conversation there. Elsewhere it opens in a tab of its own.
    */
-  checksOpenInDrawer?: boolean
+  checksOpenInPanel?: boolean
   /**
    * Keep a text selection from this transcript as a note next to it. Only the
    * canvas has a board to put one on, so every other surface omits it and the
@@ -697,6 +699,28 @@ export function messagePhase(
 }
 
 /**
+ * The reply being written: the index of the running turn's last one, or -1. A
+ * message sent into a reply, or a notice, splits it in two; once the turn goes
+ * on below, the part above is over and reads so, rather than both as at work.
+ * A compaction drawn as a divider is no reply: the one above it goes on.
+ */
+function replyBeingWritten(
+  groups: readonly ResolvedMessageGroup[],
+  phases: readonly ThreadPhase[]
+): number {
+  for (let i = groups.length - 1; i >= 0; i -= 1) {
+    if (
+      phases[i] === "streaming" &&
+      groups[i]!.role === "assistant" &&
+      hoistedCompaction(groups, i) === null
+    ) {
+      return i
+    }
+  }
+  return -1
+}
+
+/**
  * Whether the thread ends with a message the agent has said nothing to yet:
  * one on its way, or one it took, in a turn that runs and has no reply. A
  * message sent into a reply is part of that reply, which says itself that it
@@ -968,8 +992,9 @@ type AssistantTurnItem = Extract<ThreadRenderItem, { kind: "turn" }>
  * item FREEZES its members' `sourceTurns`, so any turn field the adapter's
  * cache ignores would be stale here forever (`source_turn_id`, which the fork
  * affordance reads, is in that tuple for exactly this reason). The keys embed
- * role/id so ordering drift invalidates too; a member settling into history
- * re-adapts (a new group) and completes, so phase drift does as well. A run
+ * role/id so ordering drift invalidates too. A member's completion and phase
+ * are compared on their own: a reply the running turn has gone on below is
+ * complete before that turn is over, and its group does not change then. A run
  * containing the streaming turn misses every batch by construction (the
  * streaming turn re-adapts per batch) — that residual rebuild is the point;
  * purely historical runs hit and keep their group/parts/sourceTurns
@@ -979,6 +1004,7 @@ export interface MergedAssistantRunCacheEntry {
   memberGroups: ResolvedMessageGroup[]
   memberKeys: string[]
   memberCompletion: boolean[]
+  memberPhases: ThreadPhase[]
   item: AssistantTurnItem
   /** Its parts' merge, which the run's next merge starts from when only its
    *  last members changed — a reply streaming in (see `mergeRunParts`). */
@@ -1222,7 +1248,8 @@ export function mergeConsecutiveAssistantTurns(
       if (
         buffer[i].group !== cached.memberGroups[i] ||
         buffer[i].key !== cached.memberKeys[i] ||
-        buffer[i].isResponseComplete !== cached.memberCompletion[i]
+        buffer[i].isResponseComplete !== cached.memberCompletion[i] ||
+        buffer[i].phase !== cached.memberPhases[i]
       ) {
         return false
       }
@@ -1245,10 +1272,13 @@ export function mergeConsecutiveAssistantTurns(
       // Reused — nothing to rebuild.
     } else {
       // A goal run straddling these merged sub-turns is still live only if the
-      // final sub-turn is streaming; once it settles (stop / turn end / reload)
-      // the unfinished-run shimmer must stop. Mirror groupGoalRuns' per-turn
-      // isStreaming gate at the merge layer.
-      const mergedStreaming = buffer.some((it) => it.phase === "streaming")
+      // final sub-turn is streaming; once it settles (stop / turn end / reload,
+      // or its turn going on below a message sent into it) the unfinished-run
+      // shimmer must stop. Mirror groupGoalRuns' per-turn isStreaming gate at
+      // the merge layer.
+      const mergedStreaming = buffer.some(
+        (it) => it.phase === "streaming" && !it.isResponseComplete
+      )
       // Collapse runs of single-poll delegation-status and background-task
       // groups (each polling round is its own turn) into one, and a goal's
       // lifecycle into its run — starting from the run's last merge where
@@ -1335,6 +1365,7 @@ export function mergeConsecutiveAssistantTurns(
         memberGroups: buffer.map((it) => it.group),
         memberKeys: buffer.map((it) => it.key),
         memberCompletion: buffer.map((it) => it.isResponseComplete),
+        memberPhases: buffer.map((it) => it.phase),
         item: merged,
         merge,
       })
@@ -2218,7 +2249,7 @@ export const MessageListView = memo(function MessageListView({
   onRemoveQuote,
   onActiveQuoteAnchorVisibleChange,
   renderAskComposer,
-  checksOpenInDrawer = false,
+  checksOpenInPanel = false,
   onSaveNoteSelection,
   onForkFromTurn,
   onEditUserTurn,
@@ -2279,12 +2310,14 @@ export const MessageListView = memo(function MessageListView({
   // automations) collapses the panel; it is only on screen on the
   // conversations route.
   const workbenchRoute = useOptionalWorkbenchRoute()
+  const question = useContext(AskPanelContext)
   const sessionDetailsShowing =
     insightsInSidebar &&
     isActive &&
     auxPanel !== null &&
     auxPanel.isOpen &&
     auxPanel.activeTab === "session_details" &&
+    !question &&
     (workbenchRoute === null || workbenchRoute.isConversations)
   const surfaceVisible = documentVisible && isVisible && !hostHidden
   const runtimeLive =
@@ -2475,6 +2508,7 @@ export const MessageListView = memo(function MessageListView({
       }
       return group
     })
+    const writing = replyBeingWritten(groups, phases)
     const rawItems: ThreadRenderItem[] = groups.map((group, i) => {
       const phase = phases[i]!
       // Role and id: a message's id is its first item's, which it keeps from
@@ -2506,7 +2540,8 @@ export const MessageListView = memo(function MessageListView({
         kind: "turn" as const,
         group,
         phase,
-        isResponseComplete: phase === "persisted",
+        isResponseComplete:
+          phase === "persisted" || (phase === "streaming" && i < writing),
         showStats: false,
         isRoleTransition: false,
         previousUserIndex: null,
@@ -3733,8 +3768,8 @@ export const MessageListView = memo(function MessageListView({
       <ModelLabelProvider value={modelLabel}>
         <DelegationStatusIndexProvider value={delegationStatusIndex}>
           <MessageChecksProvider
-            conversationId={conversationId}
-            openInDrawer={checksOpenInDrawer}
+            conversationId={turnAgent.conversationId ?? conversationId}
+            openInPanel={checksOpenInPanel}
             enabled={!preparing}
           >
             <RunningBackgroundAgentsProvider value={runningBackgroundAgents}>

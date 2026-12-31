@@ -57,6 +57,36 @@ describe("folded activity", () => {
     })
   })
 
+  it("builds just the answer card on a cold fold and all steps on expansion", () => {
+    const parts: AdaptedContentPart[] = [
+      { type: "text", text: "Checking." },
+      {
+        type: "tool-call",
+        toolCallId: "a",
+        toolName: "Read",
+        input: '{"file_path":"large.ts"}',
+        state: "output-available",
+        output: "large",
+      },
+      {
+        type: "tool-call",
+        toolCallId: "b",
+        toolName: "attempt_completion",
+        input: '{"result":"Done."}',
+        state: "output-available",
+        output: null,
+      },
+    ]
+    const header = foldedActivity(parts)
+    expect(header.items).toBeNull()
+    if (header.items !== null) throw new Error("unexpected full timeline")
+    expect(rows(header.answerCard!.items)).toEqual(["completion:b"])
+    const expanded = buildActivity(parts, { isStreaming: false })
+    expect(expanded.summary).toEqual(header.summary)
+    expect(expanded.items).toHaveLength(3)
+    expect(foldedActivity(parts)).toBe(expanded)
+  })
+
   it("preserves exit status, retry identities, edits, and the jump target", () => {
     const parts = adaptLegacyTurn(
       {

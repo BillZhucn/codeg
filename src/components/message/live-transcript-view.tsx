@@ -199,7 +199,7 @@ export function LiveTranscriptView({
     // its header (h-full here would overflow by the header's height).
     <div className="flex min-h-0 flex-1 flex-col">
       {connectionId && prompts && (
-        <BlockingPromptScrollArea>
+        <BlockingPromptScrollArea className="[.stacked-ask_&]:max-h-1/2">
           <ConnectionBlockingPrompts
             connectionId={connectionId}
             prompts={prompts}

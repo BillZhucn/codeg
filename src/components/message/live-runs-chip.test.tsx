@@ -1,4 +1,4 @@
-import { act, render, screen, within } from "@testing-library/react"
+import { act, fireEvent, render, screen, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { NextIntlClientProvider } from "next-intl"
 import type { ReactElement } from "react"
@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 const mocks = vi.hoisted(() => ({
   openRequests: new Map<number, unknown[]>(),
   openFilePreview: vi.fn(),
+  openConversationById: vi.fn(),
 }))
 
 vi.mock("@/contexts/workspace-context", () => ({
@@ -22,6 +23,28 @@ vi.mock("@/stores/conversation-runtime/selectors", async (importOriginal) => ({
     mocks.openRequests.get(conversationId) ?? [],
 }))
 
+vi.mock("@/hooks/use-open-conversation-tab", () => ({
+  useOpenConversationTab: () => ({
+    canOpenTab: true,
+    openConversationById: mocks.openConversationById,
+  }),
+}))
+
+vi.mock("@/hooks/use-delegation-card-model", () => ({
+  useDelegationCardModel: () => ({
+    identity: {
+      agentType: "codex",
+      assistantName: null,
+      assistantId: null,
+      botUid: null,
+    },
+    task: "Read the logs",
+    status: "running",
+    childConversationId: 7,
+  }),
+}))
+
+import { OpenNavSubAgentContext } from "@/components/conversations/ask-panel-slot"
 import enMessages from "@/i18n/messages/en.json"
 import {
   StaticConnectionStoreProvider,
@@ -105,6 +128,7 @@ function renderChip(ui: ReactElement, connectionStore = store()) {
 
 beforeEach(() => {
   mocks.openFilePreview.mockReset()
+  mocks.openConversationById.mockReset()
   mocks.openRequests.clear()
 })
 
@@ -264,6 +288,42 @@ describe("LiveRunsChip", () => {
     expect(
       screen.queryByRole("button", { name: m.liveRuns.stopAll })
     ).not.toBeInTheDocument()
+  })
+
+  it("opens a resumed delegation once in the panel or in its own tab", () => {
+    const open = vi.fn()
+    renderChip(
+      <OpenNavSubAgentContext.Provider value={open}>
+        <LiveRunsGroups
+          runs={runs({
+            tasks: [],
+            subagents: [],
+            delegations: [
+              {
+                childConnectionId: "child-1",
+                binding: {
+                  parentToolUseId: "toolu_1",
+                  taskId: "task-1",
+                  childConversationId: 7,
+                } as never,
+              },
+            ],
+          })}
+          stopping={new Set()}
+          onNavigate={vi.fn()}
+        />
+      </OpenNavSubAgentContext.Provider>
+    )
+    const row = screen.getByText("Read the logs")
+    fireEvent.click(row)
+    expect(open).toHaveBeenCalledExactlyOnceWith({
+      parentToolUseId: "toolu_1",
+      taskIdHint: "task-1",
+    })
+    expect(mocks.openConversationById).not.toHaveBeenCalled()
+    fireEvent.click(row, { ctrlKey: true })
+    expect(mocks.openConversationById).toHaveBeenCalledExactlyOnceWith(7)
+    expect(open).toHaveBeenCalledTimes(1)
   })
 
   it("marks the chip while a delegated sub-agent waits on the user", () => {

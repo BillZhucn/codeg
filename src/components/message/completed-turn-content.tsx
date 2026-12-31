@@ -18,6 +18,7 @@ import {
   buildActivity,
   foldedActivity,
   hasVisibleAnswer,
+  isAnswerCard,
 } from "@/lib/activity/build-activity"
 import { disclosureKeysFor } from "@/lib/activity/group"
 import { ActivityParts, ContentPartsRenderer } from "./content-parts-renderer"
@@ -159,19 +160,41 @@ export const CompletedTurnContent = memo(function CompletedTurnContent({
       ? formatElapsedLabel(durationMs, tElapsed)
       : null
 
-  // Folding trades the process away to keep the answer. With no answer left
-  // over there is nothing to keep, and the reply would fold to a lone header —
-  // which is exactly the shape of the turns a reader most needs to see: one
-  // stopped mid-tool-call (agents leave no closing prose), a Cline reply whose
-  // `attempt_completion` card IS the answer, a plan-mode turn that ends on
-  // ExitPlanMode with the plan inside that card. Those settle un-foldable.
-  //
-  // A live reply is exempt from the answer half of that rule: its closing prose
-  // has not been written yet, so applying it would withhold the toggle for the
-  // whole stream and hand it over one beat before the turn ends. Folding a live
-  // reply is then an explicit choice; the round settling re-applies the rule.
+  // Folding trades the process away to keep the answer: closing prose, or a
+  // card that is it (`isAnswerCard`). Any agent's reply can also be over with
+  // neither — stopped by hand, cut short by a failure or a usage limit, or
+  // gone on below a message sent into it (each of those is a row of its own in
+  // the thread). The header shows the step count and outcome. An automatic
+  // fold also keeps the public notes. A reply that is only its answer card
+  // has nothing to fold away.
+  const answered = hasVisibleAnswer(split.answer)
+  const settled = useMemo(() => {
+    if (!completed) return null
+    return open
+      ? buildActivity(parts, { isStreaming: false })
+      : foldedActivity(parts)
+  }, [completed, open, parts])
+  const answerCard = useMemo(() => {
+    if (!settled || answered) return null
+    if (settled.items === null) {
+      return settled.answerCard
+        ? { card: settled.answerCard, before: null }
+        : null
+    }
+    const last = settled.items[settled.items.length - 1]
+    if (!last || !isAnswerCard(last)) return null
+    return {
+      card: { ...settled, items: [last] },
+      before: { ...settled, items: settled.items.slice(0, -1) },
+    }
+  }, [settled, answered])
   const foldable =
-    split.progress.length > 0 && (!completed || hasVisibleAnswer(split.answer))
+    split.progress.length > 0 &&
+    (!settled ||
+      answered ||
+      (settled.items === null
+        ? settled.hasSteps
+        : (answerCard?.before ?? settled).items.length > 0))
   // What is drawn: a reply that cannot fold shows its steps whatever `open`
   // says.
   const bodyOpen = foldable ? open : true
@@ -233,13 +256,8 @@ export const CompletedTurnContent = memo(function CompletedTurnContent({
   // A long reply draws only the rows near the view (see `ActivityTimeline`):
   // the failure link asks it to draw the one it is after.
   const revealRef = useRef<((stepKey: string) => boolean) | null>(null)
-  const activity = useMemo(
-    () =>
-      !bodyOpen && completed
-        ? foldedActivity(parts)
-        : buildActivity(parts, { isStreaming, keepAnswer: proseOnRail }),
-    [parts, isStreaming, proseOnRail, bodyOpen, completed]
-  )
+  const activity =
+    settled ?? buildActivity(parts, { isStreaming, keepAnswer: proseOnRail })
   const hasSteps =
     activity.items !== null ? activity.items.length > 0 : activity.hasSteps
   // The header's red "N failed": open the turn at the first failure nothing
@@ -337,8 +355,7 @@ export const CompletedTurnContent = memo(function CompletedTurnContent({
   // head — heading it would turn an invisible turn into a visible empty one.
   // Settled turns only: a live reply's header is the point, even before its
   // first token lands.
-  const blank =
-    completed && split.progress.length === 0 && !hasVisibleAnswer(split.answer)
+  const blank = completed && split.progress.length === 0 && !answered
   if (blank) {
     return (
       <ContentPartsRenderer
@@ -352,11 +369,11 @@ export const CompletedTurnContent = memo(function CompletedTurnContent({
   // One tree for every shape the reply takes, so its header and its steps
   // stay the same elements as it changes shape: words alone gaining a first
   // step to fold, the reply ending with nothing to fold. A reply that cannot
-  // fold — all process (stopped on a tool call, or ended on a card that is
-  // its answer), or no steps at all — shows its rows as an open fold does,
-  // hung under the header, its answer under them; the header's failure link
-  // looks for its row in here.
+  // fold — an answer card alone, or no steps at all — shows its rows as an
+  // open fold does, hung under the header, its answer under them; the header's
+  // failure link looks for its row in here.
   const answerShown = split.answer.length > 0 && !proseOnRail
+  const cardShown = answerCard !== null && !bodyOpen
   // What moves the layout (see `ReplyMotion`): not the words of the prose
   // being written, which only lengthen it.
   const shape = [
@@ -366,6 +383,7 @@ export const CompletedTurnContent = memo(function CompletedTurnContent({
     working,
     footShown,
     answerShown,
+    cardShown,
     activity.items?.length ?? 0,
     notes.length,
     activity.summary.steps,
@@ -409,7 +427,11 @@ export const CompletedTurnContent = memo(function CompletedTurnContent({
                   twice while they move out from under the fold. */}
               {activity.items !== null && !notes.length && (
                 <ActivityParts
-                  model={activity}
+                  model={
+                    cardShown && answerCard.before
+                      ? answerCard.before
+                      : activity
+                  }
                   isStreaming={isStreaming}
                   foot={foldable || working ? foot : undefined}
                   headed
@@ -422,6 +444,9 @@ export const CompletedTurnContent = memo(function CompletedTurnContent({
         {notes.length > 0 && (
           <ContentPartsRenderer parts={notes} role="assistant" />
         )}
+        {cardShown ? (
+          <ActivityParts model={answerCard.card} isStreaming={false} headed />
+        ) : null}
         {answerShown ? (
           // Keyed as the prose it was on the rail (`prose:<its index in the
           // reply>`), so the closing words glide off the rail into place when

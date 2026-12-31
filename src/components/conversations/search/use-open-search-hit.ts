@@ -8,7 +8,7 @@ import { getFolderConversation } from "@/lib/api"
 import type { ConversationSearchHit } from "@/lib/api/conversation-search"
 import type { DbConversationSummary } from "@/lib/types"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
-import { useAskConversationDrawerStore } from "@/stores/ask-conversation-drawer-store"
+import { useAskConversationStore } from "@/stores/ask-conversation-store"
 import {
   useConversationJumpStore,
   type JumpTarget,
@@ -19,7 +19,7 @@ import {
  * it opens otherwise when only its title has them).
  *
  * An ask conversation opens where it does from its main conversation: in the
- * drawer beside it. When the main one can't be read, it gets a tab of its own,
+ * panel beside it. When the main one can't be read, it gets a tab of its own,
  * as from the sidebar.
  */
 export function useOpenSearchHit(): (
@@ -57,7 +57,7 @@ export function useOpenSearchHit(): (
       }
       const openBeside = (main: DbConversationSummary) => {
         const { allFolders } = useAppWorkspaceStore.getState()
-        const shown = useAskConversationDrawerStore.getState().openExisting({
+        const shown = useAskConversationStore.getState().openExisting({
           kind: "ask",
           parentConversationId: main.id,
           conversationId: conversation.id,
@@ -67,7 +67,7 @@ export function useOpenSearchHit(): (
             allFolders.find((folder) => folder.id === conversation.folder_id)
               ?.path ?? null,
         })
-        // The drawer holds a question that hasn't gone out: nothing moves.
+        // The panel holds a question that hasn't gone out: nothing moves.
         if (!shown) {
           toast.warning(t("pendingFirstMessage"))
           return

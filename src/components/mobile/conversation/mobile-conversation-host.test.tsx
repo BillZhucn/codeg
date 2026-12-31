@@ -17,6 +17,7 @@ const h = vi.hoisted(() => {
   const store = {
     getConnection: (key: string) => conns.get(key),
     getConnectPending: () => undefined,
+    getActiveKey: () => null,
     subscribeKey: (key: string, cb: () => void) => {
       const set = subs.get(key) ?? new Set()
       set.add(cb)
@@ -94,6 +95,20 @@ vi.mock("./mobile-files-drawer", () => ({
 }))
 vi.mock("@/contexts/acp-connections-context", () => ({
   useConnectionStore: () => h.store,
+  useAcpActions: () => ({
+    registerLiveSurfaceKeys: vi.fn(),
+    setActiveKey: vi.fn(),
+  }),
+}))
+vi.mock("@/components/canvas/canvas-conversation-surface", () => ({
+  CanvasConversationSurface: () => <input aria-label="question draft" />,
+}))
+vi.mock("@/lib/platform", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/platform")>()),
+  subscribe: async () => () => {},
+}))
+vi.mock("@/hooks/use-ask-conversations", () => ({
+  useLinkedConversations: () => [],
 }))
 vi.mock("@/components/conversations/use-conversation-export", () => ({
   useConversationExport: () => ({
@@ -105,6 +120,7 @@ vi.mock("@/components/conversations/use-conversation-export", () => ({
 }))
 
 import enMessages from "@/i18n/messages/en.json"
+import { useAskConversationStore } from "@/stores/ask-conversation-store"
 import { WorkbenchRouteProvider } from "@/contexts/workbench-route-context"
 import { useHistoryBackDismiss } from "@/hooks/use-history-back-dismiss"
 import {
@@ -121,7 +137,11 @@ import {
   useTabStore,
 } from "@/stores/tab-store"
 
-import { MobileLayoutProvider, type MobileLayout } from "../mobile-layout"
+import {
+  MOBILE_TOGGLE_FILES_EVENT,
+  MobileLayoutProvider,
+  type MobileLayout,
+} from "../mobile-layout"
 import {
   MobileNavigatorProvider,
   useMobileNavigator,
@@ -193,6 +213,7 @@ const conversations = [5, 6, 7, 8].map((id) => ({
 beforeEach(() => {
   __setTabStoreLocalModeForTests(true)
   resetTabStore()
+  useAskConversationStore.getState().reset()
   resetAppWorkspaceStore()
   useAppWorkspaceStore.setState({
     folders: [{ id: 1, name: "repo", path: "/repo" }] as never,
@@ -591,6 +612,47 @@ describe("MobileConversationHost, a conversation deleted on screen", () => {
 describe("MobileConversationHost, files & changes on a wide screen", () => {
   const filesButton = () =>
     screen.getByRole("button", { name: enMessages.Mobile.conversation.files })
+
+  it.each(["compact", "split"] as const)(
+    "tracks only uncovered questions in the %s layout, without losing the editor",
+    async (layout) => {
+      h.width = 1000
+      renderHost(layout)
+      go("?tab=conversations&v=conv&id=5")
+      await flush()
+      const ask = useAskConversationStore.getState
+      act(() => {
+        ask().openExisting({
+          kind: "ask",
+          conversationId: 12,
+          parentConversationId: 5,
+          folderId: 1,
+          workingDir: "/repo",
+          agentType: "codex",
+        })
+      })
+      const key = ask().selected[5]
+      const input = screen.getByLabelText("question draft")
+      fireEvent.change(input, { target: { value: "keep this draft" } })
+      expect(ask().visibleConversationId).toBe(12)
+      if (layout === "split") {
+        expect(screen.getByTestId("files-column")).toBeVisible()
+      } else {
+        act(() => filesButton().click())
+        expect(screen.getByTestId("files-drawer")).toBeInTheDocument()
+        expect(ask().visibleConversationId).toBeNull()
+        expect(ask().selected[5]).toBe(key)
+        expect(screen.getByLabelText("question draft")).toBe(input)
+        act(() => {
+          window.dispatchEvent(new Event(MOBILE_TOGGLE_FILES_EVENT))
+        })
+        expect(screen.queryByTestId("files-drawer")).toBeNull()
+      }
+      expect(ask().visibleConversationId).toBe(12)
+      expect(screen.getByLabelText("question draft")).toBe(input)
+      expect(input).toHaveValue("keep this draft")
+    }
+  )
 
   it("pins it beside a conversation with the room, without hiding it", async () => {
     h.width = 1000

@@ -82,6 +82,7 @@ import { cn } from "@/lib/utils"
 const LIVE_REFRESH_MS = 2000
 
 interface Props {
+  docked?: boolean
   open: boolean
   onOpenChange: (open: boolean) => void
   /** The child's native session id (`subagent.child_session_id`): what the
@@ -105,6 +106,7 @@ interface Props {
 
 export function SubagentSessionDialog({
   open,
+  docked = false,
   onOpenChange,
   sessionId,
   agentType,
@@ -118,7 +120,7 @@ export function SubagentSessionDialog({
   const sharedT = useTranslations("Folder.chat.shared")
   // The dialog is a state toggle, not a route: without a history entry behind
   // it, the back gesture unloads the whole page instead of closing the dialog.
-  useHistoryBackDismiss(open, () => onOpenChange(false))
+  useHistoryBackDismiss(open && !docked, () => onOpenChange(false))
   const pageHandoffName = usePageHandoffName()
   const [transcript, setTranscript] = useState<ClientTranscript | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -277,6 +279,74 @@ export function SubagentSessionDialog({
 
   const subtitle = [subagentType, description].filter(Boolean).join(" · ")
 
+  const content = (
+    <>
+      <header className="flex shrink-0 items-center gap-2 border-b border-border px-4 py-3 pr-12">
+        <AgentIcon agentType={agentType} className="size-4 shrink-0" />
+        <div className="flex min-w-0 flex-col">
+          <span className="truncate text-sm font-medium">
+            {t("agentSessionTitle")}
+          </span>
+          {subtitle ? (
+            <span className="truncate text-xs text-muted-foreground">
+              {subtitle}
+            </span>
+          ) : null}
+        </div>
+        {live ? (
+          <Loader2
+            aria-hidden
+            className="ml-auto size-3.5 shrink-0 animate-spin text-muted-foreground"
+          />
+        ) : null}
+      </header>
+
+      {/* No native scroll anchoring: a long reply's timeline keeps the view
+            still itself as its rows are drawn and change height
+            (`useTimelineWindow`), as in the transcript's own port. */}
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3 [overflow-anchor:none]">
+        {loading && messages == null ? (
+          <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
+            <Loader2 className="mr-2 size-3.5 animate-spin" />
+            {t("agentSessionLoading")}
+          </div>
+        ) : error ? (
+          <p className="text-xs text-destructive" role="alert">
+            {error}
+          </p>
+        ) : messages && messages.length > 0 ? (
+          <TurnAgentProvider value={childThread}>
+            <DelegationStatusIndexProvider value={delegationStatusIndex}>
+              <div className="flex flex-col gap-4">
+                {messages.map((message, i) => (
+                  <div
+                    key={`${message.id ?? "turn"}-${i}`}
+                    className={cn(
+                      "flex flex-col gap-2",
+                      // The kickoff prompt (and any later user turn) reads as
+                      // an aside — the child's own work is the content here.
+                      message.role === "user" &&
+                        "rounded-lg bg-muted/50 px-3 py-2 text-sm"
+                    )}
+                  >
+                    <ContentPartsRenderer
+                      parts={message.content}
+                      role={message.role}
+                    />
+                  </div>
+                ))}
+              </div>
+            </DelegationStatusIndexProvider>
+          </TurnAgentProvider>
+        ) : (
+          <p className="text-xs text-muted-foreground">
+            {t("agentSessionEmpty")}
+          </p>
+        )}
+      </div>
+    </>
+  )
+  if (docked) return content
   return (
     <Drawer open={open} onOpenChange={onOpenChange} swipeDirection="right">
       <DrawerContent
@@ -288,69 +358,7 @@ export function SubagentSessionDialog({
           {t("agentSessionTitle")}
         </DrawerDescription>
 
-        <header className="flex shrink-0 items-center gap-2 border-b border-border px-4 py-3 pr-12">
-          <AgentIcon agentType={agentType} className="size-4 shrink-0" />
-          <div className="flex min-w-0 flex-col">
-            <span className="truncate text-sm font-medium">
-              {t("agentSessionTitle")}
-            </span>
-            {subtitle ? (
-              <span className="truncate text-xs text-muted-foreground">
-                {subtitle}
-              </span>
-            ) : null}
-          </div>
-          {live ? (
-            <Loader2
-              aria-hidden
-              className="ml-auto size-3.5 shrink-0 animate-spin text-muted-foreground"
-            />
-          ) : null}
-        </header>
-
-        {/* No native scroll anchoring: a long reply's timeline keeps the view
-            still itself as its rows are drawn and change height
-            (`useTimelineWindow`), as in the transcript's own port. */}
-        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3 [overflow-anchor:none]">
-          {loading && messages == null ? (
-            <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
-              <Loader2 className="mr-2 size-3.5 animate-spin" />
-              {t("agentSessionLoading")}
-            </div>
-          ) : error ? (
-            <p className="text-xs text-destructive" role="alert">
-              {error}
-            </p>
-          ) : messages && messages.length > 0 ? (
-            <TurnAgentProvider value={childThread}>
-              <DelegationStatusIndexProvider value={delegationStatusIndex}>
-                <div className="flex flex-col gap-4">
-                  {messages.map((message, i) => (
-                    <div
-                      key={`${message.id ?? "turn"}-${i}`}
-                      className={cn(
-                        "flex flex-col gap-2",
-                        // The kickoff prompt (and any later user turn) reads as
-                        // an aside — the child's own work is the content here.
-                        message.role === "user" &&
-                          "rounded-lg bg-muted/50 px-3 py-2 text-sm"
-                      )}
-                    >
-                      <ContentPartsRenderer
-                        parts={message.content}
-                        role={message.role}
-                      />
-                    </div>
-                  ))}
-                </div>
-              </DelegationStatusIndexProvider>
-            </TurnAgentProvider>
-          ) : (
-            <p className="text-xs text-muted-foreground">
-              {t("agentSessionEmpty")}
-            </p>
-          )}
-        </div>
+        {content}
       </DrawerContent>
     </Drawer>
   )

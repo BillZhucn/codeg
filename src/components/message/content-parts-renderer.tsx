@@ -25,6 +25,7 @@ import {
   hasCodexVisualizeRef,
   splitCodexVisualizeRefs,
 } from "@/lib/codex-visualize"
+import { parseHandoffText } from "@/lib/handoff-text"
 import { MessageResponse } from "@/components/ai-elements/message"
 import { useChatMotion } from "@/hooks/use-chat-motion"
 import { JsonRenderScope } from "@/components/ai-elements/json-render-pre"
@@ -37,6 +38,7 @@ import {
 } from "./context-compaction-card"
 import { GeneratedImagesBlock } from "./generated-images-block"
 import { ForgeWatchWakeBubble } from "./forge-watch-wake-bubble"
+import { HandoffTextCard } from "./handoff-text-card"
 import { HtmlFilePreviews } from "./html-file-previews"
 import { PlainTextWithBadges } from "./plain-text-with-badges"
 import { PlanMarkdownCard } from "./plan-mode-card"
@@ -91,6 +93,10 @@ const TextPart = memo(function TextPart({
     () => ({ showMore: tList("showMore"), showLess: tList("showLess") }),
     [tList]
   )
+  const handoff = useMemo(
+    () => (isUser ? parseHandoffText(text) : null),
+    [isUser, text]
+  )
   if (isUser) {
     if (sessionEnvelope) {
       return <SessionMessageBubble envelope={sessionEnvelope} />
@@ -101,6 +107,7 @@ const TextPart = memo(function TextPart({
     if (forgeWatchEnvelope) {
       return <ForgeWatchWakeBubble envelope={forgeWatchEnvelope} />
     }
+    if (handoff) return <HandoffTextCard handoff={handoff} text={text} />
     return (
       <div className="break-words text-sm">
         <PlainTextWithBadges text={text} quoteLabels={quoteLabels} />

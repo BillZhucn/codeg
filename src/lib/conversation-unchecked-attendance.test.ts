@@ -4,7 +4,7 @@ import {
   observeCanvasSurfaceViewport,
   observeTiledGroupsViewport,
 } from "./conversation-unchecked-attendance"
-import { useAskConversationDrawerStore } from "@/stores/ask-conversation-drawer-store"
+import { useAskConversationStore } from "@/stores/ask-conversation-store"
 import {
   resetConversationUncheckedStore,
   useConversationUncheckedStore,
@@ -32,11 +32,7 @@ describe("getCurrentlyAttendedConversationIds", () => {
     resetConversationUncheckedStore()
     useWorkbenchRouteStore.setState({ route: "conversations" })
     useFolderTabsStore.setState({ enabled: false, scope: "global" })
-    useAskConversationDrawerStore.setState({
-      target: null,
-      discardArmed: false,
-      creatingKey: null,
-    })
+    useAskConversationStore.getState().reset()
     useTabStore.setState({
       rawTabs: [makeTab(10)],
       tabs: [makeTab(10)],
@@ -61,20 +57,20 @@ describe("getCurrentlyAttendedConversationIds", () => {
   it("excludes activeTab when the conversation pane is hidden while keeping open ask surfaces", () => {
     useConversationUncheckedStore.getState().setConversationPaneVisible(false)
     useConversationUncheckedStore.setState({ dockedAskConversationId: 77 })
-    useAskConversationDrawerStore.setState({
-      target: {
-        contextKey: "ask-drawer-88",
-        kind: "ask",
-        parentConversationId: 10,
-        conversationId: 88,
-        agentType: "codex",
-        folderId: 1,
-        workingDir: "/repo",
-        initialSend: null,
-      },
+    const panel = useAskConversationStore.getState()
+    panel.openExisting({
+      kind: "ask",
+      parentConversationId: 10,
+      conversationId: 88,
+      agentType: "codex",
+      folderId: 1,
+      workingDir: "/repo",
     })
-
+    expect(getCurrentlyAttendedConversationIds()).toEqual([77])
+    panel.setVisibleConversationId(88)
     expect(getCurrentlyAttendedConversationIds()).toEqual([88, 77])
+    panel.setVisibleConversationId(null)
+    expect(getCurrentlyAttendedConversationIds()).toEqual([77])
   })
 
   it("returns empty when route is not conversations or window lacks focus", () => {

@@ -632,6 +632,63 @@ async fn what_changed_since_it_was_read_is_due_the_newest_first() {
     }
 }
 
+#[tokio::test]
+async fn v2_rechecks_changed_and_mixed_histories_without_clearing_search_text() {
+    let (db, folder) = seed().await;
+    let unchanged = seed_conversation(&db, folder, AgentType::ClaudeCode).await;
+    let mixed = seed_conversation(&db, folder, AgentType::Pi).await;
+    let codex = conversation(&db, folder).await;
+    let kimi = seed_conversation(&db, folder, AgentType::KimiCode).await;
+    let acp = seed_conversation(&db, folder, AgentType::Antigravity).await;
+    moved(&db, mixed, 1, "fresh_with_handoff", MoveStatus::Committed).await;
+    for id in [unchanged, mixed, codex, kimi, acp] {
+        read(&db, id, &all_said("s0", &[("keep", 1)])).await;
+    }
+    exec(&db, "UPDATE conversation_search_state SET reader_version = 1").await;
+    assert!(begin_due_read(&db.conn, unchanged).await.unwrap().is_none());
+    let indexed = indexed_sources(&db.conn).await.unwrap();
+    assert_eq!(indexed.len(), 1);
+    assert_eq!(indexed[0].conversation_id, unchanged);
+    let due = all_due(&db).await;
+    assert_eq!(due.len(), 4);
+    for id in [mixed, codex, kimi, acp] {
+        assert!(due.contains(&id));
+        let ticket = begin_due_read(&db.conn, id).await.unwrap().unwrap();
+        read_failed(&db.conn, &ticket).await.unwrap();
+        assert_eq!(texts(&db, id).await, ["keep"]);
+        read(&db, id, &all_said("s0", &[("keep", 1)])).await;
+    }
+    assert!(all_due(&db).await.is_empty());
+    assert_eq!(indexed_sources(&db.conn).await.unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn v1_native_sources_must_still_match_the_indexed_time_and_external_id() {
+    let (db, folder) = seed().await;
+    let mut ids = Vec::new();
+    for kind in [AgentType::ClaudeCode, AgentType::Pi, AgentType::OpenCode, AgentType::ZCode] {
+        let id = seed_conversation(&db, folder, kind).await;
+        read(&db, id, &all_said("s0", &[("only copy", 1)])).await;
+        ids.push(id);
+    }
+    exec(&db, "UPDATE conversation_search_state SET reader_version = 1").await;
+    assert!(all_due(&db).await.is_empty());
+    assert_eq!(indexed_sources(&db.conn).await.unwrap().len(), 4);
+
+    touch(&db, ids[0], "2026-10-01T12:34:56+00:00").await;
+    exec(&db, &format!("UPDATE conversation SET external_id = 'new-source' WHERE id = {}", ids[1])).await;
+    exec(&db, &format!("UPDATE conversation_search_state SET reader_version = 0 WHERE conversation_id = {}", ids[2])).await;
+    let indexed = indexed_sources(&db.conn).await.unwrap();
+    assert_eq!(indexed.len(), 1);
+    assert_eq!(indexed[0].conversation_id, ids[3]);
+    let due = all_due(&db).await;
+    assert_eq!(due.len(), 3);
+    for id in &ids[..3] {
+        assert!(due.contains(id));
+        assert_eq!(texts(&db, *id).await, ["only copy"]);
+    }
+}
+
 async fn touch(db: &AppDatabase, id: i32, at: &str) {
     exec(
         db,

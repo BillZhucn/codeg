@@ -454,14 +454,16 @@ struct Tools {
     pending_polls: std::collections::BTreeSet<String>,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 enum Tool {
     Plain,
     DirectMcp,
     Script,
     Shell,
     Reserved,
-    Question(usize),
+    // Old count-only questions cannot verify the titles. Their numeric
+    // payload fails to deserialize, so only those checkpoints rebuild.
+    Question(Vec<String>),
     Spawn,
     Wait,
     List,
@@ -515,13 +517,12 @@ impl Tools {
                     "call_id":id, "arguments":{"cmd":command.then_some(".")}}));
             }
             if name == codex_async_questions::TOOL_NAME {
-                // The parser only needs to know which answers belong to
-                // questions asked here. Keep a single dummy question for
-                // replay and the number of addressable questions for checks.
+                // Keep title fingerprints in form order to validate late
+                // answers. One dummy question suffices for turn replay.
                 let args = parse_codex_json_arg(p)?;
                 let call = AsyncQuestionCall::from_arguments(&args)?;
-                let count = call.question_count();
-                if self.calls.insert(id.clone(), Tool::Question(count)).is_some() {
+                let titles = call.titles().map(opaque_id).collect();
+                if self.calls.insert(id.clone(), Tool::Question(titles)).is_some() {
                     return None;
                 }
                 return Some(json!({
@@ -575,7 +576,7 @@ impl Tools {
             }
             return Some(output);
         }
-        match *self.calls.get(&id)? {
+        match self.calls.get(&id)? {
             Tool::Reserved => return None,
             Tool::Shell => {
                 self.pending_polls.remove(&id);
@@ -655,25 +656,17 @@ impl Tools {
     fn answered_envelope(&self, text: &str) -> Option<String> {
         const OPEN: &str = "<send_user_message_question_reply>";
         const CLOSE: &str = "</send_user_message_question_reply>";
-        if !matches!(
-            codex_async_questions::take_reply(text, &mut HashMap::new()),
-            ReplyMessage::Display(_)
-        ) {
-            return None;
-        }
-        let body = text.trim().strip_prefix(OPEN)?.strip_suffix(CLOSE)?;
-        let parsed: Value = serde_json::from_str(body).ok()?;
-        let replies = parsed.as_array().map_or(std::slice::from_ref(&parsed), Vec::as_slice);
+        let reply = codex_async_questions::parse_reply(text)?;
         let mut matched = None;
-        for reply in replies {
-            let raw = reply["questionItemId"].as_str()?;
-            let [name, call, index]: [Value; 3] = serde_json::from_str(raw).ok()?;
-            let id = call_key(call.as_str()?)?;
-            let Tool::Question(count) = self.calls.get(&id)? else { return None };
-            if name != codex_async_questions::TOOL_NAME || index.as_u64()? >= *count as u64 {
-                return None;
-            }
+        if !reply.matches_targets(|call, index, title| {
+            let id = opaque_id(call);
+            let Some(Tool::Question(titles)) = self.calls.get(&id) else {
+                return false;
+            };
             matched = Some(id);
+            titles.get(index) == Some(&opaque_id(title))
+        }) {
+            return None;
         }
         let target = json!([codex_async_questions::TOOL_NAME, matched?, 0]).to_string();
         let answer = json!({"questionItemId":target, "question":".", "answer":"."});
@@ -731,7 +724,9 @@ fn event_payload(p: &Value, tools: &mut Tools) -> Option<Value> {
         }
         "user_message" => {
             let text = p["message"].as_str()?;
-            if text.contains("<send_user_message_question_reply>") {
+            if text.contains("<send_user_message_question_reply>")
+                && !user_message_has_attachments(p)
+            {
                 return Some(json!({"type":kind,"message":tools.answered_envelope(text)?}));
             }
             if p["images"].as_array().is_some_and(|images| !images.is_empty()) {
@@ -842,8 +837,12 @@ fn response_payload(p: &Value, tools: &mut Tools) -> Option<Value> {
                 Some(blocks) => {
                     let text = first_text_block(&blocks)?;
                     if user {
-                        if text.contains("<send_user_message_question_reply>") {
-                            tools.answered_envelope(&text)?
+                        // Match the original title before display cleanup.
+                        // An envelope may span multiple input_text parts.
+                        let raw = text.contains('<').then(|| codex_item_text(p));
+                        if let Some(raw) = raw.filter(|s| s.contains("<send_user_message_question_reply>"))
+                        {
+                            tools.answered_envelope(&raw)?
                         } else if is_promotable_user_text(&text) {
                             user_key(&text)?
                         } else {
@@ -960,6 +959,9 @@ mod tests {
             tokens(3, 100),
         ].concat()).unwrap();
         let original = assert_same_usage(&parser, None).unwrap();
+        // The v2 checkpoint layout is unchanged outside async questions.
+        assert_eq!(serde_json::from_slice::<Value>(&original).unwrap()["version"], 2);
+        assert!(Records::open(&path, Some(&original)).unwrap().unwrap().source.resumed());
         let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
         file.write_all(tokens(4, 110).as_bytes()).unwrap();
         let small = assert_same_usage(&parser, Some(&original)).unwrap();
@@ -1271,7 +1273,7 @@ mod tests {
             row(5, "response_item", json!({"type":"reasoning","summary":[{"text":"planning"}]})),
             row(6, "event_msg", json!({"type":"raw_response_completed","response":"do-not-save-response"})),
             row(7, "response_item", json!({"type":"function_call", "name":"request_user_input_async",
-                "call_id":"do-not-save-id","arguments":{"questions":[{"title":"first"},{"title":"do-not-save-question"}]}})),
+                "call_id":"do-not-save-id","arguments":{"questions":[{"title":"first"},{"title":"do-not-save-<image>  question"}]}})),
             row(8, "response_item", json!({"type":"function_call_output","call_id":"do-not-save-id",
                 "output":"accepted"})),
             row(9, "token_usage_record", json!({"input_tokens":9999,"account":"do-not-save-account"})),
@@ -1279,9 +1281,22 @@ mod tests {
         ].concat();
         fs::write(&path, initial).unwrap();
         let saved = assert_same_usage(&parser, None).unwrap();
+        // An earlier v2 snapshot has no way to detect a wrong title.
+        // Rebuild it once from the source and resume from the replacement.
+        let mut old: Value = serde_json::from_slice(&saved).unwrap();
+        let call = opaque_id("do-not-save-id");
+        let titles = &mut old["tools"]["calls"][call.as_str()]["Question"];
+        assert_eq!(titles.as_array().unwrap().len(), 2);
+        *titles = json!(2);
+        let old = serde_json::to_vec(&old).unwrap();
+        assert!(!Records::open(&path, Some(&old)).unwrap().unwrap().source.resumed());
+        let rebuilt = assert_same_usage(&parser, Some(&old)).unwrap();
+        assert_eq!(rebuilt, saved);
+        assert!(Records::open(&path, Some(&rebuilt)).unwrap().unwrap().source.resumed());
+
         let reply = |index| {
             let id = json!(["request_user_input_async","do-not-save-id",index]).to_string();
-            let answer = json!([{"questionItemId":id,"answer":"do-not-save-answer","question":"second"}]);
+            let answer = json!([{"questionItemId":id,"answer":"do-not-save-answer","question":"do-not-save-<image>  question"}]);
             format!("<send_user_message_question_reply>{answer}</send_user_message_question_reply>")
         };
         let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
@@ -1302,6 +1317,55 @@ mod tests {
         let unmatched = row(17, "event_msg", json!({"type":"user_message","message":reply(2)}));
         file.write_all(unmatched.as_bytes()).unwrap();
         assert!(assert_same_usage(&parser, Some(&next)).is_none());
+    }
+
+    #[test]
+    fn only_unattached_replies_with_matching_distinct_targets_can_fold() {
+        let mut tools = Tools::default();
+        let title = "do-not-save-<image>  question";
+        let call = json!({
+            "type":"function_call", "name":"request_user_input_async", "call_id":"private-id",
+            "arguments":{"questions":[{"title":" "},{"title":title}]}
+        });
+        tools.project(&call, true).unwrap();
+        let answer = json!({
+            "questionItemId":json!(["request_user_input_async", "private-id", 0]).to_string(),
+            "question":title, "answer":"do-not-save-answer"
+        });
+        let envelope = |v: Value| {
+            format!("<send_user_message_question_reply>{v}</send_user_message_question_reply>")
+        };
+        let text = envelope(answer.clone());
+        let projected = tools.answered_envelope(&text).unwrap();
+        assert!(!projected.contains("do-not-save"));
+        assert!(!projected.contains("private-id"));
+        let prefixed = format!("# Context from my IDE setup:\nfile\n## My request for Codex:\n{text}");
+        assert_eq!(tools.answered_envelope(&prefixed), Some(projected.clone()));
+        let split = text.find("question_reply").unwrap();
+        let response = json!({"type":"message","role":"user","content":[
+            {"type":"input_text","text":&text[..split]},
+            {"type":"input_text","text":&text[split..]}
+        ]});
+        assert_eq!(response_payload(&response, &mut tools).unwrap()["content"], projected);
+
+        let duplicate = envelope(json!([answer, answer]));
+        let wrong = text.replace(title, "some other question");
+        for invalid in [duplicate, wrong] {
+            assert!(tools.answered_envelope(&invalid).is_none());
+            let event = json!({"type":"user_message","message":invalid});
+            assert!(event_payload(&event, &mut tools).is_none());
+        }
+
+        // Quoting a reply alongside an attachment is still a user prompt.
+        for key in ["images", "local_images", "text_elements"] {
+            let mut event = json!({"type":"user_message","message":text});
+            event[key] = json!(["data:image/png;base64,QUJD"]);
+            let prompt = event_payload(&event, &mut tools).unwrap();
+            assert_ne!(prompt["message"], projected, "{key}");
+            assert!(!prompt.to_string().contains("do-not-save"));
+            assert!(!prompt.to_string().contains("QUJD"));
+            assert_eq!(prompt["images"].is_array(), key == "images");
+        }
     }
 
     #[test]

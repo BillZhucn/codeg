@@ -61,44 +61,49 @@ describe("SubagentSessionDialog", () => {
     expect(screen.queryByText("[object Object]")).toBeNull()
   })
 
-  it("reads the session on its account, where the ones it started are too, as its agent's", async () => {
-    mocks.getSessionTranscript.mockResolvedValue({
-      seq: 1,
-      session: {},
-      turns: [{ turn_id: "t1", attempt: 1, stop_reason: "end_turn" }],
-      items: [
-        {
-          id: "a1",
-          turn_id: "t1",
-          status: "completed",
-          type: "assistant_text",
-          text: "Done",
-        },
-      ],
-    })
-    render(
-      <NextIntlClientProvider locale="en" messages={enMessages}>
-        {/* The conversation has gone on with another agent since. */}
-        <TurnAgentProvider
-          value={{ agentType: "claude_code", conversationId: 7 }}
-        >
-          <SubagentSessionDialog
-            open
-            onOpenChange={() => {}}
-            sessionId="019a1cf0-5aaa-7bbb-8ccc-0123456789ab"
-            agentType="codex"
-            instance="codex@work"
-          />
-        </TurnAgentProvider>
-      </NextIntlClientProvider>
-    )
-    expect(await screen.findByText("codex on codex@work")).toBeInTheDocument()
-    expect(mocks.getSessionTranscript).toHaveBeenLastCalledWith(
-      "codex",
-      "019a1cf0-5aaa-7bbb-8ccc-0123456789ab",
-      "codex@work"
-    )
-  })
+  it.each([false, true])(
+    "reads the session on its account also when docked=%s",
+    async (docked) => {
+      mocks.getSessionTranscript.mockResolvedValue({
+        seq: 1,
+        session: {},
+        turns: [{ turn_id: "t1", attempt: 1, stop_reason: "end_turn" }],
+        items: [
+          {
+            id: "a1",
+            turn_id: "t1",
+            status: "completed",
+            type: "assistant_text",
+            text: "Done",
+          },
+        ],
+      })
+      render(
+        <NextIntlClientProvider locale="en" messages={enMessages}>
+          {/* The conversation has gone on with another agent since. */}
+          <TurnAgentProvider
+            value={{ agentType: "claude_code", conversationId: 7 }}
+          >
+            <SubagentSessionDialog
+              open
+              onOpenChange={() => {}}
+              sessionId="019a1cf0-5aaa-7bbb-8ccc-0123456789ab"
+              agentType="codex"
+              instance="codex@work"
+              docked={docked}
+            />
+          </TurnAgentProvider>
+        </NextIntlClientProvider>
+      )
+      expect(await screen.findByText("codex on codex@work")).toBeInTheDocument()
+      if (docked) expect(screen.queryByRole("dialog")).toBeNull()
+      expect(mocks.getSessionTranscript).toHaveBeenLastCalledWith(
+        "codex",
+        "019a1cf0-5aaa-7bbb-8ccc-0123456789ab",
+        "codex@work"
+      )
+    }
+  )
 
   it("reads once more when the sub-agent finishes, even while a read is out", async () => {
     // Begun before the sub-agent's last words, and still out when it ends.

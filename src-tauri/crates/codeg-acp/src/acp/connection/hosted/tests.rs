@@ -1362,6 +1362,75 @@ async fn the_conversations_selection_is_the_sessions_options() {
     assert_eq!(stored.config_values["model"], "slow");
 }
 
+/// A failed pick must block a waiting send. Asking for the same receipt
+/// again neither reapplies the option nor turns failure into success.
+#[tokio::test]
+async fn a_refused_or_rewritten_pick_is_not_permission_to_send() {
+    use codeg_protocol::agent::SetterOutcome as Outcome;
+
+    let rig = Rig::new();
+    let (live, driver) = rig.codex().await;
+    let id = live.connection_id.as_str();
+    let pick = |request: &str| {
+        rig.manager.set_config_option_once(
+            Some(request.to_owned()), id, "effort".into(), "high".into(),
+        )
+    };
+    for (request, outcome) in [
+        ("denied", Outcome::Refused { message: "policy".into() }),
+        ("skipped", Outcome::NotExecuted),
+        ("changed", Outcome::Confirmed { current: OptionValue::String("low".into()) }),
+    ] {
+        driver.push_setter_outcome(outcome);
+        for _ in 0..2 {
+            let failure = pick(request).await.expect_err("not applied");
+            assert!(failure.to_string().contains("did not apply"));
+        }
+    }
+    // A new pick can succeed, including an old client's spelling.
+    assert!(pick("new").await.unwrap());
+    rig.manager.set_mode(id, "agent".into()).await.unwrap();
+    assert_eq!(
+        driver.commands().iter().filter(|c| matches!(c, FakeCommand::SetOption { .. })).count(),
+        5
+    );
+}
+
+/// A client keeps a pick that came as a turn ran, however often it had to ask.
+#[tokio::test]
+async fn a_pick_during_a_turn_is_told_as_not_taken_and_taken_after_it() {
+    let rig = Rig::new();
+    let (live, driver) = rig.codex().await;
+    let id = live.connection_id.as_str();
+    let effort = ConfigOption {
+        apply: OptionApply::IdleOnly,
+        ..select("effort", OptionCategory::ThoughtLevel, "high", &["low", "high"])
+    };
+    let options = codeg_protocol::agent::SessionPatch {
+        options: Some(vec![effort]),
+        ..Default::default()
+    };
+    driver
+        .play(vec![FakeStep::Emit(AgentEvent::SessionPatch {
+            patch: Box::new(options),
+        })])
+        .await;
+    let pick = |request: &'static str| {
+        let request = Some(request.to_string());
+        rig.manager
+            .set_config_option_once(request, id, "effort".into(), "low".into())
+    };
+
+    rig.prompt(&live, "work").await.unwrap();
+    let turn = turn_of(&driver, 1).await;
+    assert!(!pick("p-1").await.unwrap());
+    assert!(!pick("p-1").await.unwrap(), "its answer had got lost");
+    end(&driver, turn).await;
+    settled(&live, 1).await;
+    assert!(!pick("p-1").await.unwrap(), "the same ask, set only once");
+    assert!(pick("p-2").await.unwrap());
+}
+
 /// Kept on the row to show, and not asked for when the conversation is opened
 /// again: the agent's own settings decide then too.
 #[tokio::test]

@@ -11,6 +11,7 @@ import type { ReactNode } from "react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import enMessages from "@/i18n/messages/en.json"
+import { OverlayHostHiddenProvider } from "@/components/ui/overlay-host-hidden"
 import type {
   AntigravitySwarmBoard,
   AntigravityTeamworkBoard,
@@ -175,7 +176,10 @@ vi.mock("@/components/message/selection-ask-composer", () => ({
   },
 }))
 
-import { useAskConversationDrawerStore } from "@/stores/ask-conversation-drawer-store"
+import {
+  selectedAsk,
+  useAskConversationStore,
+} from "@/stores/ask-conversation-store"
 import {
   resetDraftSourcesForTest,
   useDraftSourcesStore,
@@ -440,13 +444,7 @@ describe("SessionDetailsInsights", () => {
 
       afterEach(() => {
         workspaceActionsState.openNewAskTab = openNewAskTab
-        act(() =>
-          useAskConversationDrawerStore.setState({
-            target: null,
-            discardArmed: false,
-            creatingKey: null,
-          })
-        )
+        act(() => useAskConversationStore.getState().reset())
       })
 
       it("is there with no asks yet, the way to ask in it", () => {
@@ -497,10 +495,12 @@ describe("SessionDetailsInsights", () => {
         })
       })
 
-      it("sends the question to a new ask tab docked beside files by default", () => {
+      it("sends the question directly to a new ask tab when files are chosen", () => {
         renderAskable()
         fireEvent.click(
-          screen.getByRole("button", { name: "Ask about this session…" })
+          screen.getByRole("button", {
+            name: `Ask about this session… ${enMessages.Folder.askConversations.openBesideFiles}`,
+          })
         )
         fireEvent.click(screen.getByRole("button", { name: "send-ask" }))
         expect(openNewAskTab).toHaveBeenCalledWith({
@@ -512,31 +512,41 @@ describe("SessionDetailsInsights", () => {
           initialSend: { draft: ASK_DRAFT, modeId: "plan" },
           configValues: { model: "opus" },
         })
-        expect(useAskConversationDrawerStore.getState().target).toBeNull()
+        expect(
+          selectedAsk(useAskConversationStore.getState(), PARENT)
+        ).toBeNull()
         expect(screen.queryByTestId("ask-composer")).not.toBeInTheDocument()
       })
 
-      it("falls back to the drawer when docked ask tabs are unavailable", () => {
-        workspaceActionsState.openNewAskTab = undefined
-        renderAskable()
-        fireEvent.click(
-          screen.getByRole("button", { name: "Ask about this session…" })
-        )
-        fireEvent.click(screen.getByRole("button", { name: "send-ask" }))
-        expect(useAskConversationDrawerStore.getState().target).toMatchObject({
-          kind: "ask",
-          parentConversationId: PARENT,
-          conversationId: null,
-          agentType: "claude_code",
-          folderId: 3,
-          workingDir: "/repo",
-          initialSend: { draft: ASK_DRAFT, modeId: "plan" },
-        })
-        // Sent, the composer folds back to its row, and the conversation
-        // column the drawer lives in comes out from under a maximized file.
-        expect(screen.queryByTestId("ask-composer")).not.toBeInTheDocument()
-        expect(activateConversationPane).toHaveBeenCalledTimes(1)
-      })
+      it.each([true, false])(
+        "sends to the linked panel by default, files available: %s",
+        (available) => {
+          workspaceActionsState.openNewAskTab = available
+            ? openNewAskTab
+            : undefined
+          renderAskable()
+          fireEvent.click(
+            screen.getByRole("button", { name: "Ask about this session…" })
+          )
+          fireEvent.click(screen.getByRole("button", { name: "send-ask" }))
+          expect(
+            selectedAsk(useAskConversationStore.getState(), PARENT)
+          ).toMatchObject({
+            kind: "ask",
+            parentConversationId: PARENT,
+            conversationId: null,
+            agentType: "claude_code",
+            folderId: 3,
+            workingDir: "/repo",
+            initialSend: { draft: ASK_DRAFT, modeId: "plan" },
+          })
+          expect(openNewAskTab).not.toHaveBeenCalled()
+          // Sent, the composer folds back to its row, and the conversation
+          // column comes out from under a maximized file.
+          expect(screen.queryByTestId("ask-composer")).not.toBeInTheDocument()
+          expect(activateConversationPane).toHaveBeenCalledTimes(1)
+        }
+      )
 
       it("starts on the conversation's source and keeps the one picked", () => {
         resetDraftSourcesForTest()
@@ -549,28 +559,31 @@ describe("SessionDetailsInsights", () => {
           defaultAgentInstance: "codex@work",
         })
         fireEvent.click(screen.getByRole("button", { name: "send-ask" }))
-        const target = useAskConversationDrawerStore.getState().target!
+        const target = selectedAsk(useAskConversationStore.getState(), PARENT)!
         expect(useDraftSourcesStore.getState().picks).toEqual({
           [target.contextKey]: "claude_code@work",
         })
       })
 
-      it("keeps the question while the drawer holds another unsent one", () => {
-        workspaceActionsState.openNewAskTab = undefined
+      it("keeps the question while the panel holds another unsent one", () => {
         renderAskable()
         act(() =>
-          useAskConversationDrawerStore.setState({
-            target: {
-              contextKey: "ask-drawer-new-x",
-              kind: "ask",
-              parentConversationId: PARENT,
-              conversationId: null,
-              agentType: "codex",
-              folderId: 3,
-              workingDir: "/repo",
-              initialSend: {
-                draft: { blocks: [], displayText: "" },
-                modeId: null,
+          useAskConversationStore.setState({
+            selected: { [PARENT]: "ask-drawer-new-x" },
+            targets: {
+              "ask-drawer-new-x": {
+                creating: false,
+                contextKey: "ask-drawer-new-x",
+                kind: "ask",
+                parentConversationId: PARENT,
+                conversationId: null,
+                agentType: "codex",
+                folderId: 3,
+                workingDir: "/repo",
+                initialSend: {
+                  draft: { blocks: [], displayText: "" },
+                  modeId: null,
+                },
               },
             },
           })
@@ -580,10 +593,79 @@ describe("SessionDetailsInsights", () => {
         )
         fireEvent.click(screen.getByRole("button", { name: "send-ask" }))
         expect(
-          useAskConversationDrawerStore.getState().target?.contextKey
+          selectedAsk(useAskConversationStore.getState(), PARENT)?.contextKey
         ).toBe("ask-drawer-new-x")
         expect(screen.getByTestId("ask-composer")).toBeInTheDocument()
         expect(activateConversationPane).not.toHaveBeenCalled()
+      })
+
+      it("lists a question the agent has not taken yet, as the way back to it", () => {
+        renderAskable()
+        expect(screen.queryByRole("button", { name: "why?" })).toBeNull()
+        fireEvent.click(
+          screen.getByRole("button", { name: "Ask about this session…" })
+        )
+        fireEvent.click(screen.getByRole("button", { name: "send-ask" }))
+        const { reveal } = useAskConversationStore.getState()
+        activateConversationPane.mockClear()
+        fireEvent.click(screen.getByRole("button", { name: "why?" }))
+        expect(useAskConversationStore.getState().reveal).toEqual({
+          parentId: PARENT,
+        })
+        expect(useAskConversationStore.getState().reveal).not.toBe(reveal)
+        expect(activateConversationPane).toHaveBeenCalledTimes(1)
+
+        // Taken, it is on the list the server keeps.
+        const { contextKey } = selectedAsk(
+          useAskConversationStore.getState(),
+          PARENT
+        )!
+        act(() =>
+          useAskConversationStore
+            .getState()
+            .setCreated(contextKey, 71, PARENT, -111)
+        )
+        expect(screen.queryByRole("button", { name: "why?" })).toBeNull()
+      })
+
+      it("keeps each failed draft reachable from its own source", () => {
+        const target = {
+          creating: false,
+          kind: "ask" as const,
+          parentConversationId: PARENT,
+          conversationId: null,
+          agentType: "codex" as const,
+          folderId: 3,
+          workingDir: "/repo",
+          initialSend: null,
+        }
+        useAskConversationStore.setState({
+          selected: { [PARENT]: "second" },
+          targets: {
+            first: { ...target, contextKey: "first", draftTitle: "earlier" },
+            second: { ...target, contextKey: "second", draftTitle: "last" },
+            other: {
+              ...target,
+              contextKey: "other",
+              draftTitle: "elsewhere",
+              parentConversationId: PARENT + 1,
+            },
+          },
+        })
+        renderAskable()
+        expect(
+          screen.getByRole("button", { name: /Ask conversations/ })
+        ).toHaveTextContent("2 conversations")
+        expect(screen.queryByText("elsewhere")).toBeNull()
+        fireEvent.click(screen.getByRole("button", { name: "earlier" }))
+        expect(
+          selectedAsk(useAskConversationStore.getState(), PARENT)?.contextKey
+        ).toBe("first")
+        fireEvent.click(screen.getByRole("button", { name: "last" }))
+        expect(
+          selectedAsk(useAskConversationStore.getState(), PARENT)?.contextKey
+        ).toBe("second")
+        expect(activateConversationPane).toHaveBeenCalledTimes(2)
       })
 
       it("keeps a question being typed while folded, drops it on close", () => {
@@ -624,7 +706,7 @@ describe("SessionDetailsInsights", () => {
       expect(dot).toHaveClass("motion-safe:animate-pulse")
     })
 
-    it("offers converting only, and asks before it does", () => {
+    it("asks before converting without a separate menu", () => {
       renderAsks()
       expect(
         screen.queryByRole("button", { name: "More actions" })
@@ -685,15 +767,25 @@ describe("SessionDetailsInsights", () => {
       expect(mockDetach).not.toHaveBeenCalled()
     })
 
-    it("opens a linked ask conversation beside files directly when clicked", () => {
+    it("opens a linked ask in the panel or directly beside files", () => {
       openAskTab.mockClear()
+      activateConversationPane.mockClear()
       renderAsks()
+      fireEvent.click(screen.getByText("What does this do?"))
+      expect(openAskTab).not.toHaveBeenCalled()
       expect(
-        screen.queryByRole("button", {
+        selectedAsk(useAskConversationStore.getState(), PARENT)
+      ).toMatchObject({
+        kind: "ask",
+        parentConversationId: PARENT,
+        conversationId: 71,
+      })
+      expect(activateConversationPane).toHaveBeenCalledTimes(1)
+      fireEvent.click(
+        screen.getByRole("button", {
           name: enMessages.Folder.askConversations.openBesideFiles,
         })
-      ).not.toBeInTheDocument()
-      fireEvent.click(screen.getByText("What does this do?"))
+      )
       expect(openAskTab).toHaveBeenCalledWith({
         kind: "ask",
         conversationId: 71,
@@ -703,7 +795,7 @@ describe("SessionDetailsInsights", () => {
         workingDir: null,
         title: "What does this do?",
       })
-      expect(useAskConversationDrawerStore.getState().target).toBeNull()
+      act(() => useAskConversationStore.getState().reset())
     })
   })
 
@@ -744,7 +836,7 @@ describe("SessionDetailsInsights", () => {
     }
 
     afterEach(() => {
-      act(() => useAskConversationDrawerStore.setState({ target: null }))
+      act(() => useAskConversationStore.getState().reset())
     })
 
     it("lists the checks in a card of their own", () => {
@@ -762,11 +854,13 @@ describe("SessionDetailsInsights", () => {
       ).toHaveTextContent("0 conversations")
     })
 
-    it("opens a check in the drawer by default and keeps the dock-beside-files button", () => {
+    it("opens a check in the panel by default and keeps the dock-beside-files button", () => {
       openAskTab.mockClear()
       renderChecks()
       fireEvent.click(screen.getByText("Check: the cache is cleared on save"))
-      expect(useAskConversationDrawerStore.getState().target).toMatchObject({
+      expect(
+        selectedAsk(useAskConversationStore.getState(), PARENT)
+      ).toMatchObject({
         kind: "check",
         parentConversationId: PARENT,
         conversationId: 91,
@@ -1189,27 +1283,31 @@ describe("SessionDetailsInsights", () => {
         posts: [],
         total_posts: 0,
       }
-      mockUseSwarmBoard.mockReturnValue({
+      const loaded = {
         board,
         loading: false,
         refreshing: false,
         error: null,
         refresh: vi.fn(async () => {}),
-      })
+      }
+      mockUseSwarmBoard.mockReturnValue(loaded)
 
-      render(
+      const tree = (hidden: boolean, session: string = SESSION) => (
         <NextIntlClientProvider locale="en" messages={enMessages}>
           <SessionViewerHostContext.Provider value={{ open: openViewer }}>
-            <SessionDetailsInsights
-              conversationId={CONVERSATION}
-              dbConversationId={200}
-              agentType="antigravity"
-              externalId={SESSION}
-              active
-            />
+            <OverlayHostHiddenProvider hidden={hidden}>
+              <SessionDetailsInsights
+                conversationId={CONVERSATION}
+                dbConversationId={200}
+                agentType="antigravity"
+                externalId={session}
+                active
+              />
+            </OverlayHostHiddenProvider>
           </SessionViewerHostContext.Provider>
         </NextIntlClientProvider>
       )
+      const { rerender } = render(tree(false))
 
       expect(screen.getByText("Code Audit Swarm")).toBeInTheDocument()
       expect(screen.getByText("2/2 active")).toBeInTheDocument()
@@ -1231,6 +1329,26 @@ describe("SessionDetailsInsights", () => {
         swarmSessionId: SESSION,
         live: true,
       })
+
+      // An ask covers this tab. The inactive hooks return no board.
+      mockUseSwarmBoard.mockReturnValue({ ...loaded, board: null })
+      rerender(tree(true))
+      for (const probe of [mockUseSwarmBoard, mockUseTeamworkBoard]) {
+        expect(probe).toHaveBeenLastCalledWith(
+          expect.objectContaining({ active: false })
+        )
+      }
+      expect(screen.getByText("Code Audit Swarm")).toBeInTheDocument()
+      mockUseSwarmBoard.mockReturnValue(loaded)
+      rerender(tree(false))
+      for (const probe of [mockUseSwarmBoard, mockUseTeamworkBoard]) {
+        expect(probe).toHaveBeenLastCalledWith(
+          expect.objectContaining({ active: true })
+        )
+      }
+      mockUseSwarmBoard.mockReturnValue({ ...loaded, board: null })
+      rerender(tree(true, "another-session"))
+      expect(screen.queryByText("Code Audit Swarm")).toBeNull()
     })
 
     it("falls back to transcript swarm roster before disk files flush", () => {

@@ -45,9 +45,9 @@ import { formatRelative } from "@/components/conversations/sidebar-conversation-
 import {
   parseUnifiedDiff,
   UnifiedDiffPreview,
-  ViewModeToggle,
   type ParsedDiffRow,
 } from "@/components/diff/unified-diff-preview"
+import { ViewModeToggle } from "@/components/diff/view-mode-toggle"
 import {
   buildConversationTimeline,
   formatThreadLineLabel,

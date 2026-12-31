@@ -11,6 +11,7 @@ import { foldReferenceLinks } from "./reference-link"
 import { extractSessionMessageDisplayText } from "./session-message-envelope"
 import { generateUnifiedDiff } from "./unified-diff-generator"
 import { fileChangeDiff } from "./activity/edit"
+import { parseHandoffText } from "./handoff-text"
 
 type ToolUseBlock = Extract<ContentBlock, { type: "tool_use" }>
 
@@ -790,12 +791,14 @@ const MAX_USER_MESSAGE_LABEL_CHARS = 300
 function extractUserMessage(turn: MessageTurn): string {
   for (const block of turn.blocks) {
     if (block.type === "text" && block.text) {
-      const watchSummary = extractForgeWatchWakeSummaryLine(block.text)
-      const unwrapped =
-        watchSummary ?? extractSessionMessageDisplayText(block.text)
-      const primary = watchSummary
-        ? unwrapped
-        : extractPrimaryUserText(unwrapped).text
+      const handoff = parseHandoffText(block.text)
+      const primary =
+        extractForgeWatchWakeSummaryLine(block.text) ??
+        handoff?.owner ??
+        handoff?.task ??
+        handoff?.notes ??
+        extractPrimaryUserText(extractSessionMessageDisplayText(block.text))
+          .text
       const text = foldReferenceLinks(primary).replace(/\s+/g, " ").trim()
       if (text.length > MAX_USER_MESSAGE_LABEL_CHARS) {
         return `${text.slice(0, MAX_USER_MESSAGE_LABEL_CHARS - 3).trimEnd()}...`

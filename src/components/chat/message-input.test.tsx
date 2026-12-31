@@ -838,6 +838,27 @@ describe("MessageInput (RichComposer integration)", () => {
       expect(document.activeElement).toBe(document.body)
     })
 
+    it.each(["ask", "source"])(
+      "keeps the caret in the other editor when the %s finishes replying",
+      async (side) => {
+        const { container, rerender } = await mountReady(false, false)
+        const other = document.createElement("textarea")
+        document.body.appendChild(other)
+        try {
+          const panel = side === "ask" ? container : other
+          panel.setAttribute("data-ask-panel", "")
+          rerender(composer(true, true))
+          other.focus()
+          rerender(composer(true, false))
+          await nextFrame()
+          await nextFrame()
+          expect(document.activeElement).toBe(other)
+        } finally {
+          other.remove()
+        }
+      }
+    )
+
     // Passing through a tab, activating it and moving on before a frame is
     // drawn, must not leave the caret in a composer that is no longer active.
     // In a tiled group that composer is still on screen.
@@ -1299,6 +1320,33 @@ describe("MessageInput injectContent", () => {
       )
     })
   }
+
+  it.each([false, true])(
+    "restores a failed ask without taking focus from its source (active %s)",
+    async (isActive) => {
+      const onInjectConsumed = vi.fn()
+      const { view, editor } = await mount({ isActive, onInjectConsumed })
+      view.container.setAttribute("data-ask-panel", "")
+      const source = document.body.appendChild(document.createElement("input"))
+      try {
+        source.focus()
+        view.rerender(
+          tree({
+            isActive,
+            onInjectConsumed,
+            injectContent: { handBack: [{ type: "text", text: "retry" }] },
+          })
+        )
+        await nextFrame()
+        await nextFrame()
+        expect(onInjectConsumed).toHaveBeenCalledTimes(1)
+        expect(serializeDocToText(editor.state.doc)).toBe("retry")
+        expect(document.activeElement).toBe(source)
+      } finally {
+        source.remove()
+      }
+    }
+  )
 
   it("puts a handed-back message back whole into the empty composer", async () => {
     const onSend = vi.fn()

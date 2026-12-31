@@ -765,6 +765,17 @@ mod tests {
 
     #[tokio::test]
     async fn a_personal_database_and_its_checkpoint_survive_the_real_startup_path() {
+        check_personal_upgrade(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_personal_database_previously_upgraded_to_061_keeps_its_data() {
+        check_personal_upgrade(true).await;
+    }
+
+    // Both paths start with a real file and the personal 0.60 migration order.
+    // On the stepped path apply exactly the ten missing 0.61 migrations.
+    async fn check_personal_upgrade(via_061: bool) {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let conn = open(&dir.join(database_file_name())).await;
@@ -774,15 +785,44 @@ mod tests {
             "INSERT INTO token_usage_checkpoint VALUES (41, 2, x'0102');
              INSERT INTO token_usage_checkpoint_block VALUES (41, 'watch', x'0304')",
         ).await.unwrap();
+        assert_eq!(counts(&conn).await.unwrap().0, 77);
+        if via_061 {
+            Migrator::up(&conn, Some(10)).await.unwrap();
+            assert_eq!(counts(&conn).await.unwrap().0, 87);
+            upsert_value(&conn, MIGRATED_BY_KEY, "0.61.0-1").await.unwrap();
+        }
+        conn.execute_unprepared(
+            "INSERT INTO custom_agent
+             (registry_id, name, description, version, distribution_kind, spec_json,
+              skills_shared_store, source, supports_mcp, created_at, updated_at)
+             VALUES ('test-agent', 'Example', '', '1.0.0', 'npx', '{}',
+                     0, 'registry', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        ).await.unwrap();
         conn.close().await.unwrap();
 
-        let db = start(dir, "0.61.0-1").await;
+        let db = start(dir, "0.62.0-1").await;
         let receipt = get_value(&db, LAST_COPY_KEY).await.unwrap().unwrap();
-        let path = copy_of(dir, "0.61.0-1");
+        let path = copy_of(dir, "0.62.0-1");
         verify_registered_copy(&path, &receipt).unwrap();
-        let copy = open(&path).await;
-        assert_eq!(counts(&copy).await.unwrap().0, Personal060::migrations().len());
+        let auto = db.query_one_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "SELECT client_capabilities IS NULL FROM custom_agent
+             WHERE registry_id='test-agent' AND supports_mcp=1".to_owned(),
+        )).await.unwrap().expect("existing agent with automatic capabilities");
+        assert_eq!(auto.try_get_by_index::<i64>(0).unwrap(), 1);
         assert_eq!(counts(&db).await.unwrap().1, 0);
+        db.close().await.unwrap();
+        let db = start(dir, "0.62.0-1").await;
+        assert_eq!(get_value(&db, LAST_COPY_KEY).await.unwrap().as_deref(), Some(receipt.as_str()));
+        verify_registered_copy(&path, &receipt).unwrap();
+
+        // Restore to another directory, never open the backup for writing.
+        let restore = tempfile::tempdir().unwrap();
+        let restored = restore.path().join(database_file_name());
+        std::fs::copy(&path, &restored).unwrap();
+        let copy = open(&restored).await;
+        assert_eq!(counts(&copy).await.unwrap().0, if via_061 { 87 } else { 77 });
+        assert!(get_value(&copy, MIGRATING_KEY).await.unwrap().is_none());
         for source in [&db, &copy] {
             let watch = source.query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,

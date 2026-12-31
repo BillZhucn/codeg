@@ -1,5 +1,5 @@
 import { leafIds } from "@/lib/tab-group-layout"
-import { useAskConversationDrawerStore } from "@/stores/ask-conversation-drawer-store"
+import { useAskConversationStore } from "@/stores/ask-conversation-store"
 import { useConversationRuntimeStore } from "@/stores/conversation-runtime-store"
 import {
   setUncheckedAttendancePredicate,
@@ -130,9 +130,12 @@ export function getCurrentlyAttendedConversationIds(): number[] {
     }
   }
 
-  const drawerId =
-    useAskConversationDrawerStore.getState().target?.conversationId ?? null
-  pushConversationId(ids, drawerId)
+  // A collapsed or background panel keeps its editor and its selection.
+  // Only the question or child actually on screen counts as attended.
+  pushConversationId(
+    ids,
+    useAskConversationStore.getState().visibleConversationId
+  )
   pushConversationId(ids, dockedAskConversationId)
 
   return ids

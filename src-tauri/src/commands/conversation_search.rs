@@ -19,7 +19,6 @@ use serde::Serialize;
 
 use crate::app_error::AppCommandError;
 use crate::db::entities::conversation;
-use crate::db::entities::conversation_search_state as history_cursor;
 use crate::db::entities::conversation_search_doc as history_doc;
 use crate::db::service::conversation_service;
 use crate::db::service::conversation_search_service as store;
@@ -1083,11 +1082,8 @@ async fn search_conversation_contents_with_limits(
 
     // Reuse only the exact indexed source stamp; an alias can change
     // without bumping the conversation's activity time.
-    let stamped: HashMap<_, _> = history_cursor::Entity::find()
-        .filter(history_cursor::Column::ReaderVersion.gte(store::READER_VERSION))
-        .all(conn)
-        .await
-        .map_err(crate::db::error::DbError::from)?
+    let stamped: HashMap<_, _> = store::indexed_sources(conn)
+        .await?
         .into_iter()
         .map(|row| (row.conversation_id, row))
         .collect();
@@ -1095,7 +1091,7 @@ async fn search_conversation_contents_with_limits(
     let mut fresh_ordered: Vec<(i32, DateTime<Utc>)> = candidates
         .iter()
         .filter(|c| stamped.get(&c.id).is_some_and(|stamp| {
-            stamp.read_updated_at == Some(c.updated_at) && stamp.read_external_id == c.external_id
+            stamp.updated_at == c.updated_at && stamp.external_id == c.external_id
         }))
         .map(|c| (c.id, c.updated_at))
         .collect();
@@ -1390,6 +1386,7 @@ pub async fn search_conversation_contents(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::entities::conversation_search_state as history_cursor;
     use crate::db::service::folder_service;
     use crate::db::service::personal_agent_history_service::{NewDoc, SESSION};
 
@@ -1606,6 +1603,56 @@ mod tests {
         .await
         .unwrap();
         assert!(excluded.hits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reference_search_can_use_a_v1_index_without_a_transcript() {
+        use sea_orm::sea_query::Expr;
+
+        let db = fresh_in_memory_db().await;
+        let conn = &db.conn;
+        let folder = folder_service::add_folder(conn, "/tmp/reference-v1").await.unwrap();
+        let row = conversation_service::create(
+            conn, folder.id, AgentType::ClaudeCode, Some("Old conversation".into()), None,
+        )
+        .await
+        .unwrap();
+        // No external session to fall back to. The shared index is the only copy.
+        assert!(row.external_id.is_none());
+        let ticket = store::begin_read(conn, row.id).await.unwrap().unwrap();
+        let said = store::Said {
+            messages: vec![store::NewMessage {
+                item_id: "s0:m1".into(),
+                from_user: false,
+                body: "retained referenceword".into(),
+                at: row.updated_at,
+                turn_at: row.updated_at,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(store::store(conn, &ticket, &said).await.unwrap(), store::Stored::Kept);
+        history_cursor::Entity::update_many()
+            .col_expr(history_cursor::Column::ReaderVersion, Expr::value(1))
+            .filter(history_cursor::Column::ConversationId.eq(row.id))
+            .exec(conn)
+            .await
+            .unwrap();
+
+        let result = search_conversation_contents_core(
+            conn,
+            SearchConversationContentsOptions {
+                query: "referenceword".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].conversation.id, row.id);
+        assert_eq!(result.hits[0].role, "assistant");
+        assert!(!result.truncated);
+        let stamp = history_cursor::Entity::find_by_id(row.id).one(conn).await.unwrap().unwrap();
+        assert_eq!(stamp.reader_version, 1, "a search must not rewrite the index");
     }
 
     #[test]

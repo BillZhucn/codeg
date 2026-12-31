@@ -9,7 +9,7 @@ import {
   useState,
 } from "react"
 import dynamic from "next/dynamic"
-import { ChevronLeft, ChevronRight, Columns2, Rows2 } from "lucide-react"
+import { ChevronLeft, ChevronRight } from "lucide-react"
 import { useMonaco } from "@monaco-editor/react"
 import type { DiffOnMount } from "@monaco-editor/react"
 import type { editor as MonacoEditorNs } from "monaco-editor"
@@ -20,7 +20,9 @@ import {
   useMonacoWorkspaceTheme,
 } from "@/lib/monaco-themes"
 import { useZoomLevel, useEditorFont } from "@/hooks/use-appearance"
+import { useDiffViewMode } from "@/lib/diff-view-mode-prefs"
 import { cn } from "@/lib/utils"
+import { ViewModeToggle } from "./view-mode-toggle"
 
 import "@/lib/monaco-local"
 
@@ -38,20 +40,6 @@ const MonacoDiffEditor = dynamic(
 // static-export prerender where `useLayoutEffect` would warn.
 const useIsomorphicLayoutEffect =
   typeof window !== "undefined" ? useLayoutEffect : useEffect
-
-const DIFF_SIDE_BY_SIDE_KEY = "codeg:diff-side-by-side:v1"
-
-function readStoredSideBySide(): boolean {
-  if (typeof window === "undefined") return true
-  try {
-    const raw = window.localStorage.getItem(DIFF_SIDE_BY_SIDE_KEY)
-    if (raw === "false") return false
-    if (raw === "true") return true
-  } catch {
-    // Ignore storage read failures.
-  }
-  return true
-}
 
 export interface DiffViewerProps {
   original: string
@@ -85,6 +73,7 @@ export function DiffViewer({
   // already lazy — Monaco is loading for this editor anyway.
   const monaco = useMonaco()
   const editorTheme = useMonacoWorkspaceTheme(monaco)
+  const [view, switchView] = useDiffViewMode("split")
   const { zoomLevel } = useZoomLevel()
   const { editorFontStack, editorFontSize, editorLigatures, editorWordWrap } =
     useEditorFont()
@@ -95,24 +84,9 @@ export function DiffViewer({
     []
   )
   const [currentChangeIndex, setCurrentChangeIndex] = useState(-1)
-  const [sideBySide, setSideBySide] = useState<boolean>(readStoredSideBySide)
   // Initial diff read, deferred because the first computation lands after
   // mount. Cancelled on unmount so it can never poke a disposed widget.
   const initialDiffReadRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-
-  const toggleSideBySide = useCallback(() => {
-    setSideBySide((prev) => {
-      const next = !prev
-      if (typeof window !== "undefined") {
-        try {
-          window.localStorage.setItem(DIFF_SIDE_BY_SIDE_KEY, String(next))
-        } catch {
-          // Ignore storage write failures.
-        }
-      }
-      return next
-    })
-  }, [])
 
   const findControl = useMemo(
     () => ({
@@ -226,13 +200,16 @@ export function DiffViewer({
   const diffOptions = useMemo<MonacoEditorNs.IDiffEditorConstructionOptions>(
     () => ({
       readOnly: true,
-      renderSideBySide: sideBySide,
+      renderSideBySide: view === "split",
       renderSideBySideInlineBreakpoint: 0,
       automaticLayout: true,
       fontSize: (editorFontSize * zoomLevel) / 100,
       fontFamily: editorFontStack,
       fontLigatures: editorLigatures,
       wordWrap: editorWordWrap ? "on" : "off",
+      // Inline, Monaco forces this to "off" on the hidden original editor and
+      // never takes it back, so the left pane would not wrap once side by side.
+      wordWrapOverride2: "inherit",
       minimap: { enabled: false },
       unicodeHighlight: MONACO_UNICODE_HIGHLIGHT_OPTIONS,
       scrollBeyondLastLine: false,
@@ -242,7 +219,7 @@ export function DiffViewer({
       originalEditable: false,
     }),
     [
-      sideBySide,
+      view,
       zoomLevel,
       editorFontStack,
       editorFontSize,
@@ -275,7 +252,7 @@ export function DiffViewer({
 
   return (
     <div className={cn("flex h-full flex-col", className)}>
-      <div className="flex items-center gap-2.5 border-b border-border/60 bg-muted/35 px-3 py-1.5 text-xs text-muted-foreground">
+      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 border-b border-border/60 bg-muted/35 px-3 py-1.5 text-xs text-muted-foreground">
         <span className="truncate font-medium text-foreground/85">
           {originalLabel}
         </span>
@@ -291,25 +268,13 @@ export function DiffViewer({
             <span className="font-mono text-tone-danger">-{deletions}</span>
           </>
         )}
-        <div className="ml-auto flex shrink-0 items-center gap-1.5">
-          <button
-            type="button"
-            onClick={toggleSideBySide}
-            aria-pressed={!sideBySide}
-            className="inline-flex h-6 items-center gap-1 rounded-full border border-border/70 bg-background/80 px-2.5 text-3xs font-medium text-foreground/85 transition-colors hover:bg-muted"
-          >
-            {sideBySide ? (
-              <>
-                <Columns2 className="h-3 w-3 text-muted-foreground" />
-                {splitLabel}
-              </>
-            ) : (
-              <>
-                <Rows2 className="h-3 w-3 text-muted-foreground" />
-                {inlineLabel}
-              </>
-            )}
-          </button>
+        <div className="ms-auto flex shrink-0 items-center gap-1.5">
+          <ViewModeToggle
+            view={view}
+            onSwitch={switchView}
+            currentLabel={view === "split" ? splitLabel : inlineLabel}
+            className="h-6 w-auto gap-1 rounded-full px-2.5 text-3xs font-medium"
+          />
           {diffChanges.length > 0 && (
             <div className="inline-flex h-6 items-center gap-0.5 rounded-full border border-border/70 bg-background/80 px-1 text-3xs">
               <button

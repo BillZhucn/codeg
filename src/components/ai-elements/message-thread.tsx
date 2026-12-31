@@ -5,6 +5,7 @@ import type { ComponentProps } from "react"
 import { Button } from "@/components/ui/button"
 import { useOverlayHostHidden } from "@/components/ui/overlay-host-hidden"
 import { useChatAnimationsEnabled } from "@/hooks/use-appearance"
+import { isAskPanelElement } from "@/lib/ask-panel-focus"
 import { cn } from "@/lib/utils"
 import { ArrowDownIcon, DownloadIcon } from "lucide-react"
 import { useTranslations } from "next-intl"
@@ -61,12 +62,37 @@ const StickThroughViewportResize = ({
   const collapsedWhileHiddenRef = useRef(false)
   const lastVisibleAtBottomRef = useRef(state.isAtBottom)
 
+  const readingPosition = useRef<number | undefined>(undefined)
+
+  // The side column animates open from zero width. The browser clamps a
+  // scroll written that early to zero, so let the first real resize retry.
+  const restoreReadingPosition = useCallback(
+    (viewport: HTMLElement) => {
+      const top = readingPosition.current
+      if (
+        isSurfaceHiddenRef.current ||
+        top == null ||
+        !viewport.clientWidth ||
+        !viewport.clientHeight
+      )
+        return
+      readingPosition.current = undefined
+      stopScroll()
+      viewport.scrollTop = top
+    },
+    [stopScroll]
+  )
+
   useLayoutEffect(() => {
     const wasHidden = wasHiddenRef.current
     wasHiddenRef.current = isSurfaceHidden
     isSurfaceHiddenRef.current = isSurfaceHidden
 
     if (!wasHidden && isSurfaceHidden) {
+      // A detached ask panel may resize to zero before it is revealed.
+      if (!state.isAtBottom && isAskPanelElement(scrollRef.current)) {
+        readingPosition.current = state.lastScrollTop ?? state.scrollTop
+      }
       if ((scrollRef.current?.clientHeight ?? 0) === 0) {
         // Shield `useStickToBottom`'s deferred 1ms scroll timeout against any
         // 0-clamped scroll event emitted when the viewport actually collapses.
@@ -84,6 +110,7 @@ const StickThroughViewportResize = ({
     }
 
     if (wasHidden && !isSurfaceHidden) {
+      if (scrollRef.current) restoreReadingPosition(scrollRef.current)
       const wasCollapsed =
         collapsedWhileHiddenRef.current ||
         (scrollRef.current?.clientHeight ?? 0) === 0
@@ -105,7 +132,14 @@ const StickThroughViewportResize = ({
     if (!isSurfaceHidden && (scrollRef.current?.clientHeight ?? 0) > 0) {
       lastVisibleAtBottomRef.current = state.isAtBottom
     }
-  }, [isSurfaceHidden, isAtBottom, scrollRef, state, stopScroll])
+  }, [
+    isSurfaceHidden,
+    isAtBottom,
+    scrollRef,
+    state,
+    stopScroll,
+    restoreReadingPosition,
+  ])
 
   useEffect(() => {
     const viewport = scrollRef.current
@@ -128,6 +162,7 @@ const StickThroughViewportResize = ({
     let previousHeight: number | undefined
     const observer = new ResizeObserver(([entry]) => {
       if (!entry) return
+      restoreReadingPosition(viewport)
       const { height } = entry.contentRect
       if (height === 0 || isSurfaceHiddenRef.current) return
       // First delivery reports the current size, not a change — same guard the
@@ -164,7 +199,7 @@ const StickThroughViewportResize = ({
       })
       observer.disconnect()
     }
-  }, [scrollRef, scrollToBottom, state])
+  }, [scrollRef, scrollToBottom, state, restoreReadingPosition])
 
   return null
 }

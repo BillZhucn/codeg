@@ -62,6 +62,9 @@ export {
   type SessionViewerRequest,
 } from "@/components/message/session-viewer-host-context"
 
+// The ask panel supplies its own back and collapse controls.
+function ignorePanelDismiss() {}
+
 export function SessionViewerHost({
   children,
   conversationId = null,
@@ -92,13 +95,45 @@ export function SessionViewerHost({
 
   const value = React.useMemo<SessionViewerHostValue>(
     () => ({
+      // The panel routes by saved row. A tab created as a draft can still
+      // publish live child updates under its original negative runtime id.
+      renderInPanel: (child, parentId) => (
+        <SessionViewerHost
+          // Reset nested viewers and cached whole items when switching
+          // between accounts that happen to use the same native session id.
+          key={
+            child.kind === "agentSession"
+              ? `${parentId}:session:${child.instance ?? child.agentType}:${child.sessionId}`
+              : `${parentId}:inline:${child.agentType}:${child.part.toolCallId}`
+          }
+          conversationId={conversationId ?? parentId}
+        >
+          {child.kind === "agentSession" ? (
+            <AgentSessionViewer
+              request={child}
+              conversationId={conversationId ?? parentId}
+              open
+              docked
+              onOpenChange={ignorePanelDismiss}
+            />
+          ) : (
+            <InlineAgentViewer
+              request={child}
+              conversationId={conversationId ?? parentId}
+              open
+              docked
+              onOpenChange={ignorePanelDismiss}
+            />
+          )}
+        </SessionViewerHost>
+      ),
       open: (next) => {
         onOpenRef.current?.(next)
         setRequest(next)
         setOpen(true)
       },
     }),
-    []
+    [conversationId]
   )
 
   // Closing only lowers the flag; the request stays so the drawer has content
@@ -235,10 +270,12 @@ function DelegationViewer({
  */
 function InlineAgentViewer({
   request,
+  docked = false,
   conversationId,
   open,
   onOpenChange,
 }: {
+  docked?: boolean
   request: InlineAgentRequest
   conversationId: number | null
   open: boolean
@@ -281,6 +318,7 @@ function InlineAgentViewer({
   return (
     <InlineSubagentSessionDialog
       open={open}
+      docked={docked}
       onOpenChange={onOpenChange}
       part={livePart ?? request.part}
       agentType={request.agentType}
@@ -346,10 +384,12 @@ function TeamworkBoardViewer({
 
 function AgentSessionViewer({
   request,
+  docked = false,
   conversationId,
   open,
   onOpenChange,
 }: {
+  docked?: boolean
   request: AgentSessionRequest
   conversationId: number | null
   open: boolean
@@ -407,7 +447,7 @@ function AgentSessionViewer({
   })
   const transcriptSubagentLive = useTranscriptInsightsStore(
     (state): boolean | null => {
-      if (!resolveFromTarget || conversationId == null) return null
+      if ((!resolveFromTarget && !docked) || conversationId == null) return null
       const insights =
         state.byConversationId.get(conversationId)?.insights ?? null
       if (!insights) return null
@@ -415,7 +455,10 @@ function AgentSessionViewer({
         for (const item of insights.subAgents) {
           if (
             item.kind === "agentSession" &&
-            item.sessionId === request.sessionId
+            item.sessionId === request.sessionId &&
+            item.agentType === request.agentType &&
+            (item.instance ?? item.agentType) ===
+              (request.instance ?? request.agentType)
           ) {
             return item.live
           }
@@ -425,7 +468,10 @@ function AgentSessionViewer({
         for (const item of entry.subAgents) {
           if (
             item.kind === "agentSession" &&
-            item.sessionId === request.sessionId
+            item.sessionId === request.sessionId &&
+            item.agentType === request.agentType &&
+            (item.instance ?? item.agentType) ===
+              (request.instance ?? request.agentType)
           ) {
             return item.live
           }
@@ -552,8 +598,11 @@ function AgentSessionViewer({
       }
       return runtimeTargetLive
     }
-    return request.live
+    // A dock can outlive both the navigator and its original "running" hint.
+    // Stop polling as soon as this source's child settles.
+    return docked ? (transcriptSubagentLive ?? request.live) : request.live
   }, [
+    docked,
     awaitingAuthoritativeTeamworkMember,
     board,
     loading,
@@ -572,6 +621,7 @@ function AgentSessionViewer({
   return (
     <SubagentSessionDialog
       open={open}
+      docked={docked}
       onOpenChange={onOpenChange}
       sessionId={request.sessionId}
       conversationId={request.conversationId ?? null}

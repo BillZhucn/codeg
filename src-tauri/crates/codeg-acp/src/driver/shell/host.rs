@@ -2029,9 +2029,11 @@ impl<'a> Host<'a> {
 
     /// A mode or option change, applied as the option says (DESIGN §2.1,
     /// §2.5 `apply`): `live` at once; `idle_only` at once between turns, and
-    /// not at all while a turn is open (nothing waits for the turn: answered
-    /// `not_executed`); `new_session` not on this session but on the next
+    /// not at all while one runs (nothing waits for the turn: answered
+    /// `turn_runs`); `new_session` not on this session but on the next
     /// one the connection opens (answered `not_executed`: nothing was sent).
+    /// A turn held open after its end ([`TurnController::is_deferred`])
+    /// doesn't run: the agent is done with it.
     fn on_setter(
         &mut self,
         command: ConnectionCommand,
@@ -2067,6 +2069,10 @@ impl<'a> Host<'a> {
             .iter()
             .find(|option| option.id == id)
             .map_or(OptionApply::Live, |option| option.apply);
+        let turns = &self.shell.turns;
+        let running = turns
+            .current()
+            .is_some_and(|turn| !turns.is_deferred(&turn));
         match apply {
             OptionApply::NewSession => {
                 self.initial_options.retain(|option| option.id != id);
@@ -2074,8 +2080,8 @@ impl<'a> Host<'a> {
                 reply_setter(command, Ok(SetterOutcome::NotExecuted));
                 Next::Continue
             }
-            OptionApply::IdleOnly if self.shell.turns.current().is_some() => {
-                reply_setter(command, Ok(SetterOutcome::NotExecuted));
+            OptionApply::IdleOnly if running => {
+                reply_setter(command, Ok(SetterOutcome::TurnRuns));
                 Next::Continue
             }
             OptionApply::Live | OptionApply::IdleOnly => {

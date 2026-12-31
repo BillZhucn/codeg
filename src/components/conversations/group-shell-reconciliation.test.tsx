@@ -473,13 +473,13 @@ describe("a remounted view inherits its predecessor's runtime key", () => {
       /useConversationRuntimeStore\s*\.getState\(\)\s*\.byConversationId\.has\(tabRuntimeId\)/
     )
     expect(init).toMatch(
-      /return\s+conversationId\s*\?\?\s*buildVirtualConversationId\(/
+      /mountedAskRuntimeId\(conversationId\)\s*\?\?\s*conversationId\s*\?\?\s*buildVirtualConversationId\(/
     )
     expect(init.indexOf("remountedViewRuntimeConversationId")).toBeLessThan(
       init.indexOf("tabRuntimeId")
     )
     expect(init.indexOf("tabRuntimeId")).toBeLessThan(
-      init.indexOf("return conversationId ??")
+      init.indexOf("mountedAskRuntimeId(conversationId)")
     )
     expect(init).toMatch(
       /trackConversationView\(\s*tabId,\s*groupId,\s*effectiveConversationId\s*\)/

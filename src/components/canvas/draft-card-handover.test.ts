@@ -63,7 +63,7 @@ describe("a draft card's runtime session", () => {
     // missing, under a transcript that says there are no messages yet.
     const surface = read(SURFACE)
     expect(surface).toMatch(
-      /migrateConversation\(\s*draftRuntimeConversationId\(contextKey\),\s*effectiveConversationId\s*\)/
+      /const from = draftRuntimeConversationId\(contextKey\)\s+if \(from !== effectiveConversationId\) \{\s+migrateConversation\(from, effectiveConversationId\)/
     )
   })
 
@@ -90,8 +90,10 @@ describe("a draft card's runtime session", () => {
     // empty card.
     const surface = read(SURFACE)
     expect(surface).toContain("export function draftRuntimeConversationId")
-    expect(surface).toContain(
-      "conversationId ?? draftRuntimeConversationId(contextKey)"
+    // A docked view supplies its live runtime explicitly. A regular card
+    // still takes the persisted row, then the original draft key.
+    expect(surface).toMatch(
+      /runtimeConversationId\s*\?\?\s*conversationId\s*\?\?\s*draftRuntimeConversationId\(contextKey\)/
     )
   })
 
