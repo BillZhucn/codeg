@@ -218,6 +218,7 @@ fn agent_with_keys(kind: AgentType, config_json: serde_json::Value) -> AcpAgentI
             ("HTTPS_PROXY".to_string(), "http://proxy".to_string()),
         ]),
         host_tools_agent_mode: false,
+        codex_prompt_suggestions_default: None,
         config_json: Some(config_json.to_string()),
         config_file_path: None,
         system_instructions_file_path: None,

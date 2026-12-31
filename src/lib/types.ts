@@ -7639,6 +7639,8 @@ export interface AcpAgentInfo {
    * env; reading `env` here would miss the second.
    */
   host_tools_agent_mode: boolean
+  /** Process default before the editable per-agent override. */
+  codex_prompt_suggestions_default?: boolean
   config_json: string | null
   config_file_path: string | null
   system_instructions_file_path?: string | null

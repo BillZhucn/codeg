@@ -1698,6 +1698,9 @@ pub struct AcpAgentInfo {
     /// knob process-wide would get no warning at all while every agent silently
     /// lost delegation.
     pub host_tools_agent_mode: bool,
+    /// Inherited default, before the user's per-agent env override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_prompt_suggestions_default: Option<bool>,
     pub config_json: Option<String>,
     pub config_file_path: Option<String>,
     pub system_instructions_file_path: Option<String>,

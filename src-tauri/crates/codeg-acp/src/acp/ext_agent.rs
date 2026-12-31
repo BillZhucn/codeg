@@ -641,6 +641,7 @@ pub(crate) fn merge_from(
                 .map(|row| row.sort_order)
                 .unwrap_or_else(|| first_free.saturating_add(index)),
             installed_version: None,
+            codex_prompt_suggestions_default: None,
             host_tools_agent_mode: !crate::acp::host_tools_policy::HostToolsPolicy::from_env(&env)
                 .hosts_channels(),
             env,

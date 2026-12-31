@@ -682,6 +682,8 @@ pub async fn acp_list_agents_core(db: &AppDatabase) -> Result<Vec<AcpAgentInfo>,
                 &launch_env,
             )
             .hosts_channels(),
+            codex_prompt_suggestions_default: (agent_type == AgentType::Codex)
+                .then(crate::drivers::codex::suggestions::inherited_default),
             env: overlay,
             config_json,
             config_file_path,
