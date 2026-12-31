@@ -34,7 +34,7 @@ function prepare({
   shared = false,
   target = "x86_64-unknown-linux-gnu",
   metadata = "valid",
-  // What speech.yml built, by file name, passed as `--speech-from`; `stale`
+  // The prebuilt engine, by file name, passed as `--speech-from`; `stale`
   // is a library an earlier staging left.
   engine,
   stale,
@@ -227,6 +227,16 @@ describe("speech engine build", () => {
     "../../src-tauri/scripts/build-speech.mjs",
     import.meta.url
   ).href
+
+  it("computes the speech cache key from the checked-out release inputs", () => {
+    const result = spawnSync(
+      process.execPath,
+      [fileURLToPath(script), "--cache-key"],
+      { encoding: "utf8" }
+    )
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout.trim()).toMatch(/^[a-f0-9]{24}$/)
+  })
 
   it("ships each library once, under the name it is loaded by", async () => {
     const { shippedLibraries } = await import(/* @vite-ignore */ script)

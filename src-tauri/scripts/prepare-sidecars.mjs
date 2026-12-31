@@ -19,8 +19,8 @@
 //      would hold codeg's — every agent's shell's — and none of its own.
 //   5. Only when asked, stages the speech engine: `--speech` builds it here
 //      (`build-speech.mjs`; needs cmake and a C++ compiler, on Linux and
-//      Windows x64 the Vulkan SDK too), `--speech-from <dir>` takes what
-//      `speech.yml` built. It goes to `binaries/codeg-speech-<triple>{.exe}`
+//      Windows x64 the Vulkan SDK too), `--speech-from <dir>` takes the
+//      prebuilt engine. It goes to `binaries/codeg-speech-<triple>{.exe}`
 //      where it is one file (macOS, Windows on ARM), a sidecar like the
 //      others, and to the directory `binaries/codeg-speech/` where it comes
 //      with libraries (Linux, Windows x64), a bundle resource. Without either

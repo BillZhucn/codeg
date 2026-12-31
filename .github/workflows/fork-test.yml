@@ -187,9 +187,11 @@ jobs:
     if: github.repository != 'spacering-net/codeg' && needs.rust-scope.outputs.run_rust == 'true'
     name: Rust matrix
     runs-on: ${{ matrix.os }}
-    # The Windows server runs every library test, including the long forge
-    # scenarios. Leave time for Clippy after a cold build, without reducing coverage.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.mode == 'server' && 90 || 60 }}
+    # Linux desktop also runs the I/O regressions. Like Windows server, it
+    # needs time for Clippy after a cold build and the full test suite.
+    timeout-minutes: >-
+      ${{ ((matrix.os == 'windows-latest' && matrix.mode == 'server')
+      || (matrix.os == 'ubuntu-22.04' && matrix.mode == 'desktop')) && 90 || 60 }}
     strategy:
       fail-fast: false
       matrix:

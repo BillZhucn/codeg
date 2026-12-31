@@ -670,7 +670,7 @@ Then run the [verification checklist](#verification-checklist).
 Upgrade by changing the pinned version, then `up -d --build` as above (see
 [Upgrading a node](#upgrading-a-node)). Images are
 `ghcr.io/spacering-net/codeg-relay:<version>` (and `latest`). Upgrade all
-nodes in the same period. The `relay-release.yml` workflow publishes both
+nodes in the same period. The upstream `relay-release.yml` workflow publishes both
 the image and the binaries when a `relay-vX.Y.Z` tag that equals the
 version in `src-tauri/apps/codeg-relay/Cargo.toml` is pushed; after the very
 first release, check in the organisation's package settings that the

@@ -47,7 +47,7 @@ pub struct InstallOutcome {
 }
 
 /// Release asset basename for the current platform, matching the
-/// `artifact` names produced by `.github/workflows/release.yml`.
+/// `artifact` names produced by the upstream release workflow.
 pub fn asset_basename() -> Option<&'static str> {
     use std::env::consts::{ARCH, OS};
     Some(match (OS, ARCH) {
@@ -3641,7 +3641,7 @@ mod tests {
         let workflow: serde_yaml::Value = serde_yaml::from_str(
             &std::fs::read_to_string(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../.github/workflows/release.yml"
+                "/tests/fixtures/upstream-release.yml"
             ))
             .unwrap(),
         )

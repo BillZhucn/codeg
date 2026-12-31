@@ -139,7 +139,7 @@ a failed push). Take a node that stays down out of the records.
 
 Change the pinned version in `docker-compose.push.yml` on every node, then
 `up -d` as above; a stopping gateway finishes the requests in flight
-(computers retry the rest on another node). The `push-release.yml` workflow
+(computers retry the rest on another node). The upstream `push-release.yml` workflow
 publishes the image `ghcr.io/spacering-net/codeg-push:<version>` (and
 `latest`) and the binaries when a `push-vX.Y.Z` tag that equals the version
 in `src-tauri/apps/codeg-push/Cargo.toml` is pushed on `main`. After the very

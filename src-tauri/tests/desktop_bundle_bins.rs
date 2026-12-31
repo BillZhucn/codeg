@@ -228,7 +228,7 @@ fn the_speech_engine_is_bundled_the_way_each_platform_has_it() {
     assert!(build.contains(r#"format!("binaries/codeg-speech-{triple}")"#));
     assert!(build.contains(r#"PathBuf::from("binaries/codeg-speech")"#));
     assert!(
-        read("../.github/workflows/release.yml").contains(
+        read("tests/fixtures/upstream-release.yml").contains(
             "matrix.target == 'aarch64-pc-windows-msvc' && \
              ' --config src-tauri/tauri.windows-arm64.conf.json'"
         ),
@@ -270,7 +270,7 @@ fn the_macos_bundle_can_ask_for_the_microphone() {
 #[test]
 fn the_release_build_names_no_features() {
     let workflow =
-        std::fs::read_to_string(root().join("../.github/workflows/release.yml")).unwrap();
+        std::fs::read_to_string(root().join("tests/fixtures/upstream-release.yml")).unwrap();
     let mut tauri_args = 0;
     for line in workflow.lines() {
         let line = line.trim_start();

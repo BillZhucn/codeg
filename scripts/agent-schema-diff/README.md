@@ -4,6 +4,10 @@ Two pieces of DESIGN §8.8: a scheduled job that notices when an agent's
 protocol changes, and the signed manifest that can mark agent versions broken
 without a Codeg release.
 
+The schedules, manual Actions runs and signing instructions below apply to
+`spacering-net/codeg`. The personal fork keeps `check.py` for on-demand
+comparisons and uses the compatibility manifest signed by upstream.
+
 ## The schema diff (`check.py`)
 
 `.github/workflows/agent-handshake.yml` runs it every six hours (and on

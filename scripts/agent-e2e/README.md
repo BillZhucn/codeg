@@ -69,7 +69,10 @@ Every run also fails when the server's log names a kind of frame or request
 Codeg doesn't know ("sent something this version of Codeg doesn't know"): show
 it, or add it to what the driver knows and has nothing to show for.
 
-## In CI
+## Upstream CI
+
+The personal fork keeps the script and scenarios. Use the commands above in an
+isolated test environment. The workflow below runs in `spacering-net/codeg`.
 
 `.github/workflows/agent-e2e.yml` runs it on Linux and macOS when the drivers
 or the sources change, with the versions Codeg installs, and every day with the

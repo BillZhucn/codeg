@@ -250,6 +250,25 @@ assert(
   "AGENTS.md must reference docs/fork-maintenance.md"
 )
 
+// Upstream syncs can reintroduce schedules and tag triggers even when their
+// jobs have repository guards. Keep only the personal fork's entry points.
+const expectedWorkflows = [
+  "fork-acp-autopromote.yml",
+  "fork-acp-verify.yml",
+  "fork-release.yml",
+  "fork-test.yml",
+]
+const workflows = fs
+  .readdirSync(path.join(ROOT, ".github", "workflows"), { withFileTypes: true })
+  .filter((entry) => /\.ya?ml$/i.test(entry.name))
+assert(
+  workflows.length === expectedWorkflows.length &&
+    workflows.every(
+      (entry) => entry.isFile() && expectedWorkflows.includes(entry.name)
+    ),
+  `Expected .github/workflows to contain ${expectedWorkflows.join(", ")}. Found ${workflows.map((entry) => entry.name).join(", ")}`
+)
+
 // 5. Optional tag parity check (`--tag vX.Y.Z-N`)
 const tagFlagIdx = process.argv.indexOf("--tag")
 if (tagFlagIdx !== -1) {

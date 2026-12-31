@@ -11,7 +11,7 @@
 // Vulkan SDK it needs, out of a Linux or Windows x64 build.
 //
 // `--cache-key` prints a hash of everything the result is made from:
-// speech.yml builds again only when it changes, not with every release.
+// Fork Release builds again only when the inputs change.
 //
 // Needs cmake and a C++ compiler; for Vulkan also its SDK (glslc) and
 // SPIRV-Headers. Node only, 18 or later: the Dockerfile runs it with
@@ -133,7 +133,7 @@ function cacheKey() {
     join(protocol, "src", "speech.rs"),
     fileURLToPath(import.meta.url),
     join(SRC_TAURI, "..", ".cargo", "config.toml"),
-    join(SRC_TAURI, "..", ".github", "workflows", "speech.yml"),
+    join(SRC_TAURI, "..", ".github", "workflows", "fork-release.yml"),
   ]
   const hash = createHash("sha256")
   for (const path of files) {

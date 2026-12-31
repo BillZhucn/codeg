@@ -23,7 +23,6 @@ concurrency:
 
 jobs:
   create-draft-release:
-    if: github.repository == 'spacering-net/codeg'
     runs-on: ubuntu-22.04
     permissions:
       contents: write
