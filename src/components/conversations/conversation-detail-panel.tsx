@@ -311,6 +311,7 @@ import {
 import { reportTabQueuedWork } from "@/lib/tab-queued-work"
 import {
   draftOwner,
+  transferWaitingPromptStorage,
   type PromptOwner,
   type SentBefore,
 } from "@/lib/waiting-prompts"
@@ -2203,8 +2204,7 @@ export const ConversationTabView = memo(function ConversationTabView({
       // Such a message goes on the composer's "not sent" list, which says why
       // (no toast then), and so does one the agent turns out never to have
       // got. An edited message's goes back to its own editor instead.
-      const sendOutcome = (rowId: number) => {
-        const sending = track(rowId)
+      const sendOutcome = (rowId: number, sending = track(rowId)) => {
         tracked = sending
         if (opts?.fromEdit) {
           return {
@@ -2295,8 +2295,8 @@ export const ConversationTabView = memo(function ConversationTabView({
       // The tab was closed while its conversation was being created: nothing
       // is left here to send the message from, so it waits in the conversation
       // as "Not sent".
-      const keepAsNotSent = (rowId: number) => {
-        track(rowId).failed(null)
+      const keepAsNotSent = (sending: TrackedPrompt) => {
+        sending.failed(null)
         // For the background turn_complete handler to clean up later.
         setPendingCleanup(effectiveConversationId, true)
         refreshConversations()
@@ -2365,7 +2365,17 @@ export const ConversationTabView = memo(function ConversationTabView({
       let handOver: Promise<unknown> | null = null
       // Creating the conversation can take long on a bad connection: until it
       // is there, the message is the draft's.
-      const waiting = track(draftOwner(tabId))
+      const owner = draftOwner(tabId)
+      const waiting = track(owner)
+      // The first message is already in flight, not in the queue moved by
+      // bindConversationTab. Hand its durable copy to the new row before
+      // retiring the draft, even if storage rejects the destination write.
+      const bindFirstSend = (rowId: number) => {
+        transferWaitingPromptStorage(owner, rowId, new Set([optimisticTurn.id]))
+        const sending = track(rowId)
+        waiting.settled()
+        return sending
+      }
       // Draft → persisted: hand the draft's mode pick to the connection's
       // composer record in the same step that publishes the row id, so the
       // composer (and a message queued meanwhile) keeps showing it until the
@@ -2393,6 +2403,7 @@ export const ConversationTabView = memo(function ConversationTabView({
       }
 
       void (async () => {
+        let first: TrackedPrompt | undefined
         try {
           let newConversationId: number
           // The send's folderId defaults to the active folder; a chat send
@@ -2406,8 +2417,8 @@ export const ConversationTabView = memo(function ConversationTabView({
               chatExistingDir,
               agentInstance
             )
-            waiting.settled()
             newConversationId = res.conversationId
+            first = bindFirstSend(newConversationId)
             void reconcile(newConversationId)
             sendFolderId = res.folderId
             dbConvIdRef.current = newConversationId
@@ -2418,7 +2429,7 @@ export const ConversationTabView = memo(function ConversationTabView({
             // window and covers the unmounted-early return just under it.
             setDbConversationId(effectiveConversationId, newConversationId)
             if (!mountedRef.current) {
-              keepAsNotSent(newConversationId)
+              keepAsNotSent(first)
               return
             }
             // Seed allFolders with the hidden chat folder so the tab's new
@@ -2445,7 +2456,7 @@ export const ConversationTabView = memo(function ConversationTabView({
               // prompt below goes out, and writes it to the row.
               agentInstance ?? null
             )
-            waiting.settled()
+            first = bindFirstSend(newConversationId)
             dbConvIdRef.current = newConversationId
             handOverDraftMode()
             // Set external ID on the stable virtual session (no migration needed —
@@ -2456,7 +2467,7 @@ export const ConversationTabView = memo(function ConversationTabView({
             // Bind the DB id BEFORE the prompt goes out (see the chat branch).
             setDbConversationId(effectiveConversationId, newConversationId)
             if (!mountedRef.current) {
-              keepAsNotSent(newConversationId)
+              keepAsNotSent(first)
               return
             }
             setCreatedConversationId(newConversationId)
@@ -2487,11 +2498,19 @@ export const ConversationTabView = memo(function ConversationTabView({
               onNotSent()
             },
             onTurnInProgress,
-            ...sendOutcome(newConversationId),
+            ...sendOutcome(newConversationId, first),
             onRerouted,
             onPromptDenied,
           })
         } catch (e) {
+          if (first) {
+            // The row exists already. Leave a rejected first send on that
+            // row's unsent list instead of reviving the old draft tab.
+            removeOptimisticTurn(effectiveConversationId, optimisticTurn.id)
+            first.failed(e)
+            if (mountedRef.current) setFirstSendFailed(true)
+            return
+          }
           console.error("[ConversationTabView] create conversation:", e)
           // A failed create (chat OR normal) must fully restore the pre-send
           // state, not strand the user behind a blank panel:

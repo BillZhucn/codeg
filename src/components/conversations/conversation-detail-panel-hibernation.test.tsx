@@ -15,6 +15,7 @@ import type {
 import { shouldDisconnectOnUnmount } from "@/hooks/use-connection-lifecycle"
 import { useMessageQueue } from "@/hooks/use-message-queue"
 import {
+  adoptLeftPrompts,
   resetUnsentPrompts,
   selectUnsent,
   useUnsentPromptsStore,
@@ -47,6 +48,15 @@ const testState = vi.hoisted(() => ({
   ),
   connect: vi.fn(async () => {}),
   send: vi.fn(async () => true),
+  create: vi.fn<() => Promise<number>>(),
+  createChat: vi.fn<
+    () => Promise<{
+      conversationId: number
+      folderId: number
+      folder: { id: number; name: string; path: string; kind: string }
+    }>
+  >(),
+  releaseFirstSend: vi.fn(),
   refusedForSource: vi.fn(() => false),
   post: null as ((draft: PromptDraft) => unknown) | null,
   inject: null as unknown,
@@ -285,6 +295,8 @@ vi.mock("@/hooks/use-connection", () => ({
         await testState.disconnect(contextKey)
       },
       sendPrompt: testState.send,
+      beginFirstSend: () => 1,
+      releaseFirstSend: testState.releaseFirstSend,
       setMode: vi.fn(async () => {}),
       setConfigOption: vi.fn(async () => {}),
       cancel: vi.fn(async () => {}),
@@ -377,6 +389,9 @@ vi.mock("@/contexts/task-context", () => ({
 }))
 
 vi.mock("@/lib/api", () => ({
+  listConversationSummaries: vi.fn(async () => []),
+  createConversation: testState.create,
+  createChatConversation: testState.createChat,
   acpGetConversationBranches: vi.fn(async () => ({ switchers: [] })),
   getFolderConversation: vi.fn(),
   stripUploadedImagePayloads: (blocks: unknown[]) => blocks,
@@ -714,6 +729,9 @@ function resetAll() {
   testState.attention = new Map()
   testState.attentionListeners.clear()
   testState.send.mockReset()
+  testState.create.mockReset()
+  testState.createChat.mockReset()
+  testState.releaseFirstSend.mockClear()
   testState.refusedForSource.mockReset()
   testState.picked = null
   testState.firstSend = undefined
@@ -2270,8 +2288,14 @@ describe("ConversationTabView welcome layout (desktop vs mobileUi)", () => {
     resetAll()
   })
 
-  function setupDraftTab(draftRetargetRequests: { tabId: string }[] = []) {
-    const draftTab = makeTab("tab-draft", null)
+  function setupDraftTab(
+    draftRetargetRequests: { tabId: string }[] = [],
+    chat = false
+  ) {
+    const draftTab = {
+      ...makeTab("tab-draft", null),
+      ...(chat ? { isChat: true, folderId: 0 } : {}),
+    }
     testState.connections.set(
       "tab-draft",
       createMockConnection("tab-draft", { status: "connected" })
@@ -2311,6 +2335,98 @@ describe("ConversationTabView welcome layout (desktop vs mobileUi)", () => {
     )
     return render(mobile ? <MobileUiProvider>{view}</MobileUiProvider> : view)
   }
+
+  it.each([
+    ["folder", false],
+    ["chat", false],
+    ["folder", true],
+    ["chat", true],
+  ] as const)(
+    "recovers the first %s message after storage refuses the target (closed before creation: %s)",
+    async (kind, closeEarly) => {
+      // Isolate this synthetic backend from earlier failed-send fixtures.
+      const conversationId = 640042
+      const before = new Set(Object.keys(localStorage))
+      const draft: PromptDraft = {
+        blocks: [{ type: "text", text: "keep first message" }],
+        displayText: "keep first message",
+      }
+      const tab = setupDraftTab([], kind === "chat")
+      const folder = { id: 2, name: "chat", path: "/repo", kind: "chat" }
+      let finishCreation!: () => void
+      const creating = new Promise<void>((resolve) => {
+        finishCreation = resolve
+      })
+      testState.create.mockImplementationOnce(async () => {
+        await creating
+        return conversationId
+      })
+      testState.createChat.mockImplementationOnce(async () => {
+        await creating
+        return { conversationId, folderId: folder.id, folder }
+      })
+      testState.send.mockRejectedValueOnce(new Error("transport refused"))
+      const { unmount } = renderDraft(false)
+      const sourcePrefix = "codeg:queue:local:draft:" + tab.id + ":"
+      const set = Storage.prototype.setItem
+      const blocked = vi.fn()
+      const writes = vi
+        .spyOn(Storage.prototype, "setItem")
+        .mockImplementation(function (
+          this: Storage,
+          key: string,
+          value: string
+        ) {
+          if (key.startsWith(`codeg:queue:local:${conversationId}:`)) {
+            blocked()
+            throw new DOMException("full", "QuotaExceededError")
+          }
+          return set.call(this, key, value)
+        })
+      try {
+        act(() => {
+          testState.post!(draft)
+        })
+        expect(
+          kind === "chat" ? testState.createChat : testState.create
+        ).toHaveBeenCalledTimes(1)
+        const source = Object.keys(localStorage).find((key) =>
+          key.startsWith(sourcePrefix)
+        )!
+        const saved = localStorage.getItem(source)
+        expect(saved).toContain(draft.displayText)
+        const opId = JSON.parse(saved!).rows[0].opId
+        if (closeEarly) unmount()
+        await act(async () => {
+          finishCreation()
+        })
+        await waitFor(() =>
+          expect(testState.releaseFirstSend).toHaveBeenCalledTimes(1)
+        )
+        expect(testState.send).toHaveBeenCalledTimes(closeEarly ? 0 : 1)
+        expect(blocked).toHaveBeenCalled()
+        if (!closeEarly) unmount()
+        expect(localStorage.getItem(source)).toBe(saved)
+
+        // Reopen with no in-memory state. A copy still in the draft bucket
+        // must also be discoverable by its new conversation, exactly once.
+        resetUnsentPrompts()
+        await adoptLeftPrompts(conversationId)
+        expect(
+          selectUnsent(useUnsentPromptsStore.getState(), conversationId)
+        ).toMatchObject([{ opId, draft }])
+        await adoptLeftPrompts(`draft:${tab.id}`)
+        expect(
+          selectUnsent(useUnsentPromptsStore.getState(), `draft:${tab.id}`)
+        ).toEqual([])
+      } finally {
+        writes.mockRestore()
+        for (const key of Object.keys(localStorage)) {
+          if (!before.has(key)) localStorage.removeItem(key)
+        }
+      }
+    }
+  )
 
   it("keeps the inline welcome composer and tip on desktop", () => {
     setupDraftTab()

@@ -647,16 +647,27 @@ describe("ConversationDetailPanel send-path hardening", () => {
     // Both kinds of create (chat and folder) leave early then: the message is
     // listed under the new conversation as "Not sent".
     const exits = source.match(
-      /if \(!mountedRef\.current\) \{\s+keepAsNotSent\(newConversationId\)\s+return/g
+      /if \(!mountedRef\.current\) \{\s+keepAsNotSent\(first\)\s+return/g
     )
     expect(exits).toHaveLength(2)
-    const start = source.indexOf("const keepAsNotSent = (rowId: number) => {")
+    expect(
+      source.match(/first = bindFirstSend\(newConversationId\)/g)
+    ).toHaveLength(2)
+    const bind = source.indexOf("const bindFirstSend =")
+    const take = source.indexOf("transferWaitingPromptStorage(", bind)
+    const track = source.indexOf("const sending = track(rowId)", bind)
+    const retire = source.indexOf("waiting.settled()", bind)
+    expect(bind).toBeGreaterThan(-1)
+    expect(take).toBeGreaterThan(bind)
+    expect(track).toBeGreaterThan(take)
+    expect(retire).toBeGreaterThan(track)
+    const start = source.indexOf("const keepAsNotSent =")
     expect(start).toBeGreaterThan(-1)
     const keep = source.slice(
       start,
       source.indexOf("refreshConversations()", start)
     )
-    expect(keep).toContain("track(rowId).failed(null)")
+    expect(keep).toContain("sending.failed(null)")
   })
 
   // What `requeued` does: `unsent-prompts.test.tsx`.

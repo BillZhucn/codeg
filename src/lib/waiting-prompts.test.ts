@@ -986,6 +986,49 @@ describe("message-level queue handover", () => {
     expect(ids(last)).toEqual(["a"])
   })
 
+  it.each([0, 2000])(
+    "retains the first in-flight image with a %i character write limit",
+    async (limit) => {
+      const page = await openPage()
+      const { transferWaitingPromptStorage } =
+        await import("@/lib/waiting-prompts")
+      const owner = "draft:new-1"
+      const prompt = {
+        opId: "a",
+        draft: image("a").draft,
+        modeId: null,
+        starting: true,
+        afterTurn: null,
+      }
+      page.noteSentPrompt(owner, prompt)
+      limitStorage(limit)
+      transferWaitingPromptStorage(owner, 5, new Set(["a"]))
+      page.noteSentPrompt(5, prompt)
+      page.settleSentPrompt(owner, "a")
+      page.addUnsentPrompt(5, {
+        opId: prompt.opId,
+        draft: prompt.draft,
+        modeId: null,
+        delivery: "not_sent",
+        reason: "offline",
+      })
+      page.close()
+      vi.restoreAllMocks()
+      const next = await openPage()
+      await adopt(next)
+      await next.adoptLeftPrompts(owner)
+      // A small forwarding record survives a full-size write failure.
+      // When even that is refused, the original draft must remain intact.
+      const recovered = limit === 0 ? owner : 5
+      expect(listed(next, recovered)).toMatchObject([
+        { opId: "a", draft: prompt.draft, delivery: "not_sent" },
+      ])
+      expect(listed(next, recovered === owner ? 5 : owner)).toEqual([])
+      next.removeUnsentPrompt(recovered, "a")
+      expect(storedKeys()).toEqual([])
+    }
+  )
+
   it("keeps an unplaced sibling when one of the previous window's sends is settled", async () => {
     const first = await openPage()
     first.setQueuedPrompts(5, [queuedMessage("a"), queuedMessage("b")])
