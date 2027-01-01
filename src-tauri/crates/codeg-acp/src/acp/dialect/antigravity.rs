@@ -34,8 +34,12 @@ mod tests;
 /// Switching the cached method on a gateway needs no browser. The CLI
 /// acknowledges that switch without a Google credential (launch.rs).
 pub(crate) const ANTIGRAVITY_HANDSHAKE_AUTH_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long the user has for Google's page while a session starts.
+pub(crate) const ANTIGRAVITY_HANDSHAKE_GOOGLE_TIMEOUT: Duration = Duration::from_secs(300);
+
 const GOOGLE_SIGN_IN_TIMEOUT: Duration = if cfg!(feature = "tauri-runtime") {
-    Duration::from_secs(crate::acp::antigravity_login::LOGIN_EXPIRES_SECS)
+    ANTIGRAVITY_HANDSHAKE_GOOGLE_TIMEOUT
 } else {
     // Allow a cached credential refresh on a server, not a browser login.
     Duration::from_secs(8)

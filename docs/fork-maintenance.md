@@ -96,7 +96,7 @@
 
 ### 从个人版 0.60.0-3 升级、失败重试与回退
 
-0.60.0-3 有 77 项数据库迁移。0.61.0 基线保留这 77 项并增加了 10 项，0.62.0 基线在此基础上再增加 1 项（共 88 项，相对 0.60.0-3 净增 11 项）。使用旧库需要执行这些变更。已有程序不认识新迁移，不能靠重装旧程序打开升级过的数据库。
+0.60.0-3 有 77 项数据库迁移。0.61.0 基线保留这 77 项并增加了 10 项，0.62.0 基线在此基础上再增加 1 项（共 88 项），0.62.1 基线在此基础上再增加 1 项（`m20261231_000001_next_keep_all`，共 89 项，相对 0.60.0-3 净增 12 项）。使用旧库需要执行这些变更。已有程序不认识新迁移，不能靠重装旧程序打开升级过的数据库。
 
 **正式切换前**
 
@@ -307,6 +307,19 @@ Rust 验证交给 Fork CI。核对三种代理冷读并发时打开主文件的�
 | 文件和窗口 | `diff-view-mode-prefs.ts` 优先已有共享偏好，缺失时读旧完整对比偏好，不在挂载时写盘。没有偏好时完整视图默认双栏、轻量预览默认内联。保留三栏合并、行号定位和编辑器查找。Windows 保留激活和调整大小的焦点处理，另禁用 WebView2 自带查找栏快捷键。 |
 
 数据库新增第 88 项迁移，旧自定义智能体的 `client_capabilities` 为空，沿用自动能力选择。用 `before_migration.rs` 的两个文件库用例验证 77 → 88 和 77 → 87 → 88、再次启动、备份校验与独立恢复。回退依然要恢复旧数据和对应 CLI 文件。保留第 8.1 节及第 3.1 节的升级、回滚和历史保护约定。
+
+### 8.3 0.62.1 同步后的接入点和验证重点
+
+此次三方比较使用上游 0.62.0（d328f70c3）、个人版主线 0.62.0-1（8460733f7）和上游 0.62.1（014106018）。下一轮以上游 **0.62.1 标签内容**为基线。同步只前进上游标识（`upstreamVersion` / `FORK_UPSTREAM_BASE_VERSION = 0.62.1`），产品版本号维持 `0.62.0-1` 待独立发版。
+
+| 入口 | 保留的行为和回归场景 |
+| --- | --- |
+| Antigravity 登录、握手与权限规则 | 随上游移除旧 `acp_antigravity_login_*` / `acp_antigravity_sign_out` 端点，接入统一 `agent_auth` 应用内登录与登出流；完整保留个人版 Antigravity 权限规则 / 策略 / 会话规则 6 个 Tauri 命令与 Web 路由、高危守护单测（同步补齐 `resolve_permission_locked` 的 `reason` 参数），以及网关免交互切换 `15s` 超时、服务端 `8s` 缓存刷新上限与 `GOOGLE_SIGN_IN_NOTICE`。 |
+| 接入方式、后台登录与保留完整对话 | 接入 `agent_auth` 后台登录托管、`SignInNotices` 通知、添加账号自选配置目录、`sources/own.rs` 登录状态探测，以及 Codex 同目录续接原会话与跨目录「保留完整对话」（`moves/copy.rs`）。`ConnectionManager::DrainingChild` 保留 `instance` 与 `session_id` 以维持 `local_acp_writer` 检测，`disconnect_source` 按 `instance == *source` 精确清扫。 |
+| 审批标记、回复连贯与重启恢复 | 接入 Codex 自动审查与扩展批准内联步骤标记（`AnswerOrigin::AutoReview`、`recorded_approval`）、回复中途通知不拆分回复，以及重启中断回合单一恢复提示（`mayHaveBegunTurn`、`historyShowsPrompt`），同时保留画布卡片的 `forgetPrompts` 清理路径。 |
+| 智能体版本与工具探测 | Antigravity `1.6.7` 与上游对齐；同步升级 Cursor `2026.12.29-c9d2c23`（含 `request_secret` 工具解析与重试补丁）、Qoder `1.2.9`（Windows 排除 Qoder IDE 的 `qoder.cmd` 误判）、Command Code `1.100.4`（留意其回复末尾可能自带广告）。 |
+
+数据库新增第 89 项迁移（`m20261231_000001_next_keep_all`，为 `conversation_source` 增加 `next_keep_all` 非空布尔列，默认 `false`）。`before_migration.rs` 继续校验从个人版 0.60（77 项）直升与经 0.61（87 项）步进至全部 89 项迁移、再次启动、备份校验与独立恢复，并核对 `next_keep_all` 列就位。回退仍需恢复旧数据与对应 CLI 文件。
 
 ## 9. 上游同步防回归与去重检查清单
 

@@ -1843,22 +1843,6 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             post(handlers::acp::acp_update_deepseek_provider_routes),
         )
         .route(
-            "/acp_antigravity_login_start",
-            post(handlers::acp::acp_antigravity_login_start),
-        )
-        .route(
-            "/acp_antigravity_login_finish",
-            post(handlers::acp::acp_antigravity_login_finish),
-        )
-        .route(
-            "/acp_antigravity_login_cancel",
-            post(handlers::acp::acp_antigravity_login_cancel),
-        )
-        .route(
-            "/acp_antigravity_sign_out",
-            post(handlers::acp::acp_antigravity_sign_out),
-        )
-        .route(
             "/acp_antigravity_add_permission_rule",
             post(handlers::acp::acp_antigravity_add_permission_rule),
         )

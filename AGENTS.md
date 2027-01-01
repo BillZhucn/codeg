@@ -10,11 +10,11 @@ Codeg（Code Generation）是一个多智能体编码工作台，它将多个智
 
 仅保留硬性红线；详细命令、发版规范、检查清单与定制模块路径见 **`docs/fork-maintenance.md`**（执行 PR/发版/上游同步或改动定制模块前按需查阅）。
 
-- **仓库与分支**：`origin`（`BillZhucn/codeg`，主线 `fork/personal`）、`upstream`（`spacering-net/codeg`，`upstream/main`）。绝不向 `main` 提交/推送个人定制，绝不未经 PR 直推 `fork/personal`；并发开发在同级 `../codeg-wt/<topic>` 建临时 worktree；普通功能/修复/上游同步 PR 不要递增版本号（发版统一采用 `<上游版本>-<N>` 如 `0.59.0-1`，绝不发裸 `X.Y.Z`）。
-- **PR 管线与自动合入闭环**：从 `origin/fork/personal` 拉 `fork/<feat|fix|sync-upstream>-<topic>`，所有 PR 操作拆为单条无串联命令调用 `node scripts/fork-pr-workflow.mjs <subcommand>`（禁 `;`/`|`/`&`/`$(...)`，禁在 Allow 列表放行工作区内可写脚本）。**先 CI 后审查**：默认 `create` 建 Ready PR 立即跑免费 `Fork CI`（WIP 才传 `--draft`，用 `ready <pr>` 放开 CI）→ CI 全绿后按分级处理：`exempt`（纯 ACP 升级、发版、纯文档、前端测试/i18n/CSS、小范围非高危 UI）免审直接合入；`standard` 须 CI 全绿才调 `review <pr>`（同 `HEAD` 限 1 次，`status: "failed"` 可直接重试；**最多 2 轮止损**，P0/P1 发现须修完重审，修完保持 Ready 复跑 CI）→ `resolve <pr> --all` 线程归零且 `codexSatisfied === true`（额度耗尽经本地审查后可用 `merge <pr> --skip-review-check` 降级，仍校验 CI 与线程归零）。建 PR 后持续追踪至 `gate.readyToMerge === true` 时 `merge <pr>` 并 `sync` 收尾；等待可用 `schedule`（须先拿 `task-XXX` ID）或 Codex `clock.sleep`。仅产品/架构歧义、意外冲突、高风险或持续异常时暂停；打发版 tag、发版、升级/重启 `codeg.exe` 始终需用户显式指令。
-- **身份与多账号隔离**：提交/改史/打 tag 前必查 `git var GIT_AUTHOR_IDENT` 与 `GIT_COMMITTER_IDENT`（维护者 GitHub `noreply` 邮箱，禁私人邮箱，派子智能体写入须显式透传）；**严禁 `gh auth switch`**（写操作一律走 `fork-pr-workflow.mjs` 或 `with-fork-gh.mjs` 进程级 `GH_TOKEN`）。
-- **Windows 沙盒与宿主安全**：单条原生二进制命令（`git`/`node`/`rg`/`python` 等）直接调用原二进制，日常命令也优先拆为单条无串联、前缀可匹配的调用（细则见 `docs/fork-maintenance.md`），**不要在沙盒内额外嵌套 `pwsh` 包装或拼接超长 `-Command { ... }` 块**（避免 `WindowsApps\pwsh.exe` 在沙盒被拒导致反复提权弹窗）；确需 PowerShell 脚本时用 PowerShell 7（禁 `powershell.exe`/`cmd.exe`）并保持 UTF-8 无 BOM。严禁强杀 `codeg.exe`、断开当前宿主会话、代为升级/重启或私自启动 Windows 沙盒/GUI 窗口。
-- **磁盘 I/O 与禁本地当 CI（保护 SSD）**：`auto_sync.rs` 单遍调用 `collect_all_local_summaries_once` + `auto_sync_summaries_for_folders`（收敛零写入）；`rusqlite` 解析器必走 `summary_cache::get_or_parse_sqlite_with_companions` + `sqlite_ro::with_read_tx`（禁 `immutable=1`、禁 `SELECT count(*)`、保持 `open_snapshot` 无事务）；周期脚本写入须内容未变跳过。严禁本机/WSL2/Docker 全量多模式 Rust 编译、全矩阵 `cargo test`/`clippy` 或反复 `pnpm build`；本地仅跑秒级元数据/磁盘 I/O 守卫、前端 `pnpm lint .`/定向 `vitest` 与零编译 Rust 静态检查，重型编译与全矩阵测试统一交远程 CI（`.github/workflows/fork-test.yml`）。
+- **仓库与分支**：`origin`（`BillZhucn/codeg`，主线 `fork/personal`）、`upstream`（`spacering-net/codeg`，`upstream/main`）。绝不向 `main` 推个人定制，绝不未经 PR 直推 `fork/personal`；并发开发在 `../codeg-wt/<topic>` 建临时 worktree；非发版 PR 不递增版本号（发版统一 `<上游版本>-<N>`，绝不发裸 `X.Y.Z`）。
+- **PR 管线与自动合入**：从 `origin/fork/personal` 拉 `fork/<feat|fix|sync-upstream>-<topic>`，所有 PR 操作拆为单条无串联命令调用 `node scripts/fork-pr-workflow.mjs <subcommand>`（禁 `;`/`|`/`&`/`$(...)`，禁在 Allow 放行工作区内可写脚本）。**先 CI 后审查**：默认 `create` 建 Ready PR 跑免费 `Fork CI`（WIP 传 `--draft`，`ready <pr>` 放开 CI）→ CI 全绿后：`exempt` 免审直合；`standard` 调 `review <pr>`（同 `HEAD` 限 1 次，`failed` 可重试；最多 2 轮止损，P0/P1 须修完复跑 CI 重审）→ `resolve <pr> --all` 且 `codexSatisfied === true`（额度耗尽经本地审查可 `--skip-review-check`）。建 PR 后持续追踪至 `gate.readyToMerge === true` 时 `merge <pr>` 并 `sync` 收尾；仅歧义、冲突、高风险或持续异常时暂停；打 tag/发版/升级或重启 `codeg.exe` 始终需用户显式指令。
+- **身份与账号隔离**：提交/改史/打 tag 前必查 `git var GIT_AUTHOR_IDENT` 与 `GIT_COMMITTER_IDENT`（维护者 GitHub `noreply` 邮箱，禁私人邮箱，子智能体写入须显式透传）；**严禁 `gh auth switch`**（写操作走 `fork-pr-workflow.mjs` 或 `with-fork-gh.mjs`）。
+- **Windows 沙盒与宿主安全**：原生命令（`git`/`node`/`rg`/`python` 等）直接单条无串联调用，**禁沙盒内嵌套 `pwsh` 或超长 `-Command` 块**；确需脚本用 PowerShell 7（禁 `powershell.exe`/`cmd.exe`）且 UTF-8 无 BOM。严禁强杀 `codeg.exe`、断开宿主会话、代为升级/重启或私自启动沙盒/GUI。
+- **磁盘 I/O 与禁本地当 CI**：`auto_sync.rs` 单遍 `collect_all_local_summaries_once` + `auto_sync_summaries_for_folders`（收敛零写入）；`rusqlite` 解析器必走 `summary_cache::get_or_parse_sqlite_with_companions` + `sqlite_ro::with_read_tx`（禁 `immutable=1`、`SELECT count(*)`，`open_snapshot` 无事务）；周期写入内容未变跳过。严禁本机/WSL2/Docker 全量 Rust 编译、`cargo test`/`clippy` 或反复 `pnpm build`；本地仅跑秒级守卫、前端 lint/定向 `vitest` 与零编译静态检查，重型测试交远程 CI（`.github/workflows/fork-test.yml`）。
 
 ## 技术栈
 
@@ -85,14 +85,14 @@ Codeg（Code Generation）是一个多智能体编码工作台，它将多个智
 
 **智能体的固定资料**（协议、最低与推荐版本、主目录变量、账号方式、登录方式、能力、设置分区）在 `codeg-core/src/agents/catalog/data/*.json`，读这里，不要新写按 `AgentType` 的 `match`。
 
-**接入方式（代码里叫 source）。** 一个智能体用谁的额度运行，是它有序列表里的一项，即 `agent_instance` 的一行：id 为 `<kind>`（`own`：它在终端里自己的设置）或 `<kind>@<slug>`（`login` 登录或厂商密钥、`provider` 模型供应商、`built_in` CLI 自带的服务）；`account_mode` 决定会话存在哪个文件夹。移除只写 `removed_at`，旧会话还要认得它。会话的 `agent_instance` 为空表示按规则选。凡是要知道「用哪个登录、哪个主目录」的地方都传 `AgentInstanceId`，不要只传 `AgentType`；启动、登录、额度、设置页都经 `codeg-core/src/agents/resolver.rs` 解析成 `ResolvedLaunch`，不要自己拼环境变量。地址和密钥只在接入方式或模型供应商上，不写进 `agent_setting`。共享历史由 `history_group.rs`、`shadow_home.rs` 处理；v0.60.0 及以前的设置由 `source_conversion.rs` 一次性转换。
+**接入方式（代码里叫 source）。** 一个智能体用谁的额度运行，是它有序列表里的一项，即 `agent_instance` 的一行：id 为 `<kind>`（`own`：它在终端里自己的设置）或 `<kind>@<slug>`（`login` 登录或厂商密钥、`provider` 模型供应商、`built_in` CLI 自带的服务）；`account_mode` 决定会话存在哪个文件夹。移除只写 `removed_at`，旧会话还要认得它。会话的 `agent_instance` 为空表示按规则选。凡是要知道「用哪个登录、哪个主目录」的地方都传 `AgentInstanceId`，不要只传 `AgentType`；启动、登录、额度、设置页都经 `codeg-core/src/agents/resolver.rs` 解析成 `ResolvedLaunch`，不要自己拼环境变量。地址和密钥只在接入方式或模型供应商上，不写进 `agent_setting`。有没有登录由 `sources/own.rs` 从智能体自己的文件里看（没有专用探针的智能体用 `FilesAuthProbe`），只有「确认没有」才拦启动，读不出算不知道；登录能不能放进智能体的默认文件夹也由它判断（`room_for_login`），默认文件夹存成 `same_folder`，不写路径。共享历史由 `history_group.rs`、`shadow_home.rs` 处理；v0.60.0 及以前的设置由 `source_conversion.rs` 一次性转换。
 
 围绕它们的模块：
 
 - **`runtime_store/`** — 查找、安装、升级、回滚 Claude Code、Codex、Pi、OpenCode 的 CLI（ZCode 用的是用户自己装的应用）；**`readiness/`** — 每个接入方式能否启动、差哪一步，前端只读它的快照；它还定时升级 Codeg 自己安装的副本（`spawn_upgrade_loop`，只升级正在使用的，运行中的会话保持原版本）
-- **`agent_auth/`** — 应用内登录；**`trust/`** — 工作区信任，只读写智能体自己的文件，Codeg 不另存名单
+- **`agent_auth/`** — 登录：每次登录由后端负责到底（关掉页面不会中断，15 分钟没完成自动结束，添加到一半的登录取消或超时后什么都不留）。没有自带应用内登录的智能体在终端里跑自己的登录命令，登录好了没有由 `LoginCheck` 看登录文件（或钥匙串）判断，判断不了才问用户；**`trust/`** — 工作区信任，只读写智能体自己的文件，Codeg 不另存名单
 - **`sources/`** — 接入方式：选用（`picker.rs`，唯一一处）、换（`switch.rs`，唯一一处；会话怎么接着进行由 **`moves/`** 定，见下）、用不了时怎么办（`stops/`：每个停下的会话是 `conversation_stop` 的一行，重启后还在；同一个逻辑回合里换另一个、等恢复、或者问人）。会话的 `instance_pinned`（「留在此接入方式」）只挡自动切换
-- **`moves/`** — 换过去后会话怎么接着进行，所有智能体、账号、平台同一条规则（`plan.rs`）：现在的会话在那边确定能接就接；否则回到离开过的、确定能接的那个会话，补上之后发生的；否则开新会话，带最多 2 万 token 的文字。不搬会话文件，也不试着打开没把握的会话
+- **`moves/`** — 换过去后会话怎么接着进行，所有智能体、账号、平台同一条规则（`plan.rs`）：现在的会话在那边打得开就接着用，不管是谁写的；否则回到离开过的、能接的那个会话，补上之后发生的；否则开新会话，带最多 2 万 token 的文字。对方读不了（发消息时才知道）就在那边重新开始，同一会话里不再重试，之后来回切换时两边各用自己的会话（`record.rs` 的 `Past`）。Codex 把会话绑在供应商 id 上，打不打得开由 `resolver::codex_opens_thread` 定。只有用户选了「保留完整对话」才把会话文件复制到对方的文件夹（`moves/copy.rs`；哪些智能体能复制看目录里的 `session_copy`），之后沿原路来回自动跟上；目标那份只有是源文件的开头才会被替换
 - **会话换智能体** — 选了只是记下（`conversation_source` 的 `next_*`），用户的下一条消息才把会话带过去（`sources/another_agent.rs` → `sources/switch.rs` → `moves/`）；从不自动换智能体。换过的会话是一串分段（`codeg-history/src/segments.rs`），每段由一个智能体写；`conversation.agent_type` 只是现在这一个，读历史按分段来
 - **`native_cutover.rs`** — 适配器时代保存的程序路径与选项的一次性转换；再改选项 id 时要考虑它、旧备份和配置同步的导入
 

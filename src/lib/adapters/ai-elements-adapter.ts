@@ -2359,9 +2359,10 @@ function adaptAssistantItem(
     // its launch call carries: neither is a part of its own.
     case "background_task":
     case "delegation":
+    case "notice":
+      return item.type === "notice" ? [noticePart(item)] : []
     // Drawn as messages of their own (`adaptTurnItems`).
     case "user_message":
-    case "notice":
     case "error":
     case "segment_boundary":
       return []
@@ -2463,7 +2464,8 @@ function noticePart(item: NoticeItem): AdaptedNoticePart {
   }
 }
 
-/** A line that isn't the agent's reply: a notice, a failure, a switch. */
+/** A line that isn't the agent's reply: a notice before or after it, a
+ *  failure, a switch. */
 function adaptSystemItem(item: Item): AdaptedMessage | null {
   let content: AdaptedContentPart[]
   switch (item.type) {
@@ -2722,9 +2724,31 @@ function adaptTurnItems(
   let first: Item | null = null
   let trimmedIds: ItemId[] = []
   let stats: ReplyStats | null = null
+  // Notices told since the reply's last part.
+  let told: NoticeItem[] = []
 
+  const pushLine = (item: Item) => {
+    const message = cachedMessage(item, ctx.text, messageCache, () =>
+      adaptSystemItem(item)
+    )
+    if (message) slots.push({ message })
+  }
+  // A notice told while the agent replies is a line of that reply: it ends
+  // nothing, and the steps after it go on in the same reply. One that nothing
+  // followed stands below the reply, once that is over.
+  const joinTold = () => {
+    for (const item of told) {
+      parts = parts.concat(
+        itemParts(item, NO_ITEMS, layout, ctx, caches?.parts ?? null)
+      )
+    }
+    told = []
+  }
   const flush = () => {
+    if (view.live) joinTold()
     if (first) slots.push({ first, parts, trimmedIds, stats })
+    told.forEach(pushLine)
+    told = []
     parts = []
     first = null
     trimmedIds = []
@@ -2748,16 +2772,17 @@ function adaptTurnItems(
       if (message) slots.push({ message })
       continue
     }
+    if (item.type === "notice" && first !== null) {
+      told.push(item)
+      continue
+    }
     if (
       item.type === "notice" ||
       item.type === "error" ||
       item.type === "segment_boundary"
     ) {
       flush()
-      const message = cachedMessage(item, ctx.text, messageCache, () =>
-        adaptSystemItem(item)
-      )
-      if (message) slots.push({ message })
+      pushLine(item)
       continue
     }
     const nested = layout.nested.get(item.id) ?? NO_ITEMS
@@ -2772,6 +2797,7 @@ function adaptTurnItems(
     if (!view.live) stats = ctx.replyStats?.get(item.id) ?? stats
     if (itemOut.length === 0) continue
     first ??= item
+    joinTold()
     parts = parts.length === 0 ? itemOut : parts.concat(itemOut)
   }
   flush()
@@ -2789,7 +2815,7 @@ function adaptTurnItems(
           slot.parts,
           slot.trimmedIds,
           // Only the turn's last reply is still being written: one it went on
-          // after (a message sent into it, a notice) is over.
+          // after (a message sent into it, a failure) is over.
           view.live && i === lastReply,
           i === lastReply ? timing : null,
           slot.stats,

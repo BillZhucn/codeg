@@ -810,6 +810,12 @@ mod tests {
              WHERE registry_id='test-agent' AND supports_mcp=1".to_owned(),
         )).await.unwrap().expect("existing agent with automatic capabilities");
         assert_eq!(auto.try_get_by_index::<i64>(0).unwrap(), 1);
+        let keep_all_col = db.query_one_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "SELECT COUNT(*) FROM pragma_table_info('conversation_source')
+             WHERE name='next_keep_all'".to_owned(),
+        )).await.unwrap().expect("conversation_source next_keep_all column check");
+        assert_eq!(keep_all_col.try_get_by_index::<i64>(0).unwrap(), 1);
         assert_eq!(counts(&db).await.unwrap().1, 0);
         db.close().await.unwrap();
         let db = start(dir, "0.62.0-1").await;

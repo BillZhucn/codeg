@@ -50,6 +50,11 @@ export interface UnsentPrompt {
   /** When it first went to a backend that keeps a record of messages. Absent
    *  when it never did, or went to an older one: then nobody can be asked. */
   sentAt?: number
+  /** Last user message id already in the transcript when this send began. */
+  afterMessage?: string | null
+  /** Count of user messages with matching text already present when this send
+   *  began, used when native history ids differ from live session ids. */
+  priorMatches?: number
   /** Not shown for the moment: the answer to what became of it is due. */
   asking?: boolean
   /** Why, when something said so. */

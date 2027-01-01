@@ -1,10 +1,16 @@
 import { create } from "zustand"
 
 import type { QueuedMessage } from "@/hooks/use-message-queue"
-import type { TurnId } from "@/lib/agent-contract"
+import type { ItemId, TurnId, UserBlock } from "@/lib/agent-contract"
 import { acpPromptsSent } from "@/lib/api"
 import { asDeliveryUnknownError, isAnswerLost } from "@/lib/prompt-delivery"
-import type { AgentType, PromptDelivery, PromptDraft } from "@/lib/types"
+import {
+  isCustomAgentType,
+  type AgentType,
+  type PromptDelivery,
+  type PromptDraft,
+  type PromptInputBlock,
+} from "@/lib/types"
 import {
   forgetWaitingPrompts,
   isOnRecord,
@@ -18,6 +24,7 @@ import {
 } from "@/lib/waiting-prompts"
 import { registerBackendScopedStoreReset } from "@/stores/backend-scoped-store-reset"
 import type { ConversationRuntimeSession } from "@/stores/conversation-runtime-store"
+import { agentOf, sessionsOf } from "@/stores/conversation-runtime/transcript"
 import { composerAgentOf } from "@/stores/conversation-source-store"
 
 export type { UnsentDelivery, UnsentPrompt } from "@/lib/waiting-prompts"
@@ -59,6 +66,8 @@ export interface SentPrompt {
    *  user message in it. */
   connectionId?: string | null
   afterMessage?: string | null
+  /** See `UnsentPrompt.priorMatches`. */
+  priorMatches?: number
   /** The conversation's latest turn when it went: only a later one can be
    *  the turn it started. */
   afterTurn: TurnId | null
@@ -197,7 +206,16 @@ function asUnsent(item: QueuedMessage): UnsentPrompt {
 /** A message on its way as a page that takes it over finds it. One that went
  *  to a backend nobody can ask leaves nothing: it usually arrived. */
 function leftOnItsWay(sent: SentPrompt): UnsentPrompt[] {
-  const { opId, draft, modeId, agent, held, sentAt } = sent
+  const {
+    opId,
+    draft,
+    modeId,
+    agent,
+    held,
+    sentAt,
+    afterMessage,
+    priorMatches,
+  } = sent
   if (sent.unstored || (!sent.starting && sentAt === undefined)) return []
   return [
     {
@@ -207,6 +225,8 @@ function leftOnItsWay(sent: SentPrompt): UnsentPrompt[] {
       agent,
       held,
       sentAt,
+      ...(afterMessage !== undefined ? { afterMessage } : {}),
+      ...(priorMatches !== undefined ? { priorMatches } : {}),
       delivery: sentAt === undefined ? "not_sent" : "unconfirmed",
       reason: null,
     },
@@ -308,7 +328,16 @@ export function addUnsentPrompt(
     (other) => other.opId === prompt.opId
   )
   const agent = prompt.agent ?? sent?.agent
-  const listed = writtenNow(owner, agent ? { ...prompt, agent } : prompt)
+  const afterMessage =
+    prompt.afterMessage !== undefined ? prompt.afterMessage : sent?.afterMessage
+  const priorMatches =
+    prompt.priorMatches !== undefined ? prompt.priorMatches : sent?.priorMatches
+  const listed = writtenNow(owner, {
+    ...prompt,
+    ...(agent ? { agent } : {}),
+    ...(afterMessage !== undefined ? { afterMessage } : {}),
+    ...(priorMatches !== undefined ? { priorMatches } : {}),
+  })
   dropSentPrompt(owner, prompt.opId)
   asked.delete(prompt.opId)
   useUnsentPromptsStore.setState((state) => ({
@@ -606,11 +635,19 @@ export function deliveryOfFailedSend(
 type Transcript = NonNullable<ConversationRuntimeSession["transcript"]>
 type Turn = Transcript["turns"][number]
 
-function lastMessage(transcript: Transcript | null | undefined) {
+function lastMessage(
+  transcript: Transcript | null | undefined,
+  excludeOpId?: string
+) {
   const items = transcript?.items ?? []
   for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i]
-    if (item.type === "user_message") return item
+    if (
+      item.type === "user_message" &&
+      (excludeOpId === undefined || item.op_id !== excludeOpId)
+    ) {
+      return item
+    }
   }
   return null
 }
@@ -701,11 +738,211 @@ export function transcriptHoldsPrompt(
   )
 }
 
+/** How much earlier than `sentAt` a history may have the message: some keep
+ *  whole seconds, and the page's clock isn't quite the server's. No turn comes
+ *  and goes in it, so the message before is an older one. */
+const WRITTEN_EARLIER_MS = 5_000
+
+/** Built-in agents whose history Codeg writes itself, as it does a custom
+ *  one's (Rust `AgentType::uses_acp_transcript`). */
+const CODEG_WRITES: ReadonlySet<AgentType> = new Set<AgentType>([
+  "trae",
+  "command_code",
+  "minimax_code",
+])
+
+function wordsOf(blocks: readonly { type: string; text?: unknown }[]): string {
+  return blocks
+    .flatMap(({ type, text }) => (type === "text" ? [String(text)] : []))
+    .join("\n")
+    .replace(/\r\n/g, "\n")
+    .trim()
+}
+
+function attachmentsCompatible(
+  draftBlocks: readonly PromptInputBlock[],
+  itemBlocks: readonly UserBlock[],
+  attachmentsLost?: boolean
+): boolean {
+  const itemImages = itemBlocks.filter(
+    (block): block is Extract<UserBlock, { type: "image" }> =>
+      block.type === "image"
+  )
+  // Some CLI native histories omit image blocks on user turns; only compare
+  // image payloads when the history entry actually recorded images.
+  if (itemImages.length === 0) return true
+  if (attachmentsLost) return false
+  const draftImages = draftBlocks.filter(
+    (block): block is Extract<PromptInputBlock, { type: "image" }> =>
+      block.type === "image"
+  )
+  if (draftImages.length !== itemImages.length) return false
+  return itemImages.every((itemImg, i) => {
+    const draftImg = draftImages[i]
+    if (
+      draftImg.mime_type &&
+      itemImg.mime_type &&
+      draftImg.mime_type !== itemImg.mime_type
+    ) {
+      return false
+    }
+    if (draftImg.data && itemImg.data && draftImg.data !== itemImg.data) {
+      return false
+    }
+    if (draftImg.uri && itemImg.uri && draftImg.uri !== itemImg.uri) {
+      return false
+    }
+    return true
+  })
+}
+
+function matchingHistoryItemIds(
+  transcript: Transcript,
+  prompt: UnsentPrompt
+): ItemId[] {
+  const { agent, draft, sentAt, afterMessage, priorMatches, attachmentsLost } =
+    prompt
+  if (sentAt === undefined) return []
+  const words = wordsOf(draft.blocks)
+  if (words === "") return []
+
+  let candidates = transcript.items
+  if (typeof afterMessage === "string" && afterMessage.length > 0) {
+    const afterIdx = transcript.index.get(afterMessage)
+    const anchor =
+      afterIdx !== undefined ? transcript.items[afterIdx] : undefined
+    if (afterIdx !== undefined && anchor?.type === "user_message") {
+      candidates = transcript.items.slice(afterIdx + 1)
+    } else if (priorMatches === undefined) {
+      // A prior message existed when this send started, but its id is absent
+      // from this transcript and we have no baseline count to rule it out.
+      return []
+    } else if (priorMatches > 0) {
+      if (transcript.older !== null) return []
+      const sameWords = transcript.items.filter(
+        (item) =>
+          item.type === "user_message" && wordsOf(item.content) === words
+      )
+      if (sameWords.length <= priorMatches) return []
+      candidates = sameWords.slice(priorMatches)
+    }
+  } else if (priorMatches !== undefined && priorMatches > 0) {
+    if (transcript.older !== null) return []
+    const sameWords = transcript.items.filter(
+      (item) => item.type === "user_message" && wordsOf(item.content) === words
+    )
+    if (sameWords.length <= priorMatches) return []
+    candidates = sameWords.slice(priorMatches)
+  }
+
+  const agentWrote = (id: ItemId) => {
+    // Its session's: the conversation may be with another one by now.
+    const kind = agentOf(sessionsOf(transcript), id) ?? agent
+    return !kind || !(isCustomAgentType(kind) || CODEG_WRITES.has(kind))
+  }
+
+  return candidates
+    .filter(
+      (item) =>
+        item.type === "user_message" &&
+        !item.op_id &&
+        item.at !== undefined &&
+        Date.parse(item.at) >= sentAt - WRITTEN_EARLIER_MS &&
+        wordsOf(item.content) === words &&
+        agentWrote(item.id) &&
+        attachmentsCompatible(draft.blocks, item.content, attachmentsLost)
+    )
+    .map((item) => item.id)
+}
+
+/**
+ * Whether the agent's own history has `prompt`, of which nobody can say
+ * whether it arrived: the same words, written down since it was sent, under no
+ * id of ours. Most agents confirm a message only as its turn ends, so nobody
+ * can say of one whose turn Codeg's closing cut off, however long the agent
+ * worked on it.
+ *
+ * What Codeg wrote down says nothing: that is done before the message goes out,
+ * and such an agent may have forgotten the session. When attribution is
+ * ambiguous (a prior identical turn, mismatched history attachments, or
+ * multiple pending drafts competing for fewer history entries), retain the
+ * unknown draft instead of dropping its recovery option.
+ */
+export function historyShowsPrompt(
+  session: ConversationRuntimeSession | null | undefined,
+  prompt: UnsentPrompt,
+  peers?: readonly UnsentPrompt[]
+): boolean {
+  const transcript = session?.transcript
+  if (
+    !transcript ||
+    prompt.delivery !== "unknown" ||
+    prompt.sentAt === undefined
+  ) {
+    return false
+  }
+  const matchedIds = matchingHistoryItemIds(transcript, prompt)
+  if (matchedIds.length === 0) return false
+  if (peers && peers.length > 1) {
+    const ownSet = new Set(matchedIds)
+    let competitors = 0
+    for (const peer of peers) {
+      if (peer.opId === prompt.opId) continue
+      if (peer.delivery === "not_sent" || peer.sentAt === undefined) continue
+      if (transcriptHoldsPrompt(session, peer.opId)) continue
+      const peerIds = matchingHistoryItemIds(transcript, peer)
+      if (peerIds.some((id) => ownSet.has(id))) {
+        competitors += 1
+      }
+    }
+    if (competitors + 1 > matchedIds.length) {
+      return false
+    }
+  }
+  return true
+}
+
+/** Whether `prompt` may be the message of the conversation's last turn, so that
+ *  sending it again is going on with that one. One that never went out waited
+ *  behind that turn, and one without `sentAt` was a note for it. */
+export function mayHaveBegunTurn({ delivery, sentAt }: UnsentPrompt): boolean {
+  return delivery !== "not_sent" && sentAt !== undefined
+}
+
 /** The conversation's last user message as the runtime session shows it. */
 export function lastMessageOf(
-  session: ConversationRuntimeSession | null | undefined
+  session: ConversationRuntimeSession | null | undefined,
+  excludeOpId?: string
 ): string | null {
-  return lastMessage(session?.transcript)?.id ?? null
+  return lastMessage(session?.transcript, excludeOpId)?.id ?? null
+}
+
+/** Count of user messages already in `session` whose normalized text matches
+ *  `blocks` (excluding `excludeOpId`), or `undefined` when no transcript is
+ *  loaded yet. */
+export function priorMatchingMessagesOf(
+  session: ConversationRuntimeSession | null | undefined,
+  blocks: readonly { type: string; text?: unknown }[],
+  excludeOpId?: string
+): number | undefined {
+  const transcript = session?.transcript
+  if (!transcript) return undefined
+  const words = wordsOf(blocks)
+  if (words === "") return 0
+  let count = 0
+  const transcriptOpIds = new Set<string>()
+  for (const item of transcript.items) {
+    if (item.type !== "user_message") continue
+    if (excludeOpId !== undefined && item.op_id === excludeOpId) continue
+    if (item.op_id) transcriptOpIds.add(item.op_id)
+    if (wordsOf(item.content) === words) count += 1
+  }
+  for (const turn of session.optimisticTurns) {
+    if (excludeOpId !== undefined && turn.id === excludeOpId) continue
+    if (transcriptOpIds.has(turn.id)) continue
+    if (wordsOf(turn.blocks) === words) count += 1
+  }
+  return count
 }
 
 /** The conversation's latest turn as the runtime session shows it. */

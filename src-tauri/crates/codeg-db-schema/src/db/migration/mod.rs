@@ -88,6 +88,7 @@ mod m20261229_000003_sent_prompt;
 mod m20261230_000001_conversation_search;
 mod m20261230_000002_left_route;
 mod m20261230_000003_custom_agent_client_capabilities;
+mod m20261231_000001_next_keep_all;
 
 /// What some migrations froze of the app's code as it was when they were
 /// written, so what they convert never changes with it. Public so the root
@@ -192,6 +193,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261230_000001_conversation_search::Migration),
             Box::new(m20261230_000002_left_route::Migration),
             Box::new(m20261230_000003_custom_agent_client_capabilities::Migration),
+            Box::new(m20261231_000001_next_keep_all::Migration),
         ]
     }
 }
@@ -365,6 +367,7 @@ mod tests {
             "m20261230_000001_conversation_search",
             "m20261230_000002_left_route",
             "m20261230_000003_custom_agent_client_capabilities",
+            "m20261231_000001_next_keep_all",
         ];
         assert_eq!(names, released);
     }
