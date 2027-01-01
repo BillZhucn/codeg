@@ -35,8 +35,8 @@ pub struct InboxBlocking {
     /// line, the source's name.
     pub preview: String,
     pub since: DateTime<Utc>,
-    /// The delegation sub-session that waits, when it is not the row's own
-    /// conversation.
+    /// The sub-session (`delegate`, `ask`, or `check`) that waits, when it is
+    /// not the row's own conversation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub child_conversation_id: Option<i32>,
 }
@@ -55,7 +55,8 @@ pub struct InboxItem {
     /// Further waits behind the one in `blocking`: permissions queued behind
     /// it, and other sub-sessions waiting too.
     pub pending_count: u32,
-    /// Its delegation sub-sessions that run or wait right now.
+    /// Its sub-sessions (`delegate`, `ask`, or `check`) that run or wait right
+    /// now.
     pub child_count: u32,
     pub unread: bool,
     /// Why the turn that ended failed, in the agent's words — on a finished

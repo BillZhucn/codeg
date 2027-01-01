@@ -49,7 +49,6 @@ import {
 } from "../mobile-navigator"
 import { MOBILE_HEADER_BUTTON, MobileTabHeader } from "../mobile-tab-header"
 import {
-  MAX_MOBILE_SUBSESSION_DEPTH,
   MobileConversationRow,
   MobileSubsessionStatusRow,
   childConversationRowOf,
@@ -59,6 +58,7 @@ import { ConversationRowMenu } from "../rows/conversation-row-menu"
 import { ROW_TIME_GROUPS, rowTimeGroupOf } from "../rows/row-time"
 import { useSharedNow } from "../use-shared-now"
 import { ConversationsFilterSheet } from "./conversations-filter-sheet"
+import { resolveMobileSubsessionDisplay } from "./mobile-subsession-visibility"
 import { useMobileSubsessions } from "./use-mobile-subsessions"
 import {
   EMPTY_CONVERSATIONS_FILTER,
@@ -148,6 +148,7 @@ export function ConversationsScreen() {
   const { push, openSearch } = useMobileNavActions()
   const summary = useInboxStore((s) => s.summary)
   const failed = useInboxStore((s) => s.failed)
+  const liveInbox = useInboxStore((s) => s.live)
   const readThrough = useInboxStore((s) => s.readThrough)
   const stops = useStoppedConversations()
   const conversations = useAppWorkspaceStore((s) => s.conversations)
@@ -295,14 +296,14 @@ export function ConversationsScreen() {
       recent,
     ]
   )
-  const {
-    expandedIds,
-    childrenByParent,
-    loadingParentIds,
-    failedParentIds,
-    toggleExpand,
-    retryLoad,
-  } = useMobileSubsessions({ visibleRoots, selectedId })
+  const { failedParentIds, peekCtx, toggleExpand, retryLoad } =
+    useMobileSubsessions({
+      visibleRoots,
+      selectedId,
+      attention,
+      stops,
+      live: liveInbox,
+    })
 
   const renderRowTree = (
     row: ConversationRowData,
@@ -310,52 +311,53 @@ export function ConversationsScreen() {
     waitingCtx: Pick<ConversationRowData, "waitingChildId" | "waitingBlock">,
     visited: ReadonlySet<number>
   ): ReactNode[] => {
-    const isExpanded = expandedIds.has(row.id)
+    const display = resolveMobileSubsessionDisplay(
+      {
+        id: row.id,
+        childCount: row.childCount,
+        activeChildCount: row.activeChildCount,
+        waitingChildId: depth === 0 ? row.waitingChildId : null,
+      },
+      waitingCtx.waitingChildId,
+      depth,
+      peekCtx
+    )
     const nodes: ReactNode[] = [
       <MobileConversationRow
         key={row.id}
         row={row}
         depth={depth}
-        expanded={isExpanded}
-        onToggleExpand={toggleExpand}
+        expanded={display.expanded}
+        onToggleExpand={display.canToggle ? toggleExpand : undefined}
         onOpen={open}
         onMenu={setMenuRow}
         selected={row.id === selectedId}
         waitsUntil={waitsUntil(stops[row.id])}
       />,
     ]
-    if (
-      isExpanded &&
-      row.childCount > 0 &&
-      depth < MAX_MOBILE_SUBSESSION_DEPTH
-    ) {
-      const kids = childrenByParent.get(row.id)
-      const isLoading = loadingParentIds.has(row.id)
-      const isFailed = failedParentIds.has(row.id)
-      if (kids === undefined || (kids.length === 0 && isLoading)) {
+    if (display.showLoadingRow) {
+      nodes.push(
+        <MobileSubsessionStatusRow
+          key={`subsession-status-${row.id}`}
+          parentId={row.id}
+          depth={depth + 1}
+          failed={failedParentIds.has(row.id)}
+          onRetry={retryLoad}
+        />
+      )
+    } else if (display.visibleKids.length > 0) {
+      const nextVisited = new Set(visited)
+      nextVisited.add(row.id)
+      for (const child of display.visibleKids) {
+        if (nextVisited.has(child.id)) continue
+        const childRow = childConversationRowOf(child, {
+          waitingChildId: waitingCtx.waitingChildId,
+          waitingBlock: waitingCtx.waitingBlock,
+          awaitingKind: attention?.get(child.id) ?? null,
+        })
         nodes.push(
-          <MobileSubsessionStatusRow
-            key={`subsession-status-${row.id}`}
-            parentId={row.id}
-            depth={depth + 1}
-            failed={isFailed}
-            onRetry={retryLoad}
-          />
+          ...renderRowTree(childRow, depth + 1, waitingCtx, nextVisited)
         )
-      } else {
-        const nextVisited = new Set(visited)
-        nextVisited.add(row.id)
-        for (const child of kids) {
-          if (nextVisited.has(child.id)) continue
-          const childRow = childConversationRowOf(child, {
-            waitingChildId: waitingCtx.waitingChildId,
-            waitingBlock: waitingCtx.waitingBlock,
-            awaitingKind: attention?.get(child.id) ?? null,
-          })
-          nodes.push(
-            ...renderRowTree(childRow, depth + 1, waitingCtx, nextVisited)
-          )
-        }
       }
     }
     return nodes

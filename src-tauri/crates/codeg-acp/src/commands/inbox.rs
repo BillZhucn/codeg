@@ -3,9 +3,10 @@
 //!
 //! "Waits" and "runs" come from the live sessions ([`SessionGlance`]) and are
 //! never stored; "cancelled" and "done" come from the database's read state
-//! (`turn_ended_at` / `read_through_at`). A delegation sub-session is never a
-//! row of its own: while it waits, its parent is lifted into "needs you" with
-//! the sub-session's request; while it runs, it counts on its parent.
+//! (`turn_ended_at` / `read_through_at`). A sub-session (`delegate`, `ask`, or
+//! `check`) is never a row of its own: while it waits, its top-level parent is
+//! lifted into "needs you" with the sub-session's request; while it runs, it
+//! lifts and counts on its top-level parent.
 //!
 //! A conversation whose source stopped working (`sources::stops`) counts as a
 //! session too, with or without a connection: it waits on the owner while it
@@ -61,25 +62,8 @@ pub async fn get_inbox_summary_core(
         rows.insert(row.id, row);
     }
     // The ancestors of live sub-sessions, up to the top-level conversation a
-    // sub-session shows on — one level per round, as deep as delegation goes.
-    for _ in 0..MAX_DELEGATION_LEVELS {
-        let parent_ids: Vec<i32> = rows
-            .values()
-            .filter(|r| r.kind == ConversationKind::Delegate)
-            .filter_map(|r| r.parent_id)
-            .filter(|id| !rows.contains_key(id))
-            .collect();
-        if parent_ids.is_empty() {
-            break;
-        }
-        let parents = conversation_service::list_by_ids(db, &parent_ids).await?;
-        if parents.is_empty() {
-            break; // deleted: nothing more to find
-        }
-        for row in parents {
-            rows.insert(row.id, row);
-        }
-    }
+    // sub-session shows on — one level per round, as deep as nesting goes.
+    load_subsession_ancestors(db, &mut rows).await?;
     let since = chrono::Utc::now().timestamp_millis() - FINISHED_WINDOW_MS;
     let finished = conversation_service::list_unread_finished(db, since, FINISHED_LIMIT).await?;
     let finished_total = conversation_service::count_unread_finished(db, since).await?;
@@ -90,6 +74,35 @@ pub async fn get_inbox_summary_core(
         finished,
         finished_total,
     ))
+}
+
+/// Load every missing ancestor of live sub-sessions (`delegate`, `ask`,
+/// `check`) into `rows`, bounded by [`MAX_DELEGATION_LEVELS`].
+async fn load_subsession_ancestors(
+    db: &DatabaseConnection,
+    rows: &mut HashMap<i32, DbConversationSummary>,
+) -> Result<(), AppCommandError> {
+    for _ in 0..MAX_DELEGATION_LEVELS {
+        let mut parent_ids: Vec<i32> = rows
+            .values()
+            .filter(|r| is_subsession(&r.kind))
+            .filter_map(|r| r.parent_id)
+            .filter(|id| !rows.contains_key(id))
+            .collect();
+        if parent_ids.is_empty() {
+            break;
+        }
+        parent_ids.sort_unstable();
+        parent_ids.dedup();
+        let parents = conversation_service::list_by_ids(db, &parent_ids).await?;
+        if parents.is_empty() {
+            break; // deleted: nothing more to find
+        }
+        for row in parents {
+            rows.insert(row.id, row);
+        }
+    }
+    Ok(())
 }
 
 /// Have `glances` say how the stopped conversations stand.
@@ -155,6 +168,13 @@ fn listed(kind: &ConversationKind) -> bool {
     matches!(kind, ConversationKind::Regular | ConversationKind::Chat)
 }
 
+fn is_subsession(kind: &ConversationKind) -> bool {
+    matches!(
+        kind,
+        ConversationKind::Delegate | ConversationKind::Ask | ConversationKind::Check
+    )
+}
+
 fn draft_for<'a>(
     drafts: &'a mut HashMap<i32, Draft>,
     row: &DbConversationSummary,
@@ -183,16 +203,16 @@ fn draft_for<'a>(
     draft
 }
 
-/// The conversation a sub-session (`row`, a delegate) shows on: its
-/// nearest ancestor that is not a sub-session itself. `None` when the chain
-/// breaks (an ancestor deleted) or runs past [`MAX_DELEGATION_LEVELS`].
+/// The conversation a sub-session (`delegate`, `ask`, or `check`) shows on:
+/// its nearest ancestor that is not a sub-session itself. `None` when the
+/// chain breaks (an ancestor deleted) or runs past [`MAX_DELEGATION_LEVELS`].
 fn top_level_of<'a>(
     row: &DbConversationSummary,
     rows: &'a HashMap<i32, DbConversationSummary>,
 ) -> Option<&'a DbConversationSummary> {
     let mut parent = rows.get(&row.parent_id?)?;
     for _ in 0..MAX_DELEGATION_LEVELS {
-        if parent.kind != ConversationKind::Delegate {
+        if !is_subsession(&parent.kind) {
             return Some(parent);
         }
         parent = rows.get(&parent.parent_id?)?;
@@ -277,7 +297,7 @@ pub fn build_inbox_with_watched(
 ) -> InboxSummary {
     let mut drafts: HashMap<i32, Draft> = HashMap::new();
     let mut idle_errors: HashMap<i32, String> = HashMap::new();
-    let mut counted_delegate_children: HashSet<i32> = HashSet::new();
+    let mut counted_subsessions: HashSet<i32> = HashSet::new();
 
     for glance in glances {
         if glance.personal_agent {
@@ -286,11 +306,15 @@ pub fn build_inbox_with_watched(
         let Some(row) = glance.conversation_id.and_then(|id| rows.get(&id)) else {
             continue;
         };
-        if row.kind == ConversationKind::Delegate {
+        if is_subsession(&row.kind) {
             let Some(parent) = top_level_of(row, rows) else {
                 continue;
             };
-            if !listed(&parent.kind) || !(glance.wait.is_some() || glance.running) {
+            if !listed(&parent.kind)
+                || !(glance.wait.is_some()
+                    || glance.running
+                    || row.waits_for_background_work())
+            {
                 continue;
             }
             let bucket = if glance.wait.is_some() {
@@ -299,8 +323,9 @@ pub fn build_inbox_with_watched(
                 InboxBucket::Running
             };
             let draft = draft_for(&mut drafts, parent, bucket);
-            draft.item.child_count += 1;
-            counted_delegate_children.insert(row.id);
+            if counted_subsessions.insert(row.id) {
+                draft.item.child_count += 1;
+            }
             add_wait(draft, glance, Some(row.id));
             continue;
         }
@@ -330,8 +355,8 @@ pub fn build_inbox_with_watched(
         if row.status != "in_progress" {
             continue;
         }
-        if row.kind == ConversationKind::Delegate {
-            if !counted_delegate_children.insert(row.id) {
+        if is_subsession(&row.kind) {
+            if !counted_subsessions.insert(row.id) {
                 continue;
             }
             let Some(parent) = top_level_of(row, rows) else {
@@ -698,14 +723,122 @@ mod tests {
     }
 
     #[test]
+    fn ask_and_check_sub_sessions_lift_their_top_level_parent() {
+        use crate::models::BackgroundWork;
+        use codeg_protocol::agent::BackgroundTaskKind;
+
+        let bg_child = DbConversationSummary {
+            status: "pending_review".into(),
+            background_work: vec![BackgroundWork::new(BackgroundTaskKind::Agent, "bg")],
+            ..row(31, ConversationKind::Check, Some(3))
+        };
+        let live = rows(vec![
+            row(1, ConversationKind::Regular, None),
+            row(11, ConversationKind::Ask, Some(1)),
+            row(111, ConversationKind::Delegate, Some(11)),
+            row(2, ConversationKind::Chat, None),
+            row(21, ConversationKind::Check, Some(2)),
+            row(3, ConversationKind::Regular, None),
+            bg_child,
+            row(4, ConversationKind::Regular, None),
+            row(41, ConversationKind::Ask, Some(4)),
+            row(5, ConversationKind::Regular, None),
+            row(51, ConversationKind::Check, Some(5)),
+        ]);
+        let summary = build_inbox_with_watched(
+            &[
+                running(11, 5),
+                running(111, 8),
+                waiting(21, 10, 0),
+                // Idle check child waiting for its own background sub-agent.
+                glance(31),
+                // Live ask child also tracked by a forge watch: counted once.
+                running(41, 2),
+            ],
+            &[41, 51],
+            &live,
+            vec![],
+            UnreadFinishedCounts::default(),
+        );
+        assert_eq!(
+            ids(&summary),
+            vec![
+                (2, InboxBucket::NeedsYou),
+                (5, InboxBucket::Running),
+                (4, InboxBucket::Running),
+                (3, InboxBucket::Running),
+                (1, InboxBucket::Running),
+            ]
+        );
+        let item_of = |id| {
+            summary
+                .items
+                .iter()
+                .find(|item| item.conversation_id == id)
+                .expect("listed")
+        };
+        assert_eq!(item_of(1).child_count, 2);
+        assert_eq!(item_of(2).child_count, 1);
+        assert_eq!(
+            item_of(2)
+                .blocking
+                .as_ref()
+                .and_then(|b| b.child_conversation_id),
+            Some(21)
+        );
+        assert_eq!(item_of(3).child_count, 1);
+        assert_eq!(item_of(4).child_count, 1);
+        assert_eq!(item_of(5).child_count, 1);
+    }
+
+    #[tokio::test]
+    async fn load_subsession_ancestors_walks_ask_and_check_chains() {
+        use crate::db::test_helpers::{fresh_in_memory_db, seed_conversation, seed_folder};
+
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/inbox-subsession-ancestors").await;
+        let root = seed_conversation(&db, folder, AgentType::Codex).await;
+        let ask =
+            conversation_service::create_ask(&db.conn, root, folder, AgentType::Codex, None, None)
+                .await
+                .unwrap();
+        let check = conversation_service::create_check(
+            &db.conn,
+            ask.id,
+            folder,
+            AgentType::Codex,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let mut rows: HashMap<i32, DbConversationSummary> =
+            conversation_service::list_by_ids(&db.conn, &[check.id])
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.id, r))
+                .collect();
+        load_subsession_ancestors(&db.conn, &mut rows)
+            .await
+            .unwrap();
+
+        assert!(rows.contains_key(&ask.id), "ask intermediate parent loaded");
+        assert!(rows.contains_key(&root), "top-level root loaded");
+        let resolved = top_level_of(rows.get(&check.id).unwrap(), &rows);
+        assert_eq!(resolved.map(|r| r.id), Some(root));
+    }
+
+    #[test]
     fn leaves_out_what_the_inbox_does_not_list() {
         let live = rows(vec![
             row(1, ConversationKind::Personal, None),
-            row(2, ConversationKind::Ask, Some(9)),
-            row(3, ConversationKind::Check, Some(9)),
+            row(2, ConversationKind::Ask, Some(1)),
+            row(3, ConversationKind::Check, Some(4)),
             row(4, ConversationKind::Loop, None),
             row(5, ConversationKind::Regular, None),
-            row(9, ConversationKind::Regular, None),
         ]);
         let mut assistant = waiting(5, 0, 0);
         assistant.personal_agent = true;

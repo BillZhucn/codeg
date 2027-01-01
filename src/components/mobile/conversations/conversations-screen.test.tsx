@@ -641,7 +641,7 @@ describe("ConversationsScreen", () => {
     unmount()
   })
 
-  it("expands nested sub-sessions, propagates waiting state, and opens a child", async () => {
+  it("auto-peeks a waiting sub-session, propagates waiting state, and opens a nested child", async () => {
     const child = conv(101, {
       title: "Delegated child",
       kind: "delegate",
@@ -686,9 +686,9 @@ describe("ConversationsScreen", () => {
       }),
     ])
 
-    fireEvent.click(
-      screen.getByRole("button", { name: "Expand 1 sub-conversation" })
-    )
+    // 1/1 active child auto-peeks without needing a manual expand tap, and
+    // hides the no-op toggle pill while every direct child is locked visible.
+    expect(document.querySelector('[data-subsession-toggle="1"]')).toBeNull()
     expect(
       screen.getByText(enMessages.Folder.sidebar.loadingSubsessions)
     ).toBeTruthy()
@@ -701,8 +701,9 @@ describe("ConversationsScreen", () => {
       name: /Delegated child/,
     })
     expect(within(childButton).getByText(M.row.needs.permission)).toBeTruthy()
+    expect(document.querySelector('[data-subsession-toggle="1"]')).toBeNull()
 
-    // Expand grandchild and tap to open it.
+    // Expand settled grandchild manually and tap to open it.
     fireEvent.click(
       document.querySelector<HTMLButtonElement>(
         '[data-subsession-toggle="101"]'
@@ -713,6 +714,165 @@ describe("ConversationsScreen", () => {
     })
     fireEvent.click(grandchildButton)
     expect(window.location.search).toBe("?tab=conversations&v=conv&id=102")
+  })
+
+  it("auto-peeks running sub-sessions in Running while keeping settled siblings collapsed", async () => {
+    const runningAsk = conv(101, {
+      title: "Running ask child",
+      kind: "ask",
+      parent_id: 1,
+      status: "in_progress",
+    })
+    const settledDelegate = conv(102, {
+      title: "Finished delegate child",
+      kind: "delegate",
+      parent_id: 1,
+      status: "pending_review",
+    })
+    h.listChildConversations.mockResolvedValue([runningAsk, settledDelegate])
+    act(() =>
+      useAppWorkspaceStore.setState({
+        conversations: [conv(1, { child_count: 2, running_child_count: 1 })],
+      })
+    )
+    renderConversations()
+    publish([item(1, { bucket: "running", child_count: 1 })])
+
+    const runningRegion = region(I.groups.running)
+    expect(
+      await within(runningRegion).findByRole("button", {
+        name: /Running ask child/,
+      })
+    ).toBeTruthy()
+    expect(
+      within(runningRegion).queryByRole("button", {
+        name: /Finished delegate child/,
+      })
+    ).toBeNull()
+    expect(
+      localStorage.getItem("codeg:mobile-conversations-expanded")
+    ).toBeNull()
+
+    // Toggle still expands and collapses the settled sibling without hiding
+    // the running child.
+    const toggle = document.querySelector<HTMLButtonElement>(
+      '[data-subsession-toggle="1"]'
+    )!
+    expect(toggle).not.toBeNull()
+    expect(toggle.getAttribute("aria-expanded")).toBe("false")
+
+    fireEvent.click(toggle)
+    expect(
+      within(runningRegion).getByRole("button", {
+        name: /Finished delegate child/,
+      })
+    ).toBeTruthy()
+    expect(toggle.getAttribute("aria-expanded")).toBe("true")
+
+    fireEvent.click(toggle)
+    expect(
+      within(runningRegion).queryByRole("button", {
+        name: /Finished delegate child/,
+      })
+    ).toBeNull()
+    expect(
+      within(runningRegion).getByRole("button", {
+        name: /Running ask child/,
+      })
+    ).toBeTruthy()
+    expect(toggle.getAttribute("aria-expanded")).toBe("false")
+  })
+
+  it("auto-peeks running sub-sessions under a pinned parent in Pinned", async () => {
+    const runningCheck = conv(101, {
+      title: "Running check child",
+      kind: "check",
+      parent_id: 1,
+      status: "in_progress",
+    })
+    const settledChild = conv(102, {
+      title: "Old check child",
+      kind: "check",
+      parent_id: 1,
+      status: "pending_review",
+    })
+    h.listChildConversations.mockResolvedValue([runningCheck, settledChild])
+    act(() =>
+      useAppWorkspaceStore.setState({
+        conversations: [
+          conv(1, {
+            pinned_at: "2026-12-16T00:00:00Z",
+            child_count: 2,
+            running_child_count: 1,
+          }),
+        ],
+      })
+    )
+    renderConversations()
+    publish([item(1, { bucket: "running", child_count: 1 })])
+
+    const pinnedRegion = region(I.groups.pinned)
+    expect(screen.queryByRole("region", { name: I.groups.running })).toBeNull()
+    expect(
+      await within(pinnedRegion).findByRole("button", {
+        name: /Running check child/,
+      })
+    ).toBeTruthy()
+    expect(
+      within(pinnedRegion).queryByRole("button", {
+        name: /Old check child/,
+      })
+    ).toBeNull()
+  })
+
+  it("auto-peeks a running grandchild through its collapsed intermediate parent", async () => {
+    const middle = conv(11, {
+      title: "Middle ask",
+      kind: "ask",
+      parent_id: 1,
+      child_count: 1,
+      running_child_count: 1,
+      status: "pending_review",
+    })
+    const settledSibling = conv(12, {
+      title: "Quiet sibling",
+      kind: "delegate",
+      parent_id: 1,
+      child_count: 0,
+      status: "pending_review",
+    })
+    const grandchild = conv(111, {
+      title: "Running grandchild",
+      kind: "delegate",
+      parent_id: 11,
+      child_count: 0,
+      status: "in_progress",
+    })
+    h.listChildConversations.mockImplementation(async (id: number) => {
+      if (id === 1) return [middle, settledSibling]
+      if (id === 11) return [grandchild]
+      return []
+    })
+    act(() =>
+      useAppWorkspaceStore.setState({
+        conversations: [conv(1, { child_count: 2, running_child_count: 1 })],
+      })
+    )
+    renderConversations()
+    publish([item(1, { bucket: "running", child_count: 1 })])
+
+    const runningRegion = region(I.groups.running)
+    expect(
+      await within(runningRegion).findByRole("button", {
+        name: /Running grandchild/,
+      })
+    ).toBeTruthy()
+    expect(
+      within(runningRegion).getByRole("button", { name: /Middle ask/ })
+    ).toBeTruthy()
+    expect(
+      within(runningRegion).queryByRole("button", { name: /Quiet sibling/ })
+    ).toBeNull()
   })
 
   it("reports an automatic resume for a stopped sub-session under its parent", async () => {

@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 
 import {
   mergeChildBatch,
@@ -10,7 +10,9 @@ import {
   type ChildLoadResult,
 } from "@/components/conversations/child-load-state"
 import { useSubsessionSync } from "@/hooks/use-subsession-sync"
+import type { ConversationStop } from "@/lib/agent-contract"
 import { listChildConversations } from "@/lib/api"
+import type { AttentionKind } from "@/lib/conversation-attention"
 import {
   createSidebarChildLoadScheduler,
   type SidebarChildLoadScheduler,
@@ -29,6 +31,14 @@ import {
   MAX_MOBILE_SUBSESSION_DEPTH,
   type ConversationRowData,
 } from "../rows/conversation-row"
+import {
+  buildMobileAncestorSets,
+  buildMobileParentLookup,
+  collectEligibleMobileSubsessionParents,
+  type MobileSubsessionPeekContext,
+} from "./mobile-subsession-visibility"
+
+const EMPTY_STOPS: Readonly<Record<number, ConversationStop | undefined>> = {}
 
 const STORAGE_KEY = "codeg:mobile-conversations-expanded"
 
@@ -72,9 +82,15 @@ function saveExpandedIds(ids: ReadonlySet<number>): void {
 export function useMobileSubsessions({
   visibleRoots,
   selectedId,
+  attention = null,
+  stops = EMPTY_STOPS,
+  live = true,
 }: {
   visibleRoots: readonly ConversationRowData[]
   selectedId: number | null
+  attention?: ReadonlyMap<number, AttentionKind> | null
+  stops?: Readonly<Record<number, ConversationStop | undefined>>
+  live?: boolean
 }) {
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<number>>(
     () => new Set()
@@ -395,33 +411,91 @@ export function useMobileSubsessions({
     conversations,
   ])
 
-  // Auto-load eligible visible expanded parents (including loaded nested ones).
+  const parentLookup = useMemo(
+    () => buildMobileParentLookup(parentByConversationId, childrenByParent),
+    [parentByConversationId, childrenByParent]
+  )
+  const { activeAncestorIds, selectedAncestorIds } = useMemo(
+    () =>
+      buildMobileAncestorSets({
+        parentLookup,
+        attention,
+        stops,
+        visibleRoots,
+        selectedId,
+      }),
+    [parentLookup, attention, stops, visibleRoots, selectedId]
+  )
+  const peekCtx = useMemo<MobileSubsessionPeekContext>(
+    () => ({
+      expandedIds,
+      childrenByParent,
+      loadingParentIds,
+      failedParentIds,
+      attention,
+      stops,
+      selectedId,
+      live,
+      activeAncestorIds,
+      selectedAncestorIds,
+    }),
+    [
+      expandedIds,
+      childrenByParent,
+      loadingParentIds,
+      failedParentIds,
+      attention,
+      stops,
+      selectedId,
+      live,
+      activeAncestorIds,
+      selectedAncestorIds,
+    ]
+  )
+
+  // If a root's waiting sub-session is nested deeper than depth 1 (not among
+  // its already-loaded direct children), resolve its ancestor chain so
+  // intermediate collapsed parents auto-load and peek down to it.
+  useEffect(() => {
+    if (!expandedHydrated || !live) return
+    const store = useAppWorkspaceStore.getState()
+    for (const root of visibleRoots) {
+      const waitingId = root.waitingChildId
+      if (waitingId == null || root.childCount <= 0) continue
+      const kids = childrenByParent.get(root.id)
+      if (kids === undefined || loadingParentIds.has(root.id)) continue
+      if (kids.some((kid) => kid.id === waitingId)) continue
+      const seen = new Set<number>([waitingId])
+      let cursor = waitingId
+      for (let step = 0; step < MAX_MOBILE_SUBSESSION_DEPTH + 1; step += 1) {
+        const pid = parentLookup.get(cursor)
+        if (pid == null) {
+          store.ensureConversationParentKnown(cursor)
+          break
+        }
+        if (pid === root.id || seen.has(pid)) break
+        seen.add(pid)
+        cursor = pid
+      }
+    }
+  }, [
+    expandedHydrated,
+    live,
+    visibleRoots,
+    childrenByParent,
+    loadingParentIds,
+    parentLookup,
+  ])
+
+  // Auto-load eligible visible parents (manually expanded OR auto-peeking
+  // active / waiting / selected sub-sessions, including loaded nested ones).
   useEffect(() => {
     if (!expandedHydrated) return
-    const eligibleIds: number[] = []
-    const eligibleSet = new Set<number>()
-    const visited = new Set<number>()
-    const collect = (id: number, childCount: number, depth: number) => {
-      if (depth >= MAX_MOBILE_SUBSESSION_DEPTH || childCount <= 0) return
-      if (visited.has(id)) return
-      visited.add(id)
-      if (!expandedIds.has(id)) return
-      const kids = childrenByParent.get(id)
-      if (kids === undefined) {
-        if (!eligibleSet.has(id)) {
-          eligibleSet.add(id)
-          eligibleIds.push(id)
-        }
-        return
-      }
-      for (const kid of kids) {
-        collect(kid.id, kid.child_count, depth + 1)
-      }
-    }
-    for (const root of visibleRoots) {
-      collect(root.id, root.childCount, 0)
-    }
-    eligibleIdsRef.current = eligibleSet
+    const eligibleIds = collectEligibleMobileSubsessionParents(
+      visibleRoots,
+      peekCtx
+    )
+    eligibleIdsRef.current = new Set(eligibleIds)
     const canAutoLoad = getWebConnectionSnapshot() === "connected"
     const batch = getScheduler().syncEligible(eligibleIds, { canAutoLoad })
     if (batch.length > 0) {
@@ -431,8 +505,7 @@ export function useMobileSubsessions({
   }, [
     expandedHydrated,
     visibleRoots,
-    expandedIds,
-    childrenByParent,
+    peekCtx,
     getScheduler,
     startBatch,
     scheduleRetryTimer,
@@ -443,6 +516,7 @@ export function useMobileSubsessions({
     childrenByParent,
     loadingParentIds,
     failedParentIds,
+    peekCtx,
     toggleExpand,
     retryLoad,
   }

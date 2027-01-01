@@ -295,4 +295,100 @@ describe("useMobileSubsessions", () => {
     act(() => result.current.toggleExpand(1))
     expect(result.current.expandedIds.has(1)).toBe(false)
   })
+
+  it("auto-fetches collapsed parents with running children without persisting manual expansion", async () => {
+    const runningChild = makeSummary(11, {
+      parent_id: 1,
+      kind: "ask",
+      status: "in_progress",
+      child_count: 1,
+      running_child_count: 1,
+    })
+    const settledSibling = makeSummary(12, {
+      parent_id: 1,
+      kind: "delegate",
+      status: "pending_review",
+      child_count: 1,
+      running_child_count: 0,
+    })
+    const runningGrandchild = makeSummary(111, {
+      parent_id: 11,
+      kind: "delegate",
+      status: "in_progress",
+    })
+    // Even if the settled sibling was previously manually expanded, it is
+    // hidden while root 1 is collapsed and must not be fetched.
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify([12]))
+    h.listChildConversations.mockImplementation(async (parentId: number) => {
+      if (parentId === 1) return [runningChild, settledSibling]
+      if (parentId === 11) return [runningGrandchild]
+      return []
+    })
+    const roots = [makeRootRow(1, { childCount: 2, activeChildCount: 1 })]
+
+    const { result } = renderHook(() =>
+      useMobileSubsessions({ visibleRoots: roots, selectedId: null })
+    )
+
+    await waitFor(() => {
+      expect(result.current.childrenByParent.get(1)).toEqual([
+        runningChild,
+        settledSibling,
+      ])
+      expect(result.current.childrenByParent.get(11)).toEqual([
+        runningGrandchild,
+      ])
+    })
+    expect(h.listChildConversations).toHaveBeenCalledWith(1)
+    expect(h.listChildConversations).toHaveBeenCalledWith(11)
+    expect(h.listChildConversations).not.toHaveBeenCalledWith(12)
+    expect(result.current.expandedIds.has(1)).toBe(false)
+    expect(result.current.expandedIds.has(11)).toBe(false)
+    expect(JSON.parse(window.localStorage.getItem(STORAGE_KEY)!)).toEqual([12])
+  })
+
+  it("does not auto-fetch collapsed active roots while inbox live is false", async () => {
+    const roots = [makeRootRow(1, { childCount: 1, activeChildCount: 1 })]
+    renderHook(() =>
+      useMobileSubsessions({
+        visibleRoots: roots,
+        selectedId: null,
+        live: false,
+      })
+    )
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(h.listChildConversations).not.toHaveBeenCalled()
+  })
+
+  it("resolves ancestor metadata for a nested waiting grandchild", async () => {
+    const ensureSpy = vi.fn()
+    useAppWorkspaceStore.setState({
+      ensureConversationParentKnown: ensureSpy,
+    })
+    const middle = makeSummary(11, {
+      parent_id: 1,
+      status: "pending_review",
+      child_count: 1,
+      running_child_count: 0,
+    })
+    h.listChildConversations.mockResolvedValue([middle])
+    const roots = [
+      makeRootRow(1, {
+        childCount: 1,
+        activeChildCount: 1,
+        waitingChildId: 111,
+        waitingBlock: { kind: "permission", since: 1000 },
+      }),
+    ]
+
+    renderHook(() =>
+      useMobileSubsessions({ visibleRoots: roots, selectedId: null })
+    )
+
+    await waitFor(() => {
+      expect(ensureSpy).toHaveBeenCalledWith(111)
+    })
+  })
 })
