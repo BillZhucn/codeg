@@ -235,7 +235,7 @@ it.skipIf(process.env.CODEG_VIEWPORT_BENCH !== "1")(
       throw new Error("Set CODEG_TEST_CHROME to a Chromium executable")
     const base =
       process.env.CODEG_VIEWPORT_BASE ??
-      "dfc93c0bf547d522572af7e487dbdd1c7305f1ba"
+      "5ef637896184b9e165bbe337597a3aab70fa0026"
     if (!/^[0-9a-f]{7,40}$/.test(base))
       throw new Error("Expected base commit SHA")
     const codes = [await bundle(base), await bundle()]

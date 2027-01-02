@@ -25,7 +25,7 @@
 
 - 所有新功能、Bug 修复与上游同步均应从 `origin/fork/personal` 拉取短生命周期主题分支，命名：`fork/feat-<topic>`、`fork/fix-<topic>`、`fork/sync-upstream-vX.Y.0`。
 - 通过 **Pull Request → `fork/personal`** 合入并等待 `.github/workflows/fork-test.yml` 全部通过后再 Merge/Squash（其中 `Frontend checks (Linux)` 覆盖前端检查，门禁 `Rust checks (Linux)` 汇总上游同等覆盖度的 **Linux + Windows** 6 单元 Rust 矩阵 `desktop` / `server` / `crates`，仅跳过 macOS）。
-- 创建 PR 时统一使用 `.github/pull_request_template.md`，填写面向用户的中文摘要、技术改动明细、验证测试清单以及 AI 协作信息（**Agent 工具**与**使用模型**；已在 PR 评论区体现的 Codex 审查状态无需在正文中重复罗列）。
+- 创建 PR 时统一使用 `.github/pull_request_template.md`，用准确的技术术语简明扼要地说明背景、核心变更内容、影响范围、验证场景以及 AI 协作信息（**Agent 工具**与**使用模型**；Squash 合入主线时脚本会自动提取背景与变更内容并剥离验证及协作元数据）。
 
 ### 2.2 分级审查与先测后审闭环（Ready CI → Tiered Review → Merge）
 
@@ -86,7 +86,7 @@
   - **逢发必带 `-N` 后缀（铁律）**：在 SemVer 2.0 优先级中 `0.59.0-1 < 0.59.0`，因此个人版**永远从 `-1` 起步、绝不发布无后缀的裸版本号 `X.Y.Z`**（哪怕某次仅纯同步上游无额外改动，首个同步版也命名为 `X.Y.Z-1`）。这样既与上游裸标签 `vX.Y.Z` 物理隔离，又保证 `0.59.0-1 < 0.59.0-2 < 0.59.0-10 < 0.59.1-1 < 0.60.0-1` 在 Cargo、NSIS（`SemverCompare`）与 `tauri-plugin-updater` 中严格单调递增；构建彩排统一使用 `fork-release.yml` 的 `workflow_dispatch`（不勾选 `publish_release`），不使用 `-rc` 或 `+build` 后缀。
 - **日常开发与发版解耦**：普通功能/修复/上游同步 PR **不要顺手递增产品 `version`**（上游同步 PR 仅同步更新 `upstreamVersion` / `FORK_UPSTREAM_BASE_VERSION`），避免并发 PR 在 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 与 `FORK_CHANGELOG.md` 上互相冲突。
 - **发版步骤**：仅在准备发布新版本时统一执行发版变更——运行 `node scripts/bump-fork-version.mjs <X.Y.Z-N> [--upstream <U.V.W>]`（如 `node scripts/bump-fork-version.mjs 0.59.0-1`）同步三处版本文件与 `Cargo.lock` 中全部 workspace crate，并在 `FORK_CHANGELOG.md` 中补充 `## vX.Y.Z-N` 版本说明；脚本会自动调用 `node scripts/verify-fork-metadata.mjs` 校验版本规范、10 种语言包与元数据一致性。合入 `fork/personal` 后，在用户显式指示下再推送 `vX.Y.Z-N` 标签触发 `.github/workflows/fork-release.yml` 构建签名 Windows x64 NSIS 安装包与 `latest.json`（本地归档的 `dist/` 与二进制安装包不纳入 Git）。
-- **中文通俗版发版说明**：新增的 `FORK_CHANGELOG.md` 条目应以普通用户看得懂的中文分节撰写（如 `### ✨ 新增功能`、`### 🐛 问题修复`、`### ⚡ 体验与性能优化`），结合对应 PR 摘要说明对实际使用体验的影响并附带 `(#PR)` 编号，避免在发版说明中堆砌内部函数名或源码路径（技术细节保留在 PR 与 commit 中）。
+- **中文通俗版发版说明**：新增的 `FORK_CHANGELOG.md` 条目应以普通用户看得懂的中文分节撰写（如 `### ✨ 新增功能`、`### 🐛 问题修复`、`### ⚡ 体验与性能优化`），结合变更摘要说明对实际使用体验的影响，避免在发版说明中堆砌内部函数名或源码路径（技术细节保留在 PR 与 commit 中）。
 
 ### 3.1 彩排与发布保护
 
@@ -189,7 +189,7 @@
 
 ### 点击至消息可见
 
-在有完整 Git 历史和 Chrome 的环境运行。默认比较 `dfc93c0bf` 与工作树的虚拟消息列表。可用 `CODEG_VIEWPORT_BASE` 指定兼容基线的完整提交哈希，用 `CODEG_TEST_CHROME` 指定 Chromium。每组使用独立临时配置并在退出后删除。仅在回环地址提供临时页面，不开调试端口。
+在有完整 Git 历史和 Chrome 的环境运行。默认比较 `5ef637896` 与工作树的虚拟消息列表。可用 `CODEG_VIEWPORT_BASE` 指定兼容基线的完整提交哈希，用 `CODEG_TEST_CHROME` 指定 Chromium。每组使用独立临时配置并在退出后删除。仅在回环地址提供临时页面，不开调试端口。
 
 ```powershell
 $env:CODEG_VIEWPORT_BENCH = '1'
@@ -271,7 +271,7 @@ Rust 验证交给 Fork CI。核对三种代理冷读并发时打开主文件的�
 
 ### 8.1 0.61.0 同步后的接入点和验证重点
 
-本次以 0.60.0（f82f65ee0）为上次同步内容，个人端含 #161（49043e855）和 #163（55939306b），目标为 0.61.0（5f57781a5）。应用发布版本独立管理。从此版本到 0.62.0 的同步使用 0.61.0 的标签内容作为基线。
+本次以 0.60.0（f82f65ee0）为上次同步内容，个人端含 AGY 空闲探测优化与 Codex 额度唤醒改动，目标为 0.61.0（5f57781a5）。应用发布版本独立管理。从此版本到 0.62.0 的同步使用 0.61.0 的标签内容作为基线。
 
 | 功能 | 两边行为与整合 | 回归重点 |
 | --- | --- | --- |
@@ -287,7 +287,7 @@ Rust 验证交给 Fork CI。核对三种代理冷读并发时打开主文件的�
 
 #### 0.61 同步后专项复核
 
-- 新建和委派 Codex 会话未选择模式时，允许的情况下沿用 #63，交由自动审核器处理符合条件的审批。不得为此扩大沙盒、覆盖已保存选择、管理员限制或调用方显式模式。测试配置读取失败、原会话续接和一次性生成。
+- 新建和委派 Codex 会话未选择模式时，允许的情况下沿用自动审批默认策略，交由自动审核器处理符合条件的审批。不得为此扩大沙盒、覆盖已保存选择、管理员限制或调用方显式模式。测试配置读取失败、原会话续接和一次性生成。
 - 应用数据目录的数据库快照不验证 WebView 里的待发消息。旧队列接管、草稿转会话、大图降级、空间不足、重开窗口和后端切换都要测。原图只有一份时，单凭文字落盘成功不能删除原副本。
 - 已计费用量在切换会话段后仍需核对子日志。分支切换维持原活动时间，搜索用外部会话 ID 判断重读，并拒绝旧的在途读取结果。避免每次打开时无条件写库。
 - Codex 唤醒按会员和时间窗口预约，按当前来源重新确认权限。只传允许的网络配置，带认证信息或歧义的代理设置应明确报错。只有确定限流才允许一次延迟重试。验证用合成账号和测试进程，禁止为测试发送真实唤醒。

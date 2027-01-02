@@ -46,24 +46,53 @@ export function findUpstreamCrossRefViolations(text) {
   return Array.from(matches)
 }
 
+export function extractCleanPrDescription(rawBody) {
+  if (typeof rawBody !== "string" || !rawBody.trim()) return ""
+  const withoutComments = rawBody
+    .replace(/\r\n/g, "\n")
+    .replace(/<!--[\s\S]*?-->/g, "")
+  const lines = withoutComments.split("\n")
+  const kept = []
+  let skipSection = false
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim()
+    const headingMatch = trimmed.match(/^#{1,6}\s+(.+)$/)
+    if (headingMatch) {
+      const heading = headingMatch[1].trim()
+      skipSection =
+        /^(?:AI\s*协作|验证|测试|影响范围与兼容性|Test\s*Plan|Verification|Checklist)/i.test(
+          heading
+        )
+      continue
+    }
+    if (skipSection) continue
+    if (/^-\s*\[[ xX]\]\s+/.test(trimmed)) continue
+    if (/^-\s*(?:无|None|N\/A)\s*$/i.test(trimmed)) continue
+    if (trimmed === "-") continue
+    kept.push(rawLine.replace(/\s+$/, ""))
+  }
+
+  return kept
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim()
+}
+
 export function buildSquashCommitMessage(pr) {
-  const prNumber = pr?.number
+  const headRef = pr?.head?.ref ?? pr?.headRef ?? ""
   const rawTitle =
     typeof pr?.title === "string"
       ? pr.title
           .trim()
           .replace(/[\r\n]+/g, " ")
           .replace(/\s+/g, " ")
+          .replace(/(?:\s*\((?:#|PR\s*)\d+\))+$/gi, "")
+          .trim()
       : ""
-  const suffix = prNumber ? ` (#${prNumber})` : ""
-  const subject = rawTitle
-    ? rawTitle.endsWith(suffix)
-      ? rawTitle
-      : `${rawTitle}${suffix}`
-    : `Merge pull request #${prNumber}`
-  const headRef = pr?.head?.ref ?? pr?.headRef ?? "unknown"
-  const baseRef = pr?.base?.ref ?? pr?.baseRef ?? FORK_BASE_BRANCH
-  const body = `Merged ${FORK_FULL_REPO} pull request ${prNumber} (${headRef} -> ${baseRef}) via fork-pr-workflow.`
+  const subject =
+    rawTitle || (headRef ? `chore: merge ${headRef}` : "chore: merge changes")
+  const body = extractCleanPrDescription(pr?.body)
   return { subject, body }
 }
 export const ACP_BUMP_REGISTRY_FILE =
@@ -2825,10 +2854,10 @@ function handleMerge(args, deps) {
     )
   }
   const { subject, body } = buildSquashCommitMessage(snapshot.pr)
-  const subjectViolations = findUpstreamCrossRefViolations(subject)
-  if (subjectViolations.length > 0) {
+  const msgViolations = findUpstreamCrossRefViolations(`${subject}\n${body}`)
+  if (msgViolations.length > 0) {
     throw new CliError(
-      `Refusing to merge PR #${prNumber}: PR title contains upstream issue/PR cross-reference(s) (${subjectViolations.join(", ")}). Remove them from the PR title before merging.`
+      `Refusing to merge PR #${prNumber}: squash commit message contains upstream issue/PR cross-reference(s) (${msgViolations.join(", ")}). Remove them from the PR title/body before merging.`
     )
   }
   runGhCapture(

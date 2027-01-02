@@ -65,3 +65,18 @@ src-tauri/binaries/
 # executable then sits untracked in the repo root — which is enough to fail a
 # work task's "worktree is clean" check at delivery.
 /rust_out
+
+# Secrets, local env, private keys & local SQLite databases
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+auth.json
+!src-tauri/apps/codeg-push/tests/fixtures/test-rsa-key.pem
+!src-tauri/crates/codeg-history/tests/fixtures/antigravity/agy-fixture-001.db

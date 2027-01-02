@@ -862,9 +862,9 @@ test("merge enforces gate.readyToMerge and passes --match-head-commit", () => {
       "--squash",
       "--delete-branch",
       "--subject",
-      "Merge pull request #18",
+      "chore: merge fork/feat-demo",
       "--body",
-      `Merged ${FORK_FULL_REPO} pull request 18 (fork/feat-demo -> ${FORK_BASE_BRANCH}) via fork-pr-workflow.`,
+      "",
       "--match-head-commit",
       snap.headSha,
     ],
@@ -2687,22 +2687,27 @@ test("buildSquashCommitMessage and findUpstreamCrossRefViolations prevent upstre
   assert.deepEqual(
     buildSquashCommitMessage({
       number: 99,
-      title: "chore(sync): 同步上游 v0.60.0\n  line 2",
+      title: "chore(sync): 同步上游 v0.60.0\n  line 2 (#99)",
+      body: "## 背景\n\n同步上游基线。\n\n## 变更内容\n\n- 保留本地会话索引与用量检查点\n\n## 验证\n\n- [x] 单测通过",
       head: { ref: "fork/sync-upstream-v0.60.0" },
       base: { ref: FORK_BASE_BRANCH },
     }),
     {
-      subject: "chore(sync): 同步上游 v0.60.0 line 2 (#99)",
-      body: `Merged ${FORK_FULL_REPO} pull request 99 (fork/sync-upstream-v0.60.0 -> ${FORK_BASE_BRANCH}) via fork-pr-workflow.`,
+      subject: "chore(sync): 同步上游 v0.60.0 line 2",
+      body: "同步上游基线。\n\n- 保留本地会话索引与用量检查点",
     }
   )
   assert.equal(
     buildSquashCommitMessage({ number: 12, title: "fix: clean (#12)" }).subject,
-    "fix: clean (#12)"
+    "fix: clean"
   )
   assert.equal(
-    buildSquashCommitMessage({ number: 12, title: "   " }).subject,
-    "Merge pull request #12"
+    buildSquashCommitMessage({
+      number: 12,
+      title: "   ",
+      head: { ref: "fork/fix-demo" },
+    }).subject,
+    "chore: merge fork/fix-demo"
   )
 
   for (const bad of [
