@@ -18,6 +18,7 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover"
 import { ScrollArea } from "@/components/ui/scroll-area"
+import { useMobileUi } from "@/contexts/mobile-ui-context"
 import { dateFnsLocale } from "@/lib/date-fns-locale"
 import {
   fromLocalDayValue,
@@ -311,7 +312,7 @@ export function SegmentedFilter<T extends string>({
     <div
       role="group"
       aria-label={ariaLabel}
-      className="inline-flex h-8 items-center gap-0.5 rounded-4xl bg-muted/70 p-0.5"
+      className="no-scrollbar inline-flex h-8 max-w-full items-center gap-0.5 overflow-x-auto rounded-4xl bg-muted/70 p-0.5"
     >
       {options.map((o) => (
         <button
@@ -320,7 +321,7 @@ export function SegmentedFilter<T extends string>({
           onClick={() => onChange(o.value)}
           aria-pressed={value === o.value}
           className={cn(
-            "h-7 rounded-4xl px-2.5 text-[0.8125rem] font-medium outline-none transition-colors",
+            "h-7 shrink-0 whitespace-nowrap rounded-4xl px-2.5 text-[0.8125rem] font-medium outline-none transition-colors",
             "focus-visible:ring-2 focus-visible:ring-ring",
             value === o.value
               ? "bg-background text-foreground shadow-sm"
@@ -365,6 +366,7 @@ export function CustomRangeFields({
 }) {
   const t = useTranslations("TokenUsage")
   const locale = useLocale()
+  const mobileUi = useMobileUi()
   // Open on mount, because mounting IS the user choosing "custom" from the range
   // menu — the caller renders this only for that preset. Picking "custom" and
   // then having to find and click a freshly-appeared pill was two steps for one
@@ -408,13 +410,17 @@ export function CustomRangeFields({
         <Calendar
           mode="range"
           autoFocus
-          numberOfMonths={2}
+          numberOfMonths={mobileUi ? 1 : 2}
           locale={dateFnsLocale(locale)}
           disabled={{ after: today }}
           // Left pane one month back, so the right one is the end of the range
           // (today's month by default) rather than an all-future, all-disabled
           // pane — see rangeDefaultMonth.
-          defaultMonth={rangeDefaultMonth(from, to, today)}
+          defaultMonth={
+            mobileUi && !from && !to
+              ? today
+              : rangeDefaultMonth(from, to, today)
+          }
           selected={selected}
           // Clicking into an ALREADY COMPLETE range starts a new one instead of
           // stretching the old one. Without this, react-day-picker's default is

@@ -674,7 +674,7 @@ export function LogsSettings() {
               {t("captureDescription")}
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs text-muted-foreground">
               {t("captureLabel")}
             </span>
@@ -684,7 +684,7 @@ export function LogsSettings() {
               disabled={envLocked}
             >
               <SelectTrigger
-                className="h-8 w-40 text-xs"
+                className="h-8 w-40 max-w-full text-xs"
                 disabled={savingLevel || envLocked}
               >
                 <SelectValue />
@@ -707,8 +707,8 @@ export function LogsSettings() {
 
           {/* Per-module overrides */}
           <div className="space-y-2 border-t pt-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="space-y-0.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0 flex-[1_1_10rem] space-y-0.5 break-words">
                 <h3 className="text-xs font-semibold">{t("targetsTitle")}</h3>
                 <p className="text-2xs leading-4 text-muted-foreground">
                   {t("targetsDescription")}
@@ -717,6 +717,7 @@ export function LogsSettings() {
               <Button
                 size="sm"
                 variant="outline"
+                className="ms-auto"
                 onClick={handleAddTarget}
                 disabled={envLocked}
               >
@@ -801,7 +802,7 @@ export function LogsSettings() {
                 {t("viewerDescription")}
               </p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Button
                 size="sm"
                 variant={liveTail ? "default" : "outline"}
@@ -926,12 +927,12 @@ export function LogsSettings() {
                 {logFiles.map((file) => (
                   <div
                     key={file.name}
-                    className="flex items-center justify-between gap-2 rounded-md border px-3 py-1.5"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-1.5"
                   >
-                    <span className="truncate font-mono text-xs">
+                    <span className="min-w-0 flex-[1_1_9rem] truncate font-mono text-xs">
                       {file.name}
                     </span>
-                    <div className="flex shrink-0 items-center gap-3">
+                    <div className="ms-auto flex shrink-0 items-center gap-3">
                       <span className="text-2xs text-muted-foreground">
                         {formatBytes(file.size_bytes)}
                       </span>

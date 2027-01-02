@@ -8,6 +8,7 @@ import { useRemoteConnection } from "@/contexts/remote-connection-context"
 import { useWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { STATUS_BAR_CAPSULE } from "@/components/usage-limits/status-bar-summary"
 import { STATUS_BAR_LABEL } from "@/components/layout/status-bar-layout"
+import { useMobileUi } from "@/contexts/mobile-ui-context"
 import { cn } from "@/lib/utils"
 
 /**
@@ -32,12 +33,19 @@ export function StatusBarStats() {
   // codeg-server); local windows have no RemoteConnection in context.
   const remoteConnection = useRemoteConnection()?.connection ?? null
   const { routeId, setRoute } = useWorkbenchRoute()
+  const mobileUi = useMobileUi()
 
   return (
     // Clipped across, not down: short of room the limits entry gives way
     // (it keeps what fits, then is cut), never the bar's other side; the
-    // capsules' focus rings still show above and below.
-    <div className="flex min-w-0 items-center gap-1 overflow-x-clip">
+    // capsules' focus rings still show above and below. On the phone Settings
+    // card, wrap instead so the limits summary stays reachable.
+    <div
+      className={cn(
+        "flex min-w-0 items-center gap-1",
+        mobileUi ? "flex-wrap gap-y-1.5" : "overflow-x-clip"
+      )}
+    >
       {remoteConnection && (
         <span
           className="flex max-w-40 items-center gap-1.5 px-2"

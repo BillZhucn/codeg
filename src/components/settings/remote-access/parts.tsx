@@ -102,6 +102,7 @@ export function Pill({
 }) {
   return (
     <span
+      data-remote-pill=""
       className={cn(
         "inline-flex h-5 shrink-0 items-center rounded-4xl px-2 text-[11px] font-medium whitespace-nowrap",
         variant === "muted" && "bg-muted text-muted-foreground",
@@ -139,6 +140,37 @@ const ROW_COLUMNS =
 
 /** The grid every row and the status card share. */
 export const ROW_GRID = `${ROW_COLUMNS} px-4 py-3 min-h-16`
+
+/** Status card shell: shares `ROW_GRID` on desktop and drops actions onto a
+ *  full-width second row on narrow screens so the title/line are never
+ *  crushed beside wide buttons. */
+export function StatusRowCard({
+  label,
+  icon,
+  body,
+  actions,
+}: {
+  label: string
+  icon: ReactNode
+  body: ReactNode
+  actions: ReactNode
+}) {
+  return (
+    <section
+      aria-label={label}
+      className={cn(
+        ROW_GRID,
+        "rounded-xl border bg-card max-sm:grid-cols-[2.25rem_minmax(0,1fr)] max-sm:gap-y-3"
+      )}
+    >
+      {icon}
+      {body}
+      <div className="flex flex-wrap items-center justify-end gap-2 max-sm:col-span-2 max-sm:justify-start">
+        {actions}
+      </div>
+    </section>
+  )
+}
 
 /** What a click on a row's own controls lands in; it never toggles the row. */
 const ROW_CONTROL_SELECTOR =
@@ -197,7 +229,12 @@ export function ItemRow({
       className={cn("px-4 py-3", onToggle && "cursor-pointer", className)}
       onClick={onClick}
     >
-      <div className={cn(ROW_COLUMNS, "min-h-10")}>
+      <div
+        className={cn(
+          ROW_COLUMNS,
+          "min-h-10 max-sm:has-[[data-slot=button]:not([data-size^=icon])]:grid-cols-[2.25rem_minmax(0,1fr)] max-sm:has-[[data-slot=button]:not([data-size^=icon])]:gap-y-2.5 max-sm:has-[[data-remote-pill]]:grid-cols-[2.25rem_minmax(0,1fr)] max-sm:has-[[data-remote-pill]]:gap-y-2.5"
+        )}
+      >
         {icon}
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-1.5 text-[13px] leading-5 font-medium">
@@ -209,12 +246,12 @@ export function ItemRow({
             </div>
           ) : null}
         </div>
-        <div className="flex items-center gap-2 justify-self-end">
+        <div className="flex max-w-full flex-wrap items-center justify-end gap-2 justify-self-end max-sm:has-[[data-slot=button]:not([data-size^=icon])]:col-span-2 max-sm:has-[[data-remote-pill]]:col-span-2">
           {controls}
         </div>
       </div>
       {detail ? (
-        <div ref={detailRef} className="cursor-auto ps-12">
+        <div ref={detailRef} className="cursor-auto ps-12 max-sm:ps-0">
           {detail}
         </div>
       ) : null}
@@ -226,7 +263,9 @@ export function ItemRow({
  *  switches aligned. */
 export function Slot({ children }: { children?: ReactNode }) {
   return (
-    <span className="inline-flex w-7 shrink-0 justify-center">{children}</span>
+    <span className="inline-flex w-7 shrink-0 justify-center max-sm:empty:hidden">
+      {children}
+    </span>
   )
 }
 
@@ -340,13 +379,15 @@ export function SubRow({
       <div className={cn("min-w-0 flex-1", !inline && "max-sm:flex-none")}>
         <div className="text-[13px] font-medium">{label}</div>
         {hint ? (
-          <div className="mt-px text-xs text-muted-foreground">{hint}</div>
+          <div className="mt-px break-words text-xs text-muted-foreground">
+            {hint}
+          </div>
         ) : null}
       </div>
       <div
         className={cn(
           "flex shrink-0 items-center gap-1.5",
-          !inline && "max-sm:empty:hidden"
+          !inline && "max-sm:flex-wrap max-sm:empty:hidden"
         )}
       >
         {children}
@@ -373,7 +414,7 @@ export function Section({
 }) {
   return (
     <section className="flex flex-col gap-2" aria-label={label}>
-      <div className="flex items-end justify-between gap-3 px-0.5">
+      <div className="flex flex-wrap items-end justify-between gap-x-3 gap-y-1 px-0.5">
         <div className="min-w-0">
           <h2 className="text-[13px] font-semibold">{title}</h2>
           {description ? (

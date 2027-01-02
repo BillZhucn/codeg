@@ -162,9 +162,9 @@ export function OpencodePluginsModal({
                 return (
                   <div
                     key={`${index}:${plugin.spec}`}
-                    className="flex items-center justify-between gap-2 rounded-md border bg-muted/20 px-3 py-2"
+                    className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 rounded-md border bg-muted/20 px-3 py-2"
                   >
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-[1_1_10rem]">
                       <div className="font-mono text-xs truncate">
                         {plugin.spec}
                       </div>
@@ -203,7 +203,7 @@ export function OpencodePluginsModal({
                     <Button
                       size="xs"
                       variant="ghost"
-                      className="shrink-0"
+                      className="ms-auto shrink-0"
                       disabled={!editable}
                       title={plugin.spec}
                       onClick={() => {

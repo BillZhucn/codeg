@@ -44,7 +44,7 @@ export function ScenarioSelect({
       disabled={disabled}
     >
       <SelectTrigger
-        className="h-8 w-44 bg-background text-xs"
+        className="h-8 w-full bg-background text-xs sm:w-44"
         aria-label={label}
       >
         <SelectValue />

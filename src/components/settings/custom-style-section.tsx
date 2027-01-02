@@ -454,7 +454,7 @@ export function CustomStyleSection() {
               <ShieldAlert className="mt-px size-3 shrink-0" />
               {t("customStyle.cssRisk")}
             </p>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Button
                 type="button"
                 variant="outline"
@@ -535,7 +535,7 @@ export function CustomStyleSection() {
                 <Button
                   variant="ghost"
                   onClick={() => void onReadClipboard()}
-                  className="mr-auto"
+                  className="sm:me-auto"
                 >
                   {t("customStyle.readClipboard")}
                 </Button>

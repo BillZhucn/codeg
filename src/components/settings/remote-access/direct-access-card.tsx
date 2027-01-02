@@ -455,7 +455,7 @@ export function DirectAccessRow({
       <SubRows>
         {tokenRow}
         <SubRow label={t("listen")} hint={t("listenServerHint")}>
-          <code className="w-60 text-right text-xs text-muted-foreground max-sm:flex-1 max-sm:text-left">
+          <code className="min-w-0 w-60 break-all text-right text-xs text-muted-foreground max-sm:flex-1 max-sm:text-left">
             {status.bindHost}:{status.port}
           </code>
         </SubRow>
@@ -501,7 +501,7 @@ export function DirectAccessRow({
           >
             <SelectTrigger
               size="sm"
-              className="h-[30px] w-60 text-[12.5px] max-sm:flex-1"
+              className="h-[30px] min-w-0 w-60 text-[12.5px] max-sm:flex-1"
               aria-label={t("bindHost")}
             >
               <SelectValue />

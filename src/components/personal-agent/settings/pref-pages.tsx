@@ -816,16 +816,16 @@ export function PageHead({
 }) {
   const t = useTranslations("PersonalAgent.settings")
   return (
-    <div className="flex min-h-8 items-center justify-between gap-4 pb-2">
-      <h2 className="min-w-0 truncate text-xl leading-8 font-semibold tracking-tight">
+    <div className="flex min-h-8 flex-wrap items-center justify-between gap-x-4 gap-y-1.5 pb-2">
+      <h2 className="min-w-0 flex-[1_1_10rem] truncate text-xl leading-8 font-semibold tracking-tight">
         {title}
       </h2>
-      {action ? <div className="shrink-0">{action}</div> : null}
+      {action ? <div className="ms-auto shrink-0">{action}</div> : null}
       {onRestore ? (
         <Button
           size="sm"
           variant="ghost"
-          className="shrink-0 text-muted-foreground"
+          className="ms-auto shrink-0 text-muted-foreground"
           disabled={restoreDisabled}
           onClick={onRestore}
           data-pa-restore

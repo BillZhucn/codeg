@@ -616,8 +616,8 @@ export function CodexModelListEditor({
         )}
 
         <div className="overflow-hidden rounded-xl border">
-          <div className="flex min-h-9 items-center gap-2 border-b bg-muted/30 ps-3 pe-1.5 py-1 text-2xs">
-            <div className="flex min-w-0 flex-1 items-center">
+          <div className="flex min-h-9 flex-wrap items-center gap-x-2 gap-y-1.5 border-b bg-muted/30 ps-3 pe-1.5 py-1 text-2xs">
+            <div className="flex min-w-0 flex-[1_1_10rem] items-center">
               {source && endpoint ? (
                 <CodexProviderListSummary
                   endpoint={endpoint}
@@ -654,39 +654,41 @@ export function CodexModelListEditor({
                 </span>
               )}
             </div>
-            {!source ? (
-              <ProviderModelsRefreshButton
-                fetching={refreshing}
-                onRefresh={refresh}
-                label={t("refresh")}
-              />
-            ) : (
-              !readOnly && (
-                <>
-                  {format === "openai_list" && (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="xs"
-                      disabled={!provider.rows}
-                      onClick={() =>
-                        provider.rows &&
-                        setPicker({ mode: "manage", view: provider.rows })
-                      }
-                    >
-                      <ListChecks />
-                      {ts("manage")}
-                    </Button>
-                  )}
-                  <ProviderModelsRefreshButton
-                    fetching={provider.fetching}
-                    onRefresh={() => void fetchList()}
-                    disabled={!provider.request}
-                    label={ts("fetch")}
-                  />
-                </>
-              )
-            )}
+            <div className="ms-auto flex shrink-0 items-center gap-1.5">
+              {!source ? (
+                <ProviderModelsRefreshButton
+                  fetching={refreshing}
+                  onRefresh={refresh}
+                  label={t("refresh")}
+                />
+              ) : (
+                !readOnly && (
+                  <>
+                    {format === "openai_list" && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        disabled={!provider.rows}
+                        onClick={() =>
+                          provider.rows &&
+                          setPicker({ mode: "manage", view: provider.rows })
+                        }
+                      >
+                        <ListChecks />
+                        {ts("manage")}
+                      </Button>
+                    )}
+                    <ProviderModelsRefreshButton
+                      fetching={provider.fetching}
+                      onRefresh={() => void fetchList()}
+                      disabled={!provider.request}
+                      label={ts("fetch")}
+                    />
+                  </>
+                )
+              )}
+            </div>
           </div>
           {rows.length > 0 ? (
             <div>{rows}</div>
@@ -1073,13 +1075,13 @@ function CodexCustomRow({
             <Label className="text-2xs font-medium text-muted-foreground">
               {t("presetLabel")}
             </Label>
-            <div className="flex gap-1.5">
+            <div className="flex flex-wrap gap-1.5">
               <Button
                 type="button"
                 variant={isCompat ? "outline" : "secondary"}
                 size="sm"
                 disabled={readOnly}
-                className="h-7 flex-1 text-xs"
+                className="h-7 min-w-0 flex-1 text-xs"
                 onClick={() => setCompat(false)}
               >
                 {t("presetGpt")}
@@ -1089,7 +1091,7 @@ function CodexCustomRow({
                 variant={isCompat ? "secondary" : "outline"}
                 size="sm"
                 disabled={readOnly}
-                className="h-7 flex-1 text-xs"
+                className="h-7 min-w-0 flex-1 text-xs"
                 onClick={() => setCompat(true)}
               >
                 {t("presetCompat")}

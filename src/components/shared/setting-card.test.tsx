@@ -4,8 +4,15 @@ import { describe, expect, it } from "vitest"
 
 import {
   SettingCard,
+  SettingControlLayout,
+  SettingFieldBox,
+  SettingFieldPair,
   SettingGroup,
+  SettingInlineInputRow,
+  SettingItemRow,
+  SettingOptionGrid,
   SettingRow,
+  SettingTrailingCluster,
 } from "@/components/shared/setting-card"
 import { SettingsSection } from "@/components/shared/settings-section"
 import { MobileUiProvider } from "@/contexts/mobile-ui-context"
@@ -163,6 +170,27 @@ describe("SettingGroup", () => {
       screen.getByRole("button", { name: "Diagnose" })
     )
   })
+
+  it("wraps wide controls under the title or explanation in the phone UI", () => {
+    render(
+      phone(
+        <SettingGroup
+          description="What it needs"
+          control={
+            <button type="button" data-testid="group-control">
+              Diagnose
+            </button>
+          }
+        />
+      )
+    )
+    const controlWrapper = controlWrapperOf("group-control")
+    const row = rowOf("group-control")
+    const description = screen.getByText("What it needs")
+    expect(row).toHaveClass("flex-wrap")
+    expect(description).toHaveClass("flex-[1_1_10rem]")
+    expect(controlWrapper).toHaveClass("ms-auto", "max-w-full", "min-w-0")
+  })
 })
 
 describe("an explanation below", () => {
@@ -186,5 +214,223 @@ describe("an explanation below", () => {
   it("stays with the title on the phone, over the control", () => {
     render(phone(row))
     expect(textOf("row-control")).toHaveTextContent("How the app looks")
+  })
+})
+
+describe("SettingControlLayout", () => {
+  it("keeps one horizontal row on desktop and stacks fields in the phone UI", () => {
+    const view = render(
+      <SettingControlLayout
+        text={<span>Effort</span>}
+        control={
+          <button
+            role="combobox"
+            aria-controls="ctrl-list"
+            aria-expanded={false}
+            data-testid="ctrl-select"
+          />
+        }
+      />
+    )
+    expect(rowOf("ctrl-select")).not.toHaveClass("flex-wrap")
+    expect(controlWrapperOf("ctrl-select").className).toBe("shrink-0")
+    view.unmount()
+
+    render(
+      phone(
+        <SettingControlLayout
+          text={<span>Effort</span>}
+          control={
+            <button
+              role="combobox"
+              aria-controls="ctrl-list"
+              aria-expanded={false}
+              data-testid="ctrl-select"
+            />
+          }
+        />
+      )
+    )
+    expectPhoneStacking("ctrl-select")
+  })
+})
+
+describe("SettingItemRow", () => {
+  it("truncates on desktop and stacks comboboxes or control groups in the phone UI", () => {
+    const view = render(
+      <SettingItemRow
+        label="Agent finished"
+        control={
+          <div data-control-group="" data-testid="item-group">
+            <button
+              role="combobox"
+              aria-controls="item-list"
+              aria-expanded={false}
+            />
+          </div>
+        }
+      />
+    )
+    expect(screen.getByText("Agent finished")).toHaveClass("truncate")
+    expect(rowOf("item-group")).not.toHaveClass("flex-wrap")
+    view.unmount()
+
+    render(
+      phone(
+        <SettingItemRow
+          label="Agent finished"
+          control={
+            <div data-control-group="" data-testid="item-group">
+              <button
+                role="combobox"
+                aria-controls="item-list"
+                aria-expanded={false}
+              />
+            </div>
+          }
+        />
+      )
+    )
+    expect(screen.getByText("Agent finished")).toHaveClass(
+      "flex-[1_1_9rem]",
+      "break-words"
+    )
+    expect(controlWrapperOf("item-group")).toHaveClass(
+      "has-[>[data-control-group]]:basis-full",
+      "[&>[data-control-group]]:w-full",
+      "[&>[data-control-group]>[role=combobox]]:flex-1"
+    )
+  })
+})
+
+describe("SettingInlineInputRow", () => {
+  it("stays inline on desktop and puts the input on its own full-width line in the phone UI", () => {
+    const view = render(
+      <SettingInlineInputRow
+        input={<input data-testid="inline-input" />}
+        controls={<button data-testid="inline-action">Save</button>}
+      />
+    )
+    expect(screen.getByTestId("inline-input").parentElement).not.toHaveClass(
+      "basis-full"
+    )
+    view.unmount()
+
+    render(
+      phone(
+        <SettingInlineInputRow
+          input={<input data-testid="inline-input" />}
+          controls={<button data-testid="inline-action">Save</button>}
+        />
+      )
+    )
+    expect(screen.getByTestId("inline-input").parentElement).toHaveClass(
+      "basis-full",
+      "[&>input]:w-full"
+    )
+    expect(screen.getByTestId("inline-action").parentElement).toHaveClass(
+      "ms-auto",
+      "flex-wrap",
+      "justify-end"
+    )
+  })
+})
+
+describe("SettingOptionGrid & SettingFieldBox & SettingFieldPair & SettingTrailingCluster", () => {
+  it("reduces columns in SettingOptionGrid under the phone UI", () => {
+    const view = render(
+      <SettingOptionGrid variant="wide" data-testid="opt-grid">
+        <div />
+      </SettingOptionGrid>
+    )
+    expect(screen.getByTestId("opt-grid")).toHaveClass(
+      "grid-cols-2",
+      "sm:grid-cols-3",
+      "md:grid-cols-4"
+    )
+    view.unmount()
+
+    render(
+      phone(
+        <SettingOptionGrid variant="wide" data-testid="opt-grid">
+          <div />
+        </SettingOptionGrid>
+      )
+    )
+    expect(screen.getByTestId("opt-grid")).toHaveClass("grid-cols-1")
+    expect(screen.getByTestId("opt-grid")).not.toHaveClass("md:grid-cols-4")
+  })
+
+  it("uses fixed measure on desktop and full width in SettingFieldBox under the phone UI", () => {
+    const view = render(
+      <SettingFieldBox width="lg" data-testid="field-box">
+        <input />
+      </SettingFieldBox>
+    )
+    expect(screen.getByTestId("field-box")).toHaveClass("w-72")
+    view.unmount()
+
+    render(
+      phone(
+        <SettingFieldBox width="lg" data-testid="field-box">
+          <input />
+        </SettingFieldBox>
+      )
+    )
+    expect(screen.getByTestId("field-box")).toHaveClass("w-full", "flex-1")
+    expect(screen.getByTestId("field-box")).not.toHaveClass("w-72")
+  })
+
+  it("stacks SettingFieldPair vertically under the phone UI", () => {
+    const view = render(
+      <SettingFieldPair data-testid="field-pair">
+        <input />
+        <input />
+      </SettingFieldPair>
+    )
+    expect(screen.getByTestId("field-pair")).toHaveClass("grid-cols-2")
+    view.unmount()
+
+    render(
+      phone(
+        <SettingFieldPair data-testid="field-pair">
+          <input />
+          <input />
+        </SettingFieldPair>
+      )
+    )
+    expect(screen.getByTestId("field-pair")).toHaveClass("grid-cols-1")
+  })
+
+  it("wraps meta above actions in SettingTrailingCluster under the phone UI", () => {
+    const view = render(
+      <SettingTrailingCluster
+        meta={<span data-testid="cluster-meta">Used by Claude</span>}
+        actions={<button data-testid="cluster-btn">Edit</button>}
+      />
+    )
+    expect(
+      screen.getByTestId("cluster-meta").parentElement?.parentElement
+    ).not.toHaveClass("flex-wrap")
+    expect(screen.getByTestId("cluster-meta").parentElement).toHaveClass(
+      "sm:text-end"
+    )
+    view.unmount()
+
+    render(
+      phone(
+        <SettingTrailingCluster
+          meta={<span data-testid="cluster-meta">Used by Claude</span>}
+          actions={<button data-testid="cluster-btn">Edit</button>}
+        />
+      )
+    )
+    expect(
+      screen.getByTestId("cluster-meta").parentElement?.parentElement
+    ).toHaveClass("flex-wrap")
+    expect(screen.getByTestId("cluster-meta").parentElement).toHaveClass(
+      "flex-[1_1_10rem]",
+      "text-start"
+    )
   })
 })

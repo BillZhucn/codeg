@@ -262,7 +262,7 @@ function StatCell({
   className?: string
 }) {
   return (
-    <div className={cn("border-border px-5 py-4", className)}>
+    <div className={cn("min-w-0 border-border px-3.5 py-4 sm:px-5", className)}>
       <div className="text-xs text-muted-foreground">{label}</div>
       {/* Proportional figures on purpose — tabular digits look loose at this
           size and nothing needs to align vertically here. */}
@@ -1341,7 +1341,7 @@ function TokenUsageView() {
                             )}
                           </div>
                           {cache !== null && (
-                            <div className="flex items-center gap-5 border-t border-border p-5 lg:border-s lg:border-t-0">
+                            <div className="flex flex-col items-start gap-4 border-t border-border p-4 sm:flex-row sm:items-center sm:gap-5 sm:p-5 lg:border-s lg:border-t-0">
                               <RingMeter
                                 ratio={cache}
                                 // One decimal, the same reading the composer's

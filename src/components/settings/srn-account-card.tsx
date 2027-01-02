@@ -271,7 +271,7 @@ export function Head({
 }) {
   return (
     <div className="flex flex-wrap items-center gap-x-3.5 gap-y-3 p-4">
-      <div className="flex min-w-0 flex-1 basis-60 items-center gap-3.5">
+      <div className="flex min-w-0 flex-1 basis-48 items-center gap-3.5">
         {glyph}
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 items-center gap-2">{title}</div>
@@ -281,7 +281,7 @@ export function Head({
         </div>
       </div>
       {controls ? (
-        <div className="ms-auto flex shrink-0 items-center gap-2">
+        <div className="ms-auto flex max-w-full flex-wrap items-center justify-end gap-2">
           {controls}
         </div>
       ) : null}
@@ -554,10 +554,16 @@ export function InstanceAccountCard({
       status = (
         <>
           <span
-            className={cn("flex min-w-0 items-center gap-1", WARN_TEXT)}
+            className={cn(
+              "flex min-w-0 items-start gap-1 break-words",
+              WARN_TEXT
+            )}
             title={reason ?? undefined}
           >
-            <CircleAlert className="size-3 shrink-0" aria-hidden="true" />
+            <CircleAlert
+              className="mt-0.5 size-3 shrink-0"
+              aria-hidden="true"
+            />
             {reason
               ? t("online.unconfirmed", { reason: clauseOf(reason) })
               : t("online.unconfirmedPlain")}

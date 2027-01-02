@@ -453,17 +453,17 @@ export function SkillGrid({
                           <row.icon aria-hidden="true" />
                         </span>
                         <span className="flex min-w-0 flex-1 flex-col gap-1">
-                          <span className="flex min-w-0 items-center gap-2">
+                          <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
                             <span
                               dir="auto"
-                              className="min-w-0 flex-1 truncate text-sm font-medium text-foreground"
+                              className="min-w-0 flex-[1_1_8rem] truncate text-sm font-medium text-foreground"
                             >
                               {row.name}
                             </span>
                             {/* The marks a detail shows full size, at the
                                 size of the row's own small text. */}
                             {row.marks && (
-                              <span className="flex shrink-0 items-center gap-1 [&>span]:h-5 [&>span]:px-2 [&>span]:text-2xs [&>span>svg]:size-3">
+                              <span className="flex max-w-full shrink-0 flex-wrap items-center gap-1 [&>span]:h-5 [&>span]:px-2 [&>span]:text-2xs [&>span>svg]:size-3">
                                 {row.marks}
                               </span>
                             )}

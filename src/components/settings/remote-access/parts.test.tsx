@@ -1,7 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react"
 import { describe, expect, it, vi } from "vitest"
 
-import { ItemRow } from "./parts"
+import { ItemRow, StatusRowCard } from "./parts"
 
 function renderRow(onToggle?: () => void, onControl = vi.fn()) {
   render(
@@ -44,5 +44,38 @@ describe("ItemRow", () => {
     renderRow()
     const row = screen.getByText("Title").closest(".px-4")
     expect(row?.className).not.toContain("cursor-pointer")
+  })
+
+  it("removes detail left indent and wraps wide controls on narrow screens", () => {
+    renderRow()
+    const detailWrapper = screen.getByText("Detail body").parentElement
+    expect(detailWrapper).toHaveClass("ps-12", "max-sm:ps-0")
+    const controlsWrapper = screen.getByRole("button", {
+      name: "control",
+    }).parentElement
+    expect(controlsWrapper).toHaveClass("flex-wrap", "max-w-full")
+  })
+})
+
+describe("StatusRowCard", () => {
+  it("drops actions onto a full-width second row on narrow screens", () => {
+    render(
+      <StatusRowCard
+        label="Remote status"
+        icon={<span>icon</span>}
+        body={<div>Status details</div>}
+        actions={<button type="button">Pair phone</button>}
+      />
+    )
+    const section = screen.getByRole("region", { name: "Remote status" })
+    expect(section).toHaveClass("max-sm:grid-cols-[2.25rem_minmax(0,1fr)]")
+    const actionsWrapper = screen.getByRole("button", {
+      name: "Pair phone",
+    }).parentElement
+    expect(actionsWrapper).toHaveClass(
+      "flex-wrap",
+      "max-sm:col-span-2",
+      "max-sm:justify-start"
+    )
   })
 })

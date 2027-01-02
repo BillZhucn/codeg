@@ -251,10 +251,10 @@ function Row({
   control?: ReactNode
 }) {
   return (
-    <div className="flex min-h-[34px] items-center gap-2.5 py-0.5">
+    <div className="flex min-h-[34px] flex-wrap items-center gap-x-2.5 gap-y-1 py-0.5">
       {icon}
-      <div className="min-w-0 flex-1">
-        <div className="flex min-w-0 items-center gap-1.5 text-[12.5px] leading-[18px] font-medium">
+      <div className="min-w-0 flex-[1_1_9rem]">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[12.5px] leading-[18px] font-medium">
           {title}
         </div>
         <div className="flex min-w-0 items-center gap-[5px] text-[11.5px] leading-4 text-muted-foreground">
@@ -1074,14 +1074,18 @@ export function StatusBarRemoteAccess({
             <div className="px-3.5 pb-3">
               <div
                 role="alert"
-                className="flex items-start gap-2 rounded-lg bg-amber-500/10 px-2.5 py-2 text-xs leading-[18px] text-amber-700 dark:text-amber-400"
+                className="flex flex-wrap items-start gap-2 rounded-lg bg-amber-500/10 px-2.5 py-2 text-xs leading-[18px] text-amber-700 dark:text-amber-400"
               >
                 <TriangleAlert
                   className="mt-0.5 size-3.5 shrink-0"
                   aria-hidden="true"
                 />
-                <span className="min-w-0 flex-1">{note.text}</span>
-                {note.fix}
+                <span className="min-w-0 flex-[1_1_9rem] break-words">
+                  {note.text}
+                </span>
+                {note.fix ? (
+                  <div className="ms-auto shrink-0">{note.fix}</div>
+                ) : null}
               </div>
             </div>
           ) : null}
@@ -1105,7 +1109,7 @@ export function StatusBarRemoteAccess({
               allowSrnRelay ? (
                 <>
                   <Button
-                    className="flex-1"
+                    className="h-auto min-h-9 min-w-0 flex-1 whitespace-normal text-center"
                     disabled={srnBusy || srnSwitchCtl.busy}
                     onClick={enableWithSrn}
                   >

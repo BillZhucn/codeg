@@ -253,7 +253,7 @@ export function SourceListRow({
           </button>
         )}
       </div>
-      <div className="ms-auto flex shrink-0 items-center gap-3">
+      <div className="ms-auto flex max-w-full flex-wrap items-center justify-end gap-x-3 gap-y-2">
         <RowAction item={item} parts={parts} />
         {hasAutoUse(item, parts) ? (
           <AutoUseSwitch item={item} parts={parts} named={details === null} />

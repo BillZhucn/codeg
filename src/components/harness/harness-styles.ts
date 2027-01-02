@@ -21,7 +21,7 @@ export const HARNESS_TOOLBAR_CLASS = cn(
 
 /** A toolbar's segmented switch (views, packs), and each of its options. */
 export const HARNESS_SEGMENTS_CLASS =
-  "no-scrollbar flex h-8 min-w-0 shrink-0 items-center gap-0.5 overflow-x-auto rounded-4xl bg-muted/70 p-0.5 ws-msg-chip max-md:h-10"
+  "no-scrollbar flex h-8 min-w-0 max-w-full items-center gap-0.5 overflow-x-auto rounded-4xl bg-muted/70 p-0.5 ws-msg-chip max-md:h-10"
 export const HARNESS_SEGMENT_CLASS = cn(
   "h-7 shrink-0 rounded-4xl px-3 text-[0.8125rem] font-medium whitespace-nowrap max-md:h-9",
   "text-muted-foreground outline-none transition-colors hover:text-foreground",

@@ -137,7 +137,7 @@ export function ForgeLabelChip({
       style={swatch}
       title={label.name}
       className={cn(
-        "shrink-0 rounded-4xl font-normal",
+        "max-w-28 shrink-0 truncate rounded-4xl font-normal sm:max-w-none",
         swatch == null ? "text-muted-foreground" : "forge-label border",
         className
       )}
@@ -631,7 +631,7 @@ export function ForgeIssueRowItem({
           // to whatever the browser decides. Siblings also drop the
           // stopPropagation / manual Enter-and-Space handling a real button
           // gives for free.
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-col items-end gap-1 sm:flex-row sm:items-center sm:gap-1.5">
             <Button
               type="button"
               size="sm"

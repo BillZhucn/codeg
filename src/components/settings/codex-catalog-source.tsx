@@ -260,7 +260,7 @@ export function CodexSourceSwitch({
       onValueChange={(next) => onChange(next as "builtin" | "provider")}
       disabled={disabled}
       aria-label={t("title")}
-      className="inline-flex shrink-0 items-center gap-0.5 rounded-4xl bg-muted p-0.5"
+      className="inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-4xl bg-muted p-0.5"
     >
       {(["builtin", "provider"] as const).map((option) => (
         <RadioGroupPrimitive.Item
@@ -358,7 +358,7 @@ export function CodexListNotices({
       {list.formatChanged && editable && (
         <div className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-500/30 bg-amber-500/5 px-3 py-1.5 text-2xs text-amber-600 dark:text-amber-400">
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-          <span className="flex-1">
+          <span className="min-w-0 flex-[1_1_11rem]">
             {t("formatChanged", {
               format: t(
                 list.formatChanged.format === "native"
@@ -606,8 +606,8 @@ export function CodexCatalogStatusLine({
 
   return (
     <div className="overflow-hidden rounded-xl border">
-      <div className="flex min-h-9 items-center justify-between gap-2 border-b bg-muted/30 ps-3 pe-1.5 py-1">
-        <p className="text-2xs font-medium text-muted-foreground">
+      <div className="flex min-h-9 flex-wrap items-center justify-between gap-2 border-b bg-muted/30 ps-3 pe-1.5 py-1">
+        <p className="min-w-0 text-2xs font-medium text-muted-foreground">
           {t("publishedTitle")}
         </p>
         {status.source && (

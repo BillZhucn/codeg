@@ -89,7 +89,7 @@ export function WayDialog({
           ) : null}
         </DialogHeader>
         <form
-          className="grid gap-4"
+          className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-4"
           onSubmit={(event) => {
             event.preventDefault()
             // One opened from another one's form is inside it for React.
@@ -155,7 +155,7 @@ export function WayField({
 }) {
   const id = useId()
   return (
-    <div className="grid gap-1.5">
+    <div className="grid min-w-0 gap-1.5">
       <Label htmlFor={id} className="flex-wrap gap-x-2 gap-y-0.5">
         {label}
         {variable ? (
@@ -317,7 +317,7 @@ export function CommandLine({
 }) {
   const t = useTranslations("AcpAgentSettings")
   return (
-    <div className="grid gap-1.5">
+    <div className="grid min-w-0 gap-1.5">
       {hint ? (
         <p className="text-xs leading-5 text-muted-foreground">{hint}</p>
       ) : null}
@@ -365,7 +365,7 @@ export function WayChips({
 }) {
   const id = useId()
   return (
-    <div className="grid gap-1.5">
+    <div className="grid min-w-0 gap-1.5">
       <span id={id} className="text-sm font-medium">
         {label}
       </span>

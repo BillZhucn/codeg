@@ -3375,12 +3375,12 @@ export function MessageInput({
             {firstSend && (
               <div className="flex items-center gap-2 px-3 pt-2 text-xs text-muted-foreground">
                 <Clock className="size-3.5 shrink-0" />
-                <span role="status" className="flex-1">
+                <span role="status" className="min-w-0 flex-1">
                   {t("waitingToSend")}
                 </span>
                 <button
                   type="button"
-                  className="text-foreground hover:underline"
+                  className="shrink-0 text-foreground hover:underline"
                   onClick={() => setFirstSend(null)}
                 >
                   {t("cancel")}

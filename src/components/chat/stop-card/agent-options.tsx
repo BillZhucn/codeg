@@ -86,7 +86,7 @@ function AgentRow({ option }: { option: ReadyAgent }) {
       </span>
       <span className="truncate font-medium">{nameOf(instance)}</span>
       <span
-        className="max-w-44 truncate text-xs text-muted-foreground tabular-nums"
+        className="max-w-28 truncate text-xs text-muted-foreground tabular-nums sm:max-w-44"
         title={standing || undefined}
       >
         {standing}

@@ -87,7 +87,7 @@ export function CliAccessSettings() {
         }
       >
         {status.enabled && status.error && (
-          <p className="text-2xs text-amber-500">
+          <p className="break-words text-2xs text-amber-500">
             {t("cliAccessUnavailable", { message: status.error })}
           </p>
         )}

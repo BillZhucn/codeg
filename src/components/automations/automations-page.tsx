@@ -11,6 +11,7 @@ import {
 import { useLocale, useTranslations } from "next-intl"
 import { toast } from "sonner"
 import {
+  ArrowLeft,
   CalendarClock,
   Clock,
   CirclePlay,
@@ -34,6 +35,7 @@ import {
   Zap,
 } from "lucide-react"
 import { useAutomationsView } from "@/contexts/automations-view-context"
+import { useMobileUi } from "@/contexts/mobile-ui-context"
 import { useWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { useTabActions } from "@/contexts/tab-context"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
@@ -353,13 +355,18 @@ export function AutomationsPage() {
     visibleAutomations[0] ??
     null
 
+  const mobileUi = useMobileUi()
+  const [mobilePane, setMobilePane] = useState<"list" | "detail">("list")
+
   const openGallery = () => {
     setEditing(null)
     setMode("gallery")
+    setMobilePane("detail")
   }
   const backToGallery = () => {
     setEditing(null)
     setMode("gallery")
+    setMobilePane("detail")
   }
   const closeToDetail = () => {
     setEditing(null)
@@ -381,15 +388,18 @@ export function AutomationsPage() {
       : null
     setEditing({ kind: "create", seed })
     setMode("editor")
+    setMobilePane("detail")
   }
   const startEdit = (a: Automation) => {
     setEditing({ kind: "edit", automation: a })
     setMode("editor")
+    setMobilePane("detail")
   }
   const selectAutomation = (a: Automation) => {
     setSelectedId(a.id)
     setEditing(null)
     setMode("detail")
+    setMobilePane("detail")
   }
 
   // Shared mutation runner for the per-row quick actions (run now / toggle /
@@ -487,6 +497,60 @@ export function AutomationsPage() {
     </ScrollArea>
   )
 
+  const listSurface = (
+    <div className={LIST_SURFACE_CLASS}>
+      <ScrollArea className="h-full">
+        {visibleAutomations.length === 0 ? (
+          <p className="px-3 py-6 text-center text-xs text-muted-foreground">
+            {t("noMatches")}
+          </p>
+        ) : (
+          <ul className="flex flex-col gap-0.5 p-2">
+            {visibleAutomations.map((a) => (
+              <AutomationListItem
+                key={a.id}
+                automation={a}
+                now={now}
+                selected={mode === "detail" && current?.id === a.id}
+                onSelect={() => selectAutomation(a)}
+                onRunNow={() => runAction(() => automationRunNow(a.id))}
+                onToggleEnabled={() =>
+                  runAction(() => automationSetEnabled(a.id, !a.enabled))
+                }
+                onEdit={() => startEdit(a)}
+                onDelete={() => runAction(() => automationDelete(a.id))}
+              />
+            ))}
+          </ul>
+        )}
+      </ScrollArea>
+    </div>
+  )
+
+  const detailSurface = (
+    <div className={DETAIL_SURFACE_CLASS}>
+      {mode === "editor" && editing ? (
+        editorPane
+      ) : mode === "gallery" ? (
+        picker(false)
+      ) : current ? (
+        <AutomationDetail
+          automation={current}
+          refetch={refetch}
+          onEdit={() => startEdit(current)}
+        />
+      ) : (
+        // The filters match nothing: the list says so, and the
+        // detail has no row of it to show.
+        <div className="flex h-full items-center justify-center p-4 text-center text-xs text-muted-foreground">
+          {t("selectHint")}
+        </div>
+      )}
+    </div>
+  )
+
+  const showMobileDetail = mobilePane === "detail" || mode !== "detail"
+
   return (
     // No background of its own: the route overlay already paints
     // `bg-background ws-transparent-bg` (workspace/layout.tsx), so an opaque
@@ -507,86 +571,61 @@ export function AutomationsPage() {
               from px-4 pb-4, top from pt-2 plus the toolbar's own pb-2. */}
           <div className="min-h-0 flex-1 px-4 pb-4 pt-2">
             <div className={SHELL_CLASS}>
-              <ResizablePanelGroup
-                direction="horizontal"
-                className="min-h-0 flex-1"
-              >
-                <ResizablePanel
-                  id="automations-list"
-                  order={1}
-                  defaultSize={32}
-                  minSize={22}
-                >
-                  <div className={LIST_SURFACE_CLASS}>
-                    <ScrollArea className="h-full">
-                      {visibleAutomations.length === 0 ? (
-                        <p className="px-3 py-6 text-center text-xs text-muted-foreground">
-                          {t("noMatches")}
-                        </p>
-                      ) : (
-                        <ul className="flex flex-col gap-0.5 p-2">
-                          {visibleAutomations.map((a) => (
-                            <AutomationListItem
-                              key={a.id}
-                              automation={a}
-                              now={now}
-                              selected={
-                                mode === "detail" && current?.id === a.id
-                              }
-                              onSelect={() => selectAutomation(a)}
-                              onRunNow={() =>
-                                runAction(() => automationRunNow(a.id))
-                              }
-                              onToggleEnabled={() =>
-                                runAction(() =>
-                                  automationSetEnabled(a.id, !a.enabled)
-                                )
-                              }
-                              onEdit={() => startEdit(a)}
-                              onDelete={() =>
-                                runAction(() => automationDelete(a.id))
-                              }
-                            />
-                          ))}
-                        </ul>
-                      )}
-                    </ScrollArea>
-                  </div>
-                </ResizablePanel>
-                {/* The handle's own 1px rule IS the column divider now, and
-                    inside a single shell that's the honest reading of it: one
-                    container split in two, not two boards with a line wedged
-                    between them. Tone alone can't carry the split — in the
-                    light theme `--muted` and `--card` are one step apart, which
-                    measures ~2% on screen; the fixes for that (frosting or an
-                    opaque fill) would block the workspace background image. */}
-                <ResizableHandle />
-                <ResizablePanel
-                  id="automations-detail"
-                  order={2}
-                  defaultSize={68}
-                >
-                  <div className={DETAIL_SURFACE_CLASS}>
-                    {mode === "editor" && editing ? (
-                      editorPane
-                    ) : mode === "gallery" ? (
-                      picker(false)
-                    ) : current ? (
-                      <AutomationDetail
-                        automation={current}
-                        refetch={refetch}
-                        onEdit={() => startEdit(current)}
-                      />
-                    ) : (
-                      // The filters match nothing: the list says so, and the
-                      // detail has no row of it to show.
-                      <div className="flex h-full items-center justify-center p-4 text-center text-xs text-muted-foreground">
-                        {t("selectHint")}
+              {mobileUi ? (
+                <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
+                  {showMobileDetail ? (
+                    <>
+                      <div className="flex shrink-0 items-center border-b border-border/60 px-2 py-1.5">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+                          onClick={() => {
+                            if (mode !== "detail") closeToDetail()
+                            setMobilePane("list")
+                          }}
+                        >
+                          <ArrowLeft className="size-3.5" aria-hidden="true" />
+                          {t("title")}
+                        </Button>
                       </div>
-                    )}
-                  </div>
-                </ResizablePanel>
-              </ResizablePanelGroup>
+                      <div className="min-h-0 flex-1">{detailSurface}</div>
+                    </>
+                  ) : (
+                    listSurface
+                  )}
+                </div>
+              ) : (
+                <ResizablePanelGroup
+                  direction="horizontal"
+                  className="min-h-0 flex-1"
+                >
+                  <ResizablePanel
+                    id="automations-list"
+                    order={1}
+                    defaultSize={32}
+                    minSize={22}
+                  >
+                    {listSurface}
+                  </ResizablePanel>
+                  {/* The handle's own 1px rule IS the column divider now, and
+                      inside a single shell that's the honest reading of it: one
+                      container split in two, not two boards with a line wedged
+                      between them. Tone alone can't carry the split — in the
+                      light theme `--muted` and `--card` are one step apart, which
+                      measures ~2% on screen; the fixes for that (frosting or an
+                      opaque fill) would block the workspace background image. */}
+                  <ResizableHandle />
+                  <ResizablePanel
+                    id="automations-detail"
+                    order={2}
+                    defaultSize={68}
+                  >
+                    {detailSurface}
+                  </ResizablePanel>
+                </ResizablePanelGroup>
+              )}
             </div>
           </div>
         </>
@@ -1166,7 +1205,7 @@ export function AutomationDetail({
               />
             </label>
           </div>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <Button
               size="sm"
               className="h-8 gap-1.5 rounded-4xl px-3.5 text-[0.8125rem]"

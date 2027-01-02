@@ -1298,7 +1298,7 @@ export function TaskDetailSheet({
                           the button that opened this box) — and the send on
                           the right. A restart sends from here too, so the
                           button above is purely the disclosure. */}
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         {isReview ? (
                           <Select
                             value={intent}
@@ -1315,7 +1315,7 @@ export function TaskDetailSheet({
                                 beside it instead of reading as a stray box. */}
                             <SelectTrigger
                               size="sm"
-                              className="w-auto min-w-0 max-w-[14rem] bg-background text-xs"
+                              className="w-auto min-w-0 max-w-full bg-background text-xs sm:max-w-[14rem]"
                               aria-label={t("actionFollowUp")}
                             >
                               <SelectValue />
@@ -1343,10 +1343,10 @@ export function TaskDetailSheet({
                             className="bg-background"
                           />
                         ) : null}
-                        <div className="flex-1" />
                         <Button
                           type="button"
                           size="sm"
+                          className="ms-auto"
                           disabled={
                             busy ||
                             (isReview &&
@@ -1404,7 +1404,7 @@ export function TaskDetailSheet({
                     so the two cells' bottom borders meet and each rule runs
                     unbroken across the box. nth-last-child(-n+2) is the dt/dd
                     of the final row, which drops its rule. */}
-                <dl className="grid grid-cols-[auto_1fr] overflow-hidden rounded-xl border border-border text-xs [&>*:nth-last-child(-n+2)]:border-b-0">
+                <dl className="grid grid-cols-[auto_minmax(0,1fr)] overflow-hidden rounded-xl border border-border text-xs [&>*:nth-last-child(-n+2)]:border-b-0">
                   {/* Where the task came from: its issue or change — every
                       one of them, for a task made from several issues — each
                       a way out to the forge. */}
@@ -1561,7 +1561,7 @@ export function TaskDetailSheet({
                   than left to read as a contradiction. */}
               {worktreeUsable ? (
                 <section className="flex flex-col gap-1.5">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="min-w-0 text-[0.6875rem] font-medium uppercase tracking-wide text-muted-foreground">
                       {t("detailFiles")}
                       {files.length > 0 ? (

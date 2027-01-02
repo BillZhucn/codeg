@@ -623,7 +623,7 @@ export function WorkspaceFolderDialog({
                 </div>
               </ScrollArea>
 
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <Button
                   variant="outline"
                   size="sm"
@@ -638,7 +638,7 @@ export function WorkspaceFolderDialog({
                   {t("addFolders")}
                 </Button>
                 {pending.length > 0 ? (
-                  <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                  <label className="flex min-w-0 cursor-pointer items-center gap-2 text-xs text-muted-foreground">
                     <Checkbox
                       checked={gitExclude}
                       onCheckedChange={(v) => setGitExclude(v === true)}

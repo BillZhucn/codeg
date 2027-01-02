@@ -226,7 +226,7 @@ export function BranchPicker({
           disabled={disabled}
           title={title}
           aria-label={title}
-          className="h-7 max-w-[16rem] gap-1.5 text-xs font-normal"
+          className="h-7 min-w-0 max-w-[min(16rem,100%)] shrink gap-1.5 text-xs font-normal"
         >
           {triggerShowsHead ? (
             <>

@@ -700,10 +700,10 @@ export function PersonalAgentPage() {
                 ) : null}
                 {workOff ? (
                   <p
-                    className="flex items-center justify-between gap-2 rounded-lg bg-muted px-3 py-1.5 text-xs text-muted-foreground"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-muted px-3 py-1.5 text-xs text-muted-foreground"
                     data-pa-work-off
                   >
-                    <span>
+                    <span className="min-w-0 flex-[1_1_10rem]">
                       {t("workOff", {
                         agent: agent.work?.label_snapshot.agent ?? "",
                       })}
@@ -711,7 +711,7 @@ export function PersonalAgentPage() {
                     <Button
                       size="xs"
                       variant="outline"
-                      className="shrink-0 bg-background"
+                      className="ms-auto shrink-0 bg-background"
                       data-pa-set-work
                       onClick={() => openBotPage("identity")}
                     >

@@ -378,11 +378,11 @@ export function PlanCard({ item }: { item: NoticeItem }) {
                   data-pa-plan-step={s.seq}
                   data-pa-plan-step-state={word}
                 >
-                  <div className="flex min-w-0 items-center gap-1.5">
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
                     <StepIcon word={word} />
                     <button
                       type="button"
-                      className="flex min-w-0 items-center gap-1 rounded-sm text-start transition-colors hover:text-foreground/80 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                      className="flex min-w-0 flex-[1_1_9rem] items-center gap-1 rounded-sm text-start transition-colors hover:text-foreground/80 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                       onClick={() => toggle(s.seq)}
                       aria-expanded={shown}
                     >

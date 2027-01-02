@@ -31,6 +31,7 @@ import { usePresetLabel } from "@/components/settings/model-provider-choice"
 import { ModelProviderDeleteDialog } from "@/components/settings/model-provider-delete-dialog"
 import { ModelFingerprintDialog } from "@/components/model-fingerprint/model-fingerprint-dialog"
 import { ModelProviderDialog } from "@/components/settings/model-provider-dialog"
+import { SettingTrailingCluster } from "@/components/shared/setting-card"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { ScrollArea } from "@/components/ui/scroll-area"
@@ -388,53 +389,57 @@ function ProviderRow({
           ))}
         </div>
       </div>
-      <div className="flex min-w-0 items-center gap-1 sm:max-w-[55%] sm:shrink-0">
-        {provider.sources.length > 0 ? (
-          <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground sm:text-end">
-            {t("usedBy", { agents: agentNames(kindsOf(provider.sources)) })}
-          </span>
-        ) : (
-          <span className="flex-1" />
-        )}
-        {canUseForMore ? (
-          <Button
-            size="sm"
-            variant="ghost"
-            className="h-7 text-xs pointer-coarse:h-10"
-            onClick={onUseFor}
-          >
-            {t("useForOpen")}
-          </Button>
-        ) : null}
-        <Button
-          size="icon"
-          variant="ghost"
-          className="h-7 w-7 pointer-coarse:size-10"
-          onClick={onFingerprint}
-          aria-label={t("fingerprintTest")}
-          title={t("fingerprintTest")}
-        >
-          <Fingerprint className="h-3.5 w-3.5" />
-        </Button>
-        <Button
-          size="icon"
-          variant="ghost"
-          className="h-7 w-7 pointer-coarse:size-10"
-          onClick={onEdit}
-          aria-label={t("editProvider")}
-        >
-          <Pencil className="h-3.5 w-3.5" />
-        </Button>
-        <Button
-          size="icon"
-          variant="ghost"
-          className="h-7 w-7 text-destructive pointer-coarse:size-10"
-          onClick={onDelete}
-          aria-label={t("delete")}
-        >
-          <Trash2 className="h-3.5 w-3.5" />
-        </Button>
-      </div>
+      <SettingTrailingCluster
+        meta={
+          provider.sources.length > 0 ? (
+            <span className="block truncate text-xs text-muted-foreground">
+              {t("usedBy", { agents: agentNames(kindsOf(provider.sources)) })}
+            </span>
+          ) : undefined
+        }
+        actions={
+          <>
+            {canUseForMore ? (
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-7 text-xs pointer-coarse:h-10"
+                onClick={onUseFor}
+              >
+                {t("useForOpen")}
+              </Button>
+            ) : null}
+            <Button
+              size="icon"
+              variant="ghost"
+              className="h-7 w-7 pointer-coarse:size-10"
+              onClick={onFingerprint}
+              aria-label={t("fingerprintTest")}
+              title={t("fingerprintTest")}
+            >
+              <Fingerprint className="h-3.5 w-3.5" />
+            </Button>
+            <Button
+              size="icon"
+              variant="ghost"
+              className="h-7 w-7 pointer-coarse:size-10"
+              onClick={onEdit}
+              aria-label={t("editProvider")}
+            >
+              <Pencil className="h-3.5 w-3.5" />
+            </Button>
+            <Button
+              size="icon"
+              variant="ghost"
+              className="h-7 w-7 text-destructive pointer-coarse:size-10"
+              onClick={onDelete}
+              aria-label={t("delete")}
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </Button>
+          </>
+        }
+      />
     </div>
   )
 }

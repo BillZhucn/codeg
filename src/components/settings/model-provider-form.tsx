@@ -631,7 +631,7 @@ export function ModelProviderForm({
 
         {isShort ? null : (
           <div className="grid min-w-0 grid-cols-1 gap-2">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
               <span className="text-sm font-medium">{t("endpoints")}</span>
               <Button
                 type="button"

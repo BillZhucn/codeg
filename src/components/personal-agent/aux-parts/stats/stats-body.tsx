@@ -146,7 +146,7 @@ function ChartCard({
       className={cn(PANEL_SURFACE, "flex min-w-0 flex-col gap-3 p-4")}
       {...props}
     >
-      <div className="flex min-w-0 items-center gap-3">
+      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
         <h3 className="min-w-0 truncate text-sm font-semibold">{title}</h3>
         {legend ? (
           <ul

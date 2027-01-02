@@ -120,13 +120,16 @@ export function ProviderChoice({
   }
   return (
     <ProviderField label={label}>
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <Select
           value={value === null ? "" : String(value)}
           disabled={disabled}
           onValueChange={pick}
         >
-          <SelectTrigger className="min-w-0 flex-1" aria-label={label}>
+          <SelectTrigger
+            className="min-w-0 flex-[1_1_11rem]"
+            aria-label={label}
+          >
             <SelectValue placeholder={t("choosePlaceholder")} />
           </SelectTrigger>
           <SelectContent>

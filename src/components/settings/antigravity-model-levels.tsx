@@ -251,7 +251,7 @@ export function AntigravityModelLevelsEditor({
 
   return (
     <div className="space-y-2">
-      <div className="flex min-h-7 items-center justify-between gap-2">
+      <div className="flex min-h-7 flex-wrap items-center justify-between gap-x-2 gap-y-1">
         <span className="text-2xs text-muted-foreground">{t("models")}</span>
         {state && (state.request != null || state.missing != null) ? (
           <FetchedModelPicker
@@ -269,50 +269,52 @@ export function AntigravityModelLevelsEditor({
             const levels = row.levels ?? []
             return (
               <div key={row.id} className="space-y-1.5 px-2.5 py-2">
-                <div className="flex items-center gap-2">
-                  <span className="min-w-0 flex-1 truncate font-mono text-2xs">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+                  <span className="min-w-0 flex-[1_1_9rem] truncate font-mono text-2xs">
                     {row.id}
                   </span>
-                  {levels.length > 1 ? (
-                    <Select
-                      disabled={disabled}
-                      onValueChange={(value) => {
-                        if (isLevel(value))
-                          update(row.id, { defaultLevel: value })
-                      }}
-                      value={row.defaultLevel ?? defaultLevelOf(levels)}
-                    >
-                      <SelectTrigger
-                        aria-label={t("defaultLevelOf", { id: row.id })}
-                        className="h-6 w-auto gap-1 px-2 text-2xs"
+                  <div className="ms-auto flex shrink-0 items-center gap-1.5">
+                    {levels.length > 1 ? (
+                      <Select
+                        disabled={disabled}
+                        onValueChange={(value) => {
+                          if (isLevel(value))
+                            update(row.id, { defaultLevel: value })
+                        }}
+                        value={row.defaultLevel ?? defaultLevelOf(levels)}
                       >
-                        <span className="text-muted-foreground">
-                          {t("defaultLevel")}
-                        </span>
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent align="end">
-                        {levels.map((level) => (
-                          <SelectItem key={level} value={level}>
-                            {t(`names.${level}`)}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  ) : null}
-                  <Button
-                    aria-label={tList("remove", { id: row.id })}
-                    className="h-6 w-6 shrink-0 text-muted-foreground"
-                    disabled={disabled}
-                    onClick={() =>
-                      onChange(rows.filter((other) => other.id !== row.id))
-                    }
-                    size="icon"
-                    type="button"
-                    variant="ghost"
-                  >
-                    <X className="size-3" />
-                  </Button>
+                        <SelectTrigger
+                          aria-label={t("defaultLevelOf", { id: row.id })}
+                          className="h-6 w-auto gap-1 px-2 text-2xs"
+                        >
+                          <span className="text-muted-foreground">
+                            {t("defaultLevel")}
+                          </span>
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent align="end">
+                          {levels.map((level) => (
+                            <SelectItem key={level} value={level}>
+                              {t(`names.${level}`)}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    ) : null}
+                    <Button
+                      aria-label={tList("remove", { id: row.id })}
+                      className="h-6 w-6 shrink-0 text-muted-foreground"
+                      disabled={disabled}
+                      onClick={() =>
+                        onChange(rows.filter((other) => other.id !== row.id))
+                      }
+                      size="icon"
+                      type="button"
+                      variant="ghost"
+                    >
+                      <X className="size-3" />
+                    </Button>
+                  </div>
                 </div>
                 <div className="flex flex-wrap gap-1">
                   {ANTIGRAVITY_LEVELS.map((level) => {

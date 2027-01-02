@@ -219,9 +219,16 @@ function PermissionInputFieldList({
       {fields.map((field) => (
         <div
           key={JSON.stringify(field.path)}
-          className={field.multiline ? "space-y-0.5" : "flex items-start gap-2"}
+          className={
+            field.multiline
+              ? "space-y-0.5"
+              : "flex flex-wrap items-start gap-x-2 gap-y-0.5"
+          }
         >
-          <dt className="shrink-0 font-mono text-muted-foreground" dir="ltr">
+          <dt
+            className="max-w-full shrink-0 break-all font-mono text-muted-foreground"
+            dir="ltr"
+          >
             {field.path.map((name, index) => (
               <span key={index}>
                 {index > 0 && (
@@ -863,7 +870,7 @@ export function AcpToolPermission({
               {t("queuedCount", { count: queued })}
             </Badge>
           ) : null}
-          <Badge variant="outline" className="text-3xs">
+          <Badge variant="outline" className="max-w-[9rem] truncate text-3xs">
             {networkHost
               ? t("kindNetwork")
               : formatKindLabel(parsed.normalizedKind, t("kindFallbackTool"))}

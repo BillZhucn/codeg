@@ -383,13 +383,13 @@ function FieldRow({
   children: ReactNode
 }) {
   return (
-    <div className="flex items-center justify-between gap-3">
+    <div className="flex flex-col items-stretch gap-1.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
       <label className="min-w-0 truncate text-sm">{label}</label>
       <Select
         value={value ?? DEFAULT_SENTINEL}
         onValueChange={(v) => onChange(v === DEFAULT_SENTINEL ? null : v)}
       >
-        <SelectTrigger size="sm" aria-label={label} className="w-52">
+        <SelectTrigger size="sm" aria-label={label} className="w-full sm:w-52">
           <SelectValue />
         </SelectTrigger>
         {children}

@@ -841,7 +841,7 @@ function QuotaTrendCard({
           <h3 className="text-xs font-semibold">{cardTitle}</h3>
         </div>
 
-        <div className="ms-auto flex items-center gap-1.5 text-[0.6875rem] text-muted-foreground tabular-nums">
+        <div className="ms-auto flex max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[0.6875rem] text-muted-foreground tabular-nums">
           {summaryNote ? (
             <span
               data-testid="quota-guide-summary"

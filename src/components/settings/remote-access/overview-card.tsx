@@ -26,7 +26,7 @@ import { srnProblemOf } from "@/lib/srn-account/problems"
 import { useSrnProblemText } from "@/lib/srn-account/use-srn-problem-text"
 import { cn } from "@/lib/utils"
 
-import { ROW_GRID, useLooseT } from "./parts"
+import { ROW_GRID, StatusRowCard, useLooseT } from "./parts"
 import { selectedRegionName } from "./region-text"
 import {
   onlineRelayLinks,
@@ -261,44 +261,44 @@ export function StatusCard({
   }
 
   return (
-    <section
-      aria-label={t("label")}
-      className={cn(ROW_GRID, "rounded-xl border bg-card")}
-    >
-      <span
-        className={cn(
-          "grid size-9 place-items-center rounded-lg",
-          ICON_TONE[tone]
-        )}
-      >
-        {tone === "warn" ? (
-          <AlertTriangle className="size-[18px]" aria-hidden="true" />
-        ) : (
-          <MonitorSmartphone className="size-[18px]" aria-hidden="true" />
-        )}
-      </span>
-      <div className="flex min-w-0 flex-col gap-0.5">
-        <h2 className="text-[13.5px] leading-5 font-semibold">{title}</h2>
-        <p className="text-xs leading-[18px] text-muted-foreground">
-          {line} · {using}
-        </p>
-        {skewMinutes !== null ? (
-          <p
-            role="status"
-            data-testid="relay-clock-skew"
-            className="flex items-start gap-1.5 text-xs leading-[18px] text-amber-700 dark:text-amber-400"
-          >
-            <AlertTriangle
-              className="mt-0.5 size-3.5 shrink-0"
-              aria-hidden="true"
-            />
-            {t("clockSkew", { minutes: skewMinutes })}
+    <StatusRowCard
+      label={t("label")}
+      icon={
+        <span
+          className={cn(
+            "grid size-9 place-items-center rounded-lg",
+            ICON_TONE[tone]
+          )}
+        >
+          {tone === "warn" ? (
+            <AlertTriangle className="size-[18px]" aria-hidden="true" />
+          ) : (
+            <MonitorSmartphone className="size-[18px]" aria-hidden="true" />
+          )}
+        </span>
+      }
+      body={
+        <div className="flex min-w-0 flex-col gap-0.5">
+          <h2 className="text-[13.5px] leading-5 font-semibold">{title}</h2>
+          <p className="text-xs leading-[18px] text-muted-foreground">
+            {line} · {using}
           </p>
-        ) : null}
-      </div>
-      <div className="flex flex-wrap items-center justify-end gap-2">
-        {actions}
-      </div>
-    </section>
+          {skewMinutes !== null ? (
+            <p
+              role="status"
+              data-testid="relay-clock-skew"
+              className="flex items-start gap-1.5 text-xs leading-[18px] text-amber-700 dark:text-amber-400"
+            >
+              <AlertTriangle
+                className="mt-0.5 size-3.5 shrink-0"
+                aria-hidden="true"
+              />
+              {t("clockSkew", { minutes: skewMinutes })}
+            </p>
+          ) : null}
+        </div>
+      }
+      actions={actions}
+    />
   )
 }

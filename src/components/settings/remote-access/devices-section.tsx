@@ -510,13 +510,13 @@ export function DevicesSection({
             onRemoved={onDirectRemoved}
           />
         ))}
-        <div className="flex items-center justify-between gap-3 py-2 pr-2 pl-4 text-[11.5px] text-muted-foreground">
-          <span>{t("autoRemove")}</span>
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 py-2 pr-2 pl-4 text-[11.5px] text-muted-foreground">
+          <span className="min-w-0">{t("autoRemove")}</span>
           {directList.length > 0 ? (
             <Button
               size="xs"
               variant="ghost"
-              className="shrink-0 text-destructive hover:text-destructive"
+              className="ms-auto shrink-0 text-destructive hover:text-destructive"
               disabled={busy}
               onClick={() => setConfirmAll(true)}
             >

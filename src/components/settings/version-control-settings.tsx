@@ -15,6 +15,7 @@ import {
 } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
+import { SettingInlineInputRow } from "@/components/shared/setting-card"
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -181,7 +182,7 @@ function AccountRow({
         </div>
       </div>
 
-      <div className="flex items-center gap-1 shrink-0 max-sm:w-full max-sm:justify-end">
+      <div className="flex flex-wrap items-center gap-1 shrink-0 max-sm:w-full max-sm:justify-end">
         <Button
           size="xs"
           variant="ghost"
@@ -468,18 +469,18 @@ export function VersionControlSettings() {
           </div>
 
           <div className="rounded-md border bg-muted/20 px-3 py-3 text-xs space-y-2">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
                 {gitInfo?.installed ? (
                   <>
-                    <CheckCircle2 className="h-3.5 w-3.5 text-green-500" />
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-green-500" />
                     <span className="text-green-600 dark:text-green-400 font-medium">
                       {t("gitDetected")}
                     </span>
                   </>
                 ) : (
                   <>
-                    <XCircle className="h-3.5 w-3.5 text-red-500" />
+                    <XCircle className="h-3.5 w-3.5 shrink-0 text-red-500" />
                     <span className="text-red-600 dark:text-red-400 font-medium">
                       {t("gitNotFound")}
                     </span>
@@ -495,7 +496,7 @@ export function VersionControlSettings() {
                 <Button
                   size="xs"
                   variant="ghost"
-                  className="text-xs"
+                  className="ms-auto text-xs"
                   onClick={() => setEditingPath(true)}
                 >
                   {t("customGitPath")}
@@ -514,30 +515,40 @@ export function VersionControlSettings() {
               <label className="text-xs font-medium text-muted-foreground">
                 {t("customGitPath")}
               </label>
-              <div className="flex gap-2">
-                <Input
-                  value={customPath}
-                  onChange={(e) => setCustomPath(e.target.value)}
-                  placeholder={t("customGitPathPlaceholder")}
-                  className="flex-1"
-                  autoFocus
-                />
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={handleCancelEdit}
-                  disabled={savingGit}
-                >
-                  {t("removeCancel")}
-                </Button>
-                <Button size="sm" onClick={handleSaveGit} disabled={savingGit}>
-                  {savingGit ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    t("save")
-                  )}
-                </Button>
-              </div>
+              <SettingInlineInputRow
+                input={
+                  <Input
+                    value={customPath}
+                    onChange={(e) => setCustomPath(e.target.value)}
+                    placeholder={t("customGitPathPlaceholder")}
+                    className="min-w-0 flex-1"
+                    autoFocus
+                  />
+                }
+                controls={
+                  <>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={handleCancelEdit}
+                      disabled={savingGit}
+                    >
+                      {t("removeCancel")}
+                    </Button>
+                    <Button
+                      size="sm"
+                      onClick={handleSaveGit}
+                      disabled={savingGit}
+                    >
+                      {savingGit ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        t("save")
+                      )}
+                    </Button>
+                  </>
+                }
+              />
               <p className="text-2xs text-muted-foreground">
                 {t("customGitPathHint")}
               </p>

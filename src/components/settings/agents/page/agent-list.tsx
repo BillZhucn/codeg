@@ -57,7 +57,7 @@ export interface AgentListProps {
 // line up with their headings and from row to row, so none of them takes its
 // width from what is in it.
 const COLUMNS =
-  "grid grid-cols-[1.125rem_1.75rem_minmax(0,1fr)_4.5rem] items-center gap-x-3 px-3 @2xl:grid-cols-[1.125rem_1.75rem_minmax(0,1.1fr)_minmax(0,1fr)_minmax(0,1.2fr)_4.5rem]"
+  "grid grid-cols-[1.125rem_1.75rem_minmax(0,1fr)_4.75rem] items-center gap-x-3 px-3 @2xl:grid-cols-[1.125rem_1.75rem_minmax(0,1.1fr)_minmax(0,1fr)_minmax(0,1.2fr)_4.75rem]"
 
 const typeOf = (row: AgentRow): AgentType => row.agent.agent_type
 
@@ -309,18 +309,30 @@ function Cell({
 }) {
   const at = CELLS[of]
   return (
-    <div className={cn("flex min-w-0 items-center gap-2.5", at.cell)}>
+    <div
+      className={cn(
+        "flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 @2xl:flex-nowrap",
+        at.cell
+      )}
+    >
       <div
         className={cn(
-          "flex min-w-0 items-center gap-2 text-xs text-muted-foreground",
+          "flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground @2xl:flex-nowrap",
           at.lines
         )}
       >
-        <div className={cn("flex min-w-0 items-center gap-1.5", at.value)}>
+        <div
+          className={cn(
+            "flex min-w-0 flex-wrap items-center gap-1.5 @2xl:flex-nowrap",
+            at.value
+          )}
+        >
           {value}
         </div>
         {note ? (
-          <div className="flex min-w-0 items-center gap-2">{note}</div>
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 @2xl:flex-nowrap">
+            {note}
+          </div>
         ) : null}
       </div>
       {button}
@@ -383,7 +395,7 @@ function CellLink({
       variant="link"
       // Its words start where the line does, under those above it: what lights
       // up is around them, and the icon behind them.
-      className="relative z-10 -mx-1.5 -my-0.5 h-5 min-w-0 cursor-pointer border-0 px-1.5 font-normal after:absolute after:-inset-1 hover:bg-primary/10 hover:no-underline"
+      className="relative z-10 -mx-1.5 -my-0.5 h-5 min-w-0 max-w-full shrink cursor-pointer border-0 px-1.5 font-normal after:absolute after:-inset-1 hover:bg-primary/10 hover:no-underline"
       disabled={disabled}
       aria-label={labelOf(label)}
       onClick={() => onAct(row, action)}

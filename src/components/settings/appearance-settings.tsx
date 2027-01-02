@@ -12,6 +12,10 @@ import {
 import { useMemo, useState } from "react"
 import { useLocale, useTranslations } from "next-intl"
 import { useTheme } from "next-themes"
+import {
+  SettingFieldBox,
+  SettingOptionGrid,
+} from "@/components/shared/setting-card"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import {
   Select,
@@ -117,7 +121,7 @@ export function ExtensionThemeOptions({
       <p className="text-xs font-medium text-muted-foreground">
         {t("themeGroupTitle")}
       </p>
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4">
+      <SettingOptionGrid variant="wide">
         {choices.map((choice) => {
           const isActive = extensionTheme === choice.key
           // A checked literal (`offeredThemes`), safe as an inline color.
@@ -132,7 +136,7 @@ export function ExtensionThemeOptions({
               aria-pressed={isActive}
               title={choice.extensionTitle}
               className={cn(
-                "flex items-center gap-2 rounded-md border px-3 py-2 text-xs transition-colors",
+                "flex min-w-0 items-center gap-2 overflow-hidden rounded-md border px-3 py-2 text-xs transition-colors",
                 "hover:bg-accent hover:text-accent-foreground",
                 isActive && "border-primary ring-2 ring-primary/30"
               )}
@@ -156,13 +160,13 @@ export function ExtensionThemeOptions({
             </button>
           )
         })}
-      </div>
+      </SettingOptionGrid>
       {active && unstyled && (
         <div
           role="status"
           className="flex min-w-0 flex-wrap items-center gap-2 rounded-md bg-muted/60 px-3 py-2 text-xs text-muted-foreground"
         >
-          <span className="min-w-0 flex-1">
+          <span className="min-w-0 flex-[1_1_10rem]">
             {activeOnly === "dark"
               ? t("darkOnlyHint", { title: active.title })
               : t("lightOnlyHint", { title: active.title })}
@@ -220,31 +224,35 @@ export function TerminalColorsSection() {
         {t("terminalColors.sectionDescription")}
       </p>
 
-      <Select
-        value={value}
-        onValueChange={(next) =>
-          setTerminalColorsChoice(next === TERMINAL_COLORS_FOLLOW ? null : next)
-        }
-      >
-        <SelectTrigger className="w-56" aria-label={t("terminalColors.label")}>
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent align="start">
-          <SelectItem value={TERMINAL_COLORS_FOLLOW}>
-            {t("terminalColors.follow")}
-          </SelectItem>
-          {schemes.map((scheme) => (
-            <SelectItem key={scheme.key} value={scheme.key}>
-              <span className="inline-flex items-center gap-2">
-                {scheme.title}
-                <span className="text-2xs text-muted-foreground">
-                  {t("fromExtension")}
-                </span>
-              </span>
+      <SettingFieldBox width="md">
+        <Select
+          value={value}
+          onValueChange={(next) =>
+            setTerminalColorsChoice(
+              next === TERMINAL_COLORS_FOLLOW ? null : next
+            )
+          }
+        >
+          <SelectTrigger aria-label={t("terminalColors.label")}>
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent align="start">
+            <SelectItem value={TERMINAL_COLORS_FOLLOW}>
+              {t("terminalColors.follow")}
             </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
+            {schemes.map((scheme) => (
+              <SelectItem key={scheme.key} value={scheme.key}>
+                <span className="inline-flex items-center gap-2">
+                  {scheme.title}
+                  <span className="text-2xs text-muted-foreground">
+                    {t("fromExtension")}
+                  </span>
+                </span>
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </SettingFieldBox>
     </section>
   )
 }
@@ -296,41 +304,43 @@ export function AppearanceSettings() {
             <label className="text-xs font-medium text-muted-foreground">
               {t("themeMode")}
             </label>
-            <Select
-              value={theme ?? "system"}
-              onValueChange={(value) => {
-                setTheme(value as ThemeMode)
-                if (isTauriRuntime()) {
-                  import("@/lib/tauri").then((t) =>
-                    t.updateAppearanceMode(value).catch(() => {})
-                  )
-                }
-              }}
-            >
-              <SelectTrigger className="w-56">
-                <SelectValue placeholder={t("placeholder")} />
-              </SelectTrigger>
-              <SelectContent align="start">
-                <SelectItem value="system">
-                  <span className="inline-flex items-center gap-2">
-                    <Monitor className="h-3.5 w-3.5" />
-                    {t("system")}
-                  </span>
-                </SelectItem>
-                <SelectItem value="light">
-                  <span className="inline-flex items-center gap-2">
-                    <Sun className="h-3.5 w-3.5" />
-                    {t("light")}
-                  </span>
-                </SelectItem>
-                <SelectItem value="dark">
-                  <span className="inline-flex items-center gap-2">
-                    <Moon className="h-3.5 w-3.5" />
-                    {t("dark")}
-                  </span>
-                </SelectItem>
-              </SelectContent>
-            </Select>
+            <SettingFieldBox width="md">
+              <Select
+                value={theme ?? "system"}
+                onValueChange={(value) => {
+                  setTheme(value as ThemeMode)
+                  if (isTauriRuntime()) {
+                    import("@/lib/tauri").then((t) =>
+                      t.updateAppearanceMode(value).catch(() => {})
+                    )
+                  }
+                }}
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder={t("placeholder")} />
+                </SelectTrigger>
+                <SelectContent align="start">
+                  <SelectItem value="system">
+                    <span className="inline-flex items-center gap-2">
+                      <Monitor className="h-3.5 w-3.5" />
+                      {t("system")}
+                    </span>
+                  </SelectItem>
+                  <SelectItem value="light">
+                    <span className="inline-flex items-center gap-2">
+                      <Sun className="h-3.5 w-3.5" />
+                      {t("light")}
+                    </span>
+                  </SelectItem>
+                  <SelectItem value="dark">
+                    <span className="inline-flex items-center gap-2">
+                      <Moon className="h-3.5 w-3.5" />
+                      {t("dark")}
+                    </span>
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+            </SettingFieldBox>
             <p
               className="text-2xs text-muted-foreground"
               suppressHydrationWarning
@@ -357,7 +367,7 @@ export function AppearanceSettings() {
             {t("themeColor.sectionDescription")}
           </p>
 
-          <div className="grid grid-cols-3 gap-2 sm:grid-cols-4 md:grid-cols-6">
+          <SettingOptionGrid variant="compact">
             {THEME_COLORS.map((color) => {
               const isActive = themeColor === color && !extensionThemeShown
               return (
@@ -371,7 +381,7 @@ export function AppearanceSettings() {
                   }}
                   aria-pressed={isActive}
                   className={cn(
-                    "flex items-center gap-2 rounded-md border px-3 py-2 text-xs transition-colors",
+                    "flex min-w-0 items-center gap-2 rounded-md border px-3 py-2 text-xs transition-colors",
                     "hover:bg-accent hover:text-accent-foreground",
                     isActive && "border-primary ring-2 ring-primary/30"
                   )}
@@ -387,7 +397,7 @@ export function AppearanceSettings() {
                 </button>
               )
             })}
-          </div>
+          </SettingOptionGrid>
 
           <ExtensionThemeOptions choices={extensionThemes} />
           {/* Not on the phone: a theme's scene lies behind the desktop
@@ -422,26 +432,28 @@ export function AppearanceSettings() {
           </p>
 
           <div className="space-y-2">
-            <Select
-              value={String(zoomLevel)}
-              onValueChange={(value) =>
-                setZoomLevel(parseInt(value, 10) as ZoomLevel)
-              }
-            >
-              <SelectTrigger className="w-56">
-                <SelectValue placeholder={t("zoomLevel.placeholder")} />
-              </SelectTrigger>
-              <SelectContent align="start">
-                {ZOOM_LEVELS.map((z) => (
-                  <SelectItem key={z} value={String(z)}>
-                    {z}%
-                    {z === DEFAULT_ZOOM_LEVEL
-                      ? ` (${t("zoomLevel.default")})`
-                      : ""}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            <SettingFieldBox width="md">
+              <Select
+                value={String(zoomLevel)}
+                onValueChange={(value) =>
+                  setZoomLevel(parseInt(value, 10) as ZoomLevel)
+                }
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder={t("zoomLevel.placeholder")} />
+                </SelectTrigger>
+                <SelectContent align="start">
+                  {ZOOM_LEVELS.map((z) => (
+                    <SelectItem key={z} value={String(z)}>
+                      {z}%
+                      {z === DEFAULT_ZOOM_LEVEL
+                        ? ` (${t("zoomLevel.default")})`
+                        : ""}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </SettingFieldBox>
             <p className="text-2xs text-muted-foreground">
               {t("zoomLevel.current", { zoom: zoomLevel })}
             </p>

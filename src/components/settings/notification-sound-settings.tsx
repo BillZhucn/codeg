@@ -25,7 +25,11 @@ import {
   Volume2,
 } from "lucide-react"
 
-import { SettingCard, SettingRow } from "@/components/shared/setting-card"
+import {
+  SettingCard,
+  SettingItemRow,
+  SettingRow,
+} from "@/components/shared/setting-card"
 import { SettingsSection } from "@/components/shared/settings-section"
 import { Button } from "@/components/ui/button"
 import {
@@ -208,48 +212,51 @@ export function NotificationSoundSettingsSection() {
                 const tone = prefs.tones[eventId]
                 const label = tEvents(EVENT_LABEL_KEYS[eventId])
                 return (
-                  <div
+                  <SettingItemRow
                     key={eventId}
-                    className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-background px-3 py-2"
-                  >
-                    <span className="min-w-0 truncate text-sm">{label}</span>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <Select
-                        value={tone}
-                        onValueChange={(value) =>
-                          setTone(eventId, value as SoundToneId)
-                        }
+                    label={label}
+                    control={
+                      <div
+                        data-control-group=""
+                        className="flex items-center gap-1.5"
                       >
-                        {/* `size` rather than a bare `h-8`: the trigger's own
-                            height is gated on `data-size`, which outranks an
-                            ungated utility in the class list. */}
-                        <SelectTrigger
-                          size="sm"
-                          className="w-36 bg-background text-xs"
-                          aria-label={label}
+                        <Select
+                          value={tone}
+                          onValueChange={(value) =>
+                            setTone(eventId, value as SoundToneId)
+                          }
                         >
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent align="end">
-                          {SOUND_TONE_IDS.map((toneId) => (
-                            <SelectItem key={toneId} value={toneId}>
-                              {t(TONE_LABEL_KEYS[toneId])}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-sm"
-                        disabled={tone === "none"}
-                        aria-label={t("previewEvent", { event: label })}
-                        onClick={() => previewTone(tone, prefs.volume)}
-                      >
-                        <Play className="h-3.5 w-3.5" />
-                      </Button>
-                    </div>
-                  </div>
+                          {/* `size` rather than a bare `h-8`: the trigger's own
+                              height is gated on `data-size`, which outranks an
+                              ungated utility in the class list. */}
+                          <SelectTrigger
+                            size="sm"
+                            className="w-36 bg-background text-xs"
+                            aria-label={label}
+                          >
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent align="end">
+                            {SOUND_TONE_IDS.map((toneId) => (
+                              <SelectItem key={toneId} value={toneId}>
+                                {t(TONE_LABEL_KEYS[toneId])}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-sm"
+                          disabled={tone === "none"}
+                          aria-label={t("previewEvent", { event: label })}
+                          onClick={() => previewTone(tone, prefs.volume)}
+                        >
+                          <Play className="h-3.5 w-3.5" />
+                        </Button>
+                      </div>
+                    }
+                  />
                 )
               })}
             </div>

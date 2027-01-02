@@ -28,6 +28,7 @@ import {
   useSharedTokenConfirm,
   type SharedTokenCall,
 } from "@/components/remote-access/shared-token-confirm"
+import { SettingInlineInputRow } from "@/components/shared/setting-card"
 import { SrnRingIcon } from "@/components/srn-ring-icon"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -306,10 +307,11 @@ function SrnRelayRowBody({
     expandable && open ? (
       <SubRows>
         <SrnRegionSubRow status={status} refresh={refresh} />
-        <SubRow label={t("account")} hint={accountText} inline>
+        <SubRow label={t("account")} hint={accountText}>
           <Button
             size="sm"
             variant="outline"
+            className="max-w-full"
             onClick={() => navigate(SRN_ACCOUNT_SETTINGS_HREF)}
           >
             {t("manageAccount")}
@@ -613,37 +615,48 @@ function AddOwnRelayForm({
               void submit()
             }}
           >
-            <div className="flex items-center gap-2">
-              <Input
-                aria-label={t("pasteLabel")}
-                value={link}
-                onChange={(e) => {
-                  setLink(e.target.value)
-                  setProblem(null)
-                }}
-                placeholder={t("placeholder")}
-                spellCheck={false}
-                autoComplete="off"
-                autoFocus
-                className="h-[30px] min-w-0 flex-1 font-mono text-xs"
-              />
-              <Button
-                type="submit"
-                size="sm"
-                disabled={!link.trim() || checking}
-              >
-                {checking ? (
-                  <Loader2
-                    className="size-3.5 animate-spin"
-                    aria-hidden="true"
-                  />
-                ) : null}
-                {t("check")}
-              </Button>
-              <Button type="button" size="sm" variant="ghost" onClick={onDone}>
-                {t("cancel")}
-              </Button>
-            </div>
+            <SettingInlineInputRow
+              input={
+                <Input
+                  aria-label={t("pasteLabel")}
+                  value={link}
+                  onChange={(e) => {
+                    setLink(e.target.value)
+                    setProblem(null)
+                  }}
+                  placeholder={t("placeholder")}
+                  spellCheck={false}
+                  autoComplete="off"
+                  autoFocus
+                  className="h-[30px] min-w-0 flex-1 font-mono text-xs"
+                />
+              }
+              controls={
+                <>
+                  <Button
+                    type="submit"
+                    size="sm"
+                    disabled={!link.trim() || checking}
+                  >
+                    {checking ? (
+                      <Loader2
+                        className="size-3.5 animate-spin"
+                        aria-hidden="true"
+                      />
+                    ) : null}
+                    {t("check")}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={onDone}
+                  >
+                    {t("cancel")}
+                  </Button>
+                </>
+              }
+            />
             {checking ? (
               <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
                 <StatusDot tone="busy" />

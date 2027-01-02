@@ -132,7 +132,7 @@ export function SourceRows({
             </span>
             <span className="flex items-center gap-2">
               <span
-                className="max-w-44 truncate text-xs text-muted-foreground tabular-nums"
+                className="max-w-28 truncate text-xs text-muted-foreground tabular-nums sm:max-w-44"
                 title={atEnd || undefined}
               >
                 {atEnd}

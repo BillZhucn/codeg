@@ -131,13 +131,16 @@ export function ProjectsPage({
           </div>
         ) : projects.length === 0 ? (
           <div
-            className="flex items-center justify-between gap-3 p-3"
+            className="flex flex-wrap items-center justify-between gap-3 p-3"
             data-pa-projects-empty
           >
-            <span className="text-sm text-muted-foreground">{tp("empty")}</span>
+            <span className="min-w-0 flex-[1_1_10rem] text-sm text-muted-foreground">
+              {tp("empty")}
+            </span>
             <Button
               size="sm"
               variant="secondary"
+              className="ms-auto"
               disabled={disabled}
               onClick={() => setFolderDialog(true)}
               data-pa-projects-open-folder
@@ -153,7 +156,7 @@ export function ProjectsPage({
             return (
               <div
                 key={p.id}
-                className="flex items-center gap-2.5 p-3"
+                className="flex flex-wrap items-center gap-2.5 p-3"
                 data-pa-project={p.id}
               >
                 <Checkbox
@@ -167,7 +170,7 @@ export function ProjectsPage({
                 <label
                   htmlFor={id}
                   className={cn(
-                    "min-w-0 flex-1",
+                    "min-w-0 flex-[1_1_9rem]",
                     !(disabled || all) && "cursor-pointer"
                   )}
                 >
@@ -185,6 +188,7 @@ export function ProjectsPage({
                   <Button
                     size="xs"
                     variant="secondary"
+                    className="ms-auto"
                     disabled={disabled}
                     onClick={connectAccount}
                     data-pa-project-connect-account

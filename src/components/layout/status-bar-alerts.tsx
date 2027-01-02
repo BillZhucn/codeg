@@ -183,7 +183,7 @@ function AlertRow({
         )}
         {alert.evidence && <AlertEvidence text={alert.evidence} />}
         {alert.actions && alert.actions.length > 0 && (
-          <div className="flex items-center gap-1 mt-1">
+          <div className="mt-1 flex flex-wrap items-center gap-1">
             {alert.actions.map((action, i) => (
               <AlertActionButton key={i} action={action} />
             ))}

@@ -84,8 +84,8 @@ function NoTaskSession({
   return (
     <div className="flex h-full min-h-0 flex-col">
       {/* As the task viewer's own header: `pr-12` clears the close button. */}
-      <div className="flex min-h-12 items-center gap-3 border-b border-border px-4 py-2.5 pr-12">
-        <span className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground">
+      <div className="flex min-h-12 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-border px-4 py-2.5 pr-12">
+        <span className="min-w-0 flex-[1_1_10rem] truncate text-sm font-semibold text-foreground">
           {task?.title ?? title}
         </span>
         {task ? <StatusChip task={task} /> : null}

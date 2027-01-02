@@ -385,7 +385,7 @@ function ApprovalCard({
         <div className="flex shrink-0 items-center gap-1.5">
           <QueuedBadge queued={queued} />
           {preview && (
-            <Badge variant="outline" className="text-3xs">
+            <Badge variant="outline" className="max-w-[9rem] truncate text-3xs">
               {preview.canonical === "other"
                 ? preview.name || t("kindFallbackTool")
                 : preview.canonical.replace(/_/g, " ")}
@@ -555,22 +555,24 @@ function RejectionNote({
           }
         }}
       />
-      <Button
-        size="sm"
-        variant="outline"
-        disabled={answer.sending}
-        onClick={close}
-      >
-        {t("rejectWithNoteCancel")}
-      </Button>
-      <Button
-        size="sm"
-        variant="destructive"
-        disabled={answer.sending || !note.trim()}
-        onClick={send}
-      >
-        {t("rejectWithNoteSend")}
-      </Button>
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={answer.sending}
+          onClick={close}
+        >
+          {t("rejectWithNoteCancel")}
+        </Button>
+        <Button
+          size="sm"
+          variant="destructive"
+          disabled={answer.sending || !note.trim()}
+          onClick={send}
+        >
+          {t("rejectWithNoteSend")}
+        </Button>
+      </div>
     </div>
   ) : (
     <Button
@@ -701,11 +703,13 @@ function ToolPreviewBody({ preview }: { preview: ToolPreview }) {
               <div
                 key={JSON.stringify(field.path)}
                 className={
-                  field.multiline ? "space-y-0.5" : "flex items-start gap-2"
+                  field.multiline
+                    ? "space-y-0.5"
+                    : "flex flex-wrap items-start gap-x-2 gap-y-0.5"
                 }
               >
                 <dt
-                  className="shrink-0 font-mono text-muted-foreground"
+                  className="max-w-full shrink-0 break-all font-mono text-muted-foreground"
                   dir="ltr"
                 >
                   {field.path.map((name, index) => (

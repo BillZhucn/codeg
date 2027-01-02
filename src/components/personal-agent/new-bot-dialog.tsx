@@ -222,7 +222,7 @@ function NewBotBody({
           </p>
         </div>
         <div className="flex flex-col gap-1.5" data-pa-new-bot-work>
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
             <Label>{ts("workTitle")}</Label>
             <ToggleGroup
               type="single"

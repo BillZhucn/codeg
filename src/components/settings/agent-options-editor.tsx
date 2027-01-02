@@ -19,6 +19,7 @@ import { useMemo } from "react"
 import { useTranslations } from "next-intl"
 
 import { AgentIcon } from "@/components/agent-icon"
+import { SettingControlLayout } from "@/components/shared/setting-card"
 import { Badge } from "@/components/ui/badge"
 import {
   Select,
@@ -352,31 +353,30 @@ function RowShell({
     // `SettingRow`'s rule: with a hint under the label the control aligns to
     // the label's line; without one the two centre on each other, instead of
     // the label hanging off the taller control's top edge.
-    <div
-      className={cn(
-        "flex justify-between gap-3",
-        hint ? "items-start" : "items-center"
-      )}
-    >
-      {/* The label and hint are often the agent's own words (English option
-          names and descriptions in an Arabic window): an isolated inline run
-          keeps their punctuation in place without pulling the line away from
-          the row's start. */}
-      <div className="min-w-0 space-y-0.5">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <label className="text-sm font-medium">
-            <span dir="auto">{label}</span>
-          </label>
-          {badges}
-        </div>
-        {hint ? (
-          <p className="text-xs text-muted-foreground">
-            <span dir="auto">{hint}</span>
-          </p>
-        ) : null}
-      </div>
-      {children}
-    </div>
+    <SettingControlLayout
+      align={hint ? "start" : "center"}
+      textClassName="space-y-0.5"
+      text={
+        /* The label and hint are often the agent's own words (English option
+           names and descriptions in an Arabic window): an isolated inline run
+           keeps their punctuation in place without pulling the line away from
+           the row's start. */
+        <>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <label className="text-sm font-medium">
+              <span dir="auto">{label}</span>
+            </label>
+            {badges}
+          </div>
+          {hint ? (
+            <p className="break-words text-xs text-muted-foreground">
+              <span dir="auto">{hint}</span>
+            </p>
+          ) : null}
+        </>
+      }
+      control={children}
+    />
   )
 }
 
@@ -736,10 +736,10 @@ export function StatusLine({
   children: React.ReactNode
 }) {
   return (
-    <div className="flex items-start justify-between gap-3">
+    <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2">
       <p
         className={cn(
-          "flex min-w-0 items-start gap-1.5 text-xs leading-5",
+          "flex min-w-0 flex-[1_1_11rem] items-start gap-1.5 text-xs leading-5",
           tone === "error"
             ? "text-destructive"
             : tone === "warning"
@@ -752,7 +752,7 @@ export function StatusLine({
         ) : null}
         <span className="min-w-0 break-words">{children}</span>
       </p>
-      {action ? <div className="shrink-0">{action}</div> : null}
+      {action ? <div className="ms-auto shrink-0">{action}</div> : null}
     </div>
   )
 }

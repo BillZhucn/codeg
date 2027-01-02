@@ -21,7 +21,7 @@ export function PanelNotice({
   return (
     <div
       className={cn(
-        "flex items-start gap-2 rounded-lg border px-3 py-2 text-xs leading-5",
+        "flex flex-wrap items-start gap-x-2 gap-y-2 rounded-lg border px-3 py-2 text-xs leading-5",
         tone === "warning"
           ? "border-amber-500/30 bg-amber-500/5 text-amber-700 dark:text-amber-400"
           : "border-border/70 bg-muted/40 text-muted-foreground"
@@ -30,8 +30,10 @@ export function PanelNotice({
       <span className="flex h-5 w-3.5 shrink-0 items-center justify-center">
         {icon}
       </span>
-      <p className="min-w-0 flex-1">{children}</p>
-      {action ? <div className="shrink-0 self-center">{action}</div> : null}
+      <p className="min-w-0 flex-[1_1_10rem] break-words">{children}</p>
+      {action ? (
+        <div className="ms-auto shrink-0 self-center">{action}</div>
+      ) : null}
     </div>
   )
 }

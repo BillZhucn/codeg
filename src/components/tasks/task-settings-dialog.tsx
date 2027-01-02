@@ -445,7 +445,7 @@ function TaskSettingsBody({
             below use, so the eye separates "what am I editing" from "what am
             I changing" without a box around either. */}
         <div className="flex flex-col gap-2">
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex flex-col items-stretch gap-1.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
             <span className="text-xs font-medium text-muted-foreground">
               {t("settingsScope")}
             </span>
@@ -454,7 +454,7 @@ function TaskSettingsBody({
                 `alias [ name ]` over its path. */}
             <FolderSelect
               variant="field"
-              className="h-8 w-60 max-w-none justify-between text-sm"
+              className="h-8 w-full max-w-none justify-between text-sm sm:w-60"
               folders={projectFolders}
               value={isGlobal ? null : folderId}
               onChange={onScopeChange}
@@ -468,7 +468,7 @@ function TaskSettingsBody({
               defaults, or this folder's own row. Seeded from the DB truth. */}
           {!isGlobal ? (
             <>
-              <div className="flex items-center justify-between gap-3">
+              <div className="flex flex-col items-stretch gap-1.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
                 <span className="text-xs font-medium text-muted-foreground">
                   {t("settingsSource")}
                 </span>
@@ -478,7 +478,7 @@ function TaskSettingsBody({
                     setSource(v === "global" ? "global" : "custom")
                   }
                 >
-                  <TabsList className="group-data-horizontal/tabs:h-8">
+                  <TabsList className="max-w-full overflow-x-auto group-data-horizontal/tabs:h-8">
                     <TabsTrigger value="global" className="px-2.5 text-xs">
                       {t("settingsSourceGlobal")}
                     </TabsTrigger>
@@ -503,7 +503,10 @@ function TaskSettingsBody({
                 stages carry some of the same words ("Merge"), and a bare
                 "tab named Merge" would otherwise be ambiguous to a screen
                 reader — and to a test. */}
-            <TabsList className="w-full" aria-label={t("settingsTitle")}>
+            <TabsList
+              className="w-full flex-wrap group-data-horizontal/tabs:h-auto"
+              aria-label={t("settingsTitle")}
+            >
               <TabsTrigger value="general" className="flex-1">
                 {t("settingsTabGeneral")}
               </TabsTrigger>

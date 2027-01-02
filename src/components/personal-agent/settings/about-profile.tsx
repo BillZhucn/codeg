@@ -339,7 +339,7 @@ export function ReactionsCard({
       >
         {on ? (
           <div
-            className="rounded-lg bg-background/60 px-3 py-2"
+            className="overflow-x-auto rounded-lg bg-background/60 px-3 py-2"
             data-pa-reactions
           >
             {cards.length === 0 ? (
@@ -348,20 +348,22 @@ export function ReactionsCard({
               <table className="w-full text-xs">
                 <thead>
                   <tr className="text-left text-muted-foreground">
-                    <th className="py-0.5 font-normal">{t("kind")}</th>
-                    <th className="py-0.5 text-right font-normal">
+                    <th className="py-0.5 pe-2 whitespace-nowrap font-normal">
+                      {t("kind")}
+                    </th>
+                    <th className="px-1.5 py-0.5 text-right whitespace-nowrap font-normal">
                       {t("raised")}
                     </th>
-                    <th className="py-0.5 text-right font-normal">
+                    <th className="px-1.5 py-0.5 text-right whitespace-nowrap font-normal">
                       {t("acted")}
                     </th>
-                    <th className="py-0.5 text-right font-normal">
+                    <th className="px-1.5 py-0.5 text-right whitespace-nowrap font-normal">
                       {t("dismissed")}
                     </th>
-                    <th className="py-0.5 text-right font-normal">
+                    <th className="px-1.5 py-0.5 text-right whitespace-nowrap font-normal">
                       {t("undone")}
                     </th>
-                    <th className="py-0.5 text-right font-normal">
+                    <th className="py-0.5 ps-1.5 text-right whitespace-nowrap font-normal">
                       {t("wait")}
                     </th>
                   </tr>
@@ -369,22 +371,22 @@ export function ReactionsCard({
                 <tbody>
                   {cards.map((c) => (
                     <tr key={c.kind} data-pa-reaction={c.kind}>
-                      <td className="py-0.5">
+                      <td className="py-0.5 pe-2 whitespace-nowrap">
                         {t(`kinds.${c.kind}` as "kinds.rule")}
                       </td>
-                      <td className="py-0.5 text-right tabular-nums">
+                      <td className="px-1.5 py-0.5 text-right whitespace-nowrap tabular-nums">
                         {c.raised}
                       </td>
-                      <td className="py-0.5 text-right tabular-nums">
+                      <td className="px-1.5 py-0.5 text-right whitespace-nowrap tabular-nums">
                         {c.acted}
                       </td>
-                      <td className="py-0.5 text-right tabular-nums">
+                      <td className="px-1.5 py-0.5 text-right whitespace-nowrap tabular-nums">
                         {c.dismissed + c.muted}
                       </td>
-                      <td className="py-0.5 text-right tabular-nums">
+                      <td className="px-1.5 py-0.5 text-right whitespace-nowrap tabular-nums">
                         {c.undone}
                       </td>
-                      <td className="py-0.5 text-right text-muted-foreground tabular-nums">
+                      <td className="py-0.5 ps-1.5 text-right whitespace-nowrap text-muted-foreground tabular-nums">
                         {c.act_minutes == null
                           ? "—"
                           : t("minutes", { n: c.act_minutes })}

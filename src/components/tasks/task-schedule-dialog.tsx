@@ -278,7 +278,7 @@ export function TaskScheduleDialog({
             <Button
               type="button"
               variant="ghost"
-              className="mr-auto text-muted-foreground hover:text-foreground"
+              className="text-muted-foreground hover:text-foreground sm:me-auto"
               onClick={() => void save(null)}
               disabled={submitting}
             >

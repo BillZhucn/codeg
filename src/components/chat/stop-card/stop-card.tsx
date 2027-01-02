@@ -759,9 +759,15 @@ function CardMenu({
       title={label}
       align="start"
       trigger={
-        <Button type="button" size="sm" variant="outline" disabled={disabled}>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          className={ACTION_CLASS}
+          disabled={disabled}
+        >
           {label}
-          <ChevronDown className="size-3.5" aria-hidden />
+          <ChevronDown className="size-3.5 shrink-0" aria-hidden />
         </Button>
       }
     >

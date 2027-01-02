@@ -214,7 +214,7 @@ function DriverSection() {
             busy ? (
               <Loader2 className="size-4 animate-spin text-muted-foreground" />
             ) : info?.supported ? (
-              <div className="flex items-center gap-1">
+              <div className="flex flex-wrap items-center justify-end gap-1">
                 {!current && (
                   <Button size="sm" onClick={() => void onInstall()}>
                     <Download className="size-3.5" />

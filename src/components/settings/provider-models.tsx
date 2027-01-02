@@ -600,17 +600,20 @@ export function ModelPickerDialog({
                 {t("removalsTitle", { count: removals.length })}
               </p>
               {removals.map((id) => (
-                <label key={id} className="flex items-center gap-2 text-2xs">
+                <label
+                  key={id}
+                  className="flex flex-wrap items-center gap-x-2 gap-y-1 text-2xs"
+                >
                   <Checkbox
                     checked={keep.has(id)}
                     onCheckedChange={(v) =>
                       setKeep(toggle(keep, id, v === true))
                     }
                   />
-                  <span className="min-w-0 flex-1 truncate font-mono">
+                  <span className="min-w-0 flex-[1_1_8rem] truncate font-mono">
                     {id}
                   </span>
-                  <span className="text-muted-foreground">
+                  <span className="ms-auto text-muted-foreground">
                     {keepLabel ?? t("keep")}
                   </span>
                 </label>
@@ -619,7 +622,7 @@ export function ModelPickerDialog({
           )}
         </div>
         <DialogFooter className="items-center sm:justify-between">
-          <div className="flex min-w-0 items-center gap-1 self-start text-2xs text-muted-foreground sm:self-center">
+          <div className="flex w-full min-w-0 max-w-full items-center gap-1 self-start text-2xs text-muted-foreground sm:w-auto sm:self-center">
             <span
               className={cn("truncate", refreshFailed && "text-destructive")}
               role="status"
@@ -637,7 +640,7 @@ export function ModelPickerDialog({
               />
             ) : null}
           </div>
-          <div className="flex gap-2">
+          <div className="flex w-full flex-wrap justify-end gap-2 sm:w-auto">
             <Button
               type="button"
               variant="outline"
@@ -787,8 +790,8 @@ export function ModelIdListField({
   }
   return (
     <div className="space-y-1.5">
-      <div className="flex min-h-7 items-center justify-between gap-2">
-        <span className="text-2xs text-muted-foreground">{title}</span>
+      <div className="flex min-h-7 flex-wrap items-center justify-between gap-x-2 gap-y-1">
+        <span className="min-w-0 text-2xs text-muted-foreground">{title}</span>
         {!readOnly && canList(state) && (
           <FetchedModelPicker
             state={state}

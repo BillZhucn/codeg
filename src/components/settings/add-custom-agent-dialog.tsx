@@ -592,44 +592,46 @@ export function AddCustomAgentDialog({
                     <div
                       key={entry.registryId}
                       className={cn(
-                        "rounded-md border px-3 py-2 flex items-start gap-3",
+                        "flex flex-wrap items-start gap-x-3 gap-y-2 rounded-md border px-3 py-2",
                         disabled && "opacity-60"
                       )}
                     >
-                      <RegistryEntryIcon iconUrl={entry.iconUrl} />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="text-sm font-medium truncate">
-                            {entry.name}
-                          </span>
-                          {entry.version && (
-                            <Badge variant="outline" className="text-3xs">
-                              {entry.version}
-                            </Badge>
-                          )}
-                          {entry.distributionKinds.map((kind) => (
-                            <Badge
-                              key={kind}
-                              variant="secondary"
-                              className="text-3xs"
-                            >
-                              {kind}
-                            </Badge>
-                          ))}
-                        </div>
-                        <p className="text-xs text-muted-foreground mt-0.5 line-clamp-2">
-                          {entry.description}
-                        </p>
-                        {!entry.supportedOnPlatform && (
-                          <p className="text-2xs text-amber-500 mt-1">
-                            {t("customAgentUnsupportedPlatform")}
+                      <div className="flex min-w-0 flex-[1_1_11rem] items-start gap-3">
+                        <RegistryEntryIcon iconUrl={entry.iconUrl} />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-sm font-medium truncate">
+                              {entry.name}
+                            </span>
+                            {entry.version && (
+                              <Badge variant="outline" className="text-3xs">
+                                {entry.version}
+                              </Badge>
+                            )}
+                            {entry.distributionKinds.map((kind) => (
+                              <Badge
+                                key={kind}
+                                variant="secondary"
+                                className="text-3xs"
+                              >
+                                {kind}
+                              </Badge>
+                            ))}
+                          </div>
+                          <p className="text-xs text-muted-foreground mt-0.5 line-clamp-2">
+                            {entry.description}
                           </p>
-                        )}
+                          {!entry.supportedOnPlatform && (
+                            <p className="text-2xs text-amber-500 mt-1">
+                              {t("customAgentUnsupportedPlatform")}
+                            </p>
+                          )}
+                        </div>
                       </div>
                       <Button
                         size="sm"
                         variant={entry.installed ? "ghost" : "secondary"}
-                        className="h-7 text-xs shrink-0"
+                        className="ms-auto h-7 shrink-0 text-xs"
                         disabled={disabled || addingId !== null}
                         onClick={() => void handleAddFromRegistry(entry)}
                       >

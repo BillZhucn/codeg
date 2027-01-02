@@ -325,7 +325,10 @@ function SectionBody() {
 
   const toolbar = (
     <div className={HARNESS_TOOLBAR_CLASS}>
-      <div role="search" className="relative min-w-0 flex-1">
+      <div
+        role="search"
+        className="relative min-w-0 basis-full flex-1 sm:basis-auto"
+      >
         <Search
           aria-hidden="true"
           className="pointer-events-none absolute start-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"

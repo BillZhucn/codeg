@@ -7,6 +7,7 @@ import { ChevronDown, ExternalLink, Plus, Trash2 } from "lucide-react"
 import {
   SettingCard,
   SettingGroup,
+  SettingInlineInputRow,
   SettingRow,
 } from "@/components/shared/setting-card"
 import { Badge } from "@/components/ui/badge"
@@ -470,11 +471,11 @@ function Warning({
   action?: ReactNode
 }) {
   return (
-    <div className="flex items-start justify-between gap-3 p-3">
-      <p className="min-w-0 text-xs leading-5 text-amber-600 dark:text-amber-400">
+    <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2 p-3">
+      <p className="min-w-0 flex-[1_1_11rem] text-xs leading-5 text-amber-600 dark:text-amber-400">
         {children}
       </p>
-      {action ? <div className="shrink-0">{action}</div> : null}
+      {action ? <div className="ms-auto shrink-0">{action}</div> : null}
     </div>
   )
 }
@@ -609,49 +610,118 @@ function PermissionRow({
               ) : (
                 entry.rules.map((rule, index) => (
                   // Keyed by position: the pattern is what the input edits.
-                  <div className="flex items-center gap-2" key={index}>
-                    <Input
-                      className={cn(
-                        "h-8 flex-1 font-mono text-xs",
-                        editingRule?.index === index &&
-                          editRejected &&
-                          "border-destructive/50"
-                      )}
-                      disabled={locked}
-                      value={
-                        editingRule?.index === index
-                          ? editingRule.text
-                          : rule.pattern
-                      }
-                      placeholder={patternExample}
-                      onChange={(event) =>
-                        ruleEditor.onPatternEdit(index, event.target.value)
-                      }
-                      onBlur={() => ruleEditor.onPatternEditEnd(entry)}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter") event.currentTarget.blur()
-                      }}
-                    />
+                  <SettingInlineInputRow
+                    key={index}
+                    input={
+                      <Input
+                        className={cn(
+                          "h-8 min-w-0 flex-1 font-mono text-xs",
+                          editingRule?.index === index &&
+                            editRejected &&
+                            "border-destructive/50"
+                        )}
+                        disabled={locked}
+                        value={
+                          editingRule?.index === index
+                            ? editingRule.text
+                            : rule.pattern
+                        }
+                        placeholder={patternExample}
+                        onChange={(event) =>
+                          ruleEditor.onPatternEdit(index, event.target.value)
+                        }
+                        onBlur={() => ruleEditor.onPatternEditEnd(entry)}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") event.currentTarget.blur()
+                        }}
+                      />
+                    }
+                    controls={
+                      <>
+                        <Select
+                          value={rule.action}
+                          disabled={locked}
+                          onValueChange={(value) =>
+                            ruleEditor.onRulesChange(entry.key, (rules) =>
+                              rules.map((one) =>
+                                one.pattern === rule.pattern
+                                  ? {
+                                      ...one,
+                                      action: value as OpenCodePermissionAction,
+                                    }
+                                  : one
+                              )
+                            )
+                          }
+                        >
+                          <SelectTrigger
+                            size="sm"
+                            className={cn("w-32", actionTone(rule.action))}
+                          >
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent align="end">
+                            {OPENCODE_PERMISSION_ACTIONS.map((action) => (
+                              <SelectItem key={action} value={action}>
+                                {actionLabel(action)}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                        <Button
+                          type="button"
+                          size="icon"
+                          variant="ghost"
+                          className="size-7 shrink-0 text-muted-foreground hover:text-destructive"
+                          disabled={locked}
+                          onClick={() =>
+                            ruleEditor.onRulesChange(entry.key, (rules) =>
+                              rules.filter(
+                                (one) => one.pattern !== rule.pattern
+                              )
+                            )
+                          }
+                          aria-label={t("openCode.permissions.deleteRule", {
+                            pattern: rule.pattern,
+                          })}
+                        >
+                          <Trash2 className="size-3.5" />
+                        </Button>
+                      </>
+                    }
+                  />
+                ))
+              )}
+
+              <SettingInlineInputRow
+                input={
+                  <Input
+                    className="h-8 min-w-0 flex-1 font-mono text-xs"
+                    disabled={locked}
+                    value={draftPattern}
+                    placeholder={patternExample}
+                    onChange={(event) =>
+                      ruleEditor.onDraftPatternChange(event.target.value)
+                    }
+                    onKeyDown={(event) => {
+                      if (event.key !== "Enter") return
+                      event.preventDefault()
+                      if (!duplicate) ruleEditor.onAddRule(entry)
+                    }}
+                  />
+                }
+                controls={
+                  <>
                     <Select
-                      value={rule.action}
+                      value={draftAction}
                       disabled={locked}
                       onValueChange={(value) =>
-                        ruleEditor.onRulesChange(entry.key, (rules) =>
-                          rules.map((one) =>
-                            one.pattern === rule.pattern
-                              ? {
-                                  ...one,
-                                  action: value as OpenCodePermissionAction,
-                                }
-                              : one
-                          )
+                        ruleEditor.onDraftActionChange(
+                          value as OpenCodePermissionAction
                         )
                       }
                     >
-                      <SelectTrigger
-                        size="sm"
-                        className={cn("w-32", actionTone(rule.action))}
-                      >
+                      <SelectTrigger size="sm" className="w-32">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent align="end">
@@ -664,72 +734,18 @@ function PermissionRow({
                     </Select>
                     <Button
                       type="button"
-                      size="icon"
-                      variant="ghost"
-                      className="size-7 shrink-0 text-muted-foreground hover:text-destructive"
-                      disabled={locked}
-                      onClick={() =>
-                        ruleEditor.onRulesChange(entry.key, (rules) =>
-                          rules.filter((one) => one.pattern !== rule.pattern)
-                        )
-                      }
-                      aria-label={t("openCode.permissions.deleteRule", {
-                        pattern: rule.pattern,
-                      })}
+                      size="sm"
+                      variant="outline"
+                      className="shrink-0"
+                      disabled={locked || !trimmedDraft || duplicate}
+                      onClick={() => ruleEditor.onAddRule(entry)}
                     >
-                      <Trash2 className="size-3.5" />
+                      <Plus aria-hidden />
+                      {t("openCode.permissions.addRule")}
                     </Button>
-                  </div>
-                ))
-              )}
-
-              <div className="flex items-center gap-2">
-                <Input
-                  className="h-8 flex-1 font-mono text-xs"
-                  disabled={locked}
-                  value={draftPattern}
-                  placeholder={patternExample}
-                  onChange={(event) =>
-                    ruleEditor.onDraftPatternChange(event.target.value)
-                  }
-                  onKeyDown={(event) => {
-                    if (event.key !== "Enter") return
-                    event.preventDefault()
-                    if (!duplicate) ruleEditor.onAddRule(entry)
-                  }}
-                />
-                <Select
-                  value={draftAction}
-                  disabled={locked}
-                  onValueChange={(value) =>
-                    ruleEditor.onDraftActionChange(
-                      value as OpenCodePermissionAction
-                    )
-                  }
-                >
-                  <SelectTrigger size="sm" className="w-32">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent align="end">
-                    {OPENCODE_PERMISSION_ACTIONS.map((action) => (
-                      <SelectItem key={action} value={action}>
-                        {actionLabel(action)}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="shrink-0"
-                  disabled={locked || !trimmedDraft || duplicate}
-                  onClick={() => ruleEditor.onAddRule(entry)}
-                >
-                  <Plus aria-hidden />
-                  {t("openCode.permissions.addRule")}
-                </Button>
-              </div>
+                  </>
+                }
+              />
               {(duplicate || editRejected) && (
                 <p className="text-xs leading-5 text-destructive">
                   {editRejected && editedText.length === 0

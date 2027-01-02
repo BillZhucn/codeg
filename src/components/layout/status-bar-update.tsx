@@ -195,13 +195,17 @@ function UpstreamUpdatePill({
           />
         </div>
 
-        <div className="flex items-center justify-end gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2">
           {!muted && (
             <Button size="sm" variant="ghost" onClick={handleLater}>
               {t("remindLater")}
             </Button>
           )}
-          <Button size="sm" onClick={() => void openUrl(releaseUrl)}>
+          <Button
+            size="sm"
+            className="h-auto min-h-8 max-w-full whitespace-normal text-center"
+            onClick={() => void openUrl(releaseUrl)}
+          >
             <ExternalLink className="h-3.5 w-3.5" />
             {t("viewUpstreamRelease", { version: upstream.version })}
           </Button>
@@ -536,7 +540,7 @@ export function StatusBarUpdate({
               </p>
             )}
 
-          <div className="flex items-center justify-end gap-2">
+          <div className="flex flex-wrap items-center justify-end gap-2">
             {showAvailable && (
               <Button size="sm" variant="ghost" onClick={handleLater}>
                 {t("remindLater")}
@@ -545,6 +549,7 @@ export function StatusBarUpdate({
             {ready ? (
               <Button
                 size="sm"
+                className="h-auto min-h-8 max-w-full whitespace-normal text-center"
                 onClick={() => void restart()}
                 disabled={isBusy}
               >
@@ -565,6 +570,7 @@ export function StatusBarUpdate({
               canInstallInPlace ? (
                 <Button
                   size="sm"
+                  className="h-auto min-h-8 max-w-full whitespace-normal text-center"
                   onClick={() => void startUpdate()}
                   disabled={isBusy}
                 >
@@ -577,6 +583,7 @@ export function StatusBarUpdate({
                     <Button
                       size="sm"
                       variant="outline"
+                      className="max-w-full"
                       onClick={() => void openUrl(releasePageUrl)}
                     >
                       {t("viewOnGithub")}
@@ -584,6 +591,7 @@ export function StatusBarUpdate({
                   )}
                   <Button
                     size="sm"
+                    className="h-auto min-h-8 max-w-full whitespace-normal text-center"
                     onClick={() => void openUrl(downloadTarget)}
                   >
                     <Download className="h-3.5 w-3.5" />
@@ -593,6 +601,7 @@ export function StatusBarUpdate({
               ) : (
                 <Button
                   size="sm"
+                  className="h-auto min-h-8 max-w-full whitespace-normal text-center"
                   onClick={() => void openUrl(FORK_RELEASES_LATEST_URL)}
                 >
                   <ArrowUpCircle className="h-3.5 w-3.5" />

@@ -635,7 +635,7 @@ export function BackupSettings({ pane }: { pane: DataSyncPane }) {
             {t("restore.selectFile")}
           </Button>
           {restoreSource && (
-            <span className="text-xs text-muted-foreground truncate">
+            <span className="min-w-0 max-w-full truncate text-xs text-muted-foreground">
               {restoreSource.name}
             </span>
           )}
@@ -673,12 +673,13 @@ export function BackupSettings({ pane }: { pane: DataSyncPane }) {
             <Label className="text-xs font-medium">
               {t("restore.passphrasePrompt")}
             </Label>
-            <div className="flex gap-2">
+            <div className="flex items-center gap-2">
               <Input
                 type="password"
                 value={restorePassphrase}
                 onChange={(e) => setRestorePassphrase(e.target.value)}
                 disabled={inspecting}
+                className="min-w-0 flex-1"
               />
               <Button
                 type="button"
@@ -695,7 +696,7 @@ export function BackupSettings({ pane }: { pane: DataSyncPane }) {
 
         {preview?.manifest && (
           <div className="rounded-md border bg-muted/20 p-3 text-xs space-y-1.5">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="font-medium">{t("restore.preview.title")}</span>
               {preview.encrypted && (
                 <Badge variant="secondary">
@@ -746,7 +747,7 @@ export function BackupSettings({ pane }: { pane: DataSyncPane }) {
                 void handleExternalChoice(v as ExternalChoice)
               }
             >
-              <SelectTrigger className="h-8 text-xs">
+              <SelectTrigger className="h-8 w-full text-xs">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -792,7 +793,7 @@ export function BackupSettings({ pane }: { pane: DataSyncPane }) {
                   </p>
                 )}
                 <div className="flex items-center justify-between gap-3">
-                  <div className="space-y-0.5">
+                  <div className="min-w-0 flex-1 space-y-0.5">
                     <Label className="text-xs font-medium">
                       {t("restore.external.forceOverwrite")}
                     </Label>
@@ -966,10 +967,10 @@ export function BackupSettings({ pane }: { pane: DataSyncPane }) {
           <AlertDialogHeader>
             <AlertDialogTitle>{t("restore.result.title")}</AlertDialogTitle>
             <AlertDialogDescription asChild>
-              <div className="space-y-2 text-left text-xs">
+              <div className="min-w-0 space-y-2 text-left text-xs">
                 <p>{t("restore.result.needsRestart")}</p>
                 {staged?.externalDowngraded && (
-                  <p className="text-amber-500">
+                  <p className="break-words text-amber-500">
                     {t("restore.result.downgraded", {
                       agents: staged.externalDowngraded.agents.join(", "),
                       path: staged.externalDowngraded.path,
@@ -978,14 +979,14 @@ export function BackupSettings({ pane }: { pane: DataSyncPane }) {
                 )}
                 {!staged?.externalDowngraded &&
                   staged?.restoredExternalPath && (
-                    <p>
+                    <p className="break-words">
                       {t("restore.externalSideLocation", {
                         path: staged.restoredExternalPath,
                       })}
                     </p>
                   )}
                 {!!staged?.skippedConflicts.length && (
-                  <details>
+                  <details className="min-w-0">
                     <summary className="cursor-pointer">
                       {t("restore.result.skipped", {
                         count: staged.skippedConflicts.length,
@@ -993,7 +994,7 @@ export function BackupSettings({ pane }: { pane: DataSyncPane }) {
                     </summary>
                     <ul className="pt-1 space-y-0.5 text-muted-foreground">
                       {staged.skippedConflicts.slice(0, 20).map((p) => (
-                        <li key={p} className="truncate">
+                        <li key={p} className="break-all">
                           {p}
                         </li>
                       ))}
@@ -1001,7 +1002,7 @@ export function BackupSettings({ pane }: { pane: DataSyncPane }) {
                   </details>
                 )}
                 {!!staged?.refusedExternal?.length && (
-                  <details>
+                  <details className="min-w-0">
                     <summary className="cursor-pointer text-amber-500">
                       {t("restore.result.refused", {
                         count: staged.refusedExternal.length,
@@ -1012,7 +1013,7 @@ export function BackupSettings({ pane }: { pane: DataSyncPane }) {
                     </p>
                     <ul className="pt-1 space-y-0.5 text-muted-foreground">
                       {staged.refusedExternal.slice(0, 20).map((r) => (
-                        <li key={r.archivePath} className="truncate">
+                        <li key={r.archivePath} className="break-all">
                           {r.targetPath}
                         </li>
                       ))}
@@ -1020,7 +1021,7 @@ export function BackupSettings({ pane }: { pane: DataSyncPane }) {
                   </details>
                 )}
                 {!!staged?.skippedUnsupportedNames?.length && (
-                  <details>
+                  <details className="min-w-0">
                     <summary className="cursor-pointer text-amber-500">
                       {t("restore.result.unsupportedNames", {
                         count: staged.skippedUnsupportedNames.length,
@@ -1034,7 +1035,7 @@ export function BackupSettings({ pane }: { pane: DataSyncPane }) {
                         gone from the restored data, so each is worth naming. */}
                     <ul className="pt-1 space-y-0.5 text-muted-foreground max-h-40 overflow-y-auto">
                       {staged.skippedUnsupportedNames.map((name) => (
-                        <li key={name} className="truncate" title={name}>
+                        <li key={name} className="break-all" title={name}>
                           {name}
                         </li>
                       ))}
@@ -1076,8 +1077,8 @@ function ProgressLine({
   return (
     <div className="space-y-1">
       <div className="flex items-center justify-between gap-2 text-2xs text-muted-foreground">
-        <span>{label}</span>
-        <div className="flex items-center gap-2">
+        <span className="min-w-0 truncate">{label}</span>
+        <div className="flex shrink-0 items-center gap-2">
           <span>
             {progress.totalBytes
               ? `${formatMb(progress.processedBytes)} / ${formatMb(progress.totalBytes)}`

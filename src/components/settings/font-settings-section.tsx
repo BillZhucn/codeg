@@ -2,6 +2,7 @@
 
 import { Type } from "lucide-react"
 import { useTranslations } from "next-intl"
+import { SettingFieldBox } from "@/components/shared/setting-card"
 import {
   Select,
   SelectContent,
@@ -65,9 +66,9 @@ function FontPicker({
   const mono = fonts.filter((f) => f.category === "mono")
 
   return (
-    <div className="space-y-2">
+    <SettingFieldBox width="lg" className="space-y-2">
       <Select value={value} onValueChange={(id) => onChange(id, custom)}>
-        <SelectTrigger className="w-full sm:w-72" aria-label={ariaLabel}>
+        <SelectTrigger aria-label={ariaLabel}>
           <SelectValue />
         </SelectTrigger>
         <SelectContent align="start">
@@ -101,13 +102,12 @@ function FontPicker({
           value={custom}
           onChange={(e) => onChange(CUSTOM_FONT_ID, e.target.value)}
           placeholder={customPlaceholder}
-          className="w-full sm:w-72"
           spellCheck={false}
           autoComplete="off"
           autoCapitalize="off"
         />
       )}
-    </div>
+    </SettingFieldBox>
   )
 }
 

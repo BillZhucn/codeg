@@ -232,7 +232,7 @@ export function SrnRegionSubRow({
         >
           <SelectTrigger
             size="sm"
-            className="h-[30px] w-60 text-[12.5px] max-sm:flex-1"
+            className="h-[30px] min-w-0 w-60 text-[12.5px] max-sm:flex-1"
             aria-label={t("selectLabel")}
           >
             <SelectValue placeholder={t("placeholder")} />

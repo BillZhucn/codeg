@@ -203,8 +203,8 @@ export function CanvasBoardList() {
             </p>
           </div>
           {hydrated && boards.length > 0 && (
-            <div className="flex items-center gap-2">
-              <div className="relative">
+            <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+              <div className="relative min-w-0 flex-1 sm:flex-none">
                 <Search
                   className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground"
                   aria-hidden="true"
@@ -215,7 +215,7 @@ export function CanvasBoardList() {
                   onChange={(e) => setQuery(e.target.value)}
                   placeholder={t("searchBoards")}
                   aria-label={t("searchBoards")}
-                  className="h-8 w-52 pl-8 text-xs"
+                  className="h-8 w-full pl-8 text-xs sm:w-52"
                 />
               </div>
               <Button size="sm" className="gap-1.5" onClick={openCreate}>

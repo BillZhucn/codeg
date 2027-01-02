@@ -157,7 +157,7 @@ export function OpenCodeDefaults() {
       >
         {editable && view.ignoredLegacyKeys.length > 0 ? (
           <div className="flex flex-wrap items-center justify-between gap-2 px-1">
-            <p className="min-w-0 flex-1 text-xs leading-5 text-amber-600 dark:text-amber-400">
+            <p className="min-w-0 flex-[1_1_12rem] break-words text-xs leading-5 text-amber-600 dark:text-amber-400">
               {t("openCode.behavior.ignoredLegacyKeys", {
                 keys: view.ignoredLegacyKeys.join(", "),
               })}
@@ -166,6 +166,7 @@ export function OpenCodeDefaults() {
               type="button"
               size="xs"
               variant="outline"
+              className="ms-auto"
               disabled={locked}
               onClick={() => void save(edit(removeIgnoredLegacyKeys))}
             >

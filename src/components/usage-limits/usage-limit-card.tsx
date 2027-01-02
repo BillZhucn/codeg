@@ -331,7 +331,7 @@ export function WindowBar({
   })()
   return (
     <div data-testid="usage-window">
-      <div className="flex items-baseline justify-between gap-2 text-xs">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 text-xs">
         <span className="flex min-w-0 items-center gap-1.5">
           {periodBadge ? (
             <span
@@ -486,8 +486,8 @@ function BalanceRow({
   value: string
 }) {
   return (
-    <div className="flex items-baseline justify-between gap-2 text-xs">
-      <span className="text-muted-foreground">{label}</span>
+    <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 text-xs">
+      <span className="min-w-0 text-muted-foreground">{label}</span>
       <span className="font-medium tabular-nums">{value}</span>
     </div>
   )
@@ -512,7 +512,7 @@ function Balances({ figures }: { figures: UsageFigures }) {
           <span className="text-xs text-muted-foreground">{t("balance")}</span>
         </div>
         {balance.topped_up != null || balance.granted != null ? (
-          <div className="mt-0.5 flex gap-3 text-xs text-muted-foreground tabular-nums">
+          <div className="mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-muted-foreground tabular-nums">
             {balance.topped_up != null ? (
               <span>
                 {t("toppedUp")}{" "}
@@ -552,7 +552,7 @@ function Balances({ figures }: { figures: UsageFigures }) {
             </span>
           </div>
         ) : null}
-        <div className="mt-0.5 flex gap-3 text-xs text-muted-foreground tabular-nums">
+        <div className="mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-muted-foreground tabular-nums">
           {day?.used != null ? (
             <span>
               {t("spendToday")}{" "}

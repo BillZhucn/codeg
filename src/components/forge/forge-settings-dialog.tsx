@@ -313,13 +313,13 @@ function ForgeSettingsScope({
             deliberately without a card so it reads as part of the dialog
             header, exactly as the task settings dialog does it. */}
         <div className="flex flex-col gap-2">
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex flex-col items-stretch gap-1.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
             <span className="text-xs font-medium text-muted-foreground">
               {t("settingsScope")}
             </span>
             <FolderSelect
               variant="field"
-              className="h-8 w-60 max-w-none justify-between text-sm"
+              className="h-8 w-full max-w-none justify-between text-sm sm:w-60"
               folders={folders}
               value={isGlobal ? null : scope}
               onChange={onScopeChange}
@@ -331,7 +331,7 @@ function ForgeSettingsScope({
 
           {!isGlobal ? (
             <>
-              <div className="flex items-center justify-between gap-3">
+              <div className="flex flex-col items-stretch gap-1.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
                 <span className="text-xs font-medium text-muted-foreground">
                   {t("settingsSource")}
                 </span>
@@ -341,7 +341,7 @@ function ForgeSettingsScope({
                     setSource(v === "global" ? "global" : "custom")
                   }
                 >
-                  <TabsList className="group-data-horizontal/tabs:h-8">
+                  <TabsList className="max-w-full overflow-x-auto group-data-horizontal/tabs:h-8">
                     <TabsTrigger value="global" className="px-2.5 text-xs">
                       {t("settingsSourceGlobal")}
                     </TabsTrigger>

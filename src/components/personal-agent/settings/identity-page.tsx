@@ -368,7 +368,7 @@ export function IdentityPage({
   // or another picked — its options under it then.
   const setupWork = (
     <div className="flex flex-col gap-2.5 border-t border-border/60 p-3">
-      <div className="flex items-center justify-between gap-3 px-0.5">
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 px-0.5">
         <p className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
           <Workflow className="size-3.5" aria-hidden />
           {t("workTitle")}

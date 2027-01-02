@@ -36,13 +36,13 @@ export function UpgradeNotice({ kind }: { kind: AgentType }) {
   return (
     <div
       role="status"
-      className="flex items-center gap-2.5 rounded-xl border border-border/70 bg-muted/40 p-3 text-xs leading-5"
+      className="flex flex-wrap items-center gap-x-2.5 gap-y-2 rounded-xl border border-border/70 bg-muted/40 p-3 text-xs leading-5"
     >
       {/* As tall as a line, so that it is in the middle of the first one. */}
       <span className="flex h-5 shrink-0 items-center self-start">
         <Info aria-hidden className="size-4 text-muted-foreground" />
       </span>
-      <div className="min-w-0 flex-1">
+      <div className="min-w-0 flex-[1_1_11rem] break-words">
         <p>{t("moved")}</p>
         {from && (
           <p className="text-muted-foreground">
@@ -56,7 +56,7 @@ export function UpgradeNotice({ kind }: { kind: AgentType }) {
         type="button"
         size="xs"
         variant="outline"
-        className="hover:bg-primary/10"
+        className="ms-auto hover:bg-primary/10"
         onClick={() => {
           setNote(null)
           upgradeNoteSeen(kind).catch(() => {})

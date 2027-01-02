@@ -12,7 +12,11 @@ import {
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
 
-import { SettingCard, SettingRow } from "@/components/shared/setting-card"
+import {
+  SettingCard,
+  SettingInlineInputRow,
+  SettingRow,
+} from "@/components/shared/setting-card"
 import {
   SettingsError,
   SettingsSection,
@@ -370,7 +374,7 @@ export function GeneralSettings() {
             <>
               {t("terminalDescription")}
               {availableShells ? (
-                <span className="mt-1 block">
+                <span className="mt-1 block break-all">
                   {t("terminalCurrentShell", {
                     path: availableShells.resolved_shell,
                   })}
@@ -420,27 +424,31 @@ export function GeneralSettings() {
                 description={t("terminalShellCustomHint")}
                 htmlFor="terminal-custom-shell"
               >
-                <div className="flex gap-2">
-                  <Input
-                    id="terminal-custom-shell"
-                    value={customShellPath}
-                    onChange={(event) => {
-                      setCustomShellPath(event.target.value)
-                      setCustomPathExists(null)
-                    }}
-                    placeholder={t("terminalShellCustomPlaceholder")}
-                    disabled={savingTerminal}
-                    className="h-8 flex-1 bg-background font-mono text-xs"
-                  />
-                  <Button
-                    type="button"
-                    size="sm"
-                    onClick={onCustomPathSave}
-                    disabled={savingTerminal || !customShellPath.trim()}
-                  >
-                    {t("terminalShellCustomSave")}
-                  </Button>
-                </div>
+                <SettingInlineInputRow
+                  input={
+                    <Input
+                      id="terminal-custom-shell"
+                      value={customShellPath}
+                      onChange={(event) => {
+                        setCustomShellPath(event.target.value)
+                        setCustomPathExists(null)
+                      }}
+                      placeholder={t("terminalShellCustomPlaceholder")}
+                      disabled={savingTerminal}
+                      className="h-8 min-w-0 flex-1 bg-background font-mono text-xs"
+                    />
+                  }
+                  controls={
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={onCustomPathSave}
+                      disabled={savingTerminal || !customShellPath.trim()}
+                    >
+                      {t("terminalShellCustomSave")}
+                    </Button>
+                  }
+                />
                 {customPathExists === false && customShellPath.trim() && (
                   <p className="text-2xs text-amber-500">
                     {t("terminalShellNotFoundWarning")}
@@ -500,14 +508,14 @@ export function GeneralSettings() {
             }
           >
             {renderingDirty && (
-              <div className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-muted/40 px-3 py-2 text-xs">
-                <span className="min-w-0 text-muted-foreground">
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/70 bg-muted/40 px-3 py-2 text-xs">
+                <span className="min-w-0 flex-[1_1_10rem] text-muted-foreground">
                   {t("restartRequired")}
                 </span>
                 <Button
                   type="button"
                   size="sm"
-                  className="shrink-0"
+                  className="ms-auto shrink-0"
                   onClick={() => void restartNow()}
                   disabled={savingRendering}
                 >

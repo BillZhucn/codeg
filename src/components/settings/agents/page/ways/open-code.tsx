@@ -11,6 +11,7 @@ import {
   type OpenCodeConnectRequest,
 } from "@/components/settings/opencode-connect-dialog"
 import { ProviderModelsPicker } from "@/components/settings/provider-models"
+import { SettingFieldPair } from "@/components/shared/setting-card"
 import { SettingsError } from "@/components/shared/settings-section"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -464,7 +465,9 @@ function Row({
           {detail}
         </div>
       </div>
-      <div className="flex items-center gap-1.5">{children}</div>
+      <div className="flex max-w-full flex-wrap items-center gap-1.5">
+        {children}
+      </div>
     </li>
   )
 }
@@ -575,25 +578,27 @@ function BlockDialog({
             {form.models.map((model, index) => (
               <div
                 key={model.from ?? `new-${index}`}
-                className="flex items-center gap-1.5"
+                className="flex items-start gap-1.5"
               >
-                <Input
-                  value={model.id}
-                  aria-label={t("openCode.modelId")}
-                  placeholder={t("openCode.modelId")}
-                  spellCheck={false}
-                  onChange={(event) =>
-                    setModel(index, { id: event.target.value })
-                  }
-                />
-                <Input
-                  value={model.name}
-                  aria-label={t("openCode.modelName")}
-                  placeholder={t("openCode.modelName")}
-                  onChange={(event) =>
-                    setModel(index, { name: event.target.value })
-                  }
-                />
+                <SettingFieldPair>
+                  <Input
+                    value={model.id}
+                    aria-label={t("openCode.modelId")}
+                    placeholder={t("openCode.modelId")}
+                    spellCheck={false}
+                    onChange={(event) =>
+                      setModel(index, { id: event.target.value })
+                    }
+                  />
+                  <Input
+                    value={model.name}
+                    aria-label={t("openCode.modelName")}
+                    placeholder={t("openCode.modelName")}
+                    onChange={(event) =>
+                      setModel(index, { name: event.target.value })
+                    }
+                  />
+                </SettingFieldPair>
                 <Button
                   type="button"
                   variant="ghost"

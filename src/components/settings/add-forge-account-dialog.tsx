@@ -241,7 +241,7 @@ export function AddForgeAccountDialog({
           </div>
 
           <div className="space-y-2">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
               <label className="text-xs font-medium text-muted-foreground">
                 {t("token")}
               </label>
@@ -288,7 +288,7 @@ export function AddForgeAccountDialog({
           </div>
 
           {error && (
-            <div className="rounded-md border border-red-500/30 bg-red-500/5 px-3 py-2 text-xs text-red-400">
+            <div className="break-words rounded-md border border-red-500/30 bg-red-500/5 px-3 py-2 text-xs text-red-400">
               {error}
             </div>
           )}

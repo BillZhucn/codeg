@@ -973,7 +973,7 @@ function StopShortcutRow({
       title={t("label")}
       description={t("hint")}
       control={
-        <div className="flex items-center gap-1">
+        <div className="flex flex-wrap items-center justify-end gap-1">
           {!recording && value !== null && value !== fallback && (
             <Button
               size="xs"

@@ -175,7 +175,7 @@ export function AgentVersionPanel({
       <SettingGroup
         description={agent.description}
         control={
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center justify-end gap-1.5">
             <Action
               icon={RefreshCw}
               loading={looking && (asked || !checks)}
@@ -412,15 +412,17 @@ function Item({
         <Icon aria-hidden className={cn("size-4", tone)} />
       </span>
       <div className="min-w-0 flex-1">
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0">
+        <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2">
+          <div className="min-w-0 flex-[1_1_10rem]">
             <p className="text-sm leading-6 font-medium break-words tabular-nums">
               {title}
             </p>
             {children}
           </div>
           {control ? (
-            <div className="flex min-h-6 shrink-0 items-center">{control}</div>
+            <div className="ms-auto flex min-h-6 max-w-full shrink-0 items-center">
+              {control}
+            </div>
           ) : null}
         </div>
         {below}

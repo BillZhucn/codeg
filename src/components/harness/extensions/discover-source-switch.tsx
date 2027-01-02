@@ -89,7 +89,7 @@ export function DiscoverSourceSwitch({
       : OFFICIAL
 
   return (
-    <div className="flex min-w-0 items-center justify-center gap-2">
+    <div className="flex min-w-0 flex-wrap items-center justify-center gap-2">
       <span className="shrink-0 text-xs text-muted-foreground">
         {t("discover.source")}
       </span>

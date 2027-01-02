@@ -179,7 +179,7 @@ export function ForgeAutoSettingsSection({
           }
         >
           {value.schedule ? (
-            <div className="flex items-center justify-between gap-3">
+            <div className="flex flex-col items-stretch gap-1.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
               <span className="text-xs text-muted-foreground">
                 {t("autoInterval")}
               </span>
@@ -410,7 +410,7 @@ function LabelledLine({
   children: React.ReactNode
 }) {
   return (
-    <div className="flex items-center justify-between gap-3">
+    <div className="flex flex-col items-stretch gap-1.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
       <span className="text-xs text-muted-foreground">{label}</span>
       {children}
     </div>
@@ -432,7 +432,7 @@ function IntervalSelect({
   return (
     <Select value={String(value)} onValueChange={(v) => onChange(Number(v))}>
       <SelectTrigger
-        className="h-8 w-36 bg-background text-xs"
+        className="h-8 w-full bg-background text-xs sm:w-36"
         aria-label={t("autoInterval")}
       >
         <SelectValue />

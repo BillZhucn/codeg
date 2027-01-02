@@ -29,13 +29,13 @@ export function StatusBarTasks() {
   )
 
   return (
-    <div className="flex items-center gap-2">
+    <div className="flex min-w-0 max-w-full items-center gap-2">
       {runningTask && (
-        <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-          <span className="truncate max-w-40">
+        <div className="flex min-w-0 max-w-full items-center gap-1.5 text-xs text-muted-foreground">
+          <span className="min-w-0 flex-1 truncate max-w-40">
             {runningTask.label || runningTask.description}
           </span>
-          <Skeleton className="h-1 w-28 rounded bg-primary/80" />
+          <Skeleton className="h-1 w-16 shrink-0 rounded bg-primary/80 sm:w-28" />
           <Spinner className="h-3 w-3 shrink-0" />
         </div>
       )}

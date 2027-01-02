@@ -120,7 +120,7 @@ function Card({
   return (
     <section className={cn(HARNESS_CARD_CLASS, className)}>
       {title && (
-        <div className="flex min-h-6 min-w-0 items-center justify-between gap-2 px-4 pt-4">
+        <div className="flex min-h-6 min-w-0 flex-wrap items-center justify-between gap-2 px-4 pt-4">
           <h3 className="text-sm font-semibold">{title}</h3>
           {aside}
         </div>
@@ -129,7 +129,7 @@ function Card({
         {children}
       </div>
       {footer && (
-        <div className="flex min-h-11 min-w-0 items-center justify-between gap-2 border-t px-4 py-2 text-xs text-muted-foreground">
+        <div className="flex min-h-11 min-w-0 flex-wrap items-center justify-between gap-2 border-t px-4 py-2 text-xs text-muted-foreground">
           {footer}
         </div>
       )}
@@ -140,7 +140,7 @@ function Card({
 /** One fact of the source card: a label, then its value on one line. */
 function Row({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <div className="grid min-w-0 grid-cols-[3.5rem_minmax(0,1fr)] items-center gap-x-3 border-b border-dashed py-2 text-[0.8125rem] first:pt-0 last:border-b-0 last:pb-0">
+    <div className="grid min-w-0 grid-cols-[minmax(4.5rem,auto)_minmax(0,1fr)] items-center gap-x-3 border-b border-dashed py-2 text-[0.8125rem] first:pt-0 last:border-b-0 last:pb-0">
       <span className="text-xs text-muted-foreground">{label}</span>
       <div className="flex min-w-0 items-center gap-2">{children}</div>
     </div>

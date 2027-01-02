@@ -273,16 +273,19 @@ export function LoginStep({
                     })}
                   </RadioGroup>
                 ) : (
-                  <div className="flex min-w-0 items-center gap-3 p-3">
-                    <Folder
-                      aria-hidden
-                      className="size-4 shrink-0 text-muted-foreground"
-                    />
-                    {textOf(place)}
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 p-3">
+                    <div className="flex min-w-0 flex-[1_1_10rem] items-center gap-3">
+                      <Folder
+                        aria-hidden
+                        className="size-4 shrink-0 text-muted-foreground"
+                      />
+                      {textOf(place)}
+                    </div>
                     <Button
                       type="button"
                       size="sm"
                       variant="outline"
+                      className="ms-auto"
                       onClick={() => setOpen(true)}
                     >
                       {t("change")}

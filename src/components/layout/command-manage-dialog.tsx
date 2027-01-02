@@ -21,6 +21,7 @@ import {
 import { Reorder, useDragControls } from "motion/react"
 import { useTranslations } from "next-intl"
 import { detectPlatform } from "@/hooks/use-platform"
+import { useMobileUi } from "@/contexts/mobile-ui-context"
 import {
   createFolderCommand,
   deleteFolderCommand,
@@ -533,6 +534,220 @@ export function CommandManageDialog({
 
   const saveDisabled =
     saving || deleting || loading || !draft.name.trim() || !draft.command.trim()
+  const mobileUi = useMobileUi()
+
+  const listPanel = (
+    <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden rounded-lg border bg-card lg:rounded-r-none">
+      <div className="space-y-2.5 border-b p-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <Input
+            value={searchQuery}
+            onChange={(event) => setSearchQuery(event.target.value)}
+            placeholder={t("searchPlaceholder")}
+            className="min-w-0 flex-1 max-sm:basis-full"
+          />
+          <Button
+            size="sm"
+            className="max-sm:ms-auto"
+            onClick={startNew}
+            disabled={saving}
+          >
+            <Plus className="h-3.5 w-3.5" />
+            {t("newCommand")}
+          </Button>
+        </div>
+      </div>
+
+      {loadError ? (
+        <div className="m-3 break-words rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+          {loadError}
+        </div>
+      ) : loading ? (
+        <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">
+          <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+          {tCommon("loading")}
+        </div>
+      ) : filteredCommands.length === 0 ? (
+        <div className="flex flex-1 items-center justify-center px-4 text-center text-xs text-muted-foreground">
+          {commands.length === 0 ? t("empty") : t("noResults")}
+        </div>
+      ) : (
+        <Reorder.Group
+          as="div"
+          axis="y"
+          values={filteredCommands}
+          onReorder={handleReorder}
+          className="min-h-0 flex-1 space-y-2 overflow-y-auto p-2"
+        >
+          {filteredCommands.map((command) => {
+            const dragDisabled =
+              reordering || searchActive || filteredCommands.length < 2
+            return (
+              <CommandReorderItem
+                key={command.id}
+                command={command}
+                selected={selectedId === command.id}
+                disabled={dragDisabled}
+                onSelect={selectCommand}
+                onDragEnd={() => {
+                  const order = pendingOrderRef.current
+                  pendingOrderRef.current = null
+                  if (order && !reordering) {
+                    persistReorder(order).catch((err) => {
+                      console.error("[CommandManage] reorder failed:", err)
+                    })
+                  }
+                }}
+              >
+                {(startDrag) => (
+                  <div className="flex items-center gap-2 overflow-hidden">
+                    <button
+                      type="button"
+                      className="cursor-grab rounded p-0.5 text-muted-foreground hover:bg-muted active:cursor-grabbing disabled:cursor-default disabled:opacity-40"
+                      title={t("dragSort")}
+                      aria-label={t("dragSortCommand", {
+                        name: command.name,
+                      })}
+                      onPointerDown={startDrag}
+                      onClick={(event) => event.stopPropagation()}
+                      disabled={dragDisabled}
+                    >
+                      <GripVertical className="h-3.5 w-3.5" />
+                    </button>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate text-sm font-medium">
+                          {command.name}
+                        </span>
+                        {isLocalCommand(command) ? (
+                          <Monitor
+                            className="h-3 w-3 shrink-0 text-muted-foreground"
+                            aria-label={t("runLocalLabel")}
+                          />
+                        ) : null}
+                        {isGlobalCommandId(command.id) ? (
+                          <Globe
+                            className="h-3 w-3 shrink-0 text-muted-foreground"
+                            aria-label={t("globalLabel")}
+                          />
+                        ) : null}
+                      </div>
+                      <div className="mt-0.5 truncate font-mono text-2xs text-muted-foreground">
+                        {command.command}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </CommandReorderItem>
+            )
+          })}
+        </Reorder.Group>
+      )}
+    </div>
+  )
+
+  const editorPanel = (
+    <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden rounded-lg border bg-card lg:rounded-l-none lg:border-l-0">
+      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
+        <div className="space-y-1.5">
+          <Label htmlFor="folder-command-name" className="text-xs">
+            {t("nameLabel")}
+          </Label>
+          <Input
+            id="folder-command-name"
+            value={draft.name}
+            onChange={(event) => updateDraft({ name: event.target.value })}
+          />
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="folder-command-command" className="text-xs">
+            {t("commandLabel")}
+          </Label>
+          <Input
+            id="folder-command-command"
+            className="font-mono"
+            value={draft.command}
+            placeholder="pnpm dev"
+            onChange={(event) => updateDraft({ command: event.target.value })}
+          />
+        </div>
+        {/* Only the desktop app runs a command on its own machine. */}
+        {isDesktop() ? (
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0 space-y-0.5">
+              <Label htmlFor="folder-command-run-local" className="text-xs">
+                {t("runLocalLabel")}
+              </Label>
+              <p className="text-xs text-muted-foreground">
+                {t.rich("runLocalHint", {
+                  ...localHintValues,
+                  code: hintLiteral,
+                })}
+              </p>
+            </div>
+            <Switch
+              id="folder-command-run-local"
+              checked={draft.runLocal}
+              onCheckedChange={(checked) => updateDraft({ runLocal: checked })}
+            />
+          </div>
+        ) : null}
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0 space-y-0.5">
+            <Label htmlFor="folder-command-global" className="text-xs">
+              {t("globalLabel")}
+            </Label>
+            <p className="text-xs text-muted-foreground">{t("globalHint")}</p>
+          </div>
+          <Switch
+            id="folder-command-global"
+            checked={draft.global}
+            onCheckedChange={(checked) => updateDraft({ global: checked })}
+          />
+        </div>
+      </div>
+
+      <div className="space-y-3 border-t px-4 py-3">
+        {formError ? (
+          <div className="break-words rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+            {formError}
+          </div>
+        ) : null}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => setDeleteTargetId(draft.id)}
+            disabled={deleting || saving || loading || draft.id === null}
+            className="text-red-500 hover:text-red-500"
+          >
+            {deleting ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Trash2 className="h-3.5 w-3.5" />
+            )}
+            {tCommon("delete")}
+          </Button>
+          <Button
+            size="sm"
+            onClick={() => {
+              handleSave().catch((err) => {
+                console.error("[CommandManage] save failed:", err)
+              })
+            }}
+            disabled={saveDisabled}
+          >
+            {saving ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Save className="h-3.5 w-3.5" />
+            )}
+            {tCommon("save")}
+          </Button>
+        </div>
+      </div>
+    </div>
+  )
 
   return (
     <>
@@ -543,249 +758,31 @@ export function CommandManageDialog({
           </DialogHeader>
 
           <div ref={panelContainerRef} className="min-h-0 min-w-0 flex-1 p-3">
-            <ResizablePanelGroup
-              direction="horizontal"
-              className="h-full min-h-0 min-w-0"
-            >
-              <ResizablePanel
-                defaultSize={36}
-                minSize={leftMinSize}
-                maxSize={leftMaxSize}
+            {mobileUi ? (
+              <div className="flex h-full min-h-0 min-w-0 flex-col gap-3">
+                <div className="min-h-0 basis-[42%]">{listPanel}</div>
+                <div className="min-h-0 flex-1">{editorPanel}</div>
+              </div>
+            ) : (
+              <ResizablePanelGroup
+                direction="horizontal"
+                className="h-full min-h-0 min-w-0"
               >
-                <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden rounded-lg border bg-card lg:rounded-r-none">
-                  <div className="space-y-2.5 border-b p-3">
-                    <div className="flex items-center gap-2">
-                      <Input
-                        value={searchQuery}
-                        onChange={(event) => setSearchQuery(event.target.value)}
-                        placeholder={t("searchPlaceholder")}
-                      />
-                      <Button size="sm" onClick={startNew} disabled={saving}>
-                        <Plus className="h-3.5 w-3.5" />
-                        {t("newCommand")}
-                      </Button>
-                    </div>
-                  </div>
+                <ResizablePanel
+                  defaultSize={36}
+                  minSize={leftMinSize}
+                  maxSize={leftMaxSize}
+                >
+                  {listPanel}
+                </ResizablePanel>
 
-                  {loadError ? (
-                    <div className="m-3 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-                      {loadError}
-                    </div>
-                  ) : loading ? (
-                    <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">
-                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                      {tCommon("loading")}
-                    </div>
-                  ) : filteredCommands.length === 0 ? (
-                    <div className="flex flex-1 items-center justify-center px-4 text-center text-xs text-muted-foreground">
-                      {commands.length === 0 ? t("empty") : t("noResults")}
-                    </div>
-                  ) : (
-                    <Reorder.Group
-                      as="div"
-                      axis="y"
-                      values={filteredCommands}
-                      onReorder={handleReorder}
-                      className="min-h-0 flex-1 space-y-2 overflow-y-auto p-2"
-                    >
-                      {filteredCommands.map((command) => {
-                        const dragDisabled =
-                          reordering ||
-                          searchActive ||
-                          filteredCommands.length < 2
-                        return (
-                          <CommandReorderItem
-                            key={command.id}
-                            command={command}
-                            selected={selectedId === command.id}
-                            disabled={dragDisabled}
-                            onSelect={selectCommand}
-                            onDragEnd={() => {
-                              const order = pendingOrderRef.current
-                              pendingOrderRef.current = null
-                              if (order && !reordering) {
-                                persistReorder(order).catch((err) => {
-                                  console.error(
-                                    "[CommandManage] reorder failed:",
-                                    err
-                                  )
-                                })
-                              }
-                            }}
-                          >
-                            {(startDrag) => (
-                              <div className="flex items-center gap-2 overflow-hidden">
-                                <button
-                                  type="button"
-                                  className="cursor-grab rounded p-0.5 text-muted-foreground hover:bg-muted active:cursor-grabbing disabled:cursor-default disabled:opacity-40"
-                                  title={t("dragSort")}
-                                  aria-label={t("dragSortCommand", {
-                                    name: command.name,
-                                  })}
-                                  onPointerDown={startDrag}
-                                  onClick={(event) => event.stopPropagation()}
-                                  disabled={dragDisabled}
-                                >
-                                  <GripVertical className="h-3.5 w-3.5" />
-                                </button>
-                                <div className="min-w-0 flex-1">
-                                  <div className="flex items-center gap-1.5">
-                                    <span className="truncate text-sm font-medium">
-                                      {command.name}
-                                    </span>
-                                    {isLocalCommand(command) ? (
-                                      <Monitor
-                                        className="h-3 w-3 shrink-0 text-muted-foreground"
-                                        aria-label={t("runLocalLabel")}
-                                      />
-                                    ) : null}
-                                    {isGlobalCommandId(command.id) ? (
-                                      <Globe
-                                        className="h-3 w-3 shrink-0 text-muted-foreground"
-                                        aria-label={t("globalLabel")}
-                                      />
-                                    ) : null}
-                                  </div>
-                                  <div className="mt-0.5 truncate font-mono text-2xs text-muted-foreground">
-                                    {command.command}
-                                  </div>
-                                </div>
-                              </div>
-                            )}
-                          </CommandReorderItem>
-                        )
-                      })}
-                    </Reorder.Group>
-                  )}
-                </div>
-              </ResizablePanel>
+                <ResizableHandle withHandle />
 
-              <ResizableHandle withHandle />
-
-              <ResizablePanel defaultSize={64} minSize={rightMinSize}>
-                <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden rounded-lg border bg-card lg:rounded-l-none lg:border-l-0">
-                  <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
-                    <div className="space-y-1.5">
-                      <Label htmlFor="folder-command-name" className="text-xs">
-                        {t("nameLabel")}
-                      </Label>
-                      <Input
-                        id="folder-command-name"
-                        value={draft.name}
-                        onChange={(event) =>
-                          updateDraft({ name: event.target.value })
-                        }
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label
-                        htmlFor="folder-command-command"
-                        className="text-xs"
-                      >
-                        {t("commandLabel")}
-                      </Label>
-                      <Input
-                        id="folder-command-command"
-                        className="font-mono"
-                        value={draft.command}
-                        placeholder="pnpm dev"
-                        onChange={(event) =>
-                          updateDraft({ command: event.target.value })
-                        }
-                      />
-                    </div>
-                    {/* Only the desktop app runs a command on its own machine. */}
-                    {isDesktop() ? (
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="space-y-0.5">
-                          <Label
-                            htmlFor="folder-command-run-local"
-                            className="text-xs"
-                          >
-                            {t("runLocalLabel")}
-                          </Label>
-                          <p className="text-xs text-muted-foreground">
-                            {t.rich("runLocalHint", {
-                              ...localHintValues,
-                              code: hintLiteral,
-                            })}
-                          </p>
-                        </div>
-                        <Switch
-                          id="folder-command-run-local"
-                          checked={draft.runLocal}
-                          onCheckedChange={(checked) =>
-                            updateDraft({ runLocal: checked })
-                          }
-                        />
-                      </div>
-                    ) : null}
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="space-y-0.5">
-                        <Label
-                          htmlFor="folder-command-global"
-                          className="text-xs"
-                        >
-                          {t("globalLabel")}
-                        </Label>
-                        <p className="text-xs text-muted-foreground">
-                          {t("globalHint")}
-                        </p>
-                      </div>
-                      <Switch
-                        id="folder-command-global"
-                        checked={draft.global}
-                        onCheckedChange={(checked) =>
-                          updateDraft({ global: checked })
-                        }
-                      />
-                    </div>
-                  </div>
-
-                  <div className="space-y-3 border-t px-4 py-3">
-                    {formError ? (
-                      <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-                        {formError}
-                      </div>
-                    ) : null}
-                    <div className="flex items-center justify-between gap-2">
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() => setDeleteTargetId(draft.id)}
-                        disabled={
-                          deleting || saving || loading || draft.id === null
-                        }
-                        className="text-red-500 hover:text-red-500"
-                      >
-                        {deleting ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Trash2 className="h-3.5 w-3.5" />
-                        )}
-                        {tCommon("delete")}
-                      </Button>
-                      <Button
-                        size="sm"
-                        onClick={() => {
-                          handleSave().catch((err) => {
-                            console.error("[CommandManage] save failed:", err)
-                          })
-                        }}
-                        disabled={saveDisabled}
-                      >
-                        {saving ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Save className="h-3.5 w-3.5" />
-                        )}
-                        {tCommon("save")}
-                      </Button>
-                    </div>
-                  </div>
-                </div>
-              </ResizablePanel>
-            </ResizablePanelGroup>
+                <ResizablePanel defaultSize={64} minSize={rightMinSize}>
+                  {editorPanel}
+                </ResizablePanel>
+              </ResizablePanelGroup>
+            )}
           </div>
         </DialogContent>
       </Dialog>

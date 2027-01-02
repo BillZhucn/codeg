@@ -433,7 +433,7 @@ export function ChannelEventsTab() {
 
       <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <TabsList>
+          <TabsList className="max-w-full justify-start overflow-x-auto [scrollbar-width:none]">
             <TabsTrigger value="webhooks">{t("webhooksTitle")}</TabsTrigger>
             <TabsTrigger value="format">{t("docsTitle")}</TabsTrigger>
           </TabsList>

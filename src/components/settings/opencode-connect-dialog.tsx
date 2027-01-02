@@ -293,7 +293,7 @@ export function OpenCodeConnectDialog({
                       selected === item.id && "bg-accent text-accent-foreground"
                     )}
                   >
-                    <span className="truncate">{item.name}</span>
+                    <span className="min-w-0 truncate">{item.name}</span>
                     {item.connections.length > 0 && (
                       <Badge
                         variant="outline"
@@ -302,7 +302,7 @@ export function OpenCodeConnectDialog({
                         {t("openCode.connect.connectedBadge")}
                       </Badge>
                     )}
-                    <span className="ml-auto shrink-0 pl-2 text-3xs text-muted-foreground">
+                    <span className="ml-auto max-w-[45%] shrink-0 truncate pl-2 text-3xs text-muted-foreground">
                       {item.id}
                     </span>
                   </button>
@@ -682,7 +682,7 @@ export function OpenCodeCustomProviderDialog({
             />
           </div>
           <div className="space-y-1.5 md:col-span-2">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
               <label className="text-2xs text-muted-foreground">
                 {t("openCode.connect.modelsList")}
               </label>

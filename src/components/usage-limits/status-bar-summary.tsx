@@ -722,7 +722,7 @@ export function UsageLimitsStatusSummary() {
                     {reportTitle(report)}
                   </span>
                   {badgeText ? (
-                    <span className="max-w-40 shrink-0 truncate rounded border border-border px-1 text-[0.625rem] text-muted-foreground">
+                    <span className="min-w-0 max-w-[45%] shrink truncate rounded border border-border px-1 text-[0.625rem] text-muted-foreground">
                       {badgeText}
                     </span>
                   ) : null}

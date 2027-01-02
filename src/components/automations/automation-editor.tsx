@@ -505,7 +505,7 @@ export function AutomationEditor({
         <div
           role="group"
           aria-label={t("sectionAction")}
-          className="inline-flex w-fit rounded-lg border border-border bg-card/40 p-0.5"
+          className="inline-flex w-fit max-w-full flex-wrap rounded-lg border border-border bg-card/40 p-0.5"
         >
           {(
             [
@@ -626,7 +626,7 @@ export function AutomationEditor({
         <div
           role="group"
           aria-label={t("trigger")}
-          className="inline-flex w-fit rounded-lg border border-border bg-card/40 p-0.5"
+          className="inline-flex w-fit max-w-full flex-wrap rounded-lg border border-border bg-card/40 p-0.5"
         >
           {(
             [
@@ -672,7 +672,7 @@ export function AutomationEditor({
                 onChange={(e) => setCron(e.target.value)}
                 placeholder={t("cronPlaceholder")}
                 aria-label={t("cron")}
-                className="flex-1 font-mono"
+                className="min-w-0 flex-1 font-mono"
               />
               <Button
                 type="button"

@@ -765,7 +765,7 @@ function TaskEditorBody({
         ) : null}
       </div>
 
-      <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border px-4 py-3">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border px-4 py-3">
         <Popover open={templatesOpen} onOpenChange={setTemplatesOpen}>
           <PopoverTrigger asChild>
             <Button

@@ -423,15 +423,16 @@ export function ConnectCard({ item }: { item: NoticeItem }) {
             </p>
             {unconnected ? (
               <div
-                className="flex items-center justify-between gap-2"
+                className="flex flex-wrap items-center justify-between gap-2"
                 data-pa-meet-account-hint
               >
-                <span className="min-w-0">
+                <span className="min-w-0 flex-[1_1_9rem]">
                   {t("accountHint", { forge: forgeName(unconnected.provider) })}
                 </span>
                 <Button
                   size="xs"
                   variant="secondary"
+                  className="ms-auto"
                   disabled={readOnly}
                   data-pa-meet-connect-account
                   onClick={() =>

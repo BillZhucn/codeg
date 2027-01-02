@@ -996,6 +996,9 @@ describe("SystemNetworkSettings — fork download and upstream notice", () => {
       name: "Download v0.54.6 from GitHub",
     })
     expect(downloadBtn).toBeVisible()
+    expect(downloadBtn).toHaveClass("max-w-full", "whitespace-normal")
+    expect(downloadBtn.parentElement).toHaveClass("flex-wrap", "max-w-full")
+    expect(downloadBtn.parentElement?.parentElement).toHaveClass("flex-wrap")
     expect(
       screen.queryByRole("button", { name: /Upgrade to v0\.54\.6/ })
     ).toBeNull()

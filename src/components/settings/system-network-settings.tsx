@@ -491,8 +491,10 @@ export function SystemNetworkSettings() {
     <ScrollArea className="h-full">
       <div className="w-full space-y-4 p-3 md:p-4">
         <section className="space-y-1">
-          <div className="flex items-center justify-between">
-            <h1 className="text-sm font-semibold">{t("sectionTitle")}</h1>
+          <div className="flex items-center justify-between gap-2">
+            <h1 className="min-w-0 text-sm font-semibold">
+              {t("sectionTitle")}
+            </h1>
             <Button
               variant="ghost"
               className="size-5 rounded-4xl"
@@ -527,8 +529,8 @@ export function SystemNetworkSettings() {
           </p>
 
           <div className="rounded-md border bg-muted/20 px-3 py-3 text-xs space-y-2">
-            <div className="flex items-center justify-between gap-3">
-              <div className="space-y-0.5">
+            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+              <div className="min-w-0 flex-[1_1_10rem] space-y-0.5">
                 <p className="text-muted-foreground">
                   {t("currentVersion")}：
                   {currentVersion ? `v${currentVersion}` : "-"}
@@ -547,7 +549,7 @@ export function SystemNetworkSettings() {
                   size="sm"
                   disabled
                   aria-busy="true"
-                  className="w-[9.5rem] justify-center transition-none"
+                  className="ms-auto min-w-[9.5rem] max-w-full justify-center transition-none"
                 >
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   {t("checking")}
@@ -557,6 +559,7 @@ export function SystemNetworkSettings() {
                 // (IDE-style "Restart to update").
                 <Button
                   size="sm"
+                  className="ms-auto h-auto min-h-8 max-w-full whitespace-normal text-center"
                   onClick={() => void restart()}
                   disabled={isBusy}
                 >
@@ -568,7 +571,7 @@ export function SystemNetworkSettings() {
                   size="sm"
                   disabled
                   aria-busy="true"
-                  className="w-[9.5rem] justify-center transition-none"
+                  className="ms-auto min-w-[9.5rem] max-w-full justify-center transition-none"
                 >
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   {t("updating")}
@@ -579,16 +582,21 @@ export function SystemNetworkSettings() {
                 // protocol. External GitHub fork releases download directly
                 // from GitHub; legacy servers fall back to "view release".
                 canInstallInPlace ? (
-                  <Button size="sm" onClick={() => void startUpdate()}>
+                  <Button
+                    size="sm"
+                    className="ms-auto h-auto min-h-8 max-w-full whitespace-normal text-center"
+                    onClick={() => void startUpdate()}
+                  >
                     <ArrowUpCircle className="h-3.5 w-3.5" />
                     {t("upgradeTo", { version: availableUpdate.version })}
                   </Button>
                 ) : isForkGithubDownload ? (
-                  <div className="flex items-center gap-2">
+                  <div className="ms-auto flex max-w-full flex-wrap items-center justify-end gap-2">
                     {forkReleasePageUrl && (
                       <Button
                         size="sm"
                         variant="outline"
+                        className="max-w-full"
                         onClick={() => void openUrl(forkReleasePageUrl)}
                       >
                         {t("viewOnGithub")}
@@ -596,6 +604,7 @@ export function SystemNetworkSettings() {
                     )}
                     <Button
                       size="sm"
+                      className="h-auto min-h-8 max-w-full whitespace-normal text-center"
                       onClick={() => void openUrl(forkDownloadTarget)}
                     >
                       <Download className="h-3.5 w-3.5" />
@@ -607,6 +616,7 @@ export function SystemNetworkSettings() {
                 ) : (
                   <Button
                     size="sm"
+                    className="ms-auto h-auto min-h-8 max-w-full whitespace-normal text-center"
                     onClick={() => openUrl(FORK_RELEASES_LATEST_URL)}
                   >
                     <ArrowUpCircle className="h-3.5 w-3.5" />
@@ -619,7 +629,7 @@ export function SystemNetworkSettings() {
                   size="sm"
                   onClick={checkForUpdates}
                   disabled={isBusy}
-                  className="w-[9.5rem] justify-center transition-none"
+                  className="ms-auto min-w-[9.5rem] max-w-full justify-center transition-none"
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
                   {t("checkUpdate")}
@@ -681,13 +691,14 @@ export function SystemNetworkSettings() {
             )}
 
             {canRollback && (
-              <div className="flex items-center justify-between gap-3 pt-1">
-                <span className="text-muted-foreground/80 text-2xs leading-5">
+              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 pt-1">
+                <span className="min-w-0 flex-[1_1_10rem] text-muted-foreground/80 text-2xs leading-5">
                   {t("rollbackDescription")}
                 </span>
                 <Button
                   size="sm"
                   variant="outline"
+                  className="ms-auto"
                   onClick={() => setRollbackConfirmOpen(true)}
                   disabled={isBusy}
                 >
@@ -727,12 +738,12 @@ export function SystemNetworkSettings() {
 
             {availableUpdate && (
               <div className="space-y-2 pt-2 border-t border-border/70">
-                <div className="flex items-center justify-between gap-3">
-                  <span className="font-medium">
+                <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                  <span className="min-w-0 font-medium">
                     {t("upgradableVersion")}：v{availableUpdate.version}
                   </span>
                   {formattedUpdateDate && (
-                    <span className="text-muted-foreground text-2xs">
+                    <span className="shrink-0 text-muted-foreground text-2xs">
                       {formattedUpdateDate}
                     </span>
                   )}
@@ -748,10 +759,10 @@ export function SystemNetworkSettings() {
 
           {upstreamAvailable && (
             <div className="rounded-md border border-amber-500/30 bg-amber-500/5 px-3 py-3 text-xs space-y-2">
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2 font-medium text-amber-500">
+              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+                <div className="flex min-w-0 flex-[1_1_10rem] items-center gap-2 font-medium text-amber-500">
                   <GitBranch className="h-3.5 w-3.5 shrink-0" />
-                  <span>
+                  <span className="min-w-0 break-words">
                     {t("upstreamUpdateFound", {
                       version: upstreamAvailable.version,
                       base: upstreamAvailable.baseVersion,
@@ -761,6 +772,7 @@ export function SystemNetworkSettings() {
                 <Button
                   size="sm"
                   variant="outline"
+                  className="ms-auto h-auto min-h-8 max-w-full whitespace-normal text-center"
                   onClick={() => void openUrl(upstreamReleaseTarget)}
                 >
                   <ExternalLink className="h-3.5 w-3.5" />
@@ -769,8 +781,8 @@ export function SystemNetworkSettings() {
                   })}
                 </Button>
               </div>
-              <div className="flex items-center justify-between gap-2 text-2xs text-muted-foreground">
-                <span>{t("upstreamUpdateHint")}</span>
+              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-2xs text-muted-foreground">
+                <span className="min-w-0">{t("upstreamUpdateHint")}</span>
                 {formattedUpstreamDate && (
                   <span className="shrink-0">{formattedUpstreamDate}</span>
                 )}
@@ -784,7 +796,7 @@ export function SystemNetworkSettings() {
           )}
 
           {bannerError && (
-            <div className="rounded-md border border-red-500/30 bg-red-500/5 px-3 py-2 text-xs text-red-400">
+            <div className="rounded-md border border-red-500/30 bg-red-500/5 px-3 py-2 text-xs text-red-400 break-words">
               {t("updateError", { message: bannerError })}
             </div>
           )}
@@ -833,7 +845,7 @@ export function SystemNetworkSettings() {
           </p>
 
           {loadError && (
-            <div className="rounded-md border border-red-500/30 bg-red-500/5 px-3 py-2 text-xs text-red-400">
+            <div className="rounded-md border border-red-500/30 bg-red-500/5 px-3 py-2 text-xs text-red-400 break-words">
               {t("loadFailed", { message: loadError })}
             </div>
           )}

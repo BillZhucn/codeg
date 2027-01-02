@@ -812,7 +812,7 @@ export function ConfigSyncSettings() {
 
       <div className="border-t pt-4 space-y-4">
         <div className="flex items-center justify-between gap-4">
-          <div className="space-y-1">
+          <div className="min-w-0 flex-1 space-y-1">
             <Label
               htmlFor="config-sync-enabled"
               className="text-xs font-medium"
@@ -949,7 +949,7 @@ export function ConfigSyncSettings() {
             <p className="text-2xs text-muted-foreground">{t("profileHint")}</p>
 
             <div className="flex items-center justify-between gap-4">
-              <div className="space-y-1">
+              <div className="min-w-0 flex-1 space-y-1">
                 <Label
                   htmlFor="config-sync-encrypt"
                   className="text-xs font-medium"
@@ -995,7 +995,7 @@ export function ConfigSyncSettings() {
             ) : null}
 
             <div className="flex items-center justify-between gap-4">
-              <div className="space-y-1">
+              <div className="min-w-0 flex-1 space-y-1">
                 <Label
                   htmlFor="config-sync-auto"
                   className="text-xs font-medium"
@@ -1093,7 +1093,7 @@ export function ConfigSyncSettings() {
               >
                 <div className="flex items-start gap-2">
                   <TriangleAlert className="h-4 w-4 shrink-0 text-amber-600" />
-                  <div className="space-y-1">
+                  <div className="min-w-0 space-y-1 break-words">
                     <p className="text-xs font-medium">{t("conflictTitle")}</p>
                     <p className="text-2xs text-muted-foreground leading-5">
                       {t("conflictBody", {

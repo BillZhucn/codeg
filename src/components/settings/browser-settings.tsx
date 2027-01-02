@@ -50,7 +50,11 @@ import {
 } from "lucide-react"
 import { toast } from "sonner"
 
-import { SettingCard, SettingRow } from "@/components/shared/setting-card"
+import {
+  SettingCard,
+  SettingItemRow,
+  SettingRow,
+} from "@/components/shared/setting-card"
 import {
   AlertDialog,
   AlertDialogAction,
@@ -269,22 +273,25 @@ function HostRulesEditor({
   return (
     <div className="space-y-1.5">
       {managed.map((rule, index) => (
-        <div
+        <SettingItemRow
           key={`managed:${index}:${rule.pattern}`}
-          className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-muted/40 px-3 py-2"
+          surface="muted"
           title={t("ruleManaged")}
-        >
-          <span className="flex min-w-0 items-center gap-2">
-            <Lock
-              className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
-              aria-label={t("ruleManaged")}
-            />
-            <span className="truncate font-mono text-xs">{rule.pattern}</span>
-          </span>
-          <span className="shrink-0 text-xs text-muted-foreground">
-            {t(ACTION_LABEL_KEYS[rule.action])}
-          </span>
-        </div>
+          label={
+            <span className="flex min-w-0 items-center gap-2">
+              <Lock
+                className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
+                aria-label={t("ruleManaged")}
+              />
+              <span className="truncate font-mono text-xs">{rule.pattern}</span>
+            </span>
+          }
+          control={
+            <span className="text-xs text-muted-foreground">
+              {t(ACTION_LABEL_KEYS[rule.action])}
+            </span>
+          }
+        />
       ))}
       {rules.map((rule, index) => (
         <div
@@ -305,7 +312,7 @@ function HostRulesEditor({
             >
               <SelectTrigger
                 size="sm"
-                className="w-40 bg-background text-xs max-sm:flex-1"
+                className="min-w-0 w-40 bg-background text-xs max-sm:flex-1"
                 aria-label={t("ruleActionFor", { pattern: rule.pattern })}
               >
                 <SelectValue />
@@ -370,7 +377,7 @@ function HostRulesEditor({
         >
           <SelectTrigger
             size="sm"
-            className="w-40 bg-background text-xs max-sm:flex-1"
+            className="min-w-0 w-40 bg-background text-xs max-sm:flex-1"
             aria-label={t("ruleActionLabel")}
           >
             <SelectValue />
@@ -796,33 +803,33 @@ export function BrowserSettings() {
                 {LINK_SOURCES.map((source) => {
                   const label = t(SOURCE_LABEL_KEYS[source])
                   return (
-                    <div
+                    <SettingItemRow
                       key={source}
-                      className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-background px-3 py-2"
-                    >
-                      <span className="min-w-0 truncate text-sm">{label}</span>
-                      <Select
-                        value={prefs.defaultTarget[source]}
-                        onValueChange={(value) =>
-                          setDefaultLinkTarget(source, value as LinkTarget)
-                        }
-                      >
-                        <SelectTrigger
-                          size="sm"
-                          className="w-44 bg-background text-xs"
-                          aria-label={label}
+                      label={label}
+                      control={
+                        <Select
+                          value={prefs.defaultTarget[source]}
+                          onValueChange={(value) =>
+                            setDefaultLinkTarget(source, value as LinkTarget)
+                          }
                         >
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent align="end">
-                          {TARGETS.map((target) => (
-                            <SelectItem key={target} value={target}>
-                              {t(TARGET_LABEL_KEYS[target])}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
+                          <SelectTrigger
+                            size="sm"
+                            className="w-44 bg-background text-xs"
+                            aria-label={label}
+                          >
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent align="end">
+                            {TARGETS.map((target) => (
+                              <SelectItem key={target} value={target}>
+                                {t(TARGET_LABEL_KEYS[target])}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      }
+                    />
                   )
                 })}
               </div>

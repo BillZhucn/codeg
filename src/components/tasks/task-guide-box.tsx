@@ -312,13 +312,13 @@ export function TaskGuideBox({
       {mode !== "guide" ? (
         <div
           role="status"
-          className="flex items-start gap-2 rounded-lg bg-muted px-2.5 py-2 text-[0.8125rem] leading-snug text-foreground"
+          className="flex flex-wrap items-start gap-2 rounded-lg bg-muted px-2.5 py-2 text-[0.8125rem] leading-snug text-foreground"
         >
           <Info
             className="mt-px size-3.5 shrink-0 text-muted-foreground"
             aria-hidden="true"
           />
-          <span className="min-w-0 flex-1 break-words">
+          <span className="min-w-0 flex-[1_1_10rem] break-words">
             {t(STATE_KEYS[mode])}
           </span>
           {mode === "mergeQueued" ? (
@@ -326,7 +326,7 @@ export function TaskGuideBox({
               type="button"
               variant="outline"
               size="sm"
-              className="-my-1 shrink-0"
+              className="-my-1 ms-auto shrink-0"
               onClick={() => void unqueue()}
             >
               <ListX className="size-3.5" aria-hidden="true" />
@@ -360,7 +360,7 @@ export function TaskGuideBox({
           <span className="min-w-0 break-words">{error.message}</span>
         </p>
       ) : null}
-      <div className="flex items-center justify-end gap-2">
+      <div className="flex flex-wrap items-center justify-end gap-2">
         {mode === "followUp" ? (
           <Select
             value={intent}
@@ -368,7 +368,7 @@ export function TaskGuideBox({
           >
             <SelectTrigger
               size="sm"
-              className="me-auto w-auto min-w-0 max-w-[14rem] text-xs"
+              className="me-auto w-auto min-w-0 max-w-full text-xs sm:max-w-[14rem]"
               aria-label={t("actionFollowUp")}
             >
               <SelectValue />

@@ -180,7 +180,7 @@ function FeedbackEntryCard({ entry }: { entry: ForgeWatchFeedbackEntry }) {
             </span>
           ) : null}
           {entry.location ? (
-            <span className="truncate rounded bg-background/60 px-1.5 py-0.5 font-mono text-[11px] text-foreground/80">
+            <span className="max-w-full truncate rounded bg-background/60 px-1.5 py-0.5 font-mono text-[11px] text-foreground/80">
               {entry.location}
             </span>
           ) : null}
@@ -230,16 +230,16 @@ function WorkflowJobList({ jobs }: { jobs: readonly ForgeWatchJobEntry[] }) {
                 {job.url ? (
                   <BrowserLink
                     href={job.url}
-                    className="inline-flex items-center gap-1 font-medium text-foreground/90 hover:underline"
+                    className="inline-flex max-w-full min-w-0 items-center gap-1 font-medium text-foreground/90 hover:underline"
                   >
-                    <span>{job.name}</span>
+                    <span className="min-w-0 wrap-anywhere">{job.name}</span>
                     <ExternalLink
                       className="size-2.5 shrink-0 opacity-70"
                       aria-hidden="true"
                     />
                   </BrowserLink>
                 ) : (
-                  <span className="font-medium text-foreground/90">
+                  <span className="min-w-0 wrap-anywhere font-medium text-foreground/90">
                     {job.name}
                   </span>
                 )}
@@ -248,7 +248,7 @@ function WorkflowJobList({ jobs }: { jobs: readonly ForgeWatchJobEntry[] }) {
                 </span>
               </div>
               {job.failedSteps ? (
-                <div className="mt-0.5 text-[11px] text-destructive/90">
+                <div className="mt-0.5 min-w-0 wrap-anywhere text-[11px] text-destructive/90">
                   {t("forgeWatchFailedSteps", { steps: job.failedSteps })}
                 </div>
               ) : null}
@@ -428,12 +428,12 @@ function SingleWatchUpdateBlock({
           <span className="font-medium text-foreground">{update.target}</span>
         )}
         {update.branch ? (
-          <span className="inline-flex items-center gap-1 rounded-full bg-background/55 px-1.5 py-0.5 font-mono text-[11px] text-foreground/80">
+          <span className="inline-flex max-w-full min-w-0 items-center gap-1 rounded-full bg-background/55 px-1.5 py-0.5 font-mono text-[11px] text-foreground/80">
             <GitBranch
               className="size-3 shrink-0 opacity-75"
               aria-hidden="true"
             />
-            <span>{update.branch}</span>
+            <span className="min-w-0 truncate">{update.branch}</span>
           </span>
         ) : null}
         {update.headSha ? (

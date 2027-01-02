@@ -48,7 +48,11 @@ function OpenPage({
   variant?: "outline"
 }) {
   return (
-    <Button asChild variant={variant}>
+    <Button
+      asChild
+      variant={variant}
+      className="h-auto min-h-9 max-w-full whitespace-normal text-center"
+    >
       <BrowserLink href={url}>
         <ExternalLink aria-hidden />
         {label}
@@ -143,7 +147,10 @@ export function DeviceCodePane({
         </code>
       ) : null}
       <div className="flex flex-wrap items-center gap-2">
-        <Button asChild>
+        <Button
+          asChild
+          className="h-auto min-h-9 max-w-full whitespace-normal text-center"
+        >
           <BrowserLink href={url} onClick={copy}>
             <ExternalLink aria-hidden />
             {t(userCode ? "deviceCode.copyAndOpen" : "openPage")}

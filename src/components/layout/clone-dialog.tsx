@@ -136,12 +136,14 @@ export function CloneDialog({
               browseLabel={t("browseDirectory")}
             />
             {targetDir && url && (
-              <p className="text-xs text-muted-foreground">
+              <p className="break-all text-xs text-muted-foreground">
                 {t("clonePath", { path: fullPath })}
               </p>
             )}
           </div>
-          {error && <p className="text-sm text-destructive">{error}</p>}
+          {error && (
+            <p className="break-words text-sm text-destructive">{error}</p>
+          )}
         </div>
         <DialogFooter>
           <Button

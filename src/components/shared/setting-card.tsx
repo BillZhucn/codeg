@@ -65,7 +65,9 @@ export function SettingNote({
           <Icon className="size-3.5 text-muted-foreground" aria-hidden="true" />
         </span>
       ) : null}
-      <p className="text-xs leading-5 text-muted-foreground">{children}</p>
+      <p className="min-w-0 break-words text-xs leading-5 text-muted-foreground">
+        {children}
+      </p>
     </div>
   )
 }
@@ -89,21 +91,48 @@ export function SettingGroup({
   /** Compact control at the end of the first line. */
   control?: React.ReactNode
 }) {
+  const phone = useMobileUi()
   const explanation = description ? (
-    <p className="min-w-0 text-xs leading-5 text-muted-foreground">
+    <p
+      className={cn(
+        "min-w-0 break-words text-xs leading-5 text-muted-foreground",
+        !title && phone && SETTING_CONTROL_STACK_TEXT
+      )}
+    >
       {description}
     </p>
   ) : null
   return (
     <section className={cn("space-y-2", className)} {...props}>
       <div className="space-y-0.5 px-1">
-        <div className="flex min-h-6 items-center justify-between gap-3">
+        <div
+          className={cn(
+            "flex min-h-6 items-center justify-between gap-3",
+            phone && SETTING_CONTROL_STACK_ROW
+          )}
+        >
           {title ? (
-            <h3 className="min-w-0 text-sm font-medium">{title}</h3>
+            <h3
+              className={cn(
+                "min-w-0 text-sm font-medium",
+                phone && SETTING_CONTROL_STACK_TEXT
+              )}
+            >
+              {title}
+            </h3>
           ) : (
             explanation
           )}
-          {control ? <div className="ms-auto shrink-0">{control}</div> : null}
+          {control ? (
+            <div
+              className={cn(
+                "ms-auto shrink-0",
+                phone && SETTING_CONTROL_STACK_CONTROL
+              )}
+            >
+              {control}
+            </div>
+          ) : null}
         </div>
         {title ? explanation : null}
       </div>
@@ -178,7 +207,7 @@ export function SettingRow({
             {title}
           </Label>
           {beside ? (
-            <span className="text-xs leading-5 text-muted-foreground">
+            <span className="break-words text-xs leading-5 text-muted-foreground">
               {beside}
             </span>
           ) : null}
@@ -216,11 +245,273 @@ export function SettingRow({
 export const SETTING_CONTROL_STACK_ROW = "flex-wrap gap-y-2"
 export const SETTING_CONTROL_STACK_TEXT = "flex-[1_1_10rem]"
 export const SETTING_CONTROL_STACK_CONTROL = [
-  "ms-auto max-w-full",
+  "ms-auto min-w-0 max-w-full",
   "has-[>[role=combobox]]:basis-full [&>[role=combobox]]:w-full",
   // Not a hidden one: a switch inside a form keeps an aria-hidden input
   // beside it for the form's sake, and is still a switch.
   "has-[>input:not([aria-hidden])]:basis-full [&>input:not([aria-hidden])]:w-full",
   "has-[>textarea]:basis-full [&>textarea]:w-full",
   "has-[>[data-field]]:basis-full [&>[data-field]]:w-full",
+  "has-[>[data-control-group]]:basis-full [&>[data-control-group]]:w-full [&>[data-control-group]>[role=combobox]]:min-w-0 [&>[data-control-group]>[role=combobox]]:flex-1",
 ].join(" ")
+
+/**
+ * Shared text + control horizontal layout for settings rows that don't use
+ * {@link SettingRow}'s outer card padding (e.g. `agent-options-editor`).
+ * Desktop keeps one horizontal row; the phone UI stacks fields full-width
+ * under the label via {@link SETTING_CONTROL_STACK_CONTROL}.
+ */
+export function SettingControlLayout({
+  align = "center",
+  text,
+  control,
+  className,
+  textClassName,
+  controlClassName,
+}: {
+  align?: "start" | "center"
+  text: React.ReactNode
+  control?: React.ReactNode
+  className?: string
+  textClassName?: string
+  controlClassName?: string
+}) {
+  const phone = useMobileUi()
+  return (
+    <div
+      className={cn(
+        "flex justify-between gap-3",
+        phone && SETTING_CONTROL_STACK_ROW,
+        align === "start" ? "items-start" : "items-center",
+        className
+      )}
+    >
+      <div
+        className={cn(
+          "min-w-0",
+          phone && SETTING_CONTROL_STACK_TEXT,
+          textClassName
+        )}
+      >
+        {text}
+      </div>
+      {control ? (
+        <div
+          className={cn(
+            "shrink-0",
+            phone && SETTING_CONTROL_STACK_CONTROL,
+            controlClassName
+          )}
+        >
+          {control}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+/**
+ * One bordered sub-row inside a {@link SettingRow} (e.g. per-event sound
+ * picker, per-source link target, or managed host rule). Keeps a single
+ * horizontal line on desktop and stacks wide fields or `[data-control-group]`
+ * clusters full-width underneath the label in the phone UI.
+ */
+export function SettingItemRow({
+  label,
+  control,
+  surface = "background",
+  title,
+  className,
+}: {
+  label: React.ReactNode
+  control: React.ReactNode
+  surface?: "background" | "muted"
+  title?: string
+  className?: string
+}) {
+  const phone = useMobileUi()
+  return (
+    <div
+      title={title}
+      className={cn(
+        "flex items-center justify-between gap-3 rounded-lg border border-border/70 px-3 py-2",
+        surface === "muted" ? "bg-muted/40" : "bg-background",
+        phone && SETTING_CONTROL_STACK_ROW,
+        className
+      )}
+    >
+      <div
+        className={cn(
+          "min-w-0 text-sm",
+          phone ? "flex-[1_1_9rem] break-words" : "truncate"
+        )}
+      >
+        {label}
+      </div>
+      <div className={cn("shrink-0", phone && SETTING_CONTROL_STACK_CONTROL)}>
+        {control}
+      </div>
+    </div>
+  )
+}
+
+/**
+ * Inline primary input with trailing controls (selects / action buttons).
+ * Stays single-row on desktop; in the phone UI the input takes the first line
+ * at full width and the trailing controls wrap underneath.
+ */
+export function SettingInlineInputRow({
+  input,
+  controls,
+  className,
+}: {
+  input: React.ReactNode
+  controls: React.ReactNode
+  className?: string
+}) {
+  const phone = useMobileUi()
+  if (!phone) {
+    return (
+      <div className={cn("flex items-center gap-2", className)}>
+        {input}
+        {controls}
+      </div>
+    )
+  }
+  return (
+    <div className={cn("flex flex-wrap items-center gap-2", className)}>
+      <div className="min-w-0 basis-full [&>input]:w-full">{input}</div>
+      <div className="ms-auto flex max-w-full flex-1 flex-wrap items-center justify-end gap-2 [&>[role=combobox]]:min-w-0 [&>[role=combobox]]:flex-1">
+        {controls}
+      </div>
+    </div>
+  )
+}
+
+const OPTION_GRID_COLUMNS = {
+  compact: {
+    desktop: "grid-cols-3 sm:grid-cols-4 md:grid-cols-6",
+    phone: "grid-cols-2",
+  },
+  wide: {
+    desktop: "grid-cols-2 sm:grid-cols-3 md:grid-cols-4",
+    phone: "grid-cols-1",
+  },
+} as const
+
+/**
+ * Choice tile grid (theme swatches, extension themes) that uses fewer columns
+ * in the phone UI so labels and badges stay legible without section-level
+ * responsive overrides.
+ */
+export function SettingOptionGrid({
+  variant,
+  className,
+  ...props
+}: React.ComponentProps<"div"> & {
+  variant: keyof typeof OPTION_GRID_COLUMNS
+}) {
+  const phone = useMobileUi()
+  const cols = OPTION_GRID_COLUMNS[variant]
+  return (
+    <div
+      className={cn("grid gap-2", phone ? cols.phone : cols.desktop, className)}
+      {...props}
+    />
+  )
+}
+
+const FIELD_BOX_WIDTH = {
+  md: "w-56",
+  lg: "w-72",
+} as const
+
+/**
+ * Standalone select/input width wrapper for settings sections: fixed desktop
+ * measure (`w-56` / `w-72`) that expands to full row width in the phone UI.
+ */
+export function SettingFieldBox({
+  width = "md",
+  className,
+  ...props
+}: React.ComponentProps<"div"> & {
+  width?: keyof typeof FIELD_BOX_WIDTH
+}) {
+  const phone = useMobileUi()
+  return (
+    <div
+      className={cn(
+        "min-w-0 max-w-full",
+        phone
+          ? "w-full flex-1 [&>[role=combobox]]:w-full [&>input]:w-full"
+          : cn(
+              FIELD_BOX_WIDTH[width],
+              "[&>[role=combobox]]:w-full [&>input]:w-full"
+            ),
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+/**
+ * Two-field pair beside a row action button: side-by-side on desktop, stacked
+ * vertically in the phone UI.
+ */
+export function SettingFieldPair({
+  className,
+  ...props
+}: React.ComponentProps<"div">) {
+  const phone = useMobileUi()
+  return (
+    <div
+      className={cn(
+        "grid min-w-0 flex-1 gap-1.5",
+        phone ? "grid-cols-1" : "grid-cols-2",
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+/**
+ * Trailing status text + action button group for list-style settings rows
+ * (e.g. model providers): stays single-line on desktop and lets status text
+ * wrap cleanly above touch-sized buttons in the phone UI.
+ */
+export function SettingTrailingCluster({
+  meta,
+  actions,
+  className,
+}: {
+  meta?: React.ReactNode
+  actions: React.ReactNode
+  className?: string
+}) {
+  const phone = useMobileUi()
+  return (
+    <div
+      className={cn(
+        "flex min-w-0 items-center gap-1",
+        phone ? "flex-wrap gap-y-1.5" : "sm:max-w-[55%] sm:shrink-0",
+        className
+      )}
+    >
+      {meta ? (
+        <div
+          className={cn(
+            "min-w-0",
+            phone ? "flex-[1_1_10rem] text-start" : "flex-1 sm:text-end"
+          )}
+        >
+          {meta}
+        </div>
+      ) : (
+        <span className="flex-1" />
+      )}
+      <div className="ms-auto flex shrink-0 items-center gap-1">{actions}</div>
+    </div>
+  )
+}

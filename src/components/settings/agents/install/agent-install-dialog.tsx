@@ -491,15 +491,17 @@ function CommandLine({ t, command }: { t: InstallT; command: string }) {
     <div className="grid min-w-0 gap-1.5">
       <p className="text-xs text-muted-foreground">{t("install.command")}</p>
       <div className="flex min-w-0 flex-wrap items-start gap-2 rounded-lg border bg-muted/40 px-3 py-2">
-        <code className="min-w-0 flex-1 font-mono text-xs leading-5 break-all select-all">
+        <code className="min-w-0 flex-[1_1_12rem] font-mono text-xs leading-5 break-all select-all">
           {command}
         </code>
-        <CopyButton
-          text={command}
-          label={t("copyCommand")}
-          copiedLabel={t("copied")}
-          variant="ghost"
-        />
+        <div className="ms-auto shrink-0">
+          <CopyButton
+            text={command}
+            label={t("copyCommand")}
+            copiedLabel={t("copied")}
+            variant="ghost"
+          />
+        </div>
       </div>
     </div>
   )

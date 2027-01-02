@@ -465,7 +465,7 @@ export function PersonaFiles({
             }
             className="field-scrollbar min-h-72 flex-1 resize-none rounded-none border-0 bg-transparent px-4 py-3 font-mono text-xs leading-5 shadow-none focus-visible:ring-0 dark:bg-transparent"
           />
-          <div className="flex min-h-12 items-center justify-end gap-2 border-t border-border/60 bg-muted/30 px-3 py-2">
+          <div className="flex min-h-12 flex-wrap items-center justify-end gap-2 border-t border-border/60 bg-muted/30 px-3 py-2">
             {skill && !confirming ? (
               <Button
                 type="button"
@@ -481,7 +481,7 @@ export function PersonaFiles({
             {isEntry || skill ? (
               confirming ? (
                 <>
-                  <span className="me-auto text-xs text-muted-foreground">
+                  <span className="me-auto min-w-0 flex-[1_1_10rem] text-xs text-muted-foreground">
                     {skill
                       ? t("confirmDeleteSkillHint")
                       : t("confirmDeleteHint")}

@@ -186,7 +186,7 @@ function SheetBody({
           {mine ? (
             <BotAvatar avatar={mine.avatar} name={botName(mine)} size={20} />
           ) : null}
-          <span>
+          <span className="min-w-0 break-words">
             {t("sheetTitle", {
               a: mine ? botName(mine) : "…",
               b: theirs ? botName(theirs) : "…",
@@ -298,6 +298,7 @@ function SheetBody({
           <Button
             size="sm"
             variant="outline"
+            className="max-w-full"
             data-pa-exchange-open-peer
             onClick={() => {
               setViewBot(theirs.kind === "primary" ? null : theirs.id)
@@ -305,7 +306,9 @@ function SheetBody({
             }}
           >
             <MessageSquare aria-hidden />
-            {t("openPeer", { name: botName(theirs) })}
+            <span className="truncate">
+              {t("openPeer", { name: botName(theirs) })}
+            </span>
           </Button>
         </div>
       ) : null}
